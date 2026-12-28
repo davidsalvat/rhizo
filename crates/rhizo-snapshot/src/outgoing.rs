@@ -73,7 +73,8 @@ impl Outgoing {
     }
 
     /// Gives `take` the next `most` bytes at most, until it takes less than
-    /// it is given; returns how many it took. Only once [`sum`](Self::sum)
+    /// it is given (nothing, where the file has an empty part); returns how
+    /// many it took. Only once [`sum`](Self::sum)
     /// gave the checksum, before which nothing goes. The checksum goes last,
     /// and only if what went before it still has it.
     pub fn send(
@@ -115,7 +116,7 @@ impl Outgoing {
         while n < most {
             let mut buffer = [0; 512];
             let left = most - n;
-            let from = |b: &'_ [u8], off: usize| b.len().min(off + left);
+            let from = |b: &'_ [u8], off: usize| b.len().min(off.saturating_add(left));
             let (given, next) = match self.part {
                 Part::Head => {
                     let end = from(&self.head, self.off);
@@ -192,6 +193,74 @@ impl Snapshot {
     /// in steps: the snapshot is marked at once, the file is of before.
     pub fn outgoing_tracked(&mut self, id: Option<u64>, since: Option<u64>) -> Outgoing {
         self.as_tracked(id, since, |s| s.file(since.is_some()))
+    }
+
+    /// What the frames it refers to count, but for those kept for nobody,
+    /// and how many of them are 2 MiB pages.
+    fn counted(&self, frames: &impl Frames) -> (u64, u64) {
+        let refers = (0..self.page_count()).filter_map(|i| self.refers_to(i));
+        refers
+            .filter(|&(phys, _)| !frames.is_kept(phys))
+            .fold((0, 0), |(all, large), (_, size)| {
+                let more = u64::from(size != PageSize::Small);
+                (all + quota::count(size), large + more)
+            })
+    }
+
+    /// The frames to set aside for a [`second`](Self::second) snapshot
+    /// before it is made.
+    pub fn second_takes(&self, frames: &impl Frames) -> u64 {
+        let (pages, large) = self.counted(frames);
+        // A family's pot has the tables of its 2 MiB pages already.
+        pages + if self.meter.is_none() { large } else { 0 }
+    }
+
+    /// Another snapshot of the same cell, for it to resume from while a save
+    /// reads this one, whose pages nobody writes from then on: both refer to
+    /// the same frames and are of one family, and the `aside` frames that the
+    /// caller set aside are the pot's. Its files section is empty: they are
+    /// this one's. `None`, changing nothing, if a frame can take no more
+    /// holders or memory cannot hold it.
+    pub fn second(&mut self, frames: &mut impl Frames, aside: u64) -> Option<Self> {
+        let (files, sockets) = (self.files_at(), self.sockets_at());
+        let mut bytes = Vec::new();
+        let len = files + 8 + self.bytes.len() - sockets;
+        bytes.try_reserve_exact(len).ok()?;
+        bytes.extend_from_slice(&self.bytes[..files]);
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(&self.bytes[sockets..]);
+        for i in 0..self.page_count() {
+            let Some((phys, size)) = self.refers_to(i) else {
+                continue;
+            };
+            // Shared with a cell of no family: the host's, as when a family
+            // starts (design D2 of `count-inherited-memory`).
+            if self.meter.is_none() && frames.is_shared(phys, size) && !frames.is_kept(phys) {
+                frames.keep(phys, size);
+            }
+            if !frames.try_share(phys, size) {
+                let shared = (0..i).filter_map(|i| self.refers_to(i));
+                shared.for_each(|(phys, size)| frames.free(phys, size));
+                return None;
+            }
+        }
+        let (pages, large) = self.counted(frames);
+        let meter = match &self.meter {
+            Some(meter) => meter.second(pages, aside),
+            None => {
+                let (first, second) = Meter::pair(pages, large, aside);
+                self.count_by(first);
+                Some(second)
+            }
+        };
+        let less = sockets - files - 8;
+        Some(Self {
+            bytes,
+            meter: meter.map(Box::new),
+            signals: self.signals - less,
+            tree: self.tree - less,
+            ..*self
+        })
     }
 
     fn file(&self, diff: bool) -> Outgoing {

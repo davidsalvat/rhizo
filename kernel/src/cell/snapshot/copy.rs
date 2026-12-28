@@ -631,7 +631,9 @@ impl Host {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
-        let mut keep = |phys, size| !KernelFrames.is_shared(phys, size) || public(phys);
+        // One a save reads as well is shared with no cell for that.
+        let others = u32::from(self.lent.is_some());
+        let mut keep = |phys, size| !frames::has_more(phys, size, others) || public(phys);
         let copied: u64 = (0..snapshot.pages())
             .map(|i| snapshot.page(i))
             .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys, p.size)))

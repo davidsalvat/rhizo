@@ -268,7 +268,7 @@ impl Host {
         lazy.give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
-        let (mut fs, tables) = files_of(snapshot);
+        let (mut fs, tables) = files_of(self.lent.as_ref().unwrap_or(snapshot));
         heap += tables;
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()

@@ -527,7 +527,7 @@ pub(crate) fn room<T>(
 impl Snapshot {
     /// Gives back the frames of the `most` pages before page `below`, the
     /// last first; returns below which page there may be more.
-    fn let_go(&mut self, below: usize, most: usize) -> usize {
+    pub fn let_go(&mut self, below: usize, most: usize) -> usize {
         let first = below.saturating_sub(most);
         for i in (first..below).rev() {
             if let Some((phys, size)) = self.refers_to(i) {

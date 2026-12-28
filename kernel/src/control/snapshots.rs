@@ -1,6 +1,7 @@
 //! Requests that suspend, resume, copy, save and load.
 
 use super::*;
+use crate::cell::Saved;
 
 impl Server {
     /// Enters the cell `template` holds as module `name` at `version` in
@@ -119,6 +120,7 @@ impl Server {
             volumes: &volumes,
             ..cell::Binds::default()
         };
+        let snapshot = self.separate(target, snapshot);
         let resumed = match binds.is_empty() && volumes.is_empty() {
             true => self.host.resume(snapshot, Resume::Lazy, true, false),
             false => self
@@ -128,11 +130,15 @@ impl Server {
         let cell = match resumed {
             Ok(cell) => cell,
             Err(snapshot) => {
-                self.entry(target)?.place = Place::Suspended(snapshot);
+                let snapshot = self.separated(target, Some(snapshot));
+                if let Some(snapshot) = snapshot {
+                    self.entry(target)?.place = Place::Suspended(snapshot);
+                }
                 let full = || (Error::NoMemory, String::from("the cell does not fit"));
                 return Err(volumes::refused_volume(&bound).unwrap_or_else(full));
             }
         };
+        self.separated(target, None);
         self.inbound.resumed(self.kernel_of(target), cell);
         let entry = self.entry(target)?;
         (entry.place, entry.cell) = (Place::Live(cell), cell);
@@ -312,19 +318,19 @@ impl Server {
             .position(|e| e.id == target)
             .ok_or((Error::NoCell, String::new()))?;
         let cell = self.cells[at].cell;
-        let bytes = match &mut self.cells[at].place {
+        let saved = match &mut self.cells[at].place {
             Place::Suspended(snapshot) => {
                 self.host.record_suspended(snapshot, cell);
                 if !self.host.record_signals(snapshot, cell) {
                     return Err(full());
                 }
-                let size = snapshot.held_bytes();
-                if !cell::cells_may_take(size) {
-                    return Err(full());
-                }
-                match views {
-                    true => self.host.export_with_views(snapshot).ok_or_else(full)?,
-                    false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+                if views {
+                    if !cell::cells_may_take(snapshot.held_bytes()) {
+                        return Err(full());
+                    }
+                    Err(self.host.export_with_views(snapshot).ok_or_else(full)?)
+                } else {
+                    Ok(Saved::of_cell(snapshot, |s| s.outgoing()).ok_or_else(full)?)
                 }
             }
             &mut Place::Template(template) => {
@@ -333,8 +339,8 @@ impl Server {
                     return Err(full());
                 }
                 match views {
-                    true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
-                    false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+                    true => Err(self.host.export_with_views(&snapshot).ok_or_else(full)?),
+                    false => Ok(Saved::of_template(snapshot).ok_or_else(full)?),
                 }
             }
             _ => {
@@ -344,10 +350,18 @@ impl Server {
                 ));
             }
         };
-        let how = if views { "save --with-views" } else { "save" };
-        let n = bytes.len() as u64;
-        self.send(how, target, to, bytes)?;
-        Ok(Body::Bytes(n))
+        match saved {
+            Ok(saved) => {
+                let body = Body::Bytes(saved.len() as u64);
+                self.begin_save("save", target, to, saved, body);
+            }
+            Err(bytes) => {
+                let body = Body::Bytes(bytes.len() as u64);
+                self.send("save --with-views", target, to, bytes, body)?;
+            }
+        }
+        // Not sent: the reply goes at the end of the transfer.
+        Ok(Body::None)
     }
 
     /// Sends the host the `bytes` of a save (`how`) of host cell `target`,
@@ -360,44 +374,34 @@ impl Server {
         target: u32,
         to: rhizo_control::Host,
         bytes: Vec<u8>,
+        body: Body,
     ) -> Result<(), (Error, String)> {
         let cell = self.kernel_of(target);
         let n = bytes.len();
         // What every file ends in.
         let crc = bytes.last_chunk().map_or(0, |&crc| u32::from_le_bytes(crc));
-        let [a, b, c, d] = to.ip;
-        let scope = self
-            .scope
-            .map_or(String::new(), |root| format!(", scoped to cell {root}"));
-        let detail = format!(
-            "{how} of cell {target}, {n} bytes, crc {crc:08x}, to {a}.{b}.{c}.{d}:{}{scope}",
-            to.port
-        );
-        let _ = self.audit(); // makes room for it
-        let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
-        // Once some of the queue left, the host reads again.
-        let wait = match self.stuck == Some(crate::vsock::left()) {
-            true => STUCK_NS,
-            false => FINISH_NS,
-        };
-        let sent = self.audit() || (link::finish(self.vsock, wait) && self.audit());
-        let sent = sent && link::finish(self.vsock, wait);
-        self.stuck = (!sent).then(crate::vsock::left);
-        if !kept || !sent {
-            return Err((
-                Error::Failed,
-                String::from("the audit log is full: no save goes unrecorded"),
-            ));
-        }
         let cut = Cut {
             target,
             cell,
             n,
             crc,
         };
+        let scope = self.scope_text();
+        let Ok((until, mut all)) = self.record(how, &cut, &to, &scope) else {
+            return saves::refuse_unrecorded();
+        };
+        let left = loop {
+            link::finish(self.vsock, until.saturating_sub(now_ns()));
+            if let Some(left) = self.record_left(until, &mut all) {
+                break left;
+            }
+        };
+        if !left {
+            return saves::refuse_unrecorded();
+        }
         match cell::Stream::sending(to.ip, to.port, to.token, bytes) {
             Ok(stream) => {
-                self.opened = Some((stream, Some(cut)));
+                self.opened = Some(Work::Whole(stream, body, cut));
                 Ok(())
             }
             Err(e) => {
@@ -447,9 +451,6 @@ impl Server {
         if !self.host.record_signals(snapshot, *cell) {
             return Err(full());
         }
-        if !cell::cells_may_take(snapshot.held_bytes()) {
-            return Err(full());
-        }
         let id = track.then(|| {
             let mut id = [0; 8];
             while id == [0; 8] {
@@ -457,8 +458,8 @@ impl Server {
             }
             u64::from_le_bytes(id)
         });
-        let (mem, crc) = (&crate::memory::DirectMap, crate::arch::mem::crc32c);
-        let bytes = snapshot.export_tracked(mem, crc, id, since);
+        let file = |s: &mut Snapshot| s.outgoing_tracked(id, since);
+        let saved = Saved::of_cell(snapshot, file).ok_or_else(full)?;
         // Its pages are clean from this save on, whether the host gets it
         // or not: an id the host never got is never named.
         if let Some(id) = id {
@@ -469,15 +470,13 @@ impl Server {
             (true, Some(_)) => "save --track --since",
             (false, _) => "save --since",
         };
-        let n = bytes.len() as u64;
-        self.send(how, target, to, bytes)?;
-        Ok(match id {
-            Some(export_id) => Body::Saved {
-                bytes: n,
-                export_id,
-            },
-            None => Body::Bytes(n),
-        })
+        let bytes = saved.len() as u64;
+        let body = match id {
+            Some(export_id) => Body::Saved { bytes, export_id },
+            None => Body::Bytes(bytes),
+        };
+        self.begin_save(how, target, to, saved, body);
+        Ok(Body::None)
     }
 
     /// Opens the transfer of the `size` bytes of a load from the host, once
@@ -526,7 +525,7 @@ impl Server {
         }
         let stream = cell::Stream::fetching(from.ip, from.port, from.token, size, bytes)
             .map_err(transfer)?;
-        self.opened = Some((stream, None));
+        self.opened = Some(Work::Load(stream, None));
         Ok(None)
     }
 
@@ -673,9 +672,9 @@ impl Server {
             self.cells[k].place = Place::Suspended(s);
         }
         let bytes = bytes.ok_or((Error::NoMemory, String::from("the file does not fit")))?;
-        let n = bytes.len() as u64;
-        self.send("save --tree", target, to, bytes)?;
-        Ok(Body::Bytes(n))
+        let body = Body::Bytes(bytes.len() as u64);
+        self.send("save --tree", target, to, bytes, body)?;
+        Ok(Body::None)
     }
 
     /// Loads `bytes`, a bundle, whole or not at all: its members run under
@@ -798,6 +797,9 @@ pub(super) fn transfer(e: cell::Transfer) -> (Error, String) {
         }
         cell::Transfer::Net(e) => format!("the host's end of the transfer: {e:?}"),
         cell::Transfer::Short => String::from("the host sent fewer bytes than it announced"),
+        cell::Transfer::Changed => {
+            String::from("the pages changed while they were read: the file is not whole")
+        }
         cell::Transfer::Stalled => String::from("the transfer stalled: under 1 MiB in 10 s"),
     };
     (Error::Failed, why)

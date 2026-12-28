@@ -35,7 +35,16 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         let opts = run_options(accel, cpus, MEMORY_MIB);
         let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
         let on = |e: String| format!("{cpus} CPUs: {e}");
+        // Once for what a first one leaves loaded.
         save_in_parts(vm, vmm).map_err(on)?;
+        let before = settled(vm).map_err(on)?;
+        save_in_parts(vm, vmm).map_err(on)?;
+        let after = settled(vm).map_err(on)?;
+        if after != before {
+            return Err(on(format!(
+                "{after} bytes free after the saves, {before} before"
+            )));
+        }
         queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
         if cpus > 1 {
@@ -119,6 +128,14 @@ fn free(vm: &mut Vm) -> Result<u64> {
     }
 }
 
+/// Bytes that snapshots hold.
+fn snapshots(vm: &mut Vm) -> Result<u64> {
+    match done(vm, &Request::Stats)? {
+        (Body::Stats(s), _) => Ok(s.snapshot_bytes),
+        (other, _) => Err(format!("`stats` replied {other:?}")),
+    }
+}
+
 /// [`free`] once nothing is about to come back: the connection of a
 /// transfer that ended keeps its 128 KiB of buffers until the host's last
 /// acknowledgement, moments after the reply.
@@ -155,10 +172,12 @@ fn gone(vm: &mut Vm, cell: u32) -> Result {
 }
 
 /// A save whose host reads nothing until the cell was resumed, forked and
-/// killed: the file still loads, as the cell was at the request.
+/// killed: the file is the one saved at once, and loads. Until it is sent,
+/// `stats` counts the pages it is read from, which are free then.
 fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     let cell = ballast(vm, 0)?;
     done(vm, &Request::Suspend(cell))?;
+    let (at_once, _) = super::save(vm, vmm, cell)?;
     let transfer = Transfer::new(vmm)?;
     let host = transfer.host;
     let (go, gate) = mpsc::channel::<()>();
@@ -198,6 +217,13 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     };
     gone(vm, copy)?;
     gone(vm, cell)?;
+    // The cell that waits has as much.
+    let (held, ballast) = (snapshots(vm)?, 16 << 20);
+    if held < 2 * ballast {
+        return Err(format!(
+            "{held} bytes of snapshots, with a save of a killed cell of {ballast} in progress"
+        ));
+    }
     let _ = go.send(());
     let Message::Done {
         body: Body::Bytes(n),
@@ -223,6 +249,9 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
             "the save said {n} bytes, the host got {}",
             bytes.len()
         ));
+    }
+    if bytes != at_once {
+        return Err("the file is not the one saved at once".into());
     }
     let (loaded, _) = super::load(vm, vmm, bytes, false)?;
     done(vm, &Request::Resume(loaded))?;
