@@ -10,6 +10,7 @@ use super::shares::{Joins, To};
 use super::*;
 pub(in crate::cell) use admit::*;
 use alloc::string::String;
+pub(in crate::cell) use operate::by_steps;
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Standing, Tree};
 use rhizo_control::audit::Kind;
 
