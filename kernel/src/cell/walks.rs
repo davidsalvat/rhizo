@@ -57,8 +57,11 @@ pub(super) struct Walks {
     /// The promoted top whose cells end, not admitted ([`HOST`]: none).
     ending: u32,
     /// A part runs: how cells share the CPUs, computed from the whole tree,
-    /// follows once at its end.
+    /// follows once a walk is over, not each part. What a walk ends does
+    /// not run, and what it promoted keeps its part of what it left.
     pub(super) in_part: bool,
+    /// The shares wait for that.
+    pub(super) unshared: bool,
 }
 
 /// A cell promoted at its parent's end, the top of a walk of its own.
@@ -138,6 +141,7 @@ impl Walks {
             promoted: VecDeque::new(),
             ending: HOST,
             in_part: false,
+            unshared: false,
         }
     }
 
@@ -286,7 +290,7 @@ impl Host {
             return Some(self.walks.due);
         }
         self.walks.in_part = true;
-        let mut ended = 0;
+        let (mut ended, mut over) = (0, false);
         while !self.walks.open.is_empty() {
             let at = self.walks.turn % self.walks.open.len();
             // What is asked meanwhile finds its top there.
@@ -304,12 +308,15 @@ impl Host {
                 break;
             }
             self.walks.open.remove(at);
+            over = true;
             self.walks.turn = at;
             self.free_stopped(open.walk.top());
             self.ask_again();
         }
         self.walks.in_part = false;
-        self.reshare_ended();
+        if over && core::mem::take(&mut self.walks.unshared) {
+            self.reshare_ended();
+        }
         let now = now_ns();
         self.walks.due = now + (now - start);
         (!self.walks.open.is_empty()).then_some(self.walks.due)

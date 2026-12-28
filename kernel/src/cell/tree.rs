@@ -226,6 +226,7 @@ impl Host {
             return;
         }
         self.settling = true;
+        let mut left = false;
         while let Some(end) = self.ends.pop() {
             if self.walks.ends && self.ends_later(&end) {
                 continue;
@@ -256,6 +257,7 @@ impl Host {
                     _ => {}
                 }
             }
+            left = true;
             let Ok(ended) = ended else {
                 shut_channels(&[id]);
                 memory::RESERVE.release(aside);
@@ -360,7 +362,9 @@ impl Host {
         }
         self.settling = false;
         self.release_held();
-        self.reshare_ended();
+        if left {
+            self.reshare_ended();
+        }
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
