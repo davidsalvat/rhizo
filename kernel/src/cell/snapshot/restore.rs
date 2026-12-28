@@ -173,7 +173,7 @@ impl Host {
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
             let aside = self.aside(origin) * FRAME_SIZE;
-            if !cells_may_take(bytes.saturating_sub(aside)) {
+            if bytes > aside && !cells_may_take(bytes - aside) {
                 return Err(snapshot);
             }
         }
@@ -294,6 +294,9 @@ impl Host {
         // `incremental-suspend`).
         let limit = core::mem::replace(&mut cell.quota.memory, u64::MAX);
         let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
+        if limit / FRAME_SIZE < Quota::NONE.frames() {
+            lazy.count_in(&live.frames);
+        }
         if limit != u64::MAX || back && !self.held_aside.is_empty() {
             self.limit_resumed(&mut live, limit, if back { origin } else { id });
         }
@@ -340,9 +343,6 @@ impl Host {
             let queues = rhizo_abi::queues_hold(&live.fs);
             live.frames
                 .bring_queues(rhizo_abi::files_hold(&live.fs), queues);
-        }
-        if live.frames.limit() < Quota::NONE.frames() {
-            live.frames.expect(lazy.needs());
         }
         // Not `then_some`, which copies it once more.
         if lazy.left > 0 {
