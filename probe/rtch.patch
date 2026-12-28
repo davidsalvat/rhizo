@@ -95,7 +95,7 @@ index 297da21..e7efeec 100644
 +    unsafe { core::arch::x86_64::_rdtsc() }
 +}
 diff --git a/xtask/src/control/timing.rs b/xtask/src/control/timing.rs
-index 6245aa6..5017533 100644
+index 6245aa6..dc4c20b 100644
 --- a/xtask/src/control/timing.rs
 +++ b/xtask/src/control/timing.rs
 @@ -70,6 +70,9 @@ pub fn measure(
@@ -143,7 +143,7 @@ index 6245aa6..5017533 100644
 +                println!("PIN {pinned} vcpu={vcpu}");
 +                println!("D0 {}", sh(&delays));
 +                let mut rows = Vec::new();
-+                let threads: Vec<(String, String)> = std::fs::read_dir(format!("/proc/{pid}/task"))?
++                let threads: Vec<(String, String)> = std::fs::read_dir(format!("/proc/{pid}/task")).map_err(|e| e.to_string())?
 +                    .flatten()
 +                    .map(|t| {
 +                        let t = t.path().display().to_string();
