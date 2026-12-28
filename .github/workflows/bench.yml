@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: main:5fa27d1c108a0627a03279b486053e3e3a3ab299 loads:9b4c09fef5baa1fba2c68a5aabf4b83e1e1b0d2d
+  BUILDS: main:5fa27d1c108a0627a03279b486053e3e3a3ab299 loads:9b4c09fef5baa1fba2c68a5aabf4b83e1e1b0d2d mainnb:5fa27d1c108a0627a03279b486053e3e3a3ab299 loadsnb:9b4c09fef5baa1fba2c68a5aabf4b83e1e1b0d2d loadsns:9b4c09fef5baa1fba2c68a5aabf4b83e1e1b0d2d
 
 jobs:
   agent:
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3]
+        machine: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,15 +35,16 @@ jobs:
       - name: The builds in turn
         run: |
           mkdir -p out /tmp/probe
-          cp probe/files.rs probe/kernel.py /tmp/probe/
+          cp probe/files.rs probe/kernel.py probe/variant.py /tmp/probe/
           order=($BUILDS)
-          for round in 1 2 3 4; do
+          for round in 1 2 3; do
             for b in "${order[@]}"; do
               name="${b%%:*}-$round"
               git reset -q --hard
               git checkout -q "${b#*:}" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
               cp /tmp/probe/files.rs xtask/src/versus/files.rs
               python3 /tmp/probe/kernel.py
+              python3 /tmp/probe/variant.py "${b%%:*}"
               cargo xtask --arch x86_64 compare --vmm firecracker --mib 128 --runs 1 --output "out/$name.json" > "out/$name.log" 2>&1 || { echo "$name failed: $?"; tail -5 "out/$name.log"; }
               grep -aE 'PROBE|^FAILED|[Ss]kipped' "out/$name.log" | cut -c1-300 | sed "s/^/$name /" || true
             done
