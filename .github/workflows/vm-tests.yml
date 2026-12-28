@@ -8,42 +8,25 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {step: ktest, v: new}
-          - {step: ktest-smp, v: new}
-          - {step: three, v: old, load: 40, accel: tcg}
-          - {step: three, v: new, load: 40, accel: tcg}
-          - {step: three, v: old, load: 0, accel: auto}
-          - {step: three, v: new, load: 0, accel: auto}
+        load: [0, 12]
+        n: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 081cc9b && if [ ${{ matrix.v }} = new ]; then git apply "$RUNNER_TEMP/usage.patch"; fi && git diff --stat
-      - if: matrix.step == 'three'
-        run: |
-          python3 -I - <<'P'
-          p='kernel/src/tests.rs'; s=open(p).read()
-          i=s.index('    libc::ALL,'); st=s.rindex('= &[',0,i)+4; e=s.index('\n];',i)
-          open(p,'w').write(s[:st]+'\n    &[ktest_case!(modules::a_resumed_agent_goes_on_adding), ktest_case!(shares::loud_cells_leave_room_for_a_move)],'+s[e:])
-          for a,t in (('modules','a_resumed_agent_goes_on_adding'),('shares','loud_cells_leave_room_for_a_move')):
-              p=f'kernel/src/tests/{a}.rs'; s=open(p).read(); assert s.count(f'\nfn {t}()')==1
-              open(p,'w').write(s.replace(f'\nfn {t}()',f'\npub(super) fn {t}()'))
-          P
+      - run: cp probe/grew.patch "$RUNNER_TEMP/" && git checkout --quiet 081cc9b && git apply "$RUNNER_TEMP/grew.patch"
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
-      - if: matrix.step != 'three'
-        run: cargo xtask --arch x86_64 test --only ${{ matrix.step }}
-      - if: matrix.step == 'three'
-        run: |
-          sudo chmod 666 /dev/kvm || true
-          cargo xtask --arch x86_64 test --only ktest-smp --accel ${{ matrix.accel }} | tail -2
+      - run: |
+          grep -m1 "model name" /proc/cpuinfo
+          sudo chmod 666 /dev/kvm
+          export RHIZO_JOBS=1
+          cargo xtask --arch x86_64 test --only ktest-smp --accel auto | tail -2
           for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
-          end=$(($(date +%s) + 1200))
-          while [ $(date +%s) -lt $end ]; do timeout 400 cargo xtask --arch x86_64 test --only ktest-smp --accel ${{ matrix.accel }} > out.txt 2>&1 && echo "RUN ok" || { echo "RUN fail"; grep -a "  actual\|  where\|^test .*[a-z]$" out.txt | tail -3 | sed 's/^/LOG /'; }; done
+          for i in $(seq 25); do timeout 300 cargo xtask --arch x86_64 test --only ktest-smp --accel auto > out.txt 2>&1 && echo "RUN ok" || echo "RUN fail"; grep -a GREW out.txt; done
