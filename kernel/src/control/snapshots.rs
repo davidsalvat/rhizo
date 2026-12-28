@@ -314,6 +314,13 @@ impl Server {
     /// `add-cell-hierarchy`).
     pub(super) fn save(&mut self, target: u32, to: rhizo_control::Host, views: bool) -> Outcome {
         let full = || (Error::NoMemory, String::from("the file does not fit"));
+        let unsaved = |e| match e {
+            rhizo_fs::Error::NameTooLong => (
+                Error::Failed,
+                format!("the path of a directory shared with cell {target} is too long"),
+            ),
+            _ => full(),
+        };
         let at = self
             .cells
             .iter()
@@ -327,7 +334,7 @@ impl Server {
                     return Err(full());
                 }
                 match views {
-                    true => Err(self.host.export_with_views(snapshot).ok_or_else(full)?),
+                    true => Err(self.host.export_with_views(snapshot).map_err(unsaved)?),
                     false => Ok(Saved::of_cell(snapshot, |s| s.outgoing()).ok_or_else(full)?),
                 }
             }
@@ -337,7 +344,7 @@ impl Server {
                     return Err(full());
                 }
                 match views {
-                    true => Err(self.host.export_with_views(&snapshot).ok_or_else(full)?),
+                    true => Err(self.host.export_with_views(&snapshot).map_err(unsaved)?),
                     false => Ok(Saved::of_template(snapshot).ok_or_else(full)?),
                 }
             }
