@@ -1928,6 +1928,11 @@ fn a_first_limit_while_parked() {
             until_said(&mut host, id, b"filled\n");
             let copy = forked.then(|| host.fork(id, 1).expect("a copy")[0]);
             let _copy = copy.map(|c| host.suspend(c).expect("suspended"));
+            // A page it writes since then is its own, and counts: a whole
+            // round of its wait, live or parked, so that both wrote as many.
+            super::cells::step_until(&mut host, "the cell to wait", |h| h.asleep(id));
+            assert!(host.wake(id));
+            super::cells::step_until(&mut host, "the cell to wait again", |h| h.asleep(id));
             if parked {
                 super::density::park_when_waiting(&mut host, id);
                 let taken = take_all();
