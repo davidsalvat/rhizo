@@ -47,6 +47,10 @@ impl Save {
             Place::Suspended(snapshot) => Some(snapshot),
             _ => None,
         });
+        if theirs.is_none() && saved.is_theirs() {
+            // Not reached: whoever takes the snapshot tells the save.
+            return Some(Err(cell::Transfer::Changed));
+        }
         match &mut self.stage {
             Stage::Sum => {
                 self.cut.crc = saved.sum(theirs, until_ns)?;
@@ -126,6 +130,9 @@ impl Server {
         mut save: Box<Save>,
         end: Result<(), cell::Transfer>,
     ) {
+        if let (Err(e), Stage::Sum | Stage::Record(..)) = (end, &save.stage) {
+            return self.reply_save(id, since, save, Err(transfer(e)));
+        }
         let outcome = match &mut save.stage {
             Stage::Sum => self
                 .record(save.how, &save.cut, &save.to, &save.scope)
@@ -238,8 +245,8 @@ impl Server {
     /// Replies to save `id` and gives back what it holds, its frames in
     /// steps.
     fn reply_save(&mut self, id: u32, since: u64, mut save: Box<Save>, outcome: Outcome) {
-        reply(id, now_ns() - since, outcome);
         save.saved.settle();
+        reply(id, now_ns() - since, outcome);
         if save.saved.pages() > 0 {
             save.stage = Stage::Over(save.saved.pages());
             self.moving = Some(Moving {
@@ -267,7 +274,8 @@ impl Server {
                 record_cut(&save.cut, save.saved.sent());
                 stream.cut();
             }
-            _ => {}
+            Stage::Record(..) => record_cut(&save.cut, 0),
+            Stage::Sum => {}
         }
         self.reply_save(id, since, save, Err((Error::Failed, why)));
     }
