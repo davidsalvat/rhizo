@@ -135,8 +135,8 @@ index 6245aa6..2b4bf11 100644
 +                println!("KVM0 {}", sh(&stats));
 +                // Every other round pinned: the vCPU alone on CPU 3.
 +                let me = std::process::id();
-+                let pinned = (boot - 1) / (2 * vmms.len()) % 2 == 1;
-+                let (vm_cpu, others) = if pinned { ("3", "0-2") } else { ("0-3", "0-3") };
++                let place = (boot - 1) / (2 * vmms.len()) % 3;
++                let (pinned, (vm_cpu, others)) = (place, [("0-3", "0-3"), ("3", "2"), ("3", "0-1")][place]);
 +                let vcpu = sh(&format!("ps -Lo tid=,time=,cputimes=,comm= -p {pid} >/dev/null; for t in /proc/{pid}/task/*; do echo $(cut -d' ' -f1 $t/schedstat) $(basename $t); done | sort -rn | head -1 | cut -d' ' -f2")).trim().to_string();
 +                sh(&format!("for t in $(ls /proc/{pid}/task) $(ls /proc/{me}/task) $(pgrep -f vhost-{pid}); do taskset -pc {others} $t; done; taskset -pc {vm_cpu} {vcpu}"));
 +                let delays = format!("for t in {vcpu} $(ls /proc/{pid}/task) $(ls /proc/{me}/task); do echo $t:$(cat /proc/$t/comm | tr ' ' _):$(tr ' ' : < /proc/$t/schedstat); done; grep '^cpu ' /proc/stat | tr ' ' :");

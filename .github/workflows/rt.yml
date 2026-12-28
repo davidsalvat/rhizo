@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
       - uses: actions/checkout@v4
@@ -54,12 +54,7 @@ jobs:
           { cat /proc/cpuinfo | grep -m1 'model name'; uname -r; grep . /sys/module/kvm/parameters/* /sys/module/kvm_*/parameters/* /sys/devices/system/cpu/cpuidle/* /sys/module/haltpoll/parameters/* 2>/dev/null; nproc; } > host.txt || true
           run() { RT_MINUTES=$1 RT_KERNELS=$PWD/out/hlt out/xtask --arch x86_64 bench --workload control --vmm microvm,q35 --accel kvm > "$2" 2>&1 || true; }
           grep -qE '7763|9V74' /proc/cpuinfo || exit 0
-          sudo sysctl -w kernel.sched_schedstats=1; run 3 traced.txt; head -c 1500 traced.txt
-          gh run download 52202052255 -R "$GITHUB_REPOSITORY" -p 'k-*' -D all
-          for v in o p; do d=$(find all -type d -name "k-e63c508-$v-r1"); mkdir -p "kernels/e63c508-$v-r1"; mv "$d/cell" "kernels/e63c508-$v-r1/"; done
-          curl -fsSL --retry 5 --retry-all-errors -o ch https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static
-          echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  ch" | sha256sum -c; chmod +x ch
-          MINUTES=2 PLAN="agent@ch=e63c508-o-r1" python3 probe/run.py
+          sudo sysctl -w kernel.sched_schedstats=1; lscpu -e | tee -a host.txt; run 12 traced.txt; head -c 600 traced.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
