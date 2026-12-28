@@ -192,12 +192,16 @@ impl Host {
         });
         // What its limit leaves stays set aside for it (design D4).
         if limit < Quota::NONE.frames() {
-            let meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
+            let mut meter = core::mem::replace(&mut live.frames, Meter::new(0, u64::MAX));
+            // The snapshot has file data of its own; what it shared goes as
+            // the cell ends.
+            meter.hand_files(&mut live.frames);
             // Its tables' frames too, also past the limit.
             meter.expect(tables_of(&snapshot), 0);
             self.held_aside.push((id, meter));
         }
-        if let Some(mapped) = mapped {
+        if let Some(mut mapped) = mapped {
+            live.frames.hand_files(&mut mapped);
             live.frames = mapped;
         }
         self.end(live, Ending::Suspended);

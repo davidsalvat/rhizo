@@ -352,17 +352,36 @@ A fork shares its source's file blocks. A source that deletes a file is
 credited for blocks the copy still holds, the same double promise (found
 by reading; task 3.1 tests it).
 
-- The bytes counted for the source are counted for the child, and go into
-  a second pot of the family, in whole frames. It is apart from the pages'
-  because it is not exact: a block from a template looks like one from a
-  cell. An error there can refuse a file write, never a write to memory.
-- The file system says, with the change of what it holds, how many bytes of
-  that another holder keeps (`Arc::strong_count` of the block) and how many
-  a write copied. Those go through the pot. When it is empty nothing more
-  is set aside.
+- The blocks counted for the source are counted for the child, and go into
+  a second pot, in whole frames, made at the first fork that shares some. It
+  is an object of its own: a cell that leaves the family of its pages (a move
+  into another domain copies them) still shares its file blocks.
+- It is not exact: a block from a template looks like one from a cell. So it
+  never goes below zero. An error there can refuse a file write, never a
+  write to memory. What is left in it goes with its last member.
+- The file system says how many blocks a change gave up that another holder
+  keeps, and whether a write left the block it copied to one. The drop
+  decides, not a look before it: of two cells that let go of a block at once
+  on two CPUs, `Arc::into_inner` gives it to exactly one, with no lock.
+- What was given up is credited as far as the pot has it, which loses as
+  much. A copy takes its frame out of the pot first, and puts it back if the
+  writer turns out to be the last holder. While one is being made, the pot
+  says so: a cell that finds it short looks again until the copy is made,
+  instead of being refused for a frame about to come back. That is the time
+  to copy one block. With an empty pot and no copy being made, the copy
+  counts as a new block.
+- A cell that ends or is suspended (its snapshot has file data of its own)
+  leaves: the pot loses the blocks others hold, counted as they are dropped.
+  That is one look for a copy that never changed its files, else one at each
+  block of the files it changed. A cell that becomes a root's template keeps
+  its blocks, so it can only look: what a copy gives up meanwhile on another
+  CPU may be taken twice, one frame a block, and a later file write of the
+  family counts a new block instead.
 - Bytes no copy can hold (thread records, queued signals, channel rooms,
   lockfiles) and blocks nobody shares are credited as today, at once. A
   cell that never forks sees no difference.
+- A limited cell that never forked, made from a template, copies its blocks
+  uncounted as before (known gaps of `bound-file-copies`).
 
 What stays open is in the proposal: blocks inherited from a template and
 from a cell look alike.

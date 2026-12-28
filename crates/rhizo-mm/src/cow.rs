@@ -223,6 +223,27 @@ pub trait Frames {
         true
     }
 
+    /// Whether whoever these frames are for counts file data that others may
+    /// count too (design D7 of `count-inherited-memory`).
+    fn shares_files(&self) -> bool {
+        false
+    }
+    /// Told that they gave up `blocks` of file data others still hold.
+    fn gave_up_files(&mut self, blocks: u64) {
+        let _ = blocks;
+    }
+    /// Takes the frame set aside for their own copy of a block of it, until
+    /// [`end_file_copy`](Self::end_file_copy); if there is none, whether to
+    /// look again, at the block too.
+    fn start_file_copy(&mut self) -> Result<(), bool> {
+        Err(false)
+    }
+    /// That copy is made, or was not. Before
+    /// [`gave_up_files`](Self::gave_up_files).
+    fn end_file_copy(&mut self, made: bool) {
+        let _ = made;
+    }
+
     /// Counts `frames` more copied of what whoever these frames are for
     /// shares; returns all it copied (0 if they are not metered).
     fn copied(&mut self, frames: u64) -> u64 {
