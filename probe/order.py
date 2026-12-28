@@ -10,6 +10,9 @@ one("    benchmarks(console);\n    // Again in retired","    benchmarks(console)
 s=s.replace(agent,agent+STOP)
 if how=='first':
     a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+agent+STOP)
+if how=='sus':
+    x=s.index("    let s = suspend_resume();"); y=s.index("    );\n",x)+len("    );\n"); snap=s[x:y]
+    a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+snap+STOP)
 if how=='only':
     x=s.index("    let s = suspend_resume();"); y=s.index("    );\n",x)+len("    );\n"); snap=s[x:y]
     a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+agent+snap+STOP)
@@ -24,3 +27,21 @@ if how=='old':
     cut("    // The work of one report of a set number","    // Shared file views (task 3.5")
     cut("    // Volumes (task 3.4b","    // Before the figures below on purpose")
 open(p,'w').write(s)
+
+if how=='sus':
+    p=t+'/kernel/src/cell/bench/cells.rs'; s=open(p).read()
+    f=s.index('pub(super) fn suspend_resume()'); x=s.index('            if eager {\n',f); y=s.index('\n            }\n',x)+len('\n            }\n')
+    s=s[:x]+'            samples[4].push(0);\n            samples[5].push(0);\n'+s[y:]
+    i=s.index('    let mut out = [0u64; 8];\n',f)
+    s=s[:i]+'''    {
+        use core::fmt::Write;
+        let mut console = crate::arch::console::BootConsole;
+        let mut w = rhizo_hal::ConsoleWriter(&mut console);
+        let _ = write!(w, "rhizo-sus");
+        for (i, ns) in samples[0].iter().enumerate() {
+            let _ = write!(w, " s{i}={ns}");
+        }
+        let _ = writeln!(w);
+    }
+'''+s[i:]
+    open(p,'w').write(s)
