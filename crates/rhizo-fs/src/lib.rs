@@ -59,6 +59,8 @@ pub type Fd = u32;
 
 /// Size of a file block.
 pub const BLOCK: usize = 4096;
+/// Longest path, the zero byte at its end counted.
+pub const PATH_MAX: usize = 4096;
 /// Longest file name.
 pub const NAME_MAX: usize = 255;
 /// Most descriptors a cell may have open.

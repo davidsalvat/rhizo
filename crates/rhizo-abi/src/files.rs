@@ -23,7 +23,7 @@ const O_NONBLOCK: u64 = 0x800;
 pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
 const O_SYNC: u64 = 0x10_1000;
-pub(crate) const PATH_MAX: usize = 4096;
+pub(crate) use rhizo_fs::PATH_MAX;
 const ERANGE: i64 = 34;
 pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
@@ -1222,7 +1222,10 @@ pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>
     addr: u64,
     size: u64,
 ) -> i64 {
-    let mut cwd = cx.fs.getcwd();
+    let mut cwd = match cx.fs.getcwd() {
+        Ok(cwd) => cwd,
+        Err(e) => return err(e),
+    };
     cwd.push(0);
     if (cwd.len() as u64) > size {
         return -ERANGE;

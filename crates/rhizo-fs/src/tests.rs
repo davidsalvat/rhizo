@@ -345,7 +345,7 @@ fn directories_paths_and_cwd() {
     assert_eq!(fs.mkdir(None, b"/a"), Err(Error::Exists));
     assert_eq!(fs.mkdir(None, b"/q/r"), Err(Error::NotFound));
     fs.chdir(b"/a/b").unwrap();
-    assert_eq!(fs.getcwd(), b"/a/b");
+    assert_eq!(fs.getcwd().unwrap(), b"/a/b");
     fs.put_file(b"/a/b/f", b"x").unwrap();
     assert_eq!(read_all(&mut fs, b"f").unwrap(), b"x");
     assert_eq!(read_all(&mut fs, b"../b/./f").unwrap(), b"x");
@@ -361,7 +361,7 @@ fn directories_paths_and_cwd() {
     let file = fs.open(None, b"f", RDONLY, 0).unwrap();
     assert_eq!(fs.stat(Some(file), b"x").map(|_| ()), Err(Error::NotDir));
     fs.chdir(b"/..").unwrap();
-    assert_eq!(fs.getcwd(), b"/");
+    assert_eq!(fs.getcwd().unwrap(), b"/");
     assert_eq!(names(&mut fs, b"/a"), [&b"."[..], b"..", b"b"]);
 }
 
@@ -417,6 +417,40 @@ fn file_data_is_limited_per_cell() {
     assert_eq!(fs.data_bytes(), 0);
 }
 
+/// Spec `linux-abi`, "A path too long to give": the longest path is given,
+/// and one a byte longer is refused, in a live view too.
+#[test]
+fn the_longest_working_path_is_given() {
+    for viewed in [false, true] {
+        let mut fs = Fs::new();
+        fs.mkdir(None, b"/vv").unwrap();
+        fs.chdir(b"/vv").unwrap();
+        let name = [b'd'; NAME_MAX];
+        for _ in 0..15 {
+            fs.mkdir(None, &name).unwrap();
+            fs.chdir(&name).unwrap();
+        }
+        let left = PATH_MAX - 1 - fs.getcwd().unwrap().len();
+        for n in [left - 1, left] {
+            fs.mkdir(None, &name[..n]).unwrap();
+        }
+        if viewed {
+            let lock = |t| Box::new(std::sync::Mutex::new(Tree::new(t))) as Box<dyn Lock>;
+            fs.share(b"/vv", lock).unwrap();
+        }
+        fs.chdir(&name[..left - 1]).unwrap();
+        let longest = fs.getcwd().unwrap();
+        assert_eq!(longest.len(), PATH_MAX - 1);
+        assert_eq!(
+            fs.stat(None, b".").unwrap(),
+            fs.stat(None, &longest).unwrap()
+        );
+        fs.chdir(b"..").unwrap();
+        fs.chdir(&name[..left]).unwrap();
+        assert_eq!(fs.getcwd(), Err(Error::NameTooLong));
+    }
+}
+
 /// A cell cannot nest or multiply names without bound (spec `isolation`):
 /// past `INODES_MAX` files and directories, creating fails with `ENOSPC`,
 /// and removing one makes room again.
@@ -438,7 +472,7 @@ fn files_and_directories_are_limited_per_cell() {
                 assert_eq!(fs.mkdir(None, b"one more"), Err(Error::NoSpace));
                 fs.unlink(None, b"f0", false).unwrap();
                 fs.mkdir(None, b"one more").unwrap();
-                assert!(fs.getcwd().len() < INODES_MAX * (NAME_MAX + 1));
+                assert_eq!(fs.getcwd(), Err(Error::NameTooLong));
                 return;
             }
         }
@@ -461,7 +495,7 @@ fn rename_replaces_and_refuses_cycles() {
     assert_eq!(fs.rename(None, b"/d", None, b"/b"), Err(Error::NotDir));
     fs.rename(None, b"/d/e", None, b"/e").unwrap();
     fs.chdir(b"/e").unwrap();
-    assert_eq!(fs.getcwd(), b"/e");
+    assert_eq!(fs.getcwd().unwrap(), b"/e");
     assert_eq!(fs.stat(None, b"..").unwrap().links, 5);
 }
 
@@ -531,7 +565,7 @@ fn decode_round_trips_and_refuses_corruption() {
     let mut buf = [0u8; 5];
     assert_eq!(back.read(fd, &mut buf, None), Ok(5));
     assert_eq!(&buf, b"tents");
-    assert_eq!(back.getcwd(), b"/d");
+    assert_eq!(back.getcwd().unwrap(), b"/d");
     for len in 0..bytes.len() {
         assert!(Fs::decode(&bytes[..len]).is_err(), "truncated at {len}");
     }
@@ -912,7 +946,7 @@ fn rename_does_not_replace_the_working_directory() {
     fs.mkdir(None, b"/b").unwrap();
     fs.chdir(b"/b").unwrap();
     assert_eq!(fs.rename(None, b"/a", None, b"/b"), Err(Error::Busy));
-    assert_eq!(fs.getcwd(), b"/b");
+    assert_eq!(fs.getcwd().unwrap(), b"/b");
     assert_eq!(fs.stat(None, b"/a").unwrap().kind, Kind::Dir);
 }
 
@@ -970,7 +1004,7 @@ proptest! {
                 DirOp::Close(i) if i < open.len() => fs.close(open.swap_remove(i)),
                 DirOp::Close(_) => Ok(()),
             };
-            let cwd = fs.getcwd();
+            let cwd = fs.getcwd().unwrap();
             prop_assert_eq!(fs.stat(None, &cwd), fs.stat(None, b"."));
             prop_assert_eq!(encoded(&fs).charged(), fs.charged());
         }

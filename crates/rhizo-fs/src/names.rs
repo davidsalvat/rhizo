@@ -567,16 +567,19 @@ impl Tables {
         Ok(())
     }
 
-    /// `getcwd`: the absolute path of the working directory.
-    pub fn getcwd(&self) -> Vec<u8> {
-        let mut path = self.path_of(self.cwd);
-        match self.view_cwd() {
-            Some(inside) if inside != b"/" && path == b"/" => inside,
-            Some(inside) if inside != b"/" => {
-                path.extend_from_slice(&inside);
-                path
-            }
-            _ => path,
+    /// `getcwd`: the absolute path of the working directory; `NameTooLong`
+    /// if it takes [`PATH_MAX`] bytes or more, the zero byte at its end
+    /// counted.
+    pub fn getcwd(&self) -> Result<Vec<u8>> {
+        let mut path = self.path_of(self.cwd)?;
+        match self.view_cwd().transpose()? {
+            Some(inside) if inside != b"/" && path == b"/" => return Ok(inside),
+            Some(inside) if inside != b"/" => path.extend_from_slice(&inside),
+            _ => {}
+        }
+        match path.len() < PATH_MAX {
+            true => Ok(path),
+            false => Err(Error::NameTooLong),
         }
     }
 
