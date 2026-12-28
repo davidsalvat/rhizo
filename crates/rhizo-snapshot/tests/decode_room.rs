@@ -17,12 +17,16 @@ use rhizo_cell::testing::CountingFrames;
 use rhizo_cell::threads::Wait;
 use rhizo_cell::{Cell, space};
 use rhizo_fs::{FD_MAX, Fs};
+use rhizo_hal::PhysicalMemory;
 use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
 use rhizo_mm::cow::Frames;
 use rhizo_mm::paging::{Aarch64, PageFlags, PageTable};
 use rhizo_net::{Family, Options, Park, Record, Saved, Type};
+use rhizo_snapshot::bundle::{self, BundleError, Reader};
+use rhizo_snapshot::pieces::{Limits, Pieces, Reading};
 use rhizo_snapshot::{
     FormatError, Handle, HandleKind, Handles, PREVIOUS, Session, Snapshot, VERSION, crc32c,
+    crc32c_on,
 };
 
 /// Counts the bytes this thread holds, and the most it held.
@@ -279,6 +283,191 @@ fn a_cell_at_its_bounds_is_read() {
     let mut unparked = sockets;
     unparked.iter_mut().for_each(|r| r.parked = None);
     assert_eq!(read.sockets(), unparked);
+}
+
+thread_local! {
+    /// The bytes a reading in pieces asked for.
+    static ASKED: Held<u64> = const { Held::new(0) };
+}
+
+/// Memory whose contents nobody asks for.
+struct Nowhere;
+
+impl PhysicalMemory for Nowhere {
+    fn read_u64(&self, _: u64) -> u64 {
+        0
+    }
+    fn write_u64(&mut self, _: u64, _: u64) {}
+}
+
+/// Reads `bytes`, a file or a bundle, out of pieces. Checks that it took no
+/// more than it asked for, and that this was no more than the file's size,
+/// once for what it copies and once for its frames, and `room`, whatever it
+/// claims.
+#[track_caller]
+fn fits_in_pieces(what: &str, bytes: &[u8], room: u64) -> Result<(), BundleError> {
+    let limits = Limits {
+        machine: Machine::Aarch64,
+        may: |more| {
+            ASKED.set(ASKED.get().saturating_add(more));
+            true
+        },
+        crc: crc32c,
+        on: crc32c_on,
+        release: |_, _, _| {},
+        most: 1000,
+    };
+    let mut pieces = Pieces::with_room(bytes.len(), 1000).unwrap();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        rest = &rest[pieces.push(rest)..];
+    }
+    let sum = crc32c(&bytes[..bytes.len() - 4]);
+    let mut frames = CountingFrames::new(64);
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    ASKED.set(0);
+    let read = match bytes.starts_with(bundle::MAGIC) {
+        true => Reader::open(&pieces, sum, &limits).and_then(|mut reader| {
+            while reader.part(&mut pieces, &limits, |reading, pieces| {
+                reading.pages(pieces, &limits, &mut Nowhere, &mut frames)
+            })? {}
+            Ok(())
+        }),
+        false => Reading::open(&pieces, 0..bytes.len(), sum, &limits)
+            .and_then(|mut reading| {
+                while reading.together(&mut pieces, &limits, |_| None::<&Snapshot>)? {}
+                while reading.pages(&mut pieces, &limits, &mut Nowhere, &mut frames)? {}
+                Ok(())
+            })
+            .map_err(BundleError::Bundle),
+    };
+    let (took, asked) = ((HELD.get().1 - start) as u64, ASKED.get());
+    assert!(took <= asked, "{what}: took {took}, asked {asked}");
+    let most = 2 * bytes.len() as u64 + room;
+    assert!(asked <= most, "{what}: asked {asked} of {most}");
+    read
+}
+
+/// Whatever a file says it has, more than it is, takes no memory: counts of
+/// threads, ranges and pages, pages of 2 MiB, lengths of sections, members of
+/// a bundle and their lengths. Each is refused as when read whole.
+#[test]
+fn claims_past_the_file_take_nothing() {
+    let (snap, mem) = snapshot(&Fs::new(), &[], &Handles::default());
+    let file = snap.export(&mem, crc32c);
+    let room = Snapshot::decode_room(&file);
+    assert_eq!(fits_in_pieces("as it is", &file, room), Ok(()));
+    let files = snap.files_bytes();
+    let files_at = file.windows(files.len()).position(|w| w == files).unwrap() - 8;
+    let record = files_at - 4096 - 24;
+    let sealed = |mut b: Vec<u8>, at: usize, claim: &[u8]| {
+        b[at..at + claim.len()].copy_from_slice(claim);
+        let end = b.len() - 4;
+        let sum = crc32c(&b[..end]);
+        b[end..].copy_from_slice(&sum.to_le_bytes());
+        b
+    };
+    let len = file.len() as u32;
+    let mut claims = vec![
+        ("ranges", 14, vec![0xff; 2]),
+        ("large", record + 16, vec![1]),
+    ];
+    for count in [2, len / 24, len, 1 << 24, u32::MAX] {
+        claims.push(("pages", 16, count.to_le_bytes().to_vec()));
+        claims.push(("threads", 20, count.to_le_bytes().to_vec()));
+    }
+    for bytes in [len as u64, 1 << 40, i64::MAX as u64, u64::MAX] {
+        claims.push(("files", files_at, bytes.to_le_bytes().to_vec()));
+        let sockets_at = files_at + 8 + files.len();
+        claims.push(("sockets", sockets_at, bytes.to_le_bytes().to_vec()));
+    }
+    let members = [(None, file.clone()), (Some(0), file.clone())];
+    let two = bundle::encode(Machine::Aarch64, &members, crc32c);
+    for (what, at, claim) in claims {
+        let forged = sealed(file.clone(), at, &claim);
+        let error = Snapshot::from_bytes(forged.clone(), Machine::Aarch64, crc32c).unwrap_err();
+        let read = fits_in_pieces(what, &forged, room);
+        assert_eq!(read, Err(BundleError::Bundle(error)), "{what} {claim:?}");
+        // The same of a member.
+        let members = [(None, forged), (Some(0), file.clone())];
+        let forged = bundle::encode(Machine::Aarch64, &members, crc32c);
+        let read = fits_in_pieces(what, &forged, room);
+        assert_eq!(read, Err(BundleError::Member(0, error)), "{what} {claim:?}");
+    }
+    let past = [two.len() as u64, 1 << 40, u64::MAX].map(|n| (24, n.to_le_bytes().to_vec()));
+    let many = [3, 1 << 20, u32::MAX].map(|n: u32| (16, n.to_le_bytes().to_vec()));
+    for (at, claim) in past.into_iter().chain(many) {
+        let forged = sealed(two.clone(), at, &claim);
+        let error = bundle::decode(&forged, Machine::Aarch64, crc32c).unwrap_err();
+        let read = fits_in_pieces("bundle", &forged, 2 * room);
+        assert_eq!(read, Err(error), "{at} {claim:?}");
+    }
+}
+
+/// As many members as a bundle can say it has, each of no bytes, and as many
+/// links as a member can have: the table of the members and what checking
+/// their links takes is asked for as the rest is, and refused without memory.
+#[test]
+fn tables_of_a_bundle_are_asked_for() {
+    let table = |n: usize| (n * size_of::<(Option<u32>, Snapshot)>()) as u64;
+    let empty = |i: usize| (i.checked_sub(1).map(|_| 0), Vec::new());
+    let members: Vec<_> = (0..1 << 16).map(empty).collect();
+    let many = bundle::encode(Machine::Aarch64, &members, crc32c);
+    let read = fits_in_pieces("empty members", &many, table(members.len()));
+    assert_eq!(read, Err(BundleError::Member(0, FormatError::Truncated)));
+    let limits = |may| Limits {
+        machine: Machine::Aarch64,
+        may,
+        crc: crc32c,
+        on: crc32c_on,
+        release: |_, _, _| {},
+        most: 1000,
+    };
+    let mut pieces = Pieces::with_room(many.len(), many.len()).unwrap();
+    pieces.push(&many);
+    let sum = crc32c(&many[..many.len() - 4]);
+    let full = Some(BundleError::Bundle(FormatError::NoMemory));
+    let open = |may| Reader::open(&pieces, sum, &limits(may)).err();
+    assert_eq!(open(|_| false), full);
+    assert_eq!(refusing(4096..usize::MAX, || open(|_| true)), full);
+
+    let mut files = Fs::new();
+    let ends = (0..CHANNELS_MAX).map(|i| Handle {
+        kind: HandleKind::Endpoint,
+        rights: Rights::RECEIVE,
+        label: Label::new(b"").unwrap(),
+        socket: Some(i),
+        link: Some(i),
+        park: None,
+    });
+    let sockets: Vec<_> = (0..CHANNELS_MAX)
+        .map(|i| {
+            files.socket_fd(i, false, false).unwrap();
+            Record {
+                family: Family::Unix,
+                ty: Type::SeqPacket,
+                state: Saved::Reset,
+                local: None,
+                opts: Options::default(),
+                parked: None,
+            }
+        })
+        .collect();
+    let handles = Handles {
+        handles: ends.collect(),
+        messages: (0..CHANNELS_MAX * QUEUE_MESSAGES_MAX)
+            .map(|i| (i / QUEUE_MESSAGES_MAX, Vec::new()))
+            .collect(),
+        ..Handles::default()
+    };
+    let (linked, mem) = snapshot(&files, &sockets, &handles);
+    let (alone, _) = snapshot(&Fs::new(), &[], &Handles::default());
+    let member = linked.export(&mem, crc32c);
+    let room = 2 * Snapshot::decode_room(&member) + 2 * member.len() as u64;
+    let members = [(None, alone.export(&mem, crc32c)), (Some(0), member)];
+    let file = bundle::encode(Machine::Aarch64, &members, crc32c);
+    assert_eq!(fits_in_pieces("links", &file, room), Ok(()));
 }
 
 /// Runs `f` while allocations of these `sizes` fail.

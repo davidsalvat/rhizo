@@ -18,11 +18,11 @@ const RX: PageFlags = PageFlags::USER;
 const SMALL: u64 = 0x60_0000;
 const BIG: u64 = 0x4000_0000_0000;
 
-const DIGEST: [u8; 64] = [0xb2; 64];
+pub(super) const DIGEST: [u8; 64] = [0xb2; 64];
 
 /// A cell with a code page, a 2 MiB page if `big`, and a small data page
 /// at `SMALL + i * 4 KiB` filled with `fill` for each `(i, fill)`.
-fn cell<F: EntryFormat>(
+pub(super) fn cell<F: EntryFormat>(
     mem: &mut FakePhysicalMemory,
     frames: &mut CountingFrames,
     big: bool,
@@ -45,7 +45,7 @@ fn cell<F: EntryFormat>(
 
 /// The exported snapshot of `c`; the references its capture took to the
 /// frames it shares are given back.
-fn exported<F: EntryFormat>(
+pub(super) fn exported<F: EntryFormat>(
     c: &Cell,
     mem: &mut FakePhysicalMemory,
     frames: &mut CountingFrames,
@@ -74,7 +74,7 @@ fn exported<F: EntryFormat>(
 
 /// The exported snapshots of a cell with `base`'s pages and of another
 /// with `full`'s, neither with a 2 MiB page.
-fn files(base: &[(u64, u8)], full: &[(u64, u8)]) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn files(base: &[(u64, u8)], full: &[(u64, u8)]) -> (Vec<u8>, Vec<u8>) {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
     let b = cell::<Aarch64>(&mut mem, &mut frames, false, base);
     let f = cell::<Aarch64>(&mut mem, &mut frames, false, full);
@@ -97,7 +97,7 @@ fn on(delta: &[u8], base: &[u8], digest: [u8; 64]) -> Result<Snapshot, FormatErr
     )
 }
 
-fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
+pub(super) fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
     let end = bytes.len() - CHECKSUM;
     let sum = crc32c(&bytes[..end]);
     bytes[end..].copy_from_slice(&sum.to_le_bytes());
@@ -143,11 +143,11 @@ proptest! {
 
 thread_local! {
     /// Frames the snapshots of [`shares_frames`] gave back.
-    static RELEASED: std::cell::RefCell<Vec<(u64, PageSize)>> =
+    pub(super) static RELEASED: std::cell::RefCell<Vec<(u64, PageSize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn release(phys: u64, size: PageSize, _: Option<&Meter>) {
+pub(super) fn release(phys: u64, size: PageSize, _: Option<&Meter>) {
     RELEASED.with(|r| r.borrow_mut().push((phys, size)));
 }
 
