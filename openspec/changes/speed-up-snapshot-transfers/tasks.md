@@ -14,7 +14,7 @@
 
 - [ ] 3.1 A save sends the cell's own pages, in steps (design D7). The check was `file_save_until_connect_us` at 128 MiB under 5 ms; that time now holds a whole pass over the pages, for the checksum that is recorded before any byte leaves. It runs in steps, so what is checked is the longest one
   - [x] 3.1a The file read out of its snapshot, in `rhizo-snapshot`. Verify with host tests: in steps of any size the bytes are those of the file made whole, tracked saves and diffs too; a byte changed after the checksum was taken keeps the last four from leaving
-  - [ ] 3.1b The kernel's saves of a cell or a template use it. Verify under KVM: `file_save_load_cell_wait_us` at 128 MiB and the longest step of a save of the CPython cell under 5 ms; `file_save_until_connect_us`, the whole save and `file_save_busy_us` no worse than main's in paired rounds, first saves included
+  - [ ] 3.1b The kernel's saves of a cell or a template use it. Verify with in-kernel tests of each way to write a page between the two passes, of each way out (nothing stays set aside), of a resume refused and of a change of domain; the `control` step; `cell.resume_insns` and the kill counts level. Under KVM: `file_save_load_cell_wait_us` at 128 MiB and the longest step of a save of the CPython cell under 5 ms; `file_save_until_connect_us`, the whole save and `file_save_busy_us` no worse than main's in paired rounds, first saves included
   - [ ] 3.1c The save of a subtree
   - [ ] 3.1d The save with views
 - [ ] 3.2 A load's file read in parts (design D6)

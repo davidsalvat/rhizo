@@ -285,36 +285,86 @@ tracked or diff save, and shares the file section and pages kept in the heap.
 The frames are the suspended snapshot's, which nobody writes.
 
 **Who holds the frames.** While the cell stays suspended, its snapshot does,
-as today: the save is no holder (D2 of `count-inherited-memory`). Before
-anything else changes, moves or drops that snapshot, the save is separated
-from it: it gets a reference to each frame and a meter without a limit for
-them (`Meter::refer`, as a template's snapshot has), and the cell becomes a
-member of that family. What it needs, the size of the cell, is set aside at
-the start of the save, as a promise and not as memory touched. So a
-separation is never refused, and as much memory is free for other cells
-during a save as today.
+as today: the save is no holder (D2 of `count-inherited-memory`). Two things
+end that.
+
+- **The cell is killed**, or ends with its parent. The save is given the
+  snapshot itself. No frame is counted again, so it is one move whatever the
+  cell's size.
+- **The cell is resumed.** The save keeps the snapshot. The cell resumes from
+  a second one, which refers to the same frames: one more count for each, and
+  both snapshots are members of one family (`Meter::second`, or `Meter::pair`
+  for a cell of none). The file section stays with the save, and the resume
+  decodes the cell's files from there. If the resume is refused, the second
+  snapshot goes and the cell has the first again.
 
 | Meanwhile the cell is | What happens | What `rhizo` sees |
 |---|---|---|
-| listed, given a new limit | no separation: the limit counts the snapshot's pages, as today | as today |
-| resumed | separated first; its first write to a page the save still holds copies it, out of the pot | at once, as today |
-| forked or frozen | only a running cell can be, so it was resumed, and separated, before | as today |
-| killed, or ended with its parent | separated; the cell's end is exact, the save's meter keeps the pages until the save ends | at once; its limit is its parent's again, the pages are free at the save's end |
+| listed, given a new limit | nothing: the limit counts the snapshot's pages, as today | as today |
+| resumed | it gets the second snapshot; its first write to a page the save still holds copies it, out of the pot | at once, as today |
+| forked or frozen | only a running cell can be, so it was resumed before | as today |
+| killed, or ended with its parent | the save has the snapshot until it ends | at once; its limit is its parent's again; `rhizo stats` counts the pages with the snapshots until the save ends |
 | saved again | waits in the queue (D5) | as today |
-| moved to another domain and then resumed | the resume copies the pages the save still holds, in one step, as those of a forked cell today | a resume that is slower, or refused for memory |
+| moved to another domain and then resumed | the pages that only the save holds as well stay: a save is no cell. Those it shares with a fork of its old domain are copied, as today | as today |
 
-A template's save has such a snapshot from its start. All of it goes back
-in steps when the save ends, however it ends.
+A template's save has a snapshot of its own from its start.
+
+**What is set aside.** A cell resumed meanwhile may write every page, and
+each write then takes a frame. The save sets that many aside when it is
+asked, before its first pass, or is refused: a frame for each it refers to,
+and one more for each 2 MiB page (the table that splits it). It is a promise,
+not memory touched. Pages that are the host's (an executable's, a published
+template's) count for nothing, since they are copied out of the cell's own
+limit as today. The promise ends with whatever comes first:
+
+| | Then |
+|---|---|
+| The cell is resumed | it is the family's pot, and goes down as the pages are copied or given back |
+| The cell is killed | given back: nobody writes those pages any more |
+| The file is sent; its host is gone or too slow; the record is not kept; the memory for a copy of the records is refused | given back before the reply |
+| The kernel shuts down | nothing to do |
+
+**If a resume does not get its second snapshot.** That takes the records'
+size of memory, and room in each frame's count (32 bits). Short of either, the save ends and says why, and the
+cell goes on from its only snapshot. It is never the resume that is refused.
+
+**Who can write a frame while the save reads it.** Only a holder that is
+alone, and from the second snapshot on nobody is:
+
+| Who | What makes it copy first |
+|---|---|
+| The cell, after a resume | the page is mapped read-only and copy-on-write while it has another holder (`Lazy`, the write fault) |
+| The kernel, for a system call or a signal's frame | the same: its writes to user memory go through the same check and fault |
+| A page made writable, mapped again, or written and run | the mapping is new, or keeps its copy-on-write mark |
+| A page marked to be wiped | wiped in the copy, as for a fork |
+| The model's KV pages | left out of the second snapshot before the cell runs; put there only at a suspend, in new frames |
+| File blocks | the save reads the encoded file section, which nobody changes |
+| Pages kept in the heap | each snapshot has its own copy |
+
+An in-kernel test does each of these between two steps of the first pass, and
+again between the two passes, and compares the file with one saved whole.
+
+**What stays after a kill.** The pages the save reads, until it ends. Then
+they are free frames as any other. A frame is filled before another cell can
+map it: zeroed (`NewSpace` in `rhizo-cell`'s `space.rs`, and the fault path)
+or written over whole by the page it is taken for.
+
+**The end.** All frames the save holds go back in steps, however it ends. The
+reply does not wait for them; the next transfer does.
 
 **The record** is written before the connection, with the same text. The
 wait for it to leave becomes a step that looks and returns, with the limits
-of today (`FINISH_NS`, `STUCK_NS`), so cells run meanwhile.
+of today (`FINISH_NS`, `STUCK_NS`), so cells run meanwhile. Until it left, no
+output of cells and no other request goes ahead of it in the queue: cells that
+print cannot keep a save from being recorded.
 
 **What a step does at most.**
 
 | Step | Work at most |
 |---|---|
-| Start, and a separation | one step: grows with the number of pages (24 bytes a record, one count a frame), not with their contents |
+| Start | one step: a copy of the records, 24 bytes a page, and a look at each frame's count |
+| A resume meanwhile | one step: the same copy, and one more count for each frame |
+| A kill meanwhile | one move |
 | The checksum | 256 KiB |
 | The record leaves | one look |
 | Bytes go | what the socket takes, 256 KiB at most |
@@ -327,6 +377,10 @@ cell, for the first row: thousands of files, pages of 4 KiB. Both under
 in steps. It, the whole save and `file_save_busy_us` must be no worse than
 main's in paired rounds, also against the first save of a VM, whose buffer
 the host has to back.
+
+**A known limit.** A cell that was loaded and never resumed has its pages in
+the kernel's heap, not in frames, until 3.2b. Its resume during a save copies
+them all in one step.
 
 **Not in the first step of this task,** each one hold until its own pull
 request: a subtree's file, whose members are laid out one after the other,
@@ -341,5 +395,7 @@ and `--with-views`, which decodes a first export to change it.
   it only after the bytes had left.
 - **The cell refused until the save ends:** a slow host would then decide
   when a cell may run.
+- **The save takes the references, at a kill too:** the same walk over every
+  frame in a kill as in a resume, for a snapshot that is dropped right after.
 - **The save a member from its start:** every saved cell would stay in a
   family for the rest of its life, and pay for it at each copied page.
