@@ -176,7 +176,16 @@ impl Default for Tables {
 impl Tables {
     /// How many `page` needs that none before it did: one of each level but
     /// the root, and none of the last for a 2 MiB page.
+    #[inline(always)]
     fn of(&mut self, page: &Page<'_>) -> u64 {
+        // Most pages are in the table of the one before.
+        match page.virt >> 21 == self.0[0] {
+            true => 0,
+            false => self.more(page),
+        }
+    }
+
+    fn more(&mut self, page: &Page<'_>) -> u64 {
         let first = usize::from(page.size != PageSize::Small);
         let mut more = 0;
         for (last, shift) in self.0.iter_mut().zip([21, 30, 39]).skip(first) {
@@ -190,9 +199,28 @@ impl Tables {
 
 /// The page tables a cell restored from `snapshot` takes, its root included.
 pub(super) fn tables_of(snapshot: &Snapshot) -> u64 {
-    let mut tables = Tables::default();
-    let pages = (0..snapshot.pages()).map(|i| snapshot.page(i));
-    1 + pages.map(|p| tables.of(&p)).sum::<u64>()
+    let (mut tables, mut count) = (Tables::default(), 1);
+    let (mut i, pages) = (0, snapshot.pages());
+    while i < pages {
+        let page = snapshot.page(i);
+        count += tables.of(&page);
+        i += 1;
+        // The others of the same last table, in at most nine looks.
+        if page.size == PageSize::Small {
+            let end = (page.virt | (PageSize::Large.bytes() - 1)) + 1;
+            for step in [256, 128, 64, 32, 16, 8, 4, 2, 1] {
+                if i + step <= pages && snapshot.page(i + step - 1).virt < end {
+                    i += step;
+                }
+            }
+        }
+    }
+    debug_assert_eq!(count, {
+        let mut each = Tables::default();
+        let pages = (0..pages).map(|i| each.of(&snapshot.page(i)));
+        1 + pages.sum::<u64>()
+    });
+    count
 }
 
 impl Lazy {

@@ -612,7 +612,10 @@ impl Meter {
     /// from now on, or no longer (`back`). What was
     /// [expected](Self::expect) of them stays out of what is set aside.
     fn take_over(&self, count: u64, back: bool) {
-        let (was, coming) = (self.held(), self.coming.get());
+        let coming = self.coming.get();
+        // All three move alike for a page the snapshot held: what is set
+        // aside stays, and this runs for each page of a resume.
+        let was = (count != coming).then(|| self.held());
         let (used, there, ahead) = (self.used(), self.there.get(), self.ahead.get());
         let (used, there, ahead) = match back {
             false => (
@@ -626,7 +629,9 @@ impl Meter {
         self.there.set(there);
         self.ahead.set(ahead);
         self.put_limit(self.limit());
-        RESERVE.shift(was, self.held());
+        if let Some(was) = was {
+            RESERVE.shift(was, self.held());
+        }
     }
 
     /// Bytes of kernel memory counted besides frames.
