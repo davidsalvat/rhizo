@@ -1286,7 +1286,7 @@ fn a_kill_beside_a_stream_of_small_ends() {
 
 fn probe_promotions() {
     WALK_NS.store(5 * MS, Ordering::Relaxed);
-    for round in 0..4 {
+    for round in 0..3 {
         crate::disk::say(format_args!("PROBE round {round}"));
         for (what, groups, each, capped, net, held, others) in [
             ("10,000 kept", 10, 1000, false, false, false, 0),
@@ -1324,4 +1324,5 @@ fn probe_promotions() {
         }
         crate::cell::no_budgets();
     }
+    panic!("measured"); // a test that passes shows no output
 }
