@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/group.patch "$RUNNER_TEMP/" && git checkout --quiet e621005 && git apply "$RUNNER_TEMP/group.patch" && git diff --stat
+      - run: cp probe/usage.patch "$RUNNER_TEMP/" && git checkout --quiet 8492276e58cdeb608d1ac31563a9a6732f09ff71 && git apply "$RUNNER_TEMP/usage.patch" && git diff --stat
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
