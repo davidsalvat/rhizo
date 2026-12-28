@@ -402,8 +402,20 @@ impl Host {
                         // names the module.
                         let told = matches!(request, CellRequest::Add(_))
                             && asked.rights & request.right() != 0;
-                        if e == EACCES && !told {
-                            let detail = alloc::format!("{} refused: EACCES", request.name());
+                        let why = match (e, &request) {
+                            (EACCES, _) if !told => Some("EACCES"),
+                            // What it was to narrow is as wide as before
+                            // (design D1 of `share-narrowed-policies`).
+                            (
+                                ENOMEM,
+                                CellRequest::Narrow { .. }
+                                | CellRequest::Reparent { .. }
+                                | CellRequest::Promote { .. },
+                            ) => Some("ENOMEM"),
+                            _ => None,
+                        };
+                        if let Some(why) = why {
+                            let detail = alloc::format!("{} refused: {why}", request.name());
                             let kind = crate::audit::Kind::Tree;
                             crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
                         }

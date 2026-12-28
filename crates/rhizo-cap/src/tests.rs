@@ -1294,6 +1294,69 @@ fn many_changes_are_followed_whole() {
     }
 }
 
+/// A subtree narrowed or moved asks for the room of each step before it
+/// takes any, and refused at any of them it has changed nothing. Cells
+/// whose policies stay ask for none.
+#[test]
+fn policies_narrowed_without_room_change_nothing() {
+    let list = |net: [u8; 4], prefix| {
+        let ports = (1..=8).map(|p| Rule::new(Proto::Tcp, net, prefix, p, p).unwrap());
+        Egress::rules(&ports.collect::<Vec<_>>()).unwrap()
+    };
+    let (wide, narrow) = (list([10, 0, 0, 0], 8), list([10, 1, 0, 0], 16));
+    let mut t = Tree::new();
+    let root = Spec {
+        egress: wide.clone(),
+        ..spec(limits(64 * MIB, 64))
+    };
+    t.add_root(1, root, 0).unwrap();
+    let none = |_: u32| Limits::ZERO;
+    for (id, parent, mib, cells, egress) in [
+        (2, 1, 8, 8, &wide),
+        (3, 1, 16, 16, &narrow),
+        (4, 2, 1, 0, &wide),
+        (5, 2, 1, 0, &Egress::None),
+        (6, 2, 1, 0, &wide),
+    ] {
+        let s = Spec {
+            egress: egress.clone(),
+            ..spec(limits(mib * MIB, cells))
+        };
+        t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+    }
+    let before = t.clone();
+    type Plan<'a> = &'a dyn Fn(&mut Tree, Room) -> Result<Change, Error>;
+    let narrowed: Plan =
+        &|t, hold| t.plan_egress(2, narrow.clone(), narrow.clone(), Actor::Cell(1), hold);
+    let moved: Plan = &|t, hold| t.plan_reparent(2, 3, Actor::Cell(1), &none, 0, &mut || 999, hold);
+    for plan in [narrowed, moved] {
+        let mut asked = 0;
+        for k in 0.. {
+            let mut t = before.clone();
+            asked = 0;
+            let change = plan(&mut t, &mut |bytes| {
+                assert!(bytes > 0);
+                asked += 1;
+                asked <= k
+            });
+            assert_eq!(t, before, "planned, not made");
+            match change {
+                Err(e) => assert_eq!((e, asked), (Error::NoMemory, k + 1)),
+                Ok(change) => {
+                    t.make(change);
+                    for id in [2, 4, 6] {
+                        assert_eq!(t.get(id).unwrap().egress(), &narrow);
+                    }
+                    assert_eq!(t.get(5).unwrap().egress(), &Egress::None);
+                    t.check().unwrap();
+                    break;
+                }
+            }
+        }
+        assert!(asked > 3, "a step for each cell that changes: {asked}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 
