@@ -1,0 +1,25 @@
+name: pairs-tests
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/tests]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [ktest, ktest-smp]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: cp probe/group.patch "$RUNNER_TEMP/" && git checkout --quiet 6ae49e02fd4e088519f6e3a2ed591a812a7f84f2 && git apply "$RUNNER_TEMP/group.patch" && git diff --stat
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: cargo xtask --arch x86_64 test --only ${{ matrix.step }}
