@@ -540,16 +540,54 @@ fn a_record_past_the_logs_end_is_dropped() {
     assert_eq!((end.commit, end.dropped), (9, Some(10)));
 }
 
-/// Applies `change` to `t`, a few blocks at a time.
+/// Applies `change` to `t`, stopping wherever it can: before it does
+/// anything, and then after each part of it.
 fn apply(t: &mut Tree, change: Change<'_>) -> Result<()> {
-    while !t.apply(change, t.touched + 3)? {}
+    let mut more = 0;
+    while !t.apply(change, t.touched + more)? {
+        more = 1;
+    }
     Ok(())
+}
+
+/// Applies `changes` to an empty tree of `shape`, `parts` blocks at a time
+/// (each number for one call, over and over; without any, it never stops),
+/// with every map in one piece at the end; or why one was refused, and the tree by then.
+fn in_parts(
+    shape: Shape,
+    changes: &[Change<'_>],
+    parts: &[u64],
+) -> (Tree, core::result::Result<(), Refused>) {
+    let mut t = Tree::new(shape);
+    // With no room at all it may stop, as when the call before used it.
+    let first = |t: &Tree| {
+        if parts.is_empty() {
+            u64::MAX
+        } else {
+            t.touched
+        }
+    };
+    let mut parts = parts.iter().cycle();
+    let mut next = |t: &Tree| parts.next().map_or(u64::MAX, |n| t.touched + n);
+    for &c in changes {
+        let mut over = t.apply(c, first(&t));
+        while over == Ok(false) {
+            over = t.apply(c, next(&t));
+        }
+        if let Err(e) = over {
+            return (t, Err(e));
+        }
+    }
+    for ino in 0..t.nodes.len() {
+        while !t.flatten(ino, next(&t)) {}
+    }
+    (t, Ok(()))
 }
 
 /// The map of file `ino` in one piece.
 fn map(t: &Tree, ino: usize) -> Vec<u32> {
     let mut t = t.clone();
-    while !t.flatten(ino, t.touched + 3) {}
+    while !t.flatten(ino, t.touched + 1) {}
     match t.nodes[ino].take().map(|n| n.body) {
         Some(Body::File { blocks, .. }) => blocks.flat,
         _ => Vec::new(),
@@ -677,6 +715,36 @@ fn holes_are_not_gone_through() {
         Some(places.len() - 1)
     );
     assert_eq!((places.len(), places.last()), (LARGE as usize, Some(&7)));
+}
+
+/// Several parts of a map, and one that is not whole.
+const LONG: Shape = Shape {
+    blocks: 3 * PART as u32 + 5,
+    ..SHAPE
+};
+
+/// A file as large as its volume gives the same tree wherever the attach
+/// stops.
+#[test]
+fn a_full_volume_is_the_same_in_any_parts() {
+    let all = LONG.blocks;
+    let changes = [
+        make(1, false),
+        name(0, 1, b"f"),
+        size(1, all),
+        held(1, 0, 0, all / 2),
+        held(1, all / 2, all / 2, all - all / 2),
+        size(1, all / 2),
+        size(1, all),
+    ];
+    let (whole, over) = in_parts(LONG, &changes[..5], &[]);
+    assert_eq!((over, whole.span, used(&whole)), (Ok(()), all, all));
+    for changes in [&changes[..5], &changes] {
+        let whole = in_parts(LONG, changes, &[]);
+        for part in 1..=u64::from(all) + 8 {
+            assert!(in_parts(LONG, changes, &[part]) == whole, "{part}");
+        }
+    }
 }
 
 #[test]
@@ -828,6 +896,42 @@ proptest! {
             places.dedup();
             prop_assert_eq!(places.len(), used(&t) as usize, "a block in two files");
         }
+    }
+
+    /// Any changes to files of several parts, refused ones too, give the
+    /// same wherever each stops.
+    #[test]
+    fn any_changes_are_the_same_in_any_parts(
+        given in prop::collection::vec(
+            (0u8..8, 1u32..3, 0..LONG.blocks + 9, 0..LONG.data() + 9, 0..LONG.blocks + 9),
+            0..12,
+        ),
+        parts in prop::collection::vec(1u64..3000, 1..6),
+    ) {
+        let sums = vec![0; 4 * 2 * PART];
+        let mut changes = vec![
+            make(1, false), name(0, 1, b"a"), size(1, LONG.blocks),
+            make(2, false), name(0, 2, b"b"), size(2, LONG.blocks),
+        ];
+        for &(kind, ino, first, at, count) in &given {
+            changes.push(match kind {
+                0 => size(ino, first),
+                1 => Change::Unname { dir: 0, name: if ino == 1 { b"a" } else { b"b" } },
+                2 => Change::Free { ino },
+                3..5 => {
+                    let sums = &sums[..4 * (count as usize).min(2 * PART)];
+                    Change::Written { ino, first: first / 2, at, sums }
+                }
+                _ => held(ino, first / 2, at, count / 2),
+            });
+            // Most sizes then leave room for the next change.
+            if kind == 0 {
+                changes.push(size(ino, LONG.blocks));
+            }
+        }
+        let whole = in_parts(LONG, &changes, &[]);
+        prop_assert!(in_parts(LONG, &changes, &parts) == whole);
+        prop_assert!(in_parts(LONG, &changes, &[1]) == whole);
     }
 
     /// Any bytes of a table, header or log changed, with their CRC forged:

@@ -926,9 +926,9 @@ impl Tree {
 
     /// Applies one change of a record; `false` if it stopped half way as
     /// [`touched`](Self::touched) reached `until`: the same change, given
-    /// again, goes on.
+    /// again, goes on. So what comes before a stop is only what can be done
+    /// twice, and the change counts as it ends.
     pub fn apply(&mut self, change: Change<'_>, until: u64) -> Result<bool> {
-        self.touched += 1;
         match change {
             Change::Make { ino, dir, made } => {
                 check(ino < self.shape.files, "a node's number")?;
@@ -998,23 +998,29 @@ impl Tree {
                 first,
                 at,
                 sums,
-            } => return self.place(ino, first, at, (sums.len() / 4) as u32, until),
+            } => {
+                if !self.place(ino, first, at, (sums.len() / 4) as u32, until)? {
+                    return Ok(false);
+                }
+            }
             Change::Held {
                 ino,
                 first,
                 at,
                 count,
             } => {
-                if self.placed == 0 {
-                    // Only the tree that begins a log has these, and it
-                    // names each block of its files once.
-                    self.held += u64::from(count);
-                    let most = self.shape.blocks.into();
-                    check(self.held <= most, "more blocks held than the volume's")?;
+                // Only the tree that begins a log has these, and it names
+                // each block of its files once.
+                let held = self.held + u64::from(count);
+                let most = self.shape.blocks.into();
+                check(held <= most, "more blocks held than the volume's")?;
+                if !self.place(ino, first, at, count, until)? {
+                    return Ok(false);
                 }
-                return self.place(ino, first, at, count, until);
+                self.held = held;
             }
         }
+        self.touched += 1;
         Ok(true)
     }
 
@@ -1129,9 +1135,9 @@ impl Tree {
     /// log is read; `false` if it stopped before, as for
     /// [`apply`](Self::apply).
     pub fn flatten(&mut self, ino: usize, until: u64) -> bool {
-        self.touched += 1;
         let Some(Body::File { blocks: map, .. }) = self.nodes[ino].as_mut().map(|n| &mut n.body)
         else {
+            self.touched += 1;
             return true;
         };
         if map.flat.is_empty() {
@@ -1151,6 +1157,7 @@ impl Tree {
             }
             self.touched += PART as u64;
         }
+        self.touched += 1;
         true
     }
 
