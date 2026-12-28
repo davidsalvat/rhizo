@@ -393,29 +393,69 @@ fn what_a_lender_points_to_is_asked_for_too() {
     }
 }
 
-/// A cell counts for so many things others hold and for no more, until they
-/// let go of some. A look at all of them is short.
-#[test]
-fn what_a_cell_lends_is_bounded() {
+/// How many of the things others hold one look takes.
+const LOOK: usize = 16384;
+
+/// A cell with a file that copied its tables `times` times, each time with
+/// one more copy that holds the old ones.
+fn lender(times: usize) -> (Fs, Vec<Fs>) {
     let mut fs = Fs::new();
     fs.put_file(b"/f", b"x").unwrap();
+    fs.own();
     let mut copies = Vec::new();
-    let mut lent = 0;
-    let refused = loop {
+    for _ in 0..times {
         copies.push(fs.clone());
-        let asked = fs.own_copies();
-        if !fs.may_lend(&asked) {
-            break asked;
+        fs.own_lent(fs.own_copies().lent);
+    }
+    (fs, copies)
+}
+
+/// Of three looks' worth, only what a look reaches last is let go of: it is
+/// all back three looks later, from wherever the first of them starts, and
+/// nothing else is.
+#[test]
+fn what_is_let_go_of_is_found_in_as_many_looks() {
+    for looked in 0..3 {
+        let (mut fs, mut copies) = lender(3 * LOOK);
+        let one = fs.lent() / copies.len() as u64;
+        for _ in 0..looked {
+            assert_eq!(fs.lent_back(), 0, "all are held");
         }
-        fs.own_lent(asked.lent);
-        lent += usize::from(asked.lent > 0);
-    };
-    assert_eq!(lent, 4 * INODES_MAX);
-    assert!(refused.lent > 0 && fs.may_have_back(false));
-    assert_eq!(fs.lent_back(), 0);
-    drop(copies.remove(1));
-    assert_eq!(fs.lent_back(), refused.lent);
-    assert!(fs.may_lend(&refused));
+        // The next looks take those from `looked` on, and these last.
+        let last = (looked + 2) % 3 * LOOK;
+        copies.drain(last..last + LOOK);
+        let back: Vec<u64> = (0..3).map(|_| fs.lent_back()).collect();
+        assert_eq!(back, [0, 0, LOOK as u64 * one], "{looked}");
+        assert_eq!(fs.lent(), 2 * LOOK as u64 * one);
+    }
+}
+
+/// The list of what a cell lends takes no more than is counted for it, at
+/// any time, as it grows and once it shrank, but for two pages as its first
+/// part grows.
+#[test]
+fn the_list_of_what_is_lent_is_paid_for() {
+    const GROWS: i64 = 2 * BLOCK as i64;
+    let mut fs = Fs::new();
+    fs.own();
+    let mut copies = Vec::with_capacity(5000);
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    for i in 0..5000 {
+        copies.push(fs.clone());
+        fs.own_lent(fs.own_copies().lent);
+        let most = HELD.get().1 - start;
+        assert!(
+            most <= fs.lent() as i64 + GROWS,
+            "{i}: {most} of {}",
+            fs.lent()
+        );
+    }
+    let lent = fs.lent();
+    copies.truncate(2500);
+    assert_eq!(fs.lent_back(), lent / 2);
+    let now = HELD.get().0 - start;
+    assert!(now <= fs.lent() as i64 + GROWS, "{now} of {}", fs.lent());
 }
 
 /// A volume's lock is let go between what a change asks for and its next

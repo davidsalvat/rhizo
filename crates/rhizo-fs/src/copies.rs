@@ -5,6 +5,7 @@
 //! operation says what it would copy before it changes anything.
 
 use super::*;
+use alloc::collections::VecDeque;
 use core::any::Any;
 use core::cell::Cell;
 use core::sync::atomic::{Ordering, fence};
@@ -44,21 +45,29 @@ pub(crate) enum Held {
 /// one of them is counted as part of the cell's files.
 #[derive(Debug, Default)]
 struct Lent {
-    /// The old ones, while others hold them, and the bytes counted for each.
-    held: Vec<(Held, Weak<dyn Any + Send + Sync>, u64)>,
-    /// How many of `held` are certain: the rest is what the operation that
-    /// has room may copy.
+    /// The old ones, while others hold them, in parts of [`PART`](Self::PART),
+    /// of which only the last may have room: no step copies all of them, and
+    /// a look goes on where the last one stopped, at the first part.
+    parts: VecDeque<Vec<Old>>,
+    /// The bytes counted for all of them.
+    bytes: u64,
+    /// How many are certain: the rest is what the operation that has room
+    /// may copy.
     sure: usize,
-    /// How many `held` may be before those let go of are looked for.
+    /// How many there may be before those let go of are looked for.
     most: usize,
 }
 
+/// An old one, and the bytes counted for it.
+type Old = (Held, Weak<dyn Any + Send + Sync>, u64);
+
 impl Lent {
-    /// How many things a cell counts for at most: a look at all of them, on
-    /// a cell at its limit at each call that wants memory, stays under a
-    /// millisecond. A change that would lend more is refused.
-    const MAX: usize = 4 * INODES_MAX;
-    /// Kernel memory each takes in the lists, with room for them to grow.
+    const PART: usize = 256;
+    /// How many one look takes: on a cell at its limit, at each call that
+    /// wants memory, it stays under a millisecond.
+    const LOOK: usize = 64 * Self::PART;
+    /// Kernel memory each takes in the list, twice its size: with what the
+    /// parts before it counted too much, a new part is counted already.
     const COST: u64 = 64;
 
     /// What counts of a copy that takes `rest` besides what its names count:
@@ -71,8 +80,62 @@ impl Lent {
         }
     }
 
-    fn full(&self) -> bool {
-        self.held.len() >= Self::MAX
+    fn len(&self) -> usize {
+        let last = self.parts.back().map_or(0, Vec::len);
+        self.parts.len().saturating_sub(1) * Self::PART + last
+    }
+
+    fn push(&mut self, old: Old) {
+        self.bytes += old.2;
+        match self.parts.back_mut() {
+            Some(last) if last.len() < Self::PART => last.push(old),
+            last => {
+                let whole = if last.is_some() { Self::PART } else { 0 };
+                let mut part = Vec::with_capacity(whole);
+                part.push(old);
+                self.parts.push_back(part);
+            }
+        }
+    }
+
+    /// Removes the one at `at`, whose place the last takes; its bytes.
+    fn remove(&mut self, at: usize) -> u64 {
+        let end = self.len() - 1;
+        let Some(mut old) = self.parts.back_mut().and_then(Vec::pop) else {
+            return 0;
+        };
+        if self.parts.back().is_some_and(Vec::is_empty) {
+            self.parts.pop_back();
+        }
+        if at < end {
+            core::mem::swap(&mut old, &mut self.parts[at / Self::PART][at % Self::PART]);
+        }
+        self.bytes -= old.2;
+        old.2
+    }
+
+    /// Looks through the first parts, which then are the last, for those
+    /// nobody holds any more; their bytes.
+    fn look(&mut self) -> u64 {
+        let before = self.bytes;
+        for _ in 0..self.parts.len().min(Self::LOOK / Self::PART) {
+            let Some(mut part) = self.parts.pop_front() else {
+                break;
+            };
+            part.retain(|(_, old, bytes)| {
+                let held = old.strong_count() > 0;
+                self.bytes -= if held { 0 } else { *bytes };
+                held
+            });
+            if let Some(last) = self.parts.back_mut() {
+                let moved = part.len().min(Self::PART - last.len());
+                last.extend(part.drain(part.len() - moved..));
+            }
+            if !part.is_empty() {
+                self.parts.push_back(part);
+            }
+        }
+        before - self.bytes
     }
 }
 
@@ -116,7 +179,11 @@ impl Copies {
     /// counts, and those of [`list`](Self::list).
     pub fn paid(&self, left: u64) -> (u64, u64) {
         let left = left.saturating_sub(self.names);
-        let lent = self.lent.min(left);
+        // Too little for a place in the list pays for none.
+        let lent = match self.lent.min(left) {
+            ..Lent::COST => 0,
+            lent => lent,
+        };
         (self.names + lent, self.list.min(left - lent))
     }
 }
@@ -338,12 +405,6 @@ impl Fs {
         }
     }
 
-    /// Whether there is place for what a cell with a memory limit counts of
-    /// `c`: at [`Lent::MAX`] it is refused, until others let go of some.
-    pub fn may_lend(&self, c: &Copies) -> bool {
-        c.lent == 0 || !self.lent.as_ref().is_some_and(|l| l.full())
-    }
-
     /// [`own`](Self::own), `paid` bytes of the copy counted as
     /// [`lend`](Self::lend) says.
     pub fn own_lent(&mut self, paid: u64) {
@@ -352,8 +413,8 @@ impl Fs {
         self.own();
         if let Some(old) = old {
             let lent = self.lent.get_or_insert_default();
-            lent.held.push((Held::Tables, old, paid));
-            lent.sure = lent.held.len();
+            lent.push((Held::Tables, old, paid));
+            lent.sure = lent.len();
         }
     }
 
@@ -369,12 +430,16 @@ impl Fs {
             let Some(old) = self.tables.weak(at) else {
                 continue;
             };
-            let bytes = bytes.min(paid);
-            if bytes == 0 {
+            let mut bytes = bytes.min(paid);
+            paid -= bytes;
+            if paid < Lent::COST {
+                // Too little for a place of its own.
+                bytes += core::mem::take(&mut paid);
+            }
+            lent.push((at, old, bytes));
+            if paid == 0 {
                 break; // no room was left
             }
-            paid -= bytes;
-            lent.held.push((at, old, bytes));
         }
     }
 
@@ -387,35 +452,31 @@ impl Fs {
         };
         let mut back = 0;
         let mut at = lent.sure;
-        while let Some((held, old, bytes)) = lent.held.get(at) {
+        while at < lent.len() {
+            let (held, old, _) = &lent.parts[at / Lent::PART][at % Lent::PART];
             let now = self.tables.weak(*held);
             let copied = now.is_none_or(|now| now.as_ptr().cast::<()>() != old.as_ptr().cast());
             if copied && old.strong_count() > 0 {
                 at += 1;
             } else {
-                back += bytes;
-                lent.held.swap_remove(at);
+                back += lent.remove(at);
             }
         }
         lent.sure = at;
         back
     }
 
-    /// The bytes counted for what others held and no longer do, which count
-    /// no more.
+    /// Looks through [`Lent::LOOK`] of what others held, going on where it
+    /// last stopped: the bytes counted for what they no longer do, which
+    /// count no more.
     #[must_use = "bytes to credit"]
     pub fn lent_back(&mut self) -> u64 {
         let Some(lent) = &mut self.lent else {
             return 0;
         };
-        let mut back = 0;
-        lent.held.retain(|(_, old, bytes)| {
-            let held = old.strong_count() > 0;
-            back += if held { 0 } else { *bytes };
-            held
-        });
-        let held = lent.held.len();
-        lent.most = held + held.min(Lent::MAX.saturating_sub(held) / 2);
+        let back = lent.look();
+        let held = lent.len();
+        lent.most = held + held.min(Lent::LOOK) / 2;
         lent.sure = held;
         if held == 0 {
             self.lent = None;
@@ -424,19 +485,18 @@ impl Fs {
     }
 
     /// Whether [`lent_back`](Self::lent_back) is worth a look: always when
-    /// the cell is `short` or at [`Lent::MAX`], else once twice as much is held as it left.
+    /// the cell is `short`, else once there is half as much again as it left,
+    /// or half a look.
     #[inline]
     pub fn may_have_back(&self, short: bool) -> bool {
-        self.lent
-            .as_ref()
-            .is_some_and(|l| short || l.full() || l.held.len() > l.most)
+        let grown = |l: &Lent| short || l.len() > l.most;
+        self.lent.as_deref().is_some_and(grown)
     }
 
     /// The bytes counted for what others hold, or did when
     /// [`lent_back`](Self::lent_back) last looked.
     pub fn lent(&self) -> u64 {
-        let held = self.lent.iter().flat_map(|l| &l.held);
-        held.map(|(_, _, bytes)| bytes).sum()
+        self.lent.as_ref().map_or(0, |l| l.bytes)
     }
 }
 
@@ -822,5 +882,62 @@ impl Tables {
             + self.place_bytes
             + size_of_val(&self.locks[..]) as u64
             + self.views().map_or(0, view::Views::size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        /// However things are lent, let go of, looked for and given back by
+        /// an operation that did not copy them: what is counted is what the
+        /// list says, never less than what is held, and just that after as
+        /// many looks as the list has parts of [`Lent::LOOK`].
+        #[test]
+        fn what_is_lent_is_what_a_full_look_finds(
+            ops in prop::collection::vec((0u8..5, 1usize..12_000, any::<usize>()), 1..12),
+        ) {
+            let mut lent = Lent::default();
+            let mut held: Vec<(Arc<u64>, u64)> = Vec::new();
+            for (op, n, seed) in ops {
+                match op {
+                    0..=1 => for i in 0..n {
+                        let (thing, bytes) = (Arc::new(0u64), Lent::COST + (i % 7) as u64);
+                        let old: Arc<dyn Any + Send + Sync> = thing.clone();
+                        lent.push((Held::Tables, Arc::downgrade(&old), bytes));
+                        held.push((thing, bytes));
+                    },
+                    2 => {
+                        let mut i = seed;
+                        held.retain(|_| { i = i.wrapping_mul(31).wrapping_add(7); i % 5 > n % 5 });
+                    }
+                    3 => _ = lent.look(),
+                    // The last ones, as an operation gives them back.
+                    _ => for _ in 0..n.min(lent.len()) {
+                        let at = lent.len() - 1 - seed % n.min(lent.len());
+                        let gone = lent.parts[at / Lent::PART][at % Lent::PART].1.as_ptr();
+                        let bytes = lent.remove(at);
+                        if let Some(i) = held.iter().position(|h| Arc::as_ptr(&h.0).cast::<()>() == gone.cast()) {
+                            prop_assert_eq!(held.swap_remove(i).1, bytes);
+                        }
+                    },
+                }
+                let all = lent.parts.iter().flatten().map(|o| o.2).sum::<u64>();
+                prop_assert_eq!(lent.bytes, all);
+                let full = |p: &Vec<Old>| p.len() == Lent::PART;
+                prop_assert!(lent.parts.iter().rev().skip(1).all(full));
+                prop_assert!(lent.parts.iter().all(|p| !p.is_empty()));
+                prop_assert!(lent.bytes >= held.iter().map(|h| h.1).sum());
+            }
+            for _ in 0..lent.len().div_ceil(Lent::LOOK) {
+                lent.look();
+            }
+            prop_assert_eq!(lent.bytes, held.iter().map(|h| h.1).sum::<u64>());
+            prop_assert_eq!(lent.len(), held.len());
+        }
     }
 }
