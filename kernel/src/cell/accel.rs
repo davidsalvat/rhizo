@@ -1704,6 +1704,25 @@ pub(super) fn any_session() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// What the tokens and messages of cell `id`'s sessions take while it is
+/// suspended: listed, then written into a list that grows, then into its
+/// snapshot.
+#[cold]
+#[inline(never)]
+pub(super) fn sessions_room(id: u32) -> u64 {
+    let of = |net: &Net, s: &mut Session| {
+        if net.session_near(s.end, &mut s.near)?.0 != id {
+            return None;
+        }
+        let tokens = s.tokens.as_ref().map_or(0, |t| t.len() * 4);
+        let queued = |end| net.channels().queued(end).unwrap_or_default();
+        let ends = [queued(s.end.number), queued(s.end.number ^ 1)];
+        let messages = ends.map(|(n, bytes)| (n + 1) * 32 + bytes);
+        Some((512 + 6 * (tokens + messages[0] + messages[1])) as u64)
+    };
+    with_net(|net| LINK.with(|l| l.sessions.iter_mut().filter_map(|s| of(net, s)).sum()))
+}
+
 /// Whether `snapshot` has a page in the KV range ([`rhizo_cell::KV_BASE`]):
 /// its pages are in increasing order, so one search tells.
 pub(super) fn has_kv_pages(snapshot: &Snapshot) -> bool {
