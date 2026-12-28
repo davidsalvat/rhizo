@@ -5,7 +5,8 @@ red-range.py REPO RUN XTASK METRICS: Markdown for the timing-gate issue. For
 each of METRICS (`regression: <name>;…`, as bench.yml names them) it looks
 for the last finished run on the same runner class that had it within its
 limit, in the stored `bench-results`, and lists the merges from there to the
-first red run after it. XTASK judges every run, by this checkout's baseline.
+first red run after it. For `most boots over the limit: <name>;…` it says
+which were so in the class's run before too. XTASK judges every run, by this checkout's baseline.
 """
 import json
 import math
@@ -24,7 +25,8 @@ def value(results, metric):
     """Its median, over the VMMs together (geometric mean); None: not measured."""
     name, _, key = metric.partition("/")
     found = [
-        m["median"]
+        # What the gate compares (`Metric::gated`).
+        min(m.get("boots") or [m["median"]])
         for m in results["metrics"]
         if m["name"] == name and m["median"] > 0
         and (key == f"{m['guest']}/{m['vmm']}" if key else m["guest"] == "rhizo")
@@ -116,6 +118,22 @@ def report(runs, metrics, results, failing, commits):
     return "\n".join(out)
 
 
+def slow_boots(runs, metrics, results, slow):
+    """The metrics most boots of which were over the limit in this run and in
+    the class's one before it: the gate, on the lowest boot, may be green."""
+    mine = klass(results(runs[0]["id"]) or {})
+    for run in runs[1:]:
+        r = results(run["id"]) if run["conclusion"] in ("success", "failure") else None
+        if r and klass(r) == mine:
+            both = [m for m in metrics if m in (slow(run["id"]) or ())]
+            return "".join(
+                f"- `{m}`: most boots over the limit on `{run['sha'][:7]}` and on "
+                f"`{runs[0]['sha'][:7]}`, two finished runs in a row of class `{mine}`\n"
+                for m in both
+            )
+    return ""
+
+
 def gh(*args, **kwargs):
     return subprocess.run(["gh", "api", *args], check=True, capture_output=True, **kwargs).stdout
 
@@ -145,15 +163,22 @@ def main(repo, run_id, xtask, metrics):
                     known[run] = json.loads(text)
         return known[run]
 
-    def failing(run):
+    def judge(run):
         if run not in judged:
             gate = [xtask, "--arch", "x86_64", "bench", "--env", "ci", "--check", "--from", files / f"{run}.json"]
             done = subprocess.run(gate, capture_output=True, text=True)
             text = done.stdout + done.stderr
             # Without this line the gate did not get to the timings.
             ran = "runner class" in text
-            judged[run] = set(re.findall(r"benchmark regression: (\S+)", text)) if ran else None
+            patterns = r"benchmark regression: (\S+)", r"most boots over the limit: (\S+)"
+            judged[run] = [set(re.findall(p, text)) if ran else None for p in patterns]
         return judged[run]
+
+    def failing(run):
+        return judge(run)[0]
+
+    def slow(run):
+        return judge(run)[1]
 
     def commits(first, last):
         span = json.loads(gh(f"repos/{repo}/compare/{first}...{last}"))
@@ -161,8 +186,10 @@ def main(repo, run_id, xtask, metrics):
             f"{c['sha'][:7]} {c['commit']['message'].splitlines()[0]}" for c in span["commits"]
         ]
 
-    names = re.findall(r"regression: ([^\s;]+)", metrics)
-    print(report(runs, names, results, failing, commits))
+    if names := re.findall(r"regression: ([^\s;]+)", metrics):
+        print(report(runs, names, results, failing, commits))
+    if names := re.findall(r"most boots over the limit: ([^\s;]+)", metrics):
+        print(slow_boots(runs, names, results, slow), end="")
 
 
 if __name__ == "__main__":

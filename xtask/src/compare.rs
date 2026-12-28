@@ -27,6 +27,7 @@ fn metric(name: &str, guest: &str, vmm: &str, unit: &str, values: &mut [f64]) ->
         median,
         p90,
         runs: values.len(),
+        boots: Vec::new(),
     }
 }
 
