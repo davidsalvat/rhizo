@@ -102,9 +102,10 @@ impl Host {
     }
 
     /// Moves `stream` until it is done, fails, or `until_ns` passes (one
-    /// turn at least); returns `None` while it goes on, else its end. Its
-    /// socket is released at its end; one let go before is
-    /// [`cut`](Self::cut).
+    /// turn at least); returns `None` while it goes on, else its end. A
+    /// load goes on once its bytes came, until its file is read, and one
+    /// that failed until all it held went back. Its socket is released when
+    /// no more moves over it; one let go before is [`cut`](Stream::cut).
     pub fn part(&mut self, stream: &mut Stream, until_ns: u64) -> Option<Result<(), Transfer>> {
         self.part_of(stream, None, until_ns)
     }
@@ -119,14 +120,26 @@ impl Host {
     ) -> Option<Result<(), Transfer>> {
         let end = loop {
             let now = now_ns();
-            match self.turn(stream, &mut from, now) {
-                Ok(true) => break Ok(()),
-                Ok(false) if now >= until_ns => return None,
-                Ok(false) => {}
-                Err(e) => break Err(e),
+            if let Some(e) = stream.ended {
+                if !stream.let_go() {
+                    break Err(e);
+                }
+            } else {
+                match self.turn(stream, &mut from, now) {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        stream.release();
+                        stream.ended = Some(e);
+                        continue;
+                    }
+                }
+            }
+            if now >= until_ns {
+                return None;
             }
         };
-        with_net(|net| net.release(stream.socket));
+        stream.release();
         Some(end)
     }
 
@@ -140,12 +153,18 @@ impl Host {
         now: u64,
     ) -> Result<bool, Transfer> {
         use rhizo_net::Error;
+        let Some(h) = stream.socket else {
+            // Out of the lock that cells' own calls take.
+            return match &mut stream.way {
+                Way::In(load) => load.part(self).map(|more| !more),
+                _ => Ok(true),
+            };
+        };
         if now - stream.last > TRANSFER_STALL_NS {
             return Err(Transfer::Stalled);
         }
         self.wire_due = 0;
         self.poll_wire(now);
-        let h = stream.socket;
         let moved = with_net(|net| {
             if !stream.connected {
                 return match net.connect(h, &stream.to) {
@@ -170,7 +189,8 @@ impl Host {
             stream.way.step(net, h, from)
         })?;
         let Some(n) = moved else {
-            return Ok(true);
+            stream.release();
+            return Ok(!matches!(stream.way, Way::In(_)));
         };
         if n == 0 {
             core::hint::spin_loop();
@@ -186,7 +206,8 @@ impl Host {
 /// A transfer between the host and the kernel through the network card,
 /// moved in parts ([`Host::part`]).
 pub struct Stream {
-    socket: rhizo_net::Handle,
+    /// `None` once nothing more moves over it.
+    socket: Option<rhizo_net::Handle>,
     to: rhizo_net::Addr,
     /// Sent first; how much of it went.
     token: Vec<u8>,
@@ -195,6 +216,8 @@ pub struct Stream {
     /// When [`TRANSFER_STEP`] bytes last moved, and those moved since.
     last: u64,
     moving: usize,
+    /// Why it failed, while what it held goes back.
+    ended: Option<Transfer>,
     way: Way,
 }
 
@@ -229,23 +252,32 @@ impl Stream {
         Self::open(ip, port, token.to_le_bytes().to_vec(), way)
     }
 
-    /// Opens a transfer that receives `size` bytes from `port` at `ip`
-    /// over TCP through the network card (design D2 of
+    /// Opens a transfer that receives the bytes of `load` from `port` at
+    /// `ip` over TCP through the network card (design D2 of
     /// `snapshots-on-disk`: how a snapshot file enters the kernel), after
-    /// `token`, into `out`, which has room for them; it moves as a send's.
+    /// `token`; it moves as a send's, and is done once the file is read.
     #[cfg_attr(
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
     )]
-    pub fn fetching(
-        ip: [u8; 4],
-        port: u16,
-        token: u64,
-        size: usize,
-        out: Vec<u8>,
-    ) -> Result<Self, Transfer> {
-        let way = Way::In { size, bytes: out };
-        Self::open(ip, port, token.to_le_bytes().to_vec(), way)
+    pub fn fetching(ip: [u8; 4], port: u16, token: u64, load: Load) -> Result<Self, Transfer> {
+        Self::open(ip, port, token.to_le_bytes().to_vec(), Way::In(load))
+    }
+
+    /// A load whose `bytes` came already; `None` if they do not fit.
+    #[cfg(feature = "ktest")]
+    pub fn holding(bytes: &[u8]) -> Option<Self> {
+        let mut load = Load::new(bytes.len() as u64)?;
+        load.push(bytes);
+        Some(Self::new(
+            None,
+            rhizo_net::Addr::Inet {
+                ip: [0; 4],
+                port: 0,
+            },
+            Vec::new(),
+            Way::In(load),
+        ))
     }
 
     /// A socket for a transfer to `port` at `ip` that first sends `token`
@@ -255,16 +287,45 @@ impl Stream {
         use rhizo_net::{Family, Type};
         let socket =
             with_net(|net| net.socket(Family::Inet, Type::Stream)).map_err(Transfer::Net)?;
-        Ok(Self {
+        let to = rhizo_net::Addr::Inet { ip, port };
+        Ok(Self::new(Some(socket), to, token, way))
+    }
+
+    fn new(
+        socket: Option<rhizo_net::Handle>,
+        to: rhizo_net::Addr,
+        token: Vec<u8>,
+        way: Way,
+    ) -> Self {
+        Self {
             socket,
-            to: rhizo_net::Addr::Inet { ip, port },
+            to,
             token,
             told: 0,
             connected: false,
             last: now_ns(),
             moving: 0,
+            ended: None,
             way,
-        })
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(h) = self.socket.take() {
+            with_net(|net| net.release(h));
+        }
+    }
+
+    /// Gives back a part of what a load holds; returns whether there is more.
+    fn let_go(&mut self) -> bool {
+        self.load().is_some_and(Load::let_go)
+    }
+
+    pub(super) fn load(&mut self) -> Option<&mut Load> {
+        match &mut self.way {
+            Way::In(load) => Some(load),
+            _ => None,
+        }
     }
 
     /// Lets go of it before its end: its connection is reset, so that it
@@ -273,17 +334,25 @@ impl Stream {
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
     )]
-    pub fn cut(self) {
-        with_net(|net| net.abort(self.socket));
+    pub fn cut(mut self) {
+        self.end();
     }
 
-    /// Its bytes: those that came, or those it was to send.
-    pub fn bytes(self) -> Vec<u8> {
+    /// Ends it as [`cut`](Self::cut) does, but for what a load holds, which
+    /// goes back as it is moved on ([`Host::part`]).
+    pub fn end(&mut self) {
+        if let Some(h) = self.socket.take() {
+            with_net(|net| net.abort(h));
+        }
+        self.ended = Some(Transfer::Cut);
+    }
+
+    /// The answer to what it asked.
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    fn bytes(self) -> Vec<u8> {
         match self.way {
-            Way::In { bytes, .. } | Way::Out { bytes, .. } | Way::Ask { answer: bytes, .. } => {
-                bytes
-            }
-            Way::File { .. } => Vec::new(),
+            Way::Ask { answer, .. } => answer,
+            _ => Vec::new(),
         }
     }
 
@@ -301,6 +370,7 @@ impl Stream {
 }
 
 /// Which way a [`Stream`]'s bytes go.
+#[allow(clippy::large_enum_variant, reason = "few transfers at a time")]
 enum Way {
     /// `bytes` out, then the host's close awaited.
     #[cfg_attr(
@@ -318,12 +388,12 @@ enum Way {
         allow(dead_code, reason = "used by the control kernel")
     )]
     File { shut: bool },
-    /// `size` bytes in.
+    /// A load's file in.
     #[cfg_attr(
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
     )]
-    In { size: usize, bytes: Vec<u8> },
+    In(Load),
     /// After the token (the request), the sending side shut and the
     /// answer read until the host closes.
     #[cfg_attr(
@@ -396,13 +466,13 @@ impl Way {
                     None => sent.map(Some).map_err(|_| Transfer::Changed),
                 }
             }
-            Way::In { size, bytes } => {
-                if bytes.len() == *size {
+            Way::In(load) => {
+                let left = load.left();
+                if left == 0 {
                     return Ok(None);
                 }
-                let left = *size - bytes.len();
                 let r = net.recv(h, left, false, &mut |b| {
-                    bytes.extend_from_slice(b);
+                    load.push(b);
                     true
                 });
                 read(r, Err(Transfer::Short))

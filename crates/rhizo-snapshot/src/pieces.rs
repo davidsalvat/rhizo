@@ -382,7 +382,7 @@ impl Reading {
     }
 
     /// Whether [`together`](Self::together) is over.
-    pub(crate) fn is_checked(&self) -> bool {
+    pub fn is_checked(&self) -> bool {
         matches!(self.stage, Stage::Pages { .. })
     }
 

@@ -82,3 +82,31 @@ had been read whole.
 #### Scenario: Both rates in a run
 - **WHEN** `cargo xtask bench` runs on a VMM where the control kernel has a network card
 - **THEN** its results hold `cell.save_mib_s` and `cell.load_mib_s`, higher being better
+
+### Requirement: Reason a load is refused
+A file or a subtree's file whose bytes do not match its checksum SHALL be
+refused for that, whatever its header says. One whose checksum is right
+SHALL be refused by its architecture or its version if the kernel does not
+read them.
+
+#### Scenario: A file of the other architecture
+- **WHEN** `rhizo load` is given a file taken on the other architecture, its checksum right
+- **THEN** it fails, saying `taken on` the other architecture, and no cell is loaded
+
+## MODIFIED Requirements
+
+### Requirement: Load
+`load` SHALL fetch a snapshot of the size it names over TCP from the host
+address and port it names, refused when memory cannot hold it, validate it
+and make it a suspended cell or a template, or refuse it with the reason
+and keep nothing. A VM without a network card SHALL refuse
+both, saying so. `rhizo load <file> [--template]` SHALL send a file and
+print as `save`.
+
+#### Scenario: A template and a suspended cell across a reboot
+- **WHEN** the `control` test step freezes a chat agent into a template after one turn, leaves another suspended after one turn, saves both, runs `rhizo down` and `rhizo up`, loads the first as a template and forks it into two, and loads the second and talks to it
+- **THEN** each of the two copies and the resumed cell answers its next message right
+
+#### Scenario: Refused files
+- **WHEN** `rhizo load` is given a saved file with one byte changed, its first half only, or the architecture of the other in its header and nothing else changed
+- **THEN** it fails, saying `checksum mismatch`, and no cell is loaded
