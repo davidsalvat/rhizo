@@ -250,16 +250,15 @@ fn told(mut ended: Ended) -> Ended {
 
 /// The walk over promoted top `p`: applies its record to each cell below.
 fn apply(t: &mut Tree, p: u32) {
-    let cells = below(t, p);
-    if cells.len() > 1 {
-        let mut walk = Walk::new(t, p, Kind::Suspend).unwrap();
-        while let Some(Act::Suspend(c) | Act::Settle(c)) = walk.next(t) {
-            if c != p {
-                t.apply_lag(c).unwrap();
-            }
-        }
-        t.end_lag(p).unwrap();
+    assert_eq!(t.promoted_from(p), Some(TOP));
+    let mut walk = Walk::new(t, p, Kind::Suspend).unwrap();
+    while let Some(Act::Suspend(c) | Act::Settle(c)) = walk.next(t) {
+        t.apply_lag(c).unwrap();
     }
+    t.unmark(p).unwrap();
+    assert_eq!(t.clear(p), Err(Error::Closing), "its record is there");
+    t.end_lag(p).unwrap();
+    assert_eq!(t.promoted_from(p), None);
 }
 
 /// Gives every cell promoted the number it has in `today`: a walk numbers
@@ -440,6 +439,7 @@ fn an_end_by_parts_fills_the_same_places() {
     let (_, got) = run(&mut t, Does::End, &[]);
     assert_eq!(told(got.clone()), told(want));
     for p in got.promoted {
+        apply(&mut t, p);
         t.clear(p).unwrap();
     }
     assert_eq!(t, today);
@@ -661,10 +661,8 @@ proptest! {
                 }
                 reads_as(&t, &today, &got.promoted);
             }
-            if below(&t, p).len() > 1 {
-                prop_assert_eq!(t.clear(p), Err(Error::Closing));
-                t.end_lag(p).unwrap();
-            }
+            prop_assert_eq!(t.clear(p), Err(Error::Closing));
+            t.end_lag(p).unwrap();
             t.clear(p).unwrap();
             reads_as(&t, &today, &got.promoted);
         }
@@ -698,7 +696,7 @@ proptest! {
                 if let Some(d) = later.next() {
                     let x = sub[d.index(sub.len())];
                     // The top waits for its walk ("never forgotten").
-                    let ends = match x == p && sub.len() > 1 {
+                    let ends = match x == p {
                         true => Err(Error::Closing),
                         false => Ok(Ended::default()),
                     };
@@ -711,9 +709,7 @@ proptest! {
                 }
                 t.check().unwrap();
             }
-            if sub.len() > 1 {
-                t.end_lag(p).unwrap();
-            }
+            t.end_lag(p).unwrap();
             let mut pids: Vec<u32> = sub.iter().map(|&c| t.pid(c).unwrap()).collect();
             pids.sort_unstable();
             prop_assert_eq!(pids, (first..first + sub.len() as u32).collect::<Vec<_>>());
@@ -901,6 +897,7 @@ fn a_lagging_promotion_without_memory_changes_nothing() {
     cap(22);
     cap(21);
     t.end_lag(20).unwrap();
-    assert_eq!(t.end_lag(30), Err(Error::Invalid), "no cell below it");
+    t.end_lag(30).unwrap(); // no cell below it
+    assert_eq!(t.end_lag(30), Err(Error::Invalid), "its record went");
     t.check().unwrap();
 }
