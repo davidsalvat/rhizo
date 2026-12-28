@@ -708,24 +708,29 @@ moves.
 
 | Metric | What |
 |---|---|
-| `volume.dataset_copy_bytes` | Memory a copy takes more than one without the volume: what is taken with its 100 asleep after reading, less that of the other 100, by 100. The frames taken outside the kernel heap and the heap's live bytes, together |
+| `volume.dataset_copy_bytes` | Memory a copy takes more than one without the volume: what is taken with its 100 asleep after reading, less that of the other 100, by 100. In frames, the pages of the kernel heap included |
 | `volume.dataset_copy_us` | The time of a copy with the volume, median of 100 |
 | `volume.dataset_plain_copy_us` | The same without it, in the same boot |
 | `volume.dataset_read_mib_s` | The 100 copies' reading, all together |
-| `volume.write_cached_mib_s` | 256 MiB written in order with an `fsync` at the end, 96 MiB of cache; beside it, the same volume shape with 8 MiB |
+| `volume.write_cached_mib_s` | 256 MiB written in order with an `fsync` at the end, 96 MiB of cache |
+| `volume.write_small_cache_mib_s` | The same with 8 MiB of cache |
 
 - **What must hold** is checked in the run, not only reported: what is set
   aside for volumes is the same before the first copy and after the last
   read, and `volume.dataset_copy_bytes` stays under 64 KiB. That is there
   to catch a copy that keeps the 10 MiB it read; a small rise is for the
   metric's key in the baseline to show.
+- **Whole heap pages, not live bytes**: the heap counts its allocations, not
+  their bytes, and counting those would add to every allocation whose
+  instructions are gated. The error is the pages used in part, over 100 copies.
 - **One hundredth each, not all**: 100 readings of 1 GiB measure the disk
   100 times over and say nothing more of memory, as the cache holds 8 MiB
   of 1 GiB either way.
 - **The host** needs 2 GiB free for the disk, whose blocks are written this
   time: without them the workload is skipped, with the reason.
-- **Where**: with the timed benchmarks, on both architectures, in one VMM
-  each: the memory does not depend on the VMM, and a run writes 1 GiB. The
+- **Where**: with the timed benchmarks and in the step of pull requests that
+  gates no time (`--cells-only`), so that what must hold is checked there too,
+  in one VMM: the memory does not depend on it, and a run writes 1.5 GiB. The
   memory figure does not depend on the machine either and can have a key in
   the baseline; the times get theirs with the others (task 5.2). How long
   the workload takes with KVM is not known; if it is over 60 s a boot, it

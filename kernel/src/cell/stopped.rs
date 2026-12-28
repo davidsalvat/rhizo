@@ -5,7 +5,7 @@
 
 use super::*;
 use rhizo_cap::walk::{Act, Kind, Walk};
-use rhizo_cap::{Error as TreeError, HOST, Tree};
+use rhizo_cap::{Error as TreeError, HOST, Node, Tree};
 use rhizo_sched::Stopped;
 
 /// Most places a walk's end looks at in one hold of the host's lock; few in
@@ -19,6 +19,23 @@ use rhizo_sched::Stopped;
 )]
 const PUTS: usize = if cfg!(feature = "ktest") { 8 } else { 512 };
 
+/// The cell each CPU was told to leave as a walk marked its subtree (0:
+/// none): written under the host's lock, under which a CPU also takes or
+/// joins a cell, so none enters it untold. A CPU that left it by a system
+/// call first keeps the word: that cell's next slice there is a short one.
+static LEAVE: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+/// Whether `cpu`, interrupted in cell `id`, leaves it now, its slice cut:
+/// told once.
+#[inline(always)]
+pub(super) fn told_to_leave(cpu: usize, id: u32) -> bool {
+    let told = LEAVE[cpu].load(Ordering::Relaxed) == id;
+    if told {
+        LEAVE[cpu].store(0, Ordering::Relaxed);
+    }
+    told
+}
+
 /// A walk that stops the cells below its top, and those it stopped.
 #[derive(Debug)]
 struct Stops {
@@ -27,17 +44,20 @@ struct Stops {
     top: u32,
     /// Cells still stop: not once the walk puts them back.
     marked: bool,
+    /// Another walk's end promoted the top: until this one applies them,
+    /// the cells' own records ([`Live`]'s) name the domain they left.
+    promoted: bool,
     table: Stopped<Box<Live>>,
 }
 
 /// The open walks that stop cells, sorted by domain, then top: disjoint
-/// subtrees, so a cell has one table at most.
+/// subtrees, so a cell has one table at most. And how many tops were promoted.
 #[derive(Debug)]
-pub(super) struct Closing(Vec<Stops>);
+pub(super) struct Closing(Vec<Stops>, usize);
 
 impl Closing {
     pub(super) const fn new() -> Self {
-        Self(Vec::new())
+        Self(Vec::new(), 0)
     }
 
     #[inline(always)]
@@ -112,6 +132,7 @@ impl Closing {
 
     /// The host goes: every stopped cell joins `sched`, no walk is open.
     pub(super) fn empty_into(&mut self, sched: &mut Sched) {
+        self.1 = 0;
         for mut w in self.0.drain(..) {
             w.table.put_back(0, usize::MAX, |live| {
                 sched.place(live);
@@ -126,8 +147,9 @@ impl Closing {
 #[inline(never)]
 pub(super) fn stop(s: &mut Shared, mut live: Box<Live>) -> Option<Box<Live>> {
     let id = live.cell.id;
-    // Other domains' cells pay a search, no lock.
-    if s.closing.of(live.cell.domain).is_empty() {
+    // Other domains' cells pay a search, no lock. Below a
+    // promoted top only the tree knows a cell's domain (design D3 of `tree-in-parts`).
+    if s.closing.1 == 0 && s.closing.of(live.cell.domain).is_empty() {
         return Some(live);
     }
     let Some(at) = s.closing.stopping(id) else {
@@ -166,7 +188,7 @@ impl Host {
         marked
     }
 
-    fn mark(&mut self, domain: u32, top: u32) -> Result<(), TreeError> {
+    pub(super) fn mark(&mut self, domain: u32, top: u32) -> Result<(), TreeError> {
         let tree = self.tree.get();
         let mut walk = Walk::new(tree, top, Kind::Suspend).ok_or(TreeError::NotFound)?;
         let mut room = 0;
@@ -182,17 +204,28 @@ impl Host {
         let table = Stopped::reserve(room, u64::from_le_bytes(mix)).ok_or(TreeError::NoMemory)?;
         self.locked(|s| s.closing.0.try_reserve(1))
             .map_err(|_| TreeError::NoMemory)?;
+        // Marked already: the end that promoted it did (design D2).
+        let promoted = self.tree.get().get(top).is_some_and(Node::is_closing);
         self.tree_mut(|t| t.mark(top)).expect("sealed");
-        self.locked(|s| {
+        let running = self.locked_with(|s, tree| {
             let at = (s.closing.0).partition_point(|w| (w.domain, w.top) < (domain, top));
             let stops = Stops {
                 domain,
                 top,
                 marked: true,
+                promoted,
                 table,
             };
+            s.closing.1 += usize::from(stops.promoted);
             s.closing.0.insert(at, stops);
+            // What runs there leaves at its next interrupt: now.
+            let under = |&cpu: &usize| s.closing.over(tree, s.on_cpu[cpu]) == Some(at);
+            (0..MAX_CPUS).filter(under).fold(0, |mask, cpu| {
+                LEAVE[cpu].store(s.on_cpu[cpu], Ordering::Relaxed);
+                mask | 1 << cpu
+            })
         });
+        wake_cpus(running);
         Ok(())
     }
 
@@ -215,9 +248,19 @@ impl Host {
                 })
             });
         }
-        let gone = self.locked(|s| find(s).map(|at| s.closing.0.remove(at)));
+        let gone = self.locked(|s| {
+            let gone = s.closing.0.remove(find(s)?);
+            s.closing.1 -= usize::from(gone.promoted);
+            Some(gone)
+        });
         debug_assert!(gone.is_none_or(|w| w.table.is_empty()), "a cell left");
         self.tree_mut(|t| t.clear(top)).expect("its own seal");
+    }
+
+    /// The CPUs that run cell `id`.
+    #[cfg(feature = "ktest")]
+    pub fn cpus_on(&self, id: u32) -> u32 {
+        self.shared.with(|s| running_on(s, id).count_ones())
     }
 
     /// How many cells are stopped now, and how many tables hold them.

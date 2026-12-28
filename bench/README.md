@@ -130,6 +130,10 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `volume.attach_ms/rhizo/<vmm>` | timing | Attaching that volume again, 8,192 empty files in it too: its tree read from the disk |
 | `volume.grow_ms/rhizo/<vmm>`, `volume.grow_hold_us/rhizo/<vmm>`, `volume.grow_hold_large_us/rhizo/<vmm>` | timing | That volume grown from 1 to 10 GiB while attached (change `grow-volumes`): memory set aside, the store's table written and flushed, the limits raised; how much of it cells would wait for the volume's lock, which is to stay under 100 us, the freeing of the old bitmaps counted too; and the same wait as it grows on from 10 to 12 GiB, as it goes with the size the volume had. Not gated |
 | `volume.load_us/rhizo/<vmm>` | timing | That cell loaded from bytes with the volume bound, which is attached already: the bytes checked, the cell resumed |
+| `volume.dataset_copy_bytes/rhizo/<vmm>` | size | Memory a copy of a template takes more for the volume of 1 GiB the template holds, read-only: 100 copies asleep, each having read and checked its hundredth of the file, against 100 of the same program that read as much of `/dev/zero` (task 5.4 of `add-volumes`, `--workload dataset`). Frames taken, kernel heap pages included; the run fails at 64 KiB. A VM of its own of 512 MiB, one boot on the first VMM there is, as it writes 1.5 GiB; skipped with less than 2 GiB free |
+| `volume.dataset_copy_us/rhizo/<vmm>`, `volume.dataset_plain_copy_us/rhizo/<vmm>` | timing | Making one of those copies, with the volume and without: medians of 100 |
+| `volume.dataset_read_mib_s/rhizo/<vmm>` | timing, higher is better | The 100 copies reading and checking the 1 GiB between them, on one CPU |
+| `volume.write_cached_mib_s/rhizo/<vmm>`, `volume.write_small_cache_mib_s/rhizo/<vmm>` | timing, higher is better | In that VM, 256 MiB written in order with an `fsync` at the end, into a volume that keeps 96 MiB in memory, and 8 MiB |
 | `volume.hit_insns/rhizo/<vmm>-icount` | instructions | A `pread` of 4 KiB the kernel holds, the mean of 1,000, with the cell's wake-up and end among them |
 | `volume.poll_insns/rhizo/<vmm>-icount` | instructions | One poll of the disk by the boot CPU while one of 31 attached volumes commits and the other 30 are idle, the mean of 1,000 with the disk's answers held (task 3.4b of `add-volumes`): what whatever cell that CPU runs pays for volumes |
 | `volume.revoke_copies_insns/rhizo/<vmm>-icount` | instructions | The host revoking a cell's grant on a volume when the cell has 500 suspended copies, each with two files open on it (task 3.4b of `add-volumes`): one turn with interrupts masked |
@@ -204,7 +208,7 @@ executable in the page cache.
 Two workloads run the kernel the way its two markets will
 (`docs/vision.md`, change `add-reference-workloads`). `cargo xtask bench`
 runs both on every VMM after the cell figures; `--workload laptop` or
-`--workload server` runs one alone, `--soak` the long versions (the weekly
+`--workload server` runs one alone (`--workload dataset` the third, below), `--soak` the long versions (the weekly
 `soak` job), `--cells N` changes the server's target and `--llm-delay-ms N`
 the fake model's delay (0 by default, so a turn measures Rhizo).
 
@@ -626,7 +630,7 @@ request waited for the whole 6-minute timing run. So CI splits them:
 | When | What runs | Gate |
 |---|---|---|
 | Pull request touching code | `cargo xtask bench --icount-only --check`: x86_64 (`icount-x86_64`, environment `ci`) and AArch64 (`icount-aarch64`, `ci-arm`), each figure counted once (they are deterministic: no medians) | Blocking: `-icount` metrics only, +2 % |
-| Pull request touching code | `cargo xtask bench --cells-only --vmm qemu-microvm` (`icount-x86_64`): the timed cell benchmarks once with KVM, on one CPU and on four | Blocking: every figure measured; no time is gated |
+| Pull request touching code | `cargo xtask bench --cells-only --vmm qemu-microvm` (`icount-x86_64`): the timed cell benchmarks once with KVM, on one CPU and on four, and the dataset workload | Blocking: every figure measured; no time is gated |
 | Push to main, nightly, manual (`.github/workflows/bench.yml`) | `cargo xtask --arch x86_64 bench --env ci --check`: every metric, timings over `--runs` boots, the comparisons, and the metrics with no instruction count (density percentiles, network round trips, wall times on Firecracker and Cloud Hypervisor, deterministic sizes) | The full `ci` gate; a failure opens or updates the issue "bench: timing gate failing on main" with the metrics, the run and the commits since the last green timing run |
 | Push to main | The AArch64 instruction counts again (`icount-aarch64` in `ci.yml`), for the README | `ci-arm` |
 
