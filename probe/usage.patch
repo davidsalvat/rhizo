@@ -1,121 +1,15 @@
-diff --git a/cells/c/faults.c b/cells/c/faults.c
-index 5da0683..d7625c5 100644
---- a/cells/c/faults.c
-+++ b/cells/c/faults.c
-@@ -19,7 +19,7 @@
- // without a handler: the program ends by it), `bus_locks N` (N atomic
- // additions across two cache lines in each of two threads, with a system
- // call after each), `few_bus_locks` (it makes some two milliseconds apart,
--// which take no time) and `step_bus_lock N` (it steps N).
-+// which with `timed` take no time) and `step_bus_lock N` (it steps N).
- #define _GNU_SOURCE
- #include <errno.h>
- #include <pthread.h>
-@@ -290,7 +290,7 @@ static long now_us(void) {
- // for it. Twelve of the last sixteen take no time: the host may stop the
- // machine at any, and then it goes on, up to 256. If each lost its cell its
- // turn, they would never.
--static void few_bus_locks(void) {
-+static void few_bus_locks(int timed) {
-     unsigned slow = 0xffff;
-     for (int i = 0; __builtin_popcount(slow & 0xffff) > 4; i++) {
-         if (i == 256)
-@@ -298,7 +298,7 @@ static void few_bus_locks(void) {
-         long start = now_us();
-         __asm__ volatile("lock addq $1, (%0)" ::"r"(lines + 60) : "cc", "memory");
-         long done = now_us();
--        slow = slow << 1 | (done - start > 500);
-+        slow = slow << 1 | (timed && done - start > 500);
-         while (now_us() - done <= 2000) {
-         }
-     }
-@@ -453,8 +453,8 @@ int main(int argc, char **argv) {
-         bus_locks(atol(argv[2]));
-         return 0;
-     }
--    if (strcmp(part, "few_bus_locks") == 0) {
--        few_bus_locks();
-+    if (strcmp(part, "few_bus_locks") == 0 && argc > 2) {
-+        few_bus_locks(strcmp(argv[2], "timed") == 0);
-         return 0;
-     }
-     if (strcmp(part, "step_bus_lock") == 0 && argc > 2) {
-diff --git a/kernel/src/arch/x86_64/tests.rs b/kernel/src/arch/x86_64/tests.rs
-index 00557e8..b8460d5 100644
---- a/kernel/src/arch/x86_64/tests.rs
-+++ b/kernel/src/arch/x86_64/tests.rs
-@@ -81,7 +81,9 @@ fn bus_locks_of_cells_are_trapped() {
- 
- /// A cell that locks the bus every two milliseconds goes on at once after
- /// each, beside a cell that never stops too: it does not rest, however busy
--/// the host, nor lose its turn (design D3 of `trap-bus-locks`).
-+/// the host, nor lose its turn (design D3 of `trap-bus-locks`). The cell
-+/// times its locks where the CPU traps them. Elsewhere the kernel has no part
-+/// in what they take: QEMU stops every vCPU for each.
- fn rare_bus_locks_cost_a_cell_little() {
-     use crate::cell::{Ending, Host, RESTED, test_image};
-     use core::sync::atomic::Ordering::Relaxed;
-@@ -89,7 +91,9 @@ fn rare_bus_locks_cost_a_cell_little() {
-     let mut host = Host::new();
-     let spin = host.spawn(test_image("spin"), &[b"spin"], false, false);
-     let spin = spin.expect("spawn");
--    let args: [&[u8]; 2] = [b"faults", b"few_bus_locks"];
-+    let traps = super::cpu::debug_control() != 0;
-+    let timed: &[u8] = if traps { b"timed" } else { b"untimed" };
-+    let args = [b"faults", &b"few_bus_locks"[..], timed];
-     let id = host.spawn(test_image("faults"), &args, true, true);
-     let id = id.expect("spawn");
-     host.run(|h| h.finished(id).is_some());
-diff --git a/kernel/src/tests/modules.rs b/kernel/src/tests/modules.rs
-index 3c98749..1f5f211 100644
---- a/kernel/src/tests/modules.rs
-+++ b/kernel/src/tests/modules.rs
-@@ -687,8 +687,9 @@ fn resumes() {
-     let copy = host.fork(agent, 1).expect("a fork")[0];
-     wake(&mut host, copy);
-     adds(&mut host, copy, own);
-+    // Not woken: a template's copy starts with its sleep over, if it slept.
-+    host.run(|h| h.asleep(copy));
-     assert!(host.freeze(copy));
--    // Not woken: a template's copy starts with its sleep over.
-     let second = host.spawn_from_template(copy, true, true).expect("a copy");
-     adds(&mut host, second, own);
-     assert!(host.kill(second) && host.drop_template(copy));
-diff --git a/kernel/src/tests/net.rs b/kernel/src/tests/net.rs
-index 1eb3e40..d235008 100644
---- a/kernel/src/tests/net.rs
-+++ b/kernel/src/tests/net.rs
-@@ -1135,6 +1135,8 @@ fn a_loaded_file_opens_nothing() {
-     let source = spawn(&mut host, "reach", &[b"asked", at.as_bytes()]);
-     assert!(host.set_egress(source, policy(opening)));
-     assert_eq!(next_letter(&mut host, source), b'C');
-+    // Its copies ask again as their sleep is over, if it slept.
-+    host.run(|h| h.asleep(source));
-     let snapshot = host.suspend(source).expect("live");
-     let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
-     host.drop_snapshot(&snapshot);
-diff --git a/kernel/src/tests/shares.rs b/kernel/src/tests/shares.rs
-index 424d9c8..4cf66d1 100644
---- a/kernel/src/tests/shares.rs
-+++ b/kernel/src/tests/shares.rs
-@@ -1766,6 +1766,12 @@ fn loud_cells_leave_room_for_a_move() {
-         })
-         .collect();
-     host.run(|h| loud.iter().all(|&id| h.asleep(id)));
-+    // What a cell prints counts twice until the kernel has said it took the
-+    // memory: the others may have ended refused meanwhile, with room left.
-+    // Now none prints, and what more is captured gets that.
-+    let piece = alloc::vec![b'x'; 64 << 10];
-+    let more = || Some(crate::cell::captured(&piece)).filter(|c| !c.is_empty());
-+    let printed: Vec<Vec<u8>> = core::iter::from_fn(more).collect();
-     let rest = Full::new(true);
-     assert!(!memory::spare(MIB, 2), "less than a growth is left of it");
-     // What the last refused growths left of the loud cells' half.
-@@ -1778,6 +1784,7 @@ fn loud_cells_leave_room_for_a_move() {
-         host.reparent(moved, to, Actor::Cell(owner))
-             .expect("with memory of its limit left");
-     }
-+    drop(printed);
-     rest.free();
-     full.free();
-     assert!(loud.into_iter().all(|id| host.kill(id)));
+diff --git a/kernel/src/cell/tree/admit.rs b/kernel/src/cell/tree/admit.rs
+index 86e26c2..24744c0 100644
+--- a/kernel/src/cell/tree/admit.rs
++++ b/kernel/src/cell/tree/admit.rs
+@@ -147,6 +147,10 @@ impl Host {
+     /// siblings (design D13): all, or none and `false`. They keep their
+     /// threads' identifiers and take new numbers in their domain, never the
+     /// source's (design D22).
++    // For `cell.fork_us`, which forks with cold caches: called apart, the
++    // copy of a template reads about six more cache lines of code. A new
++    // compiler or caller can undo it; `cell.fork_insns` hardly shows it.
++    #[inline(always)]
+     pub(in crate::cell) fn enter_copies(&mut self, source: u32, copies: &mut [Box<Live>]) -> bool {
+         // One copy, as most often, needs no list.
+         let one = [copies.first().map_or(0, |c| c.cell.id)];
