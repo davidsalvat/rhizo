@@ -1141,19 +1141,27 @@ impl Snapshot {
     /// handle or signal state, and [`FEW_THREADS`] at most. Allocates nothing.
     #[inline]
     pub fn restore_room(&self) -> u64 {
+        self.restore_room_beside(&None)
+    }
+
+    /// [`restore_room`](Self::restore_room) of one whose files are in `whole`,
+    /// if it is there ([`second`](Self::second)). What was noted of them is in
+    /// both.
+    #[inline]
+    pub fn restore_room_beside(&self, whole: &Option<Self>) -> u64 {
         // Read first, and alone for most cells: 0 is no files of its own.
         let bare = self.file_pages == 0 && self.tree - self.sockets_at() == NO_SECTIONS;
         match bare && self.thread_count() <= FEW_THREADS {
             true => 0,
-            false => self.sections_taken(),
+            false => self.sections_taken(whole),
         }
     }
 
     #[inline(never)]
-    fn sections_taken(&self) -> u64 {
+    fn sections_taken(&self, whole: &Option<Self>) -> u64 {
         let threads = self.thread_count();
         let files = match self.file_pages {
-            UNNOTED => Fs::decode_room(self.files_bytes()),
+            UNNOTED => Fs::decode_room(whole.as_ref().unwrap_or(self).files_bytes()),
             pages => u64::from(pages) * FRAME_SIZE,
         };
         // Copied once as they are checked.

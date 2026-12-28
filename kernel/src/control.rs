@@ -33,6 +33,7 @@ mod apply;
 mod budgets;
 mod grants;
 mod publish;
+mod saves;
 mod signals;
 mod snapshots;
 mod tree;
@@ -225,9 +226,8 @@ struct Server {
     /// The save or load whose bytes move in parts, cells running between
     /// them (task 2.2 of `speed-up-snapshot-transfers`).
     moving: Option<Moving>,
-    /// The transfer the request at hand opened, and what a save's cut
-    /// records.
-    opened: Option<(cell::Stream, Option<Cut>)>,
+    /// The transfer the request at hand opened.
+    opened: Option<Work>,
     /// The bytes of the load at hand: its request is asked again with
     /// them at its end.
     arrived: Option<Vec<u8>>,
@@ -246,16 +246,39 @@ struct Moving {
     id: u32,
     /// When it was asked.
     since: u64,
-    stream: cell::Stream,
-    /// A save's reply and what its cut records; else the load's request.
-    then: Result<(Body, Cut), Request>,
+    work: Work,
+}
+
+enum Work {
+    /// A save read from the cell's own pages.
+    Save(Box<saves::Save>),
+    /// A save whose file is in memory, its reply and what its cut records.
+    Whole(cell::Stream, Body, Cut),
+    /// A load, and its request.
+    Load(cell::Stream, Option<Box<Request>>),
 }
 
 impl Moving {
     /// The volumes attached for the cells it loads.
     fn names(&self, server: &Server) -> Vec<Vec<u8>> {
-        let load = self.then.as_ref().err();
-        load.map_or(Vec::new(), |request| server.names(request))
+        match &self.work {
+            Work::Load(_, Some(request)) => server.names(request),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Goes on until `until_ns`, a step at least; its end, or that of a
+    /// save's stage, if it came.
+    fn part(
+        &mut self,
+        host: &mut Host,
+        cells: &[Entry],
+        until_ns: u64,
+    ) -> Option<Result<(), cell::Transfer>> {
+        match &mut self.work {
+            Work::Save(save) => save.part(host, cells, until_ns),
+            Work::Whole(stream, ..) | Work::Load(stream, _) => host.part(stream, until_ns),
+        }
     }
 }
 
@@ -424,12 +447,14 @@ pub fn serve() {
             .free_counts(&mut server.old_counts, cell::PART_NS);
         server.expire();
         let transfer = server.part() | server.go_on();
-        if moves {
+        // Else a save's record would wait behind cells' output.
+        let recording = server.recording();
+        if moves && !recording {
             moved += server.flush(PASS_NS.saturating_sub(moved).max(PASS_NS / 2));
             server.pace.moved(moved);
         }
         // A record that waits still needs its cell's row.
-        if server.audit() {
+        if !recording && server.audit() {
             server.forget();
         }
         let now = now_ns();
@@ -467,6 +492,7 @@ pub fn serve() {
             asks,
             moving,
             stored,
+            cells,
             ..
         } = &mut server;
         let mut end = None;
@@ -477,9 +503,9 @@ pub fn serve() {
             // ahead of what may end the run: cells' output does at the end
             // of a slice, and the next run would begin with another slice.
             if let Some(m) = moving {
-                end = h.part_meanwhile(&mut m.stream, asks);
+                end = h.meanwhile(asks, |h, until| m.part(h, cells, until));
             }
-            let may = h.may_ask(asks);
+            let may = !recording && h.may_ask(asks);
             let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(on, take);
             let waits = cell::frame_waits(decoder, items, link, moves, may);
             if !waits && decoder.in_bytes() {
@@ -490,10 +516,11 @@ pub fn serve() {
                 || crate::vsock::connection() != on
                 || h.has_finished()
                 || (moves
+                    && !recording
                     && room(OUTPUT_QUEUED) >= ROOM_MIN
                     && (((left || !watched.is_empty()) && now_ns() >= flush_at)
                         || watched.iter().any(|w| w.has_news(h, inbound, ahead))))
-                || (room(RECORDS_QUEUED) > 0 && audit::pending())
+                || (!recording && room(RECORDS_QUEUED) > 0 && audit::pending())
                 || cell::deadline_due()
                 || (transfer && h.moves_alone(asks))
                 || end.is_some()
@@ -527,13 +554,13 @@ impl Server {
             if let Some(m) = self.moving.take() {
                 let names = m.names(self);
                 self.release_all(&names);
-                cut(m, String::from("its connection ended"));
+                self.cut(m, String::from("its connection ended"));
             }
             if vsock.is_some() {
                 send(0, &Message::Hello { version: VERSION });
             }
         }
-        let asks = self.host.may_ask(&self.asks);
+        let asks = !self.recording() && self.host.may_ask(&self.asks);
         let link = &mut |take: &mut dyn FnMut(u8) -> bool| link::read(self.vsock, take);
         cell::read_frames(&mut self.decoder, &mut self.items, link, most, asks)
     }
@@ -594,23 +621,14 @@ impl Server {
         let names = request.as_ref().map_or(Vec::new(), |r| self.names(r));
         let outcome = request.and_then(|request| self.execute(id, request));
         let ns = timer::cycles_to_ns(Counter.cycles() - t0).unwrap_or(0);
-        if let Some((stream, cut)) = self.opened.take() {
-            let then = match (outcome, cut, again) {
-                (Ok(body), Some(cut), _) => Ok((body, cut)),
-                (Ok(_), None, Some(again)) => Err(again),
-                (outcome, ..) => {
-                    // Not reached: a request that opens a transfer ends there.
-                    stream.cut();
-                    self.release_all(&names);
-                    reply(id, ns, outcome);
-                    return shutdown;
-                }
-            };
+        if let Some(mut work) = self.opened.take() {
+            if let Work::Load(_, request) = &mut work {
+                *request = again.map(Box::new);
+            }
             self.moving = Some(Moving {
                 id,
                 since: now_ns().saturating_sub(ns),
-                stream,
-                then,
+                work,
             });
             return shutdown;
         }
@@ -637,7 +655,7 @@ impl Server {
         let from = now_ns();
         match &mut self.moving {
             Some(m) => {
-                if let Some(end) = self.host.part(&mut m.stream, from + ns) {
+                if let Some(end) = m.part(&mut self.host, &self.cells, from + ns) {
                     self.ended(end);
                 }
             }
@@ -653,30 +671,28 @@ impl Server {
     }
 
     /// Replies to the transfer in progress, whose bytes all moved or which
-    /// failed (`end`): a load is asked again with its bytes, its authority
+    /// failed (`end`), unless it is a save with more to do: a load is asked again with its bytes, its authority
     /// and its placement checked anew; nothing is kept if it is refused.
     fn ended(&mut self, end: Result<(), cell::Transfer>) {
         let m = self.moving.take().expect("in progress");
         let names = m.names(self);
-        let Moving {
-            id,
-            since,
-            stream,
-            then,
-        } = m;
-        let outcome = match (then, end) {
-            (Ok((body, _)), Ok(())) => Ok(body),
-            (Ok((_, cut)), Err(e)) => {
+        let Moving { id, since, work } = m;
+        let outcome = match (work, end) {
+            (Work::Save(save), end) => return self.save_ended(id, since, save, end),
+            (Work::Whole(_, body, _), Ok(())) => Ok(body),
+            (Work::Whole(stream, _, cut), Err(e)) => {
                 record_cut(&cut, stream.sent());
                 Err(transfer(e))
             }
-            (Err(request), Ok(())) => {
+            (Work::Load(stream, Some(request)), Ok(())) => {
                 self.arrived = Some(stream.bytes());
-                let outcome = self.execute(id, request);
+                let outcome = self.execute(id, *request);
                 self.arrived = None;
                 outcome
             }
-            (Err(_), Err(e)) => Err(transfer(e)),
+            (Work::Load(..), Err(e)) => Err(transfer(e)),
+            // Not reached: `begin` gives a load its request.
+            (Work::Load(_, None), Ok(())) => refuse(Error::Failed),
         };
         self.release_all(&names);
         reply(id, now_ns() - since, outcome);
@@ -864,6 +880,14 @@ impl Server {
                 Place::Template(_) => stats.templates += 1,
                 Place::Ended(_) => stats.ended += 1,
             }
+        }
+        // What a save keeps of a cell that goes on, or that ended.
+        if let Some(Moving {
+            work: Work::Save(save),
+            ..
+        }) = &self.moving
+        {
+            stats.snapshot_bytes += save.saved.held_bytes();
         }
         let total = memory::with_frames(|f| f.usable_frames() as u64).unwrap_or(0);
         stats.memory_total = total * FRAME_SIZE;

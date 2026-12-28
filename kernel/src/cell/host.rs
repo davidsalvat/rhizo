@@ -113,6 +113,9 @@ pub struct Host {
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
     pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
+    /// The snapshot with the files of the cell being resumed, if a save reads
+    /// it ([`beside`](Self::beside)).
+    pub(super) lent: Option<Snapshot>,
     /// The module table: templates registered as modules (design D4 of
     /// `add-cell-modules`).
     pub(super) modules: Vec<modules::Module>,
@@ -236,6 +239,7 @@ impl Host {
             }),
             finished: Vec::new(),
             templates: Vec::new(),
+            lent: None,
             modules: Vec::new(),
             approvals: None,
             wire_due: 0,

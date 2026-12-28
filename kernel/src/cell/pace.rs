@@ -119,7 +119,7 @@ impl Host {
     /// this CPU. `stop` is also told, after each slice, whether bytes may
     /// move again: the cells had their time since the last pass, or none is
     /// ready for this CPU; and is given `turn`, for what it does itself
-    /// ([`part_meanwhile`](Self::part_meanwhile)).
+    /// ([`meanwhile`](Self::meanwhile)).
     pub fn run_paced(
         &mut self,
         pace: &mut Pace,
@@ -139,23 +139,24 @@ impl Host {
 
     /// Whether a transfer moves between two runs: no cell is ready, or there
     /// is no other CPU to run it, and it has its time. Else it moves in a run
-    /// ([`part_meanwhile`](Self::part_meanwhile)), as between two no CPU runs
+    /// ([`meanwhile`](Self::meanwhile)), as between two no CPU runs
     /// a cell.
     #[cfg(feature = "control")]
     pub fn moves_alone(&self, turn: &Turn) -> bool {
         !self.any_ready() || crate::smp::count() == 1 && turn.is_due()
     }
 
-    /// From the stop condition of a run: moves `stream` for [`ASKS_NS`] while
+    /// From the stop condition of a run: does `part` for [`ASKS_NS`], until
+    /// the time it is given, while
     /// the other CPUs run cells, this one's too if one of them idles. If a
     /// cell still wants this CPU, only for what is left of the requests'
     /// time. Else the cells ran meanwhile, which counts for `turn`. Returns
-    /// the end of `stream`, if it came.
-    pub fn part_meanwhile(
+    /// what `part` does.
+    pub fn meanwhile<T>(
         &mut self,
-        stream: &mut Stream,
         turn: &mut Turn,
-    ) -> Option<Result<(), Transfer>> {
+        part: impl FnOnce(&mut Self, u64) -> Option<T>,
+    ) -> Option<T> {
         if !self.others {
             return None;
         }
@@ -169,7 +170,7 @@ impl Host {
             return None;
         }
         let from = now_ns();
-        let end = self.part(stream, from + ns);
+        let end = part(self, from + ns);
         let took = now_ns() - from;
         if own || self.wants_cpu() {
             turn.moved(took);

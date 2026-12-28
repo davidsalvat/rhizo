@@ -114,6 +114,9 @@ proptest! {
         let mut file = snap.outgoing();
         prop_assert_eq!(file.len(), whole.len());
         prop_assert!(read(&mut file, &snap, &mem, &most, room).unwrap() == whole);
+        // No bound on a step, begun again in the middle of a part.
+        let all = read(&mut snap.outgoing(), &snap, &mem, &[usize::MAX], room % 500 + 1);
+        prop_assert!(all.unwrap() == whole);
 
         // Two alike: one saved whole, the other in steps.
         let mut other = capture::<Aarch64>(&c, &mut mem, &mut frames, shared);

@@ -53,7 +53,7 @@ pub(super) const ALL: &[TestCase] = &[
 const MIB: u64 = 1 << 20;
 
 /// A root's quota of `mib` MiB.
-fn quota(mib: u64) -> Quota {
+pub(super) fn quota(mib: u64) -> Quota {
     Quota {
         memory: mib * MIB,
         ..Quota::DEFAULT
@@ -61,7 +61,7 @@ fn quota(mib: u64) -> Quota {
 }
 
 /// A child's limits: `mib` MiB, 16 sockets, `cells` descendants.
-fn child(mib: u64, cells: u32) -> Spec {
+pub(super) fn child(mib: u64, cells: u32) -> Spec {
     Spec {
         limits: Limits {
             memory: mib * MIB,
