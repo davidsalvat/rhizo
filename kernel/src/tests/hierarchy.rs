@@ -1195,10 +1195,16 @@ pub(super) fn counted_twice(host: &mut Host, cells: impl Iterator<Item = u32>) -
     u64::try_from(twice).expect("none owed")
 }
 
-/// Checks that what is set aside for limits is, to the frame, those of the
-/// roots less what their cells use, and what their families of forks count
-/// more than once. `away`: a suspended cell and what it used.
+/// Checks that what is set aside for limits is [`left`], to the frame.
 fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) {
+    let left = left(host, away);
+    assert_eq!(memory::RESERVE.promised(), left, "{step}");
+}
+
+/// The frames of the limits of the roots less what their cells use, and
+/// what the families of forks of those that are live count more than once.
+/// `away`: a suspended cell and what it used.
+pub(super) fn left(host: &mut Host, away: Option<(u32, u64)>) -> u64 {
     let cells: Vec<(u32, bool, u64)> = (host.tree().iter())
         .filter(|n| n.limits().memory != u64::MAX)
         .map(|n| (n.id(), n.is_root(), n.limits().memory / FRAME_SIZE))
@@ -1212,8 +1218,7 @@ fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) 
     };
     let used: u64 = cells.iter().map(used).sum();
     let twice = counted_twice(host, cells.iter().map(|c| c.0));
-    let aside = limits - used + twice;
-    assert_eq!(memory::RESERVE.promised(), aside, "{step}");
+    limits - used + twice
 }
 
 /// Spec `cell-hierarchy`, "What is set aside": whatever is done to the cells

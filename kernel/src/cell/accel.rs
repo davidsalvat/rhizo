@@ -1801,7 +1801,8 @@ impl Kept {
 
 /// [`release_frame`] for a snapshot holding KV pages: the kernel's own
 /// reference to a block goes once no snapshot holds its frames (task 2.3).
-/// Each cell counts a block in full, with nothing in its family's pot.
+/// Each cell counts a block in full, with nothing in its family's pot: what
+/// [`map_block`] set aside for one more holder goes with each but the last.
 pub(super) fn release_kv(phys: u64, size: PageSize, meter: Option<&Meter>) {
     if !ANY_KEPT.load(Ordering::Relaxed) {
         return release_frame(phys, size, meter);
@@ -1814,6 +1815,10 @@ pub(super) fn release_kv(phys: u64, size: PageSize, meter: Option<&Meter>) {
                 meter.hand_over(1, 0);
                 KernelFrames.free(phys, size);
             }
+        }
+        // Besides the kernel, another snapshot holds it.
+        if block.is_some() && KernelFrames.is_shared(phys, size) {
+            memory::RESERVE.add(-1);
         }
         k.sweep(block);
     });
@@ -1844,6 +1849,7 @@ fn map_block(
             None => Vec::new(),
         };
         let mut page = alloc::vec![0u8; FRAME_SIZE as usize];
+        let mut again = 0;
         let mapped = space::map_frames(
             pt,
             &mut DirectMap,
@@ -1854,11 +1860,17 @@ fn map_block(
             flags,
             &mut |i, mem, cell| {
                 if let Some(&phys) = found.and(frames.get(i as usize)) {
-                    // Counted in full, as a frame a fork shares is.
+                    // Counted in full, as a frame a fork shares is, and set
+                    // aside once more until a holder goes (design D2 of
+                    // `count-inherited-memory`): out of the cell's limit, or
+                    // of what is free for one without.
                     let used = meter.used().checked_add(1)?;
-                    if used > meter.limit() {
+                    let limited = meter.limit() < Quota::NONE.frames();
+                    if used > meter.limit() || !limited && !cells_may_take(FRAME_SIZE) {
                         return None;
                     }
+                    memory::RESERVE.add(1);
+                    again += 1;
                     meter.set_used(used);
                     cell.share(phys, PageSize::Small);
                     return Some(phys);
@@ -1874,6 +1886,9 @@ fn map_block(
             },
         );
         if mapped.is_err() {
+            // Unmapped as frames of its family's, which these are not.
+            meter.hand_over(0, again);
+            memory::RESERVE.add(-again);
             return None;
         }
         if let Some(id) = found {
@@ -2046,6 +2061,11 @@ impl Host {
             let all = k.blocks();
             k.sweep(all);
         });
+        // The capture refers to pages only with every table private: made so
+        // here, it never copies KV that is counted as shared.
+        let own = sharing(live.shares, || {
+            pt.unshare_tables(&mut DirectMap, &mut KernelFrames).is_ok()
+        });
         for s in saved {
             let found = self.with_handles(|net, _, grants| {
                 let x = grants.get(s.grant)?;
@@ -2060,7 +2080,7 @@ impl Host {
             let mut held = used.iter().find(|u| u.0 == s.grant).map_or(0, |u| u.1);
             let mut kv = Vec::new();
             let mut parent = None;
-            for block in kv_blocks(&s.blocks) {
+            for block in kv_blocks(if own { &s.blocks } else { &[] }) {
                 let mut bytes = Vec::new();
                 block.encode(&mut bytes);
                 let len = (bytes.len() as u64).div_ceil(FRAME_SIZE) * FRAME_SIZE;
