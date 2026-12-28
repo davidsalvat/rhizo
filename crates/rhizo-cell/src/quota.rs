@@ -441,7 +441,7 @@ impl Meter {
         let used = self.used();
         match &self.pot {
             Some(pot)
-                if freed == 0 && used <= self.room.get() && self.limit() < Quota::NONE.frames() =>
+                if freed == 0 && used <= self.cap.get() && self.limit() < Quota::NONE.frames() =>
             {
                 pot.0.fetch_sub(count as i64, Ordering::Relaxed);
                 self.used.set(used - count);
@@ -461,8 +461,9 @@ impl Meter {
     pub fn set_used(&self, used: u64) {
         // Without a limit (most cells), one comparison.
         if self.limit.get() < Quota::NONE.frames() {
-            let (was, room) = (self.used.get(), self.room.get());
-            RESERVE.shift(room.saturating_sub(was), room.saturating_sub(used));
+            let was = self.held();
+            self.used.set(used);
+            return RESERVE.shift(was, self.held());
         }
         self.used.set(used);
     }
@@ -1535,6 +1536,50 @@ mod tests {
         assert!(!m.adopt(page, PageSize::Small), "full");
         assert!(used.restoring(0, || m.adopt(page, PageSize::Small)));
         assert_eq!((used.counted(), RESERVE.frames()), (9, 0));
+    }
+
+    /// A cell past its limit with pages to restore keeps just those set
+    /// aside, whatever it gives back or brings, and nothing once it ends.
+    #[test]
+    fn past_its_limit_only_pages_to_restore_are_set_aside() {
+        let _serial = serial();
+        for ends in [true, false] {
+            let used = Meter::new(4, 8);
+            used.expect(5, 0);
+            assert_eq!((used.counted(), RESERVE.frames()), (9, 5));
+            used.set_used(3);
+            assert_eq!((used.counted(), RESERVE.frames()), (8, 5), "given back");
+            used.set_used(2);
+            assert_eq!((used.counted(), RESERVE.frames()), (7, 6), "room again");
+            used.bring(3 * FRAME_SIZE);
+            assert_eq!((used.counted(), RESERVE.frames()), (10, 5), "brought");
+            if ends {
+                RESERVE.release(used.end());
+            }
+            drop(used);
+            assert_eq!(RESERVE.frames(), 0, "it ended");
+        }
+    }
+
+    /// The same in a family, for a page that another member still holds.
+    #[test]
+    fn past_its_limit_a_shared_page_given_back_leaves_the_pot() {
+        let _serial = serial();
+        let used = Meter::family(8);
+        used.set_used(4);
+        let (copy, pot) = used.fork().expect("a family");
+        RESERVE.add(pot);
+        used.expect(5, 0);
+        assert_eq!((used.counted(), RESERVE.frames()), (9, 5 + 3));
+        used.gave_back(1, 0);
+        assert_eq!((used.counted(), RESERVE.frames()), (8, 5 + 2));
+        used.gave_back(1, 0);
+        assert_eq!((used.counted(), RESERVE.frames()), (7, 6 + 1));
+        used.gave_back(1, 0);
+        used.gave_back(1, 1);
+        copy.gave_back(3, 3);
+        drop((used, copy));
+        assert_eq!(RESERVE.frames(), 0, "both ended");
     }
 
     #[test]
