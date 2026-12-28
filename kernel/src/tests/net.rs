@@ -9,6 +9,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sockets_and_pipes_behave_as_on_linux),
     ktest_case!(cells_talk_over_loopback),
     ktest_case!(separate_loopback_networks),
+    ktest_case!(networks_follow_the_tree_while_cells_end),
     ktest_case!(a_waiting_cell_uses_no_cpu),
     ktest_case!(only_the_cells_waiting_on_a_socket_wake),
     ktest_case!(a_cell_taken_before_it_was_queued_counts),
@@ -690,6 +691,71 @@ fn a_suspended_cell_that_ends_gives_back_its_network() {
         .expect("resume");
     assert_eq!(crate::cell::network_policies(), before + 1, "it moved");
     assert!(host.kill(id));
+    assert_eq!(crate::cell::network_policies(), before);
+}
+
+/// While cells end on other CPUs, the host places new ones, narrows them,
+/// and copies, suspends and resumes one: after each of these every network
+/// has the policy its cell has in the tree, and once all ended there is none
+/// left (design D3 of `share-narrowed-policies`).
+fn networks_follow_the_tree_while_cells_end() {
+    use rhizo_net::Egress;
+    let mut host = Host::new();
+    let before = crate::cell::network_policies();
+    let top = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 64 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 64));
+    let echo = crate::wire::echo_egress();
+    assert!(host.set_egress(top, Egress::Full));
+    let limits = rhizo_cap::Limits {
+        memory: 1 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 0,
+        cells: 0,
+    };
+    let below = |h: &mut Host, program| {
+        let id = spawn(h, program, &[]);
+        let spec = rhizo_cap::Spec {
+            limits,
+            egress: Egress::Full,
+            ..rhizo_cap::Spec::default()
+        };
+        // It may have ended already.
+        h.adopt(id, top, spec, Actor::Host).is_ok().then_some(id)
+    };
+    let mut kept = below(&mut host, "idle").expect("placed");
+    let mut round = 0;
+    host.run(|h| {
+        if h.tree().iter().count() > 32 {
+            return false; // let them end
+        }
+        let ending = [(); 4].map(|()| below(h, "exit3"));
+        assert!(h.networks_follow(), "placed, round {round}");
+        for id in ending.into_iter().flatten() {
+            // Refused once it ended.
+            let _ = h.set_policy(id, echo.clone(), echo.clone(), Actor::Host);
+            assert!(h.networks_follow(), "narrowed, round {round}");
+        }
+        let copy = h.fork(kept, 1).expect("a copy")[0];
+        assert!(h.networks_follow(), "copied, round {round}");
+        assert_eq!(h.tree().get(copy).map(|n| n.egress()), Some(&Egress::Full));
+        assert!(h.kill(copy));
+        let asleep = h.suspend(kept).expect("live");
+        kept = h
+            .resume(asleep, Resume::Eager, false, false)
+            .expect("resumed");
+        assert!(h.networks_follow(), "resumed, round {round}");
+        round += 1;
+        round == 100
+    });
+    host.set_policy(top, Egress::None, Egress::None, Actor::Host)
+        .expect("cut");
+    assert!(host.networks_follow());
+    assert_eq!(crate::cell::network_policies(), before, "all cut");
+    host.kill_tree(top, Actor::Host).expect("ended");
     assert_eq!(crate::cell::network_policies(), before);
 }
 

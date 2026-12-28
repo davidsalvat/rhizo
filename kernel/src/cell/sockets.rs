@@ -46,14 +46,17 @@ impl Host {
             .is_ok()
     }
 
-    /// Gives the networks of the cells of `id`'s subtree the egress
-    /// policies their nodes now hold (after a placement, a re-parenting or a
-    /// change of policy): connections a narrowed policy denies are reset.
+    /// Gives the network of cell `id`, which has no children, the egress
+    /// policy its node now holds (after a placement).
     pub(super) fn sync_networks(&self, id: u32) {
-        self.sync_networks_of(&self.tree.get().subtree(id).unwrap_or_default());
+        self.sync_networks_of(&[id]);
     }
 
-    /// [`sync_networks`](Self::sync_networks) for the cells `cells`.
+    /// Gives the networks of `cells`, in ascending order, the egress
+    /// policies their nodes now hold: connections a narrowed policy denies
+    /// are reset. Some thousands at a time, other CPUs using the sockets in
+    /// between; only an end can come between, as every change of the tree
+    /// takes the host (design D3 of `share-narrowed-policies`).
     pub(super) fn sync_networks_of(&self, cells: &[u32]) {
         let tree = self.tree.get();
         let egress = |c| tree.get(c).map(|n| n.egress());
@@ -63,41 +66,42 @@ impl Host {
         if none && !POLICIES.load(Ordering::Acquire) {
             return; // nothing to set, nothing to clear
         }
-        with_net(|net| {
-            for &c in cells {
-                if let Some(e) = egress(c) {
-                    net.set_egress(c, e.clone());
-                }
-            }
-            POLICIES.store(net.has_policies(), Ordering::Release);
-        });
+        for cells in cells.chunks(4096) {
+            with_net(|net| {
+                net.set_egresses(cells, |c| egress(c).cloned());
+                POLICIES.store(net.has_policies(), Ordering::Release);
+            });
+        }
     }
 
-    /// Gives the networks of copies `ids` the egress policies of their
-    /// nodes (their source's); those with `None` need nothing. While no
-    /// network has a policy, no source has one: nothing to look up.
+    /// Gives the networks of copies `ids` the egress policy they have in the
+    /// tree (their source's, design D7), if any: until a network has a
+    /// policy, no source has one.
     #[inline(always)]
-    pub(super) fn enter_networks(&self, ids: impl Iterator<Item = u32>) {
+    pub(super) fn enter_networks(&self, ids: &[u32]) {
         if POLICIES.load(Ordering::Acquire) {
-            self.copy_policies(ids);
+            self.enter_policed(ids);
         }
     }
 
     /// [`enter_networks`](Self::enter_networks) once a network has a policy.
     #[inline(never)]
-    fn copy_policies(&self, ids: impl Iterator<Item = u32>) {
-        let policies: Vec<(u32, rhizo_cap::Egress)> = ids
-            .filter_map(|id| Some((id, self.tree.get().get(id)?.egress().clone())))
-            .filter(|(_, egress)| *egress != rhizo_cap::Egress::None)
-            .collect();
-        if !policies.is_empty() {
-            with_net(|net| {
-                for (id, egress) in policies {
-                    net.set_egress(id, egress);
-                }
-                POLICIES.store(true, Ordering::Release);
-            });
+    fn enter_policed(&self, ids: &[u32]) {
+        let source = ids.first().and_then(|&id| self.tree.get().get(id));
+        if source.is_some_and(|n| *n.egress() != rhizo_cap::Egress::None) {
+            self.sync_networks_of(ids);
         }
+    }
+
+    /// Whether every network's policy is the one its cell has in the tree
+    /// (a cell that ended has none in its network until its node goes).
+    #[cfg(feature = "ktest")]
+    pub fn networks_follow(&self) -> bool {
+        let tree = self.tree.get();
+        with_net(|net| {
+            net.policed()
+                .all(|(c, e)| tree.get(*c).is_some_and(|n| n.egress() == e))
+        })
     }
 }
 

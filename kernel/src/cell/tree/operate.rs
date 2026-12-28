@@ -264,13 +264,14 @@ impl Host {
         // parent can always cut its child's network.
         let lowered = ceiling == *n.ceiling() && egress.within(n.egress());
         let tree = self.tree.get();
-        let change = by_steps(|room| tree.plan_egress(id, egress, ceiling, by, room))?;
+        let mut change = by_steps(|room| tree.plan_egress(id, egress, ceiling, by, room))?;
         if !lowered {
             self.handles_admit_change(&change)?;
         }
-        let sub = self.tree_mut(|t| t.make(change));
+        let changed = self.tree.get().repoliced(&mut change);
+        self.tree_mut(|t| t.make(change));
         // Enforced from now on (design D7): narrowed connections reset.
-        self.sync_networks_of(&sub);
+        self.sync_networks_of(&changed);
         Ok(())
     }
 
@@ -408,6 +409,7 @@ impl Host {
             }
         };
         // What changed is listed already: nothing to allocate for it.
+        let changed = self.tree.get().repoliced(&mut change);
         let sub = self.tree_mut(|t| t.make(change));
         if !sub.is_empty() {
             // Before the quotas, which fall by as much: a cell that runs
@@ -428,7 +430,7 @@ impl Host {
         for &cell in &sub {
             more += self.sync(cell);
         }
-        self.sync_networks_of(&sub);
+        self.sync_networks_of(&changed);
         more += self.sync_up(old);
         more += self.sync_up(to);
         self.put_aside(more);
