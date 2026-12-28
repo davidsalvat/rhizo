@@ -76,6 +76,18 @@ pub(super) fn cells_use(
         return Err(format!("{busy} had {kept} ns, resumed: {after}"));
     }
 
+    // A first memory limit, given while the cell is suspended.
+    let free = cell_in(&ok(&["run", "spin", "--detach"])?)?.to_string();
+    ok(&["suspend", &free])?;
+    ok(&["policy", &free, "--mem", "32M"])?;
+    ok(&["resume", &free])?;
+    let limited = alone(ok, &free)?;
+    if limited["memory_limit_bytes"] != 32 << 20 {
+        return Err(format!("limited to 32 MiB while suspended: {limited}"));
+    }
+    ok(&["kill", &free])?;
+    ok(&["kill", &free])?; // forget it
+
     // A subtree suspended as one: every member keeps its time.
     let root = ok(&["run", "spin", "--detach", "--mem", "128M", "--cells", "2"])?;
     let mut tree = vec![cell_in(&root)?.to_string()];

@@ -123,6 +123,7 @@ use rhizo_net::Record;
 mod base;
 pub mod bundle;
 mod handles;
+pub mod outgoing;
 pub mod pieces;
 mod signals;
 mod tree;
@@ -846,14 +847,20 @@ impl Snapshot {
     /// `b`, laid out from this snapshot, as a file: no page marked clean,
     /// then the checksum.
     fn sealed(&self, mut b: Vec<u8>, crc: Crc32c) -> Vec<u8> {
+        self.unmark(&mut b);
+        let sum = crc(&b);
+        b.extend_from_slice(&sum.to_le_bytes());
+        b
+    }
+
+    /// Leaves no page marked clean in `b`, which starts as a file of this
+    /// snapshot.
+    fn unmark(&self, b: &mut [u8]) {
         if self.tracked {
             for i in 0..self.page_count() {
                 b[self.records + i * RECORD + CLEAN_AT] = 0;
             }
         }
-        let sum = crc(&b);
-        b.extend_from_slice(&sum.to_le_bytes());
-        b
     }
 
     /// A tracked or diff save (change `diff-save`, design D2): the
@@ -872,16 +879,28 @@ impl Snapshot {
         id: Option<u64>,
         since: Option<u64>,
     ) -> Vec<u8> {
+        self.as_tracked(id, since, |s| {
+            s.sealed(s.laid_out(mem, &mut |_, _| false, since.is_some()), crc)
+        })
+    }
+
+    /// What `file` makes of the snapshot with the identifiers of such a
+    /// save; then the snapshot is marked as saved so.
+    fn as_tracked<T>(
+        &mut self,
+        id: Option<u64>,
+        since: Option<u64>,
+        file: impl FnOnce(&Self) -> T,
+    ) -> T {
         let kept = self.export_id();
         tree::set_ids(&mut self.bytes, id.unwrap_or(0), since.unwrap_or(0));
-        let b = self.laid_out(mem, &mut |_, _| false, since.is_some());
+        let made = file(self);
         tree::set_ids(&mut self.bytes, id.unwrap_or(kept), 0);
-        let b = self.sealed(b, crc);
         if id.is_some() {
             self.mark_clean();
             self.tracked = true;
         }
-        b
+        made
     }
 
     /// Marks every page clean but write-or-execute ones, and the first
@@ -934,18 +953,11 @@ impl Snapshot {
         tree::ids(&self.bytes).0
     }
 
-    /// The snapshot's bytes with the contents of the frames it refers to in
-    /// place, except those `keep` names, which stay references; with
-    /// `diff`, a clean page becomes a base page record.
-    fn laid_out(
-        &self,
-        mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64, PageSize) -> bool,
-        diff: bool,
-    ) -> Vec<u8> {
-        let (records, pages) = (self.records(), self.page_count());
-        let mut data_len = 0;
-        let kinds: Vec<u8> = (0..pages)
+    /// The kind of each page's record [`laid_out`](Self::laid_out), and the
+    /// bytes of the pages whose contents are in place.
+    fn kinds(&self, keep: &mut impl FnMut(u64, PageSize) -> bool, diff: bool) -> (Vec<u8>, usize) {
+        let mut data = 0;
+        let kinds = (0..self.page_count())
             .map(|i| {
                 let page = self.page(i);
                 let kind = match page.data {
@@ -954,17 +966,21 @@ impl Snapshot {
                     _ => 0,
                 };
                 if kind == 0 {
-                    data_len += page.size.bytes() as usize;
+                    data += page.size.bytes() as usize;
                 }
                 kind
             })
             .collect();
-        let tail = &self.bytes[self.files_at()..];
-        let mut b = Vec::with_capacity(records + pages * RECORD + data_len + tail.len() + CHECKSUM);
-        b.extend_from_slice(&self.bytes[..records]);
+        (kinds, data)
+    }
+
+    /// Adds to `b` all that comes before the pages' contents, their records
+    /// of `kinds`.
+    fn put_head(&self, kinds: &[u8], b: &mut Vec<u8>) {
+        b.extend_from_slice(&self.bytes[..self.records]);
         let mut offset = 0u64;
         for (i, &kind) in kinds.iter().enumerate() {
-            let rec = &self.bytes[records + i * RECORD..][..RECORD];
+            let rec = &self.bytes[self.records + i * RECORD..][..RECORD];
             b.extend_from_slice(&rec[..8]);
             match kind {
                 1 => b.extend_from_slice(&rec[8..16]), // the frame's address
@@ -977,6 +993,22 @@ impl Snapshot {
             b.extend_from_slice(&rec[16..REFERS]);
             b.extend_from_slice(&[kind, rec[CLEAN_AT] & !JOINED, 0, 0, 0, 0]);
         }
+    }
+
+    /// The snapshot's bytes with the contents of the frames it refers to in
+    /// place, except those `keep` names, which stay references; with
+    /// `diff`, a clean page becomes a base page record.
+    fn laid_out(
+        &self,
+        mem: &impl PhysicalMemory,
+        keep: &mut impl FnMut(u64, PageSize) -> bool,
+        diff: bool,
+    ) -> Vec<u8> {
+        let (kinds, data) = self.kinds(keep, diff);
+        let tail = &self.bytes[self.files_at()..];
+        let head = self.records + kinds.len() * RECORD;
+        let mut b = Vec::with_capacity(head + data + tail.len() + CHECKSUM);
+        self.put_head(&kinds, &mut b);
         for (i, &kind) in kinds.iter().enumerate() {
             match self.page(i).data {
                 _ if kind != 0 => {}
@@ -2701,6 +2733,8 @@ mod handle_tests;
 mod join_tests;
 #[cfg(test)]
 mod module_tests;
+#[cfg(test)]
+mod outgoing_tests;
 #[cfg(test)]
 mod piece_tests;
 #[cfg(test)]

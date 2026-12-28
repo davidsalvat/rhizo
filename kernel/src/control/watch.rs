@@ -97,16 +97,21 @@ impl Server {
     /// Host cell `id` ended as `state`: its row waits to be forgotten.
     pub(super) fn end(&mut self, id: u32, state: State) {
         if let Ok(entry) = self.entry(id) {
-            entry.place = Place::Ended(state);
+            let place = core::mem::replace(&mut entry.place, Place::Ended(state));
             self.ended.push(id);
             self.news = (true, true);
+            // Its subtree ended.
+            if let Place::Suspended(snapshot) = place {
+                self.leave(id, snapshot);
+            }
         }
     }
 
     /// Suspended host cell `id` is killed with its `snapshot`.
-    pub(super) fn end_suspended(&mut self, id: u32, snapshot: &Snapshot) {
-        cell::close_parked(snapshot);
-        self.host.drop_snapshot(snapshot);
+    pub(super) fn end_suspended(&mut self, id: u32, snapshot: Snapshot) {
+        cell::close_parked(&snapshot);
+        self.host.drop_snapshot(&snapshot);
+        self.leave(id, snapshot);
         self.cut_ports(id);
         match self.kernel_of(id) {
             // Never resumed: the kernel has no cell to name.
@@ -140,7 +145,7 @@ impl Server {
             let id = e.id;
             let ended = Place::Ended(State::Killed);
             match core::mem::replace(&mut self.cells[i].place, ended) {
-                Place::Suspended(snapshot) => self.end_suspended(id, &snapshot),
+                Place::Suspended(snapshot) => self.end_suspended(id, snapshot),
                 _ => self.end(id, State::Killed),
             }
         }
