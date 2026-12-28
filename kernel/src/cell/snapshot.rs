@@ -14,6 +14,10 @@ impl Host {
     /// memory limit: what that counts (design D2 of
     /// `count-inherited-memory`), so that no more is set aside than the cell
     /// may take. Without this call its whole limit is.
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
     pub fn count_suspended(&mut self, snapshot: &Snapshot) {
         let id = snapshot.origin();
         if self.held_aside.iter().any(|h| h.0 == id) {
