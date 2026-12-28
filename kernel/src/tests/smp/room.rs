@@ -341,13 +341,20 @@ fn take_the_rest(aside: u64) -> u64 {
 /// set aside from each cell to the next (spec `cell-hierarchy`, "A family that
 /// shares only within itself"): the other CPUs take every frame that is free
 /// meanwhile, and all of it is copied. Five moves in which they did take them:
-/// whether they run during a move is up to the machine below.
+/// whether they run during a move is up to the machine below. On one CPU there
+/// are no others, and one move.
 pub(super) fn a_move_keeps_its_room_while_others_take_the_rest() {
     use rhizo_cap::{Actor, HOST};
-    let mut raced = 0;
-    while raced < 5 {
+    let (mut raced, mut moves) = (0, 0);
+    let alone = crate::smp::count() == 1;
+    while raced < 5 && !(alone && moves == 1) {
+        assert!(moves < 50, "the others ran beside {raced} of {moves} moves");
+        moves += 1;
         let mut host = Host::new();
         let (parent, top, template, copies) = super::super::sharing::template_family(&mut host);
+        // Else the kernel drops it when the others leave it short, and those
+        // frames are free besides what the move gives back.
+        crate::cell::drop_images();
         let mut held = 0;
         while memory::free_for_cells() > (4 << 20) / FRAME_SIZE {
             chain(&mut held, memory::alloc_for_cell(1).expect("free"));
