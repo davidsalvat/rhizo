@@ -155,7 +155,7 @@ cells.
 - **The minimum rate is counted over each MiB:** a transfer fails once
   10 s pass without 1 MiB moving, however fast it started.
 
-**Still one hold.** The export at the start of a save, and `load` or
+**Still one hold.** The export at the start of a save (cut in D7), and `load` or
 `load_tree` at the end of a load, each still run inside one request.
 
 Measured on `compare`'s rows (`file_save_until_connect_us`, which holds
@@ -256,8 +256,83 @@ the upgrade is one hold. `rhizo snapshot upgrade` on the host avoids it.
 with the same code, given the records and sections and how many bytes of
 pages lie between them. The host's tools keep using `from_bytes`.
 
-The save (task 3.1) gets a design of its own before its code. A save in
-parts holds the frames of a suspended cell while that cell may resume or
-end. By D2 of `count-inherited-memory` a save is no holder today, so that
-rule has to be settled first. The record that names the checksum leaves
-before any byte, as now.
+The save (task 3.1) is D7.
+
+## D7. A save sends the cell's own pages (task 3.1)
+
+Today a save lays the whole file out in one new buffer, sums it, waits for
+its record to leave the VM and connects, all in one request. The buffer is
+as large as the cell, and where the host does not back that memory yet, most
+of the time goes into backing it. From this change on there is no such
+buffer.
+
+**The file is read from the snapshot, twice.** A cursor gives the file's
+bytes from any place on: the head, the page records and the last sections,
+which it holds, then each page from its frame, then the file section. The
+first pass takes the checksum, in steps. The record that names it is written
+and leaves. Only then the save connects, and the second pass sends, each page
+from its frame into the socket. Both passes read the same bytes, because
+nothing below changes them.
+
+**One moment of the cell.** At its start the save takes a copy of the head,
+the records and the small sections, with the marks and identifiers of a
+tracked or diff save, and shares the file section and pages kept in the heap.
+The frames are the suspended snapshot's, which nobody writes.
+
+**Who holds the frames.** While the cell stays suspended, its snapshot does,
+as today: the save is no holder (D2 of `count-inherited-memory`). Before
+anything else changes, moves or drops that snapshot, the save is separated
+from it: it gets a reference to each frame and a meter without a limit for
+them (`Meter::refer`, as a template's snapshot has), and the cell becomes a
+member of that family. What it needs, the size of the cell, is set aside at
+the start of the save, as a promise and not as memory touched. So a
+separation is never refused, and as much memory is free for other cells
+during a save as today.
+
+| Meanwhile the cell is | What happens | What `rhizo` sees |
+|---|---|---|
+| listed, given a new limit | no separation: the limit counts the snapshot's pages, as today | as today |
+| resumed | separated first; its first write to a page the save still holds copies it, out of the pot | at once, as today |
+| forked or frozen | only a running cell can be, so it was resumed, and separated, before | as today |
+| killed, or ended with its parent | separated; the cell's end is exact, the save's meter keeps the pages until the save ends | at once; its limit is its parent's again, the pages are free at the save's end |
+| saved again | waits in the queue (D5) | as today |
+| moved to another domain and then resumed | the resume copies the pages the save still holds, in one step, as those of a forked cell today | a resume that is slower, or refused for memory |
+
+A template's save has such a snapshot from its start. All of it goes back
+in steps when the save ends, however it ends.
+
+**The record** is written before the connection, with the same text. The
+wait for it to leave becomes a step that looks and returns, with the limits
+of today (`FINISH_NS`, `STUCK_NS`), so cells run meanwhile.
+
+**What a step does at most.**
+
+| Step | Work at most |
+|---|---|
+| Start, and a separation | one step: grows with the number of pages (24 bytes a record, one count a frame), not with their contents |
+| The checksum | 256 KiB |
+| The record leaves | one look |
+| Bytes go | what the socket takes, 256 KiB at most |
+| The end gives frames back | 4,096 frames |
+
+The metrics are `file_save_load_cell_wait_us` at 128 MiB, for all steps
+beside a cell that computes, and the longest step of a save of the CPython
+cell, for the first row: thousands of files, pages of 4 KiB. Both under
+5 ms. `file_save_until_connect_us` now holds the whole first pass, which runs
+in steps. It is reported, and must not be above what it was.
+
+**Not in the first step of this task,** each one hold until its own pull
+request: a subtree's file, whose members are laid out one after the other,
+and `--with-views`, which decodes a first export to change it.
+
+**Considered.**
+
+- **A buffer filled in steps:** the smaller change, but it needs the same
+  separation, touches as much new memory as the cell holds, and copies each
+  page twice.
+- **The checksum taken while sending:** one pass, but the record would name
+  it only after the bytes had left.
+- **The cell refused until the save ends:** a slow host would then decide
+  when a cell may run.
+- **The save a member from its start:** every saved cell would stay in a
+  family for the rest of its life, and pay for it at each copied page.
