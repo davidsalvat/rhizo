@@ -1,4 +1,4 @@
 KERNELS_RUN=52271573473 52280715721 52290304203
-MINUTES=12
+MINUTES=11
 ALWAYS_FREE=1
-PLAN=bare@fc=36adbc1-s-r1,36adbc1-s-r2,36adbc1-s-r3,1b78f3d-s-r1,1b78f3d-s-r2,1b78f3d-s-r3,e2c20a3-s-r1,e2c20a3-s-r2,e2c20a3-s-r3,8861c2e-s-r1,8861c2e-s-r2,8861c2e-s-r3,05cf58d-s-r1,05cf58d-s-r2,05cf58d-s-r3,35b0199-s-r1,35b0199-s-r2,35b0199-s-r3,c516bf3-s-r1,c516bf3-s-r2,c516bf3-s-r3,b1ea8a0-s-r1,b1ea8a0-s-r2,b1ea8a0-s-r3,9abdeba-s-r1,9abdeba-s-r2,9abdeba-s-r3,b11336d-s-r1,b11336d-s-r2,b11336d-s-r3
+PLAN=bare@fc=9abdeba-s-r1,9abdeba-s-r2,9abdeba-s-r3,260d3c5-s-r1,260d3c5-s-r2,260d3c5-s-r3,b86bd61-s-r1,b86bd61-s-r2,b86bd61-s-r3,b859459-s-r1,b859459-s-r2,b859459-s-r3,2280713-s-r1,2280713-s-r2,2280713-s-r3,fbbb813-s-r1,fbbb813-s-r2,fbbb813-s-r3,2b4a431-s-r1,2b4a431-s-r2,2b4a431-s-r3,b11336d-s-r1,b11336d-s-r2,b11336d-s-r3
