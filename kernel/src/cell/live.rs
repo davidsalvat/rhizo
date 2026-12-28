@@ -5,11 +5,13 @@ use super::*;
 
 /// A live cell and what the kernel keeps for it.
 ///
-/// The order of the fields is kept as written: what a system call reads
-/// (`demand`, `fs`, `frames`, `ready`, `deadlines`) follows the cell, and
-/// what it seldom needs comes after. With `output` before them the median
-/// call of the server workload took 13 to 18 % longer on a Xeon 6975P-C
-/// (`server.syscall_p50_ns`).
+/// The order of the fields is kept as written, because the time of a system
+/// call depends on it: what nearly every call reads (`demand`, `fs`,
+/// `frames`, `ready` and `deadlines`) follows the cell, together, and what it
+/// seldom needs comes after. With `output` ahead of them the median call of
+/// the server workload (`server.syscall_p50_ns`) took 15 to 34 % longer on
+/// Xeon 6975P-C and 8573C. A new field goes after them unless every call
+/// reads it.
 #[derive(Debug)]
 #[repr(C)]
 pub(super) struct Live {
@@ -67,6 +69,15 @@ pub(super) struct Live {
     /// that blocks ends its slice, even when a thread could go on at once.
     pub(super) hold: bool,
 }
+
+// Those fields take five cache lines, which begin where the cell ends. One
+// that grows past them moves the others: time the server workload again on
+// several kinds of machine before changing the number.
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(Live, demand) % 64 == 0);
+    assert!(offset_of!(Live, output) - offset_of!(Live, demand) <= 5 * 64);
+};
 
 /// Why a cell that ended for want of memory got none, for the host (change
 /// `finite-default-limits`, design D6).
