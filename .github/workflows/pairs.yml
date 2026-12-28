@@ -13,8 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        c: [e63c508]
-        v: [o, p]
+        c: [daf1824, 2b4a431, 47ac8af]
+        v: [o]
     steps:
       - uses: actions/checkout@v4
         with:
