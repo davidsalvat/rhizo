@@ -1,0 +1,79 @@
+name: lead
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/lead]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      RHIZO_NODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          set -e
+          mkdir out; git worktree add -f ../T 6f2de8f; mkdir -p ../T/target; cp -r target/cpython target/tools ../T/target/ 2>/dev/null || true
+          make() { # name commit how
+            (cd ../T && git checkout -q -f "$2" && git clean -qfd)
+            python3 probe/order.py ../T "$3"; python3 probe/xt.py ../T
+            (cd ../T && cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
+            cp "$(grep -E '^/.*' o.txt | tail -1)" "out/$1"; echo "$1 $2 $3 $(sha256sum "out/$1" | cut -c1-12) $SECONDS"
+          }
+          make A 2174d5e cut; make Af 2174d5e first; make F b859459 cut; make G d98294e cut; make H 6df0756 cut
+          make E 31a0c65 cut; make B 6f2de8f cut; make Bf 6f2de8f first; make Bo 6f2de8f old
+          for k in "xtA 2174d5e" "xtB 6f2de8f"; do set -- $k
+            (cd ../T && git checkout -q -f "$2" && git clean -qfd); python3 probe/xt.py ../T x; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask "out/$1"
+          done
+          sha256sum out/*; test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 11
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lead-out
+          path: out
+          retention-days: 7
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: lead-out
+          path: out
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T 6f2de8f
+          grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
+          all=(A Af F G H E B Bf Bo Aa); n=${#all[@]}
+          for i in $(seq 12); do for j in $(seq 0 $((n-1))); do
+              k=${all[$(( (j * (i % 2 ? 1 : n-1) + i * 3) % n ))]}
+              [ $SECONDS -gt 6000 ] && continue
+              x=xtB; g=$k; [ $k = Aa ] && { x=xtA; g=A; }
+              echo "RUN $i $k $SECONDS" | tee -a out.txt
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$g "$GITHUB_WORKSPACE/out/$x" --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
+              grep -a '^PROBE' one.log >> out.txt || tail -30 one.log | tee -a out.txt
+          done; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lead-${{ matrix.n }}
+          path: |
+            host.txt
+            out.txt
+            one.log
+          retention-days: 7
