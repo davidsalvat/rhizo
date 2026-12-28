@@ -37,7 +37,7 @@ use rhizo_prof::Part;
 use rhizo_sched::{
     Fair, GAP_NS, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool, slice_start,
 };
-use rhizo_snapshot::{Data, Snapshot};
+use rhizo_snapshot::{Data, Page, Snapshot};
 
 mod accel;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]

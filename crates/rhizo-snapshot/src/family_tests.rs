@@ -149,6 +149,10 @@ impl Machine {
                 done.expect("its limit held them");
             } else {
                 snapshot.give_up(i);
+                if let Data::Frame(_) = snapshot.page(i).data {
+                    let again = snapshot.restore_page(i, pt, mem, &mut metered(meter));
+                    assert!(again.is_err(), "its frame may be free");
+                }
                 meter.expect_less(there, there);
             }
         }
@@ -273,10 +277,14 @@ impl Machine {
     }
 
     /// What is set aside is what the limits leave beside what the cells'
-    /// snapshots still hold for them, and one frame less than each frame is
+    /// snapshots still hold for them, at least what they take anew as they
+    /// come back, and one frame less than each frame is
     /// counted.
     fn check(&self) {
-        let rest = |m: &Meter, there| m.limit().saturating_sub(m.used() + there) as i64;
+        let rest = |m: &Meter, there| {
+            let anew = m.counted() - m.used() - there;
+            m.limit().saturating_sub(m.used() + there).max(anew) as i64
+        };
         let live = self.live.iter().map(|l| &l.meter);
         let there = |l: &Live| l.from.as_ref().map_or(0, |f| f.0.meter().unwrap().used());
         let limits = (self.live.iter().map(|l| rest(&l.meter, there(l))))

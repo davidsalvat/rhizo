@@ -57,6 +57,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_childs_template_gives_its_limit_back),
     ktest_case!(a_reserved_root_resumes_beside_a_hog),
     ktest_case!(a_page_shared_as_it_comes_back_counts),
+    ktest_case!(a_full_copy_of_a_template_resumes_beside_a_hog),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1796,5 +1797,35 @@ fn a_page_shared_as_it_comes_back_counts() {
             }
         }
         aside_is_free();
+    }
+}
+
+/// The same of a copy of a template whose pages are the host's, with nothing
+/// left of its limit: it counts none of the tables it shares with the
+/// template, and has its own once it is suspended (design D3 of
+/// `count-inherited-memory`).
+fn a_full_copy_of_a_template_resumes_beside_a_hog() {
+    for mode in [Resume::Lazy, Resume::Eager] {
+        let mut host = Host::new();
+        let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+        let source = limited(&mut host, &[b"shared", b"24", b"4"], 32);
+        until_said(&mut host, source, b"filled\n");
+        assert!(host.freeze(source));
+        let copy = host
+            .spawn_from_template(source, true, false)
+            .expect("a copy");
+        let quota = |memory| Quota {
+            memory,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(copy, quota(8 << 20)));
+        assert!(host.write_file(copy, b"/go", b""));
+        until_said(&mut host, copy, b"exhausted\n");
+        let counts = host.charged_frames(copy).expect("live");
+        assert!(host.set_quota(copy, quota((counts + 1) * FRAME_SIZE)));
+        assert!(host.write_file(copy, b"/back", b""));
+        let back = resumed_beside_a_hog(&mut host, copy, mode);
+        until_said(&mut host, back, b"gone\n");
+        takes(&mut host, promised, 32);
     }
 }
