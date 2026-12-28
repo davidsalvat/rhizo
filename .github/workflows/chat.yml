@@ -1,0 +1,64 @@
+name: pairs-chat
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/chat]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: cp probe/chat.patch "$RUNNER_TEMP/" && git checkout --quiet 6f2de8f && git apply "$RUNNER_TEMP/chat.patch"
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          mkdir out
+          cargo xtask --arch x86_64 build --release | tee o.txt; cp "$(grep -E '^/.*' o.txt | tail -1)" out/kernel
+          cp target/debug/xtask out/; ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: out
+          retention-days: 3
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - id: cpu
+        run: |
+          m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"; case "$m" in *7763*) echo "ok=1" >> "$GITHUB_OUTPUT";; esac
+      - if: steps.cpu.outputs.ok
+        uses: actions/checkout@v4
+      - if: steps.cpu.outputs.ok
+        uses: actions/download-artifact@v4
+        with:
+          name: out
+          path: out
+      - if: steps.cpu.outputs.ok
+        run: |
+          sudo chmod 666 /dev/kvm; sudo modprobe vhost_vsock || true; chmod +x out/*
+          { grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu -e; } > host.txt
+          curl -fsSL --retry 5 --retry-all-errors -o cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static && echo "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b  cloud-hypervisor" | sha256sum -c && chmod +x cloud-hypervisor && sudo mv cloud-hypervisor /usr/local/bin/
+          CHAT_MINUTES=40 CHAT_KERNEL=$PWD/out/kernel out/xtask --arch x86_64 bench --workload control --vmm cloud-hypervisor --accel kvm > chat.txt 2>&1 || true
+          cp -r /tmp/traces . || true; head -c 900 chat.txt
+      - if: always() && steps.cpu.outputs.ok
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-${{ matrix.n }}
+          path: |
+            host.txt
+            chat.txt
+            traces
+          retention-days: 7

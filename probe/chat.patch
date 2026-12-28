@@ -1,0 +1,88 @@
+diff --git a/xtask/src/control/timing.rs b/xtask/src/control/timing.rs
+index 6245aa6..26af179 100644
+--- a/xtask/src/control/timing.rs
++++ b/xtask/src/control/timing.rs
+@@ -70,6 +70,19 @@ pub fn measure(
+     metrics: &mut Vec<Metric>,
+     skipped: &mut Vec<(String, String)>,
+ ) -> Result {
++    if let Some(kernel) = std::env::var_os("CHAT_KERNEL") {
++        let end = Instant::now() + Duration::from_secs(60 * std::env::var("CHAT_MINUTES").unwrap().parse::<u64>().unwrap());
++        let mut boot = 0;
++        while Instant::now() < end {
++            boot += 1;
++            println!("BOOT {boot}");
++            BOOT.store(boot, std::sync::atomic::Ordering::Relaxed);
++            if let Err(e) = measure_on(vmms[0], Path::new(&kernel), accel) {
++                println!("ERR {}", e.lines().next().unwrap_or(""));
++            }
++        }
++        return Ok(());
++    }
+     let kernel = build_kernel(Profile::Release, &["control"])?;
+     for &vmm in vmms {
+         if vmm.unavailable_reason(accel).is_some() {
+@@ -161,7 +174,7 @@ pub(super) fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Me
+         samples.push(("control.loud_port_wait_us", waits));
+         samples.extend(ports::speeds(&mut vm)?);
+     }
+-    let cpython = crate::cpython::root().join("usr/bin/python3").exists();
++    let cpython = true;
+     if cpython {
+         let [turn, channel, agent] = chat_turns(&mut vm, vmm, false)?;
+         samples.push(("chat.turn_us", turn));
+@@ -460,14 +473,29 @@ pub(super) fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<[Vec<f64>
+         cell
+     };
+     let mut samples: [Vec<f64>; 3] = Default::default();
++    let (pid, boot) = (vm.child.id(), BOOT.load(std::sync::atomic::Ordering::Relaxed));
++    let kind = if fixed { "s" } else { "p" };
++    let names = std::fs::read_dir(format!("/proc/{pid}/task")).map_err(|e| e.to_string())?.flatten().map(|t| {
++        let t = t.path().display().to_string();
++        format!("{}/{}", std::fs::read_to_string(format!("{t}/comm")).unwrap_or_default().trim().replace(' ', "_"), t.rsplit('/').next().unwrap())
++    }).collect::<Vec<_>>().join(" ");
++    println!("T {kind} {boot} me/{} {names}", std::process::id());
++    sh("cd /sys/kernel/tracing && echo 0 > tracing_on && echo > trace && echo x86-tsc > trace_clock && echo 16384 > buffer_size_kb && echo 1 > events/sched/sched_switch/enable && echo 1 > events/sched/sched_waking/enable && echo 1 > tracing_on");
++    let mut rows = Vec::new();
+     for turn in 0..CHAT_TURNS {
++        let c0 = tsc();
+         let t0 = Instant::now();
+         let turn = chat_turn(vm, cell, &mut partial, turn)?;
+         let total = t0.elapsed().as_nanos() as u64;
++        rows.push((c0, tsc(), total, turn.split(total)));
+         for (s, ns) in samples.iter_mut().zip(turn.split(total)) {
+             s.push(ns as f64 / 1e3);
+         }
+     }
++    sh(&format!("echo 0 > /sys/kernel/tracing/tracing_on; mkdir -p /tmp/traces; gzip < /sys/kernel/tracing/trace > /tmp/traces/{kind}-{boot}.gz; chmod -R a+rX /tmp/traces"));
++    for (a, b, total, [turn, channel, agent]) in rows {
++        println!("C {kind} {boot} {a} {b} {total} {turn} {channel} {agent}");
++    }
+     done(vm, &Request::Kill(cell))?;
+     done(vm, &Request::Kill(cell))?;
+     Ok(samples)
+@@ -499,3 +527,11 @@ pub(super) fn chat_line(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>) -> Result
+         }
+     }
+ }
++
++static BOOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++fn tsc() -> u64 {
++    unsafe { core::arch::x86_64::_rdtsc() }
++}
++fn sh(script: &str) {
++    let _ = Command::new("sudo").args(["-n", "sh", "-c", script]).output();
++}
+diff --git a/xtask/src/lib.rs b/xtask/src/lib.rs
+index 5106e68..3723271 100644
+--- a/xtask/src/lib.rs
++++ b/xtask/src/lib.rs
+@@ -186,7 +186,7 @@ pub fn main() -> ExitCode {
+     let result = match args.first().map(String::as_str) {
+         Some("check") => cmd_check(),
+         Some("build") => {
+-            build_kernel(Profile::from_args(rest), &[]).map(|path| println!("{}", path.display()))
++            build_kernel(Profile::from_args(rest), &["control"]).map(|path| println!("{}", path.display()))
+         }
+         Some("run") => RunArgs::parse(rest).and_then(|a| cmd_run(&a)),
+         Some("test") => RunArgs::parse(rest).and_then(|a| cmd_test(&a, false)),
