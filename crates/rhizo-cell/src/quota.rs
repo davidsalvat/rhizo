@@ -1265,6 +1265,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
 mod family_tests;
 
 #[cfg(test)]
+mod file_tests;
+
+#[cfg(test)]
 mod queue_tests;
 
 #[cfg(test)]

@@ -62,6 +62,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_while_parked),
     ktest_case!(files_a_copy_still_holds_are_not_set_aside),
+    ktest_case!(files_copies_write_are_theirs),
+    ktest_case!(a_cell_that_never_forks_is_never_refused),
 ];
 
 /// Spec `isolation`, "Files the host writes": they count against the cell's
@@ -1981,5 +1983,45 @@ fn files_a_copy_still_holds_are_not_set_aside() {
     }
     assert!(host.finished(copy).is_none(), "it holds them");
     takes(&mut host, promised, 32);
+}
+
+/// Spec `isolation`, "Files written after a fork": beside a cell that took all
+/// it could, a cell with a limit and its copy each write the file they share
+/// again, or trade it for a new one, within their limits.
+fn files_copies_write_are_theirs() {
+    let before = memory_balance();
+    for (what, took) in [
+        (&b"writes"[..], &b"took 16\nexhausted\n"[..]),
+        (b"blocks", b""),
+    ] {
+        let mut host = Host::new();
+        let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+        let source = limited(&mut host, &[b"trades", what, b"16"], 32);
+        until_said(&mut host, source, b"filled\n");
+        let copy = host.fork(source, 1).expect("a copy")[0];
+        let hog = spawn(&mut host, "hog", &[b"hold"]);
+        until_said(&mut host, hog, b"exhausted\n");
+        for id in [source, copy] {
+            assert!(host.write_file(id, b"/go", b""));
+        }
+        for id in [source, copy] {
+            until_said(&mut host, id, b"exhausted\n");
+            let said = host.output(id).expect("live");
+            assert!(said.ends_with(took), "{what:?}: {said:?}");
+        }
+        takes(&mut host, promised, 32);
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `isolation`, "A cell that never forks": what it gives back is there
+/// at once, however often it takes it, beside a cell that took all it could.
+fn a_cell_that_never_forks_is_never_refused() {
+    let mut host = Host::new();
+    let id = limited(&mut host, &[b"cycles", b"12", b"8"], 16);
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    assert!(host.write_file(id, b"/go", b""));
+    until_said(&mut host, id, b"cycled\n");
 }
 
