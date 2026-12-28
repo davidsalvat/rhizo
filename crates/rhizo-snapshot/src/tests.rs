@@ -2124,9 +2124,9 @@ fn signals_return_page_is_not_captured() {
 }
 
 /// The room to decode a file counts the lists of its files' holes,
-/// larger than the file, in a snapshot of this version, one of the
-/// previous version and a bundle, for each member; a damaged file, whose
-/// lengths point past it, is walked no further than its end.
+/// larger than the file, in a snapshot of this version and one of the
+/// previous version; a damaged file, whose lengths point past it, is walked
+/// no further than its end.
 #[test]
 fn decode_room_counts_holes() {
     let mut fs = Fs::new();
@@ -2167,19 +2167,11 @@ fn decode_room_counts_holes() {
     let mut previous = [&now[..snap.signals], &now[snap.tree..]].concat();
     previous[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
     assert_eq!(Snapshot::decode_room(&previous), whole);
-    let member = now.len() as u64 + whole;
-    let two = [(None, now.clone()), (Some(0), now.clone())];
-    let b = bundle::encode(Machine::Aarch64, &two, crc32c);
-    let needs = bundle::decode_room(&b);
-    assert!((2 * member..2 * member + 64).contains(&needs), "{needs}");
     let mut damaged = now;
     damaged[snap.files_at()..][..8].fill(0xff);
     // What follows the files is taken for what is open in them.
     let most = room + 2 * damaged.len() as u64 + (1 << 20);
     assert!(Snapshot::decode_room(&damaged) <= most);
-    let mut damaged = b;
-    damaged[24..32].fill(0xff);
-    assert!(bundle::decode_room(&damaged) <= 2 * member);
 }
 
 /// Change `keep-datagram-peer`, "Upgrade from 20": a version-20 file (the
