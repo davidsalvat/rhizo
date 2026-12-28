@@ -82,7 +82,7 @@ BASE = ["qemu-system-x86_64", "-machine", "mem-merge=off", "-cpu", "max", "-node
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-debugcon", "stdio", "-serial", "none"]
 
 def boot(kind, kernel, vmm="qemu"):
-    disk, kind = kind == "disk", "agent" if kind == "disk" else kind
+    disk, bare, kind = kind == "disk", kind == "bare", "agent" if kind in ("disk", "bare") else kind
     args = "console=e9 exit=debug-exit leave-free"
     machine = "microvm,rtc=off,pit=off,pic=off,isa-serial=on"
     if kind == "server":
@@ -95,6 +95,9 @@ def boot(kind, kernel, vmm="qemu"):
                "-device", "virtio-balloon-device,free-page-reporting=on"]
         args += f" ip=dhcp echo=10.0.2.2:{srv.getsockname()[1]} llm=10.0.2.2:{LLM}"
         last = "rhizo-agent "
+        if bare:
+            i = cmd.index("virtio-balloon-device,free-page-reporting=on")
+            del cmd[i - 1:i + 1]
     else:
         cmd = ["-M", machine, "-m", "1024M"]
         last = "rhizo-numpy "
