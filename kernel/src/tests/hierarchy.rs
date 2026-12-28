@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_placed_cell_keeps_its_thread),
     ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
+    ktest_case!(policies_narrowed_without_memory_stay),
     ktest_case!(cascade_and_promote),
     ktest_case!(a_child_that_ends_during_its_move),
     ktest_case!(an_end_told_to_the_host_leaves_its_room),
@@ -2270,4 +2271,85 @@ fn a_list_goes_in_small_parts_when_memory_is_short() {
         (1..full).contains(&most),
         "{parts} parts of at most {most} rows, {full} with memory"
     );
+}
+
+/// A cell that narrows the policies of a subtree, or moves it under one
+/// with narrower ones, is refused whole without the memory for them, and
+/// nothing stays set aside; with it, the same request passes.
+fn policies_narrowed_without_memory_stay() {
+    use rhizo_cap::{Proto, Rule};
+    let net = |a: [u8; 4], len| {
+        let rule = Rule::new(Proto::Tcp, a, len, 1, 9).expect("a rule");
+        Egress::rules(&[rule]).expect("a list")
+    };
+    let (wide, narrow) = (net([10, 0, 0, 0], 8), net([10, 1, 0, 0], 16));
+    let mut host = Host::new();
+    let [root, moved, to, below] = [(); 4].map(|()| spawn(&mut host, "idle", &[]));
+    let quota = Quota {
+        memory: 48 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 16));
+    host.set_policy(root, wide.clone(), wide.clone(), Actor::Host)
+        .expect("its policy");
+    for (id, parent, mib, egress) in [
+        (moved, root, 16, &wide),
+        (to, root, 24, &narrow),
+        (below, moved, 4, &wide),
+    ] {
+        let spec = Spec {
+            limits: Limits {
+                memory: mib << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: mib as u32 / 4,
+            },
+            egress: egress.clone(),
+            ..Spec::default()
+        };
+        host.adopt(id, parent, spec, Actor::Host).expect("placed");
+    }
+    let by = Actor::Cell(root);
+    let egress = |h: &Host| [moved, below].map(|id| h.tree().get(id).map(|n| n.egress().clone()));
+    let aside = memory::RESERVE.frames();
+    let mut held = take_all_frames();
+    for _ in 0..2 {
+        let refused = [
+            host.set_policy(moved, narrow.clone(), narrow.clone(), by),
+            host.reparent(moved, to, by),
+        ];
+        assert_eq!(refused, [Err(TreeError::NoMemory); 2]);
+        assert_eq!(egress(&host), [(); 2].map(|()| Some(wide.clone())));
+        assert_eq!(host.tree().get(moved).map(|n| n.parent()), Some(root));
+        assert_eq!(memory::RESERVE.frames(), aside, "nothing kept for it");
+    }
+    host.tree().check().expect("consistent");
+    give_frames_back(&mut held);
+    host.set_policy(below, narrow.clone(), narrow.clone(), by)
+        .expect("narrowed");
+    host.reparent(moved, to, by).expect("moved");
+    assert_eq!(egress(&host), [(); 2].map(|()| Some(narrow.clone())));
+    assert_eq!(memory::RESERVE.frames(), aside);
+    assert!(host.kill(root));
+}
+
+/// Every free frame but 1 MiB, the kernel's own among them: a list, each
+/// holding the address of the one before.
+fn take_all_frames() -> u64 {
+    let mut last = 0;
+    while memory::free_bytes() > 1 << 20 {
+        let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() else {
+            break;
+        };
+        DirectMap.write_u64(frame, last);
+        last = frame;
+    }
+    last
+}
+
+fn give_frames_back(last: &mut u64) {
+    while *last != 0 {
+        let frame = core::mem::replace(last, DirectMap.read_u64(*last));
+        memory::with_frames(|f| f.free(frame));
+    }
 }
