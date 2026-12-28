@@ -1,8 +1,10 @@
 name: bench
 
 # Probe only, never merged. The longest wait of a cell that computes beside a
-# save alone and beside a load alone, of the 128 MiB agent, on two builds
-# taken in turn on one machine: main, and the loads in parts (task 3.2b of
+# save alone and beside a load alone, of the 128 MiB agent, on four builds
+# taken in turn on one machine: main before and with the clock read after a
+# step (task 3.1e), and the loads in parts, alone and with one notification
+# to the card per batch of frames (task 3.2b of
 # speed-up-snapshot-transfers). Also a load in a fresh VM and after saves,
 # and what the kernel did in the longest waits.
 on:
@@ -13,7 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: main:6f2de8f2dee0d79245c840895790094acbdc0db0 loads:380499591e75c1a4cb221c136236b6698913e609
+  BUILDS: before:6f2de8f2dee0d79245c840895790094acbdc0db0 clock:7200acc4aee37b168a394834592246985a1d78d2 loads:6aa6389e65f6338bcc4e897f1b02f439dc5a95a6 batch:6aa6389e65f6338bcc4e897f1b02f439dc5a95a6
 
 jobs:
   agent:
@@ -37,14 +39,15 @@ jobs:
       - name: The builds in turn
         run: |
           mkdir -p out /tmp/probe
-          cp probe/files.rs probe/kernel.py /tmp/probe/
+          cp probe/files.rs probe/kernel.py probe/batch.py /tmp/probe/
           order=($BUILDS)
-          for round in 1 2 3 4 5 6; do
+          for round in 1 2 3 4; do
             for b in "${order[@]}"; do
               name="${b%%:*}-$round"
               git reset -q --hard
               git checkout -q "${b#*:}" -- crates kernel xtask cells cli Cargo.toml Cargo.lock
               cp /tmp/probe/files.rs xtask/src/versus/files.rs
+              if [ "${b%%:*}" = batch ]; then python3 /tmp/probe/batch.py; fi
               python3 /tmp/probe/kernel.py
               cargo xtask --arch x86_64 compare --vmm firecracker --mib 128 --runs 1 --output "out/$name.json" > "out/$name.log" 2>&1 || { echo "$name failed: $?"; tail -5 "out/$name.log"; }
               grep -aE 'PROBE|^FAILED|[Ss]kipped' "out/$name.log" | cut -c1-300 | sed "s/^/$name /" || true
