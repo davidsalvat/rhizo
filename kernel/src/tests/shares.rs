@@ -1780,6 +1780,9 @@ fn loud_cells_leave_room_for_a_move() {
         memory::spared(FRAME_SIZE);
         half.push(Vec::<u8>::with_capacity(FRAME_SIZE as usize));
     }
+    let closed = rhizo_cap::Egress::None;
+    host.set_policy(moved, closed.clone(), closed, Actor::Cell(owner))
+        .expect("a parent cuts its child's network");
     for to in [to, HOST] {
         host.reparent(moved, to, Actor::Cell(owner))
             .expect("with memory of its limit left");
