@@ -9,7 +9,7 @@ use super::lag::Lag;
 use super::{CLOSING, Ended, Fresh, HOST, LAG, OnParentEnd, Policy, SEALED, Tree, WHOLE};
 use super::{reserve, unreserved};
 use crate::Error;
-use crate::limits::{CHILDREN_MAX, DEPTH_MAX};
+use crate::limits::{CHILDREN_MAX, DEPTH_MAX, WEIGHT_MAX};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -132,6 +132,12 @@ impl Kept {
         Ok(())
     }
 
+    /// The most cells the end can promote: a root's weight is a part of at
+    /// most `WEIGHT_MAX`, and a capped ancestor has fewer places.
+    pub fn most(&self) -> usize {
+        self.notes.len().min(usize::from(WEIGHT_MAX))
+    }
+
     /// Whether the end promotes no cell.
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
@@ -246,7 +252,7 @@ impl Tree {
         }
         if fit != 0 {
             kept.owed(&ended.unfit, &mut ended.owed)?;
-            self.promote(root == id, to, root, now, fresh, &fits, &mut ended)?;
+            self.promote(id, to, root, now, fresh, &fits, &mut ended)?;
         }
         Ok(ended)
     }
@@ -295,12 +301,12 @@ impl Tree {
         }
     }
 
-    /// Promotes `fits`, all there, out of what ends below their common
-    /// ancestor, to `to`; `whole` if that is their domain's `root`.
+    /// Promotes `fits`, all there, out of the subtree of `id`, which ended,
+    /// to `to`; `root` is the root of their domain.
     #[allow(clippy::too_many_arguments, reason = "one decision, made above")]
     fn promote(
         &mut self,
-        whole: bool,
+        id: u32,
         to: u32,
         root: u32,
         now: u64,
@@ -334,7 +340,7 @@ impl Tree {
         if to == HOST {
             let left = self.node(root).weight() - each().map(|f| f.weight).sum::<u16>();
             rest = Some(self.weighing(root, left)?);
-            lender = if whole { self.lender(root) } else { root };
+            lender = if root == id { self.lender(id) } else { root };
             reserve(&mut self.domains, fit)?;
             self.family_room()?;
             reserve(&mut domains, fit)?;
@@ -383,16 +389,15 @@ impl Tree {
                 !unreserved(self.node(f.id)),
                 "it fitted its parent's memory"
             );
-            if f.count > 1 {
-                self.node_mut(f.id).set(LAG, true);
-                self.lags.push(Lag {
-                    top: f.id,
-                    shift,
-                    joins,
-                    cap: f.cap,
-                    left: f.count - 1,
-                });
-            }
+            self.node_mut(f.id).set(LAG, true);
+            self.lags.push(Lag {
+                top: f.id,
+                from: id,
+                shift,
+                joins,
+                cap: f.cap,
+                left: f.count - 1,
+            });
             ended.promoted.push(f.id);
         }
         // Once for all: a cell can leave thousands promoted.

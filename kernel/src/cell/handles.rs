@@ -365,7 +365,7 @@ impl Host {
     pub(super) fn tree_mut<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
         self.tree.get_mut().set_room(super::tree::table_room());
         let r = self.tree_room(f);
-        if budgets::any() {
+        if budgets::any() && !self.walks.in_part {
             self.budgets_changed();
         }
         r

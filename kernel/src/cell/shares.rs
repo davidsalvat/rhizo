@@ -329,7 +329,7 @@ impl Host {
     /// there, until [`reshare_late`](Self::reshare_late) finds some.
     #[inline(always)]
     pub(super) fn reshare_ended(&mut self) {
-        if self.by_weight {
+        if self.by_weight && !self.walks.in_part {
             self.reshare_without();
         }
     }

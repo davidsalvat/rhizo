@@ -8,7 +8,7 @@ use crate::cell::{PART_CELLS, REFUSED_TABLES, WALK_NS, now_ns};
 use crate::memory;
 use crate::prof::{self, Count};
 use core::sync::atomic::Ordering;
-use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Rights, Spec};
+use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, OnParentEnd, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
@@ -20,6 +20,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_gang_under_a_mark_is_left),
     ktest_case!(a_closing_gang_stops_within_a_slice),
     ktest_case!(a_promoted_cell_whose_move_lags_stays_stopped),
+    ktest_case!(a_promoted_child_runs_again_with_its_wakes),
+    ktest_case!(a_promoted_subtree_keeps_some_cells_and_ends_others_for_memory),
+    ktest_case!(children_not_kept_end_by_parts_and_say_why),
     ktest_case!(other_domains_keep_their_slices_during_a_kill),
     ktest_case!(a_forking_cell_under_a_killed_top),
     ktest_case!(a_kill_gives_back_what_its_cells_had),
@@ -31,7 +34,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_that_ends_above_a_kill_goes_after_it),
     ktest_case!(a_cell_exiting_above_thousands_ends_them_by_parts),
     ktest_case!(cells_below_an_ended_one_run_until_they_are_counted),
-    ktest_case!(an_end_that_promotes_a_cell_is_applied_whole),
+    ktest_case!(an_end_that_promotes_a_cell_goes_by_parts),
     ktest_case!(cpu_time_of_what_ends_with_a_cell_is_its_parents),
     ktest_case!(a_kill_beside_a_stream_of_small_ends),
 ];
@@ -365,61 +368,297 @@ fn a_closing_gang_stops_within_a_slice() {
     }
 }
 
-/// A subtree promoted out of its domain by a walk's end stays stopped while
-/// its cells still have the domain they left in their own records, and goes
-/// on in the new one (design D2 and D3 of `tree-in-parts`).
-fn a_promoted_cell_whose_move_lags_stays_stopped() {
-    // Once with the tree's bookkeeping done at the promotion, once left.
-    for lagging in [false, true] {
-        promoted_cell_stays_stopped(lagging);
-    }
-}
-
-fn promoted_cell_stays_stopped(lagging: bool) {
-    let mut host = looking_host();
-    let limits = |mib: u64, cells| Limits {
+/// Limits of `mib` MiB and `cells` descendants.
+fn limits(mib: u64, cells: u32) -> Limits {
+    Limits {
         memory: mib << 20,
         cpu_ns: u64::MAX,
         sockets: 0,
         cells,
+    }
+}
+
+/// Enters root `id` below `parent` with `limits`, promoted at its end.
+fn place_kept(host: &mut Host, id: u32, parent: u32, limits: Limits) {
+    let spec = Spec {
+        limits,
+        on_parent_end: OnParentEnd::Promote,
+        ..Spec::default()
     };
-    let [root, parent, top] = [(); 3].map(|()| spawn(&mut host, "idle", &[]));
-    let (below, seen) = watched_progress(&mut host);
+    host.adopt(id, parent, spec, Actor::Host).expect("placed");
+}
+
+/// Sleeping cells below `parent` that end with it, more than a part ends.
+fn place_many(host: &mut Host, parent: u32) -> Vec<u32> {
+    let cells: Vec<u32> = (0..PART_CELLS).map(|_| spawn(host, "idle", &[])).collect();
+    for &id in &cells {
+        place(host, id, parent, 1);
+    }
+    run_until(host, "they sleep", |h| cells.iter().all(|&id| h.waits(id)));
+    cells
+}
+
+/// A sleeping root for `place`, that ends by parts.
+fn root_for_many(host: &mut Host) -> u32 {
+    host.end_by_parts();
+    let id = spawn(host, "idle", &[]);
     let quota = Quota {
-        memory: 32 << 20,
+        memory: 64 << 20,
         ..Quota::DEFAULT
     };
-    assert!(host.set_limits(root, quota, 8));
-    for (id, under, limits, on_parent_end) in [
-        (parent, root, limits(24, 4), OnParentEnd::Cascade),
-        (top, parent, limits(16, 2), OnParentEnd::Promote),
-        (below, top, limits(4, 0), OnParentEnd::Cascade),
-    ] {
-        let spec = Spec {
-            limits,
-            on_parent_end,
-            ..Spec::default()
-        };
-        host.adopt(id, under, spec, Actor::Host).expect("placed");
-    }
+    assert!(host.set_limits(id, quota, 64));
+    id
+}
+
+fn is_root(host: &Host, id: u32) -> bool {
+    host.tree().get(id).is_some_and(|n| n.is_root())
+}
+
+/// Goes on with the open walks, no cell running meanwhile, until `done` or
+/// the last ends.
+fn go_on(host: &mut Host, mut done: impl FnMut(&Host) -> bool) {
+    while !done(host) && host.go_on_walks().is_some() {}
+    host.tree().check().expect("consistent");
+}
+
+/// The cells audited as ending with their parent though their policy was
+/// `promote`, with why, sorted.
+fn told_unkept() -> Vec<(u32, Vec<u8>)> {
+    let why = |r: rhizo_control::audit::Record| {
+        let why = r.detail.strip_prefix(b"not kept at its parent's end: ")?;
+        Some((r.cell, why.to_vec()))
+    };
+    let mut told: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter_map(why)
+        .collect();
+    told.sort_unstable();
+    told
+}
+
+/// A subtree promoted out of its domain by a walk's end stays stopped while
+/// its cells still have the domain they left in their own records, and goes
+/// on in the new one (design D2 and D3 of `tree-in-parts`).
+fn a_promoted_cell_whose_move_lags_stays_stopped() {
+    let mut host = looking_host();
+    let parent = root_for_many(&mut host);
+    let top = spawn(&mut host, "idle", &[]);
+    let (below, seen) = watched_progress(&mut host);
+    place_kept(&mut host, top, parent, limits(16, 2));
+    place(&mut host, below, top, 4);
+    let ending = place_many(&mut host, parent);
     run_until(&mut host, "the others sleep", |h| {
-        [root, parent, top].into_iter().all(|id| h.waits(id))
+        [parent, top].into_iter().all(|id| h.waits(id))
     });
     let old = host.tree().domain(below);
-    host.end_promoting(parent, top, lagging);
+    let ns = WALK_NS.swap(0, Ordering::Relaxed);
+    assert!(host.kill(parent));
+    go_on(&mut host, |h| h.tree().domain(below) != old);
     assert_ne!(host.tree().domain(below), old, "moved in the tree");
+    assert_eq!(left(&host, &ending), PART_CELLS, "before the others end");
     let ran = || seen.word(0).load(Ordering::Relaxed);
-    let before = ran();
     assert!(host.finished(below).is_none(), "promoted with its top");
     run_until(&mut host, "it stops", |h| h.cells_stopped() == (1, 1));
+    let before = ran();
     run_for(&mut host, 5);
     assert_eq!(ran(), before, "it ran under a mark");
-    host.end_promotion(top, lagging);
-    assert_eq!(host.cells_stopped(), (0, 0));
+    go_on(&mut host, |h| h.tree().closing_top(below).is_none());
+    assert_eq!(host.cells_stopped().0, 0);
     run_until(&mut host, "it goes on", |_| ran() > before);
-    for id in [below, top, root] {
+    WALK_NS.store(ns, Ordering::Relaxed);
+    go_on(&mut host, |_| false);
+    assert_eq!(host.cells_stopped(), (0, 0), "no table left");
+    assert_eq!(left(&host, &ending), 0);
+    for id in [below, top] {
         assert!(host.kill(id));
     }
+    assert!(host.tree().is_empty());
+}
+
+/// Input that comes to a promoted child between its parent's end and its
+/// own walk is answered once it runs again, none of it lost.
+fn a_promoted_child_runs_again_with_its_wakes() {
+    const LINES: usize = 9;
+    let mut host = looking_host();
+    let mut files = rhizo_fs::Fs::new();
+    files.host_input().expect("standard input");
+    let image = crate::cell::test_image("agent_state");
+    let argv: &[&[u8]] = &[b"agent_state", b"1"];
+    let agent = host.spawn_with_files(image, argv, files, true, false);
+    let agent = agent.expect("spawn");
+    let ready = "agent-ready 1\n";
+    until_printed(&mut host, agent, ready);
+    let parent = root_for_many(&mut host);
+    place_kept(&mut host, agent, parent, limits(8, 0));
+    place_many(&mut host, parent);
+    run_until(&mut host, "it waits", |h| h.waits(agent));
+    let ns = WALK_NS.swap(0, Ordering::Relaxed);
+    assert!(host.kill(parent));
+    go_on(&mut host, |h| is_root(h, agent));
+    for n in 0..LINES {
+        assert_eq!(host.input(agent, Some(b"x\n")), Some(Ok(())), "line {n}");
+        run_until(&mut host, "it stops again", |h| h.cells_stopped() == (1, 1));
+        assert_eq!(host.output(agent), Some(ready.as_bytes()), "it ran");
+    }
+    WALK_NS.store(ns, Ordering::Relaxed);
+    go_on(&mut host, |_| false);
+    run_until(&mut host, "every line is answered", |h| {
+        let out = h.output(agent).expect("live");
+        out.iter().filter(|&&b| b == b'\n').count() == 1 + LINES
+    });
+    assert!(host.kill(agent));
+    assert!(host.tree().is_empty());
+}
+
+/// Of a promoted subtree, a cell whose limit cannot hold private copies of
+/// what it shared ends, with those below it, and its sibling is kept with
+/// copies of its own (design D21 of `add-cell-hierarchy`).
+fn a_promoted_subtree_keeps_some_cells_and_ends_others_for_memory() {
+    let mut host = looking_host();
+    let parent = root_for_many(&mut host);
+    let top = spawn(&mut host, "idle", &[]);
+    let source = spawn(&mut host, "scoped", &[b"write", b"2"]);
+    until_printed(&mut host, source, "ready\n");
+    place_kept(&mut host, top, parent, limits(32, 8));
+    let spec = Spec {
+        limits: limits(8, 1),
+        ..Spec::default()
+    };
+    host.adopt(source, top, spec, Actor::Host).expect("placed");
+    let sibling = host.fork(source, 1).expect("fork")[0];
+    let below = spawn(&mut host, "idle", &[]);
+    place(&mut host, below, sibling, 1);
+    let page = |h: &mut Host, id| h.frame_of(id, rhizo_cell::MMAP_BASE);
+    assert_eq!(page(&mut host, source), page(&mut host, sibling), "shared");
+    let quota = Quota {
+        memory: (1 << 20) + (1 << 19),
+        sockets: 0,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(sibling, quota, 1), "less than it holds");
+    place_many(&mut host, parent);
+    crate::audit::forget();
+    host.take_finished();
+    assert!(host.kill(parent));
+    go_on(&mut host, |_| false);
+    for id in [sibling, below] {
+        assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Killed));
+        assert!(host.tree().get(id).is_none());
+    }
+    assert_eq!(
+        told_unkept(),
+        [(sibling, b"no memory for its own copies".to_vec())]
+    );
+    let mut kept: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+    kept.sort_unstable();
+    let mut want = [top, source];
+    want.sort_unstable();
+    assert_eq!(kept, want);
+    assert!(host.wake(source));
+    until_printed(&mut host, source, "ready\nwritten\n");
+    for id in [source, top] {
+        assert!(host.kill(id));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Promoted children that cannot be kept end with the others, each audited
+/// with why, and with what is below it: for want of a part of a cap, for
+/// what a handle would carry out of its ceiling, and all of them without
+/// memory for the walk's table. The others are kept.
+fn children_not_kept_end_by_parts_and_say_why() {
+    // For want of a part of their parent's cap, under a capped root.
+    let mut host = looking_host();
+    let root = root_for_many(&mut host);
+    let capped = |limits, cpu_max, on_parent_end| Spec {
+        limits,
+        cpu_max,
+        on_parent_end,
+        ..Spec::default()
+    };
+    let (cascade, promote) = (OnParentEnd::Cascade, OnParentEnd::Promote);
+    host.place(root, HOST, capped(limits(64, 64), 500, cascade), 0)
+        .expect("a cap");
+    let [top, mid, a, b, kept] = [(); 5].map(|()| spawn(&mut host, "idle", &[]));
+    for (id, under, spec) in [
+        (top, root, capped(limits(48, 32), 500, cascade)),
+        (mid, top, capped(limits(8, 4), 1, cascade)),
+        (a, mid, capped(limits(1, 0), 1, promote)),
+        (b, mid, capped(limits(1, 0), 1, promote)),
+        (kept, top, capped(limits(1, 0), 500, promote)),
+    ] {
+        host.adopt(id, under, spec, Actor::Host).expect("placed");
+    }
+    for _ in 0..PART_CELLS {
+        let id = spawn(&mut host, "idle", &[]);
+        let spec = capped(limits(1, 0), 500, cascade);
+        host.adopt(id, top, spec, Actor::Host).expect("placed");
+    }
+    crate::audit::forget();
+    assert!(host.kill(top));
+    go_on(&mut host, |_| false);
+    let why = b"no part left of a CPU cap".to_vec();
+    assert_eq!(told_unkept(), [(a, why.clone()), (b, why)]);
+    assert_eq!(host.tree().iter().count(), 2);
+    assert_eq!(host.tree().get(kept).map(|n| n.parent()), Some(root));
+    for id in [kept, root] {
+        assert!(host.kill(id));
+    }
+
+    // For what the root would still observe of it.
+    let root = root_for_many(&mut host);
+    assert!(host.set_egress(root, Egress::Full));
+    let narrow = |limits, on_parent_end| Spec {
+        limits,
+        on_parent_end,
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        ..Spec::default()
+    };
+    let [top, seen, below, kept] = [(); 4].map(|()| spawn(&mut host, "idle", &[]));
+    for (id, under, spec) in [
+        (top, root, narrow(limits(48, 32), cascade)),
+        (seen, top, narrow(limits(8, 1), promote)),
+        (below, seen, narrow(limits(1, 0), cascade)),
+        (kept, top, narrow(limits(1, 0), promote)),
+    ] {
+        host.adopt(id, under, spec, Actor::Host).expect("placed");
+    }
+    for _ in 0..PART_CELLS {
+        let id = spawn(&mut host, "idle", &[]);
+        let spec = narrow(limits(1, 0), cascade);
+        host.adopt(id, top, spec, Actor::Host).expect("placed");
+    }
+    host.grant(Actor::Host, root, seen, Rights::OBSERVE, b"seen")
+        .expect("an ancestor observes");
+    crate::audit::forget();
+    host.take_finished();
+    assert!(host.kill(top));
+    go_on(&mut host, |_| false);
+    let why = b"its handles do not pass the exposure check".to_vec();
+    assert_eq!(told_unkept(), [(seen, why)]);
+    for id in [seen, below] {
+        assert!(host.finished(id).is_some(), "it ended");
+    }
+    assert_eq!(host.tree().iter().count(), 2);
+    assert!(is_root(&host, kept));
+    for id in [kept, root] {
+        assert!(host.kill(id));
+    }
+
+    // Without memory for the table: the outermost alone are told.
+    let top = root_for_many(&mut host);
+    let [first, inner, second] = [(); 3].map(|()| spawn(&mut host, "idle", &[]));
+    place_kept(&mut host, first, top, limits(8, 2));
+    place_kept(&mut host, inner, first, limits(1, 0));
+    place_kept(&mut host, second, top, limits(1, 0));
+    place_many(&mut host, top);
+    crate::audit::forget();
+    REFUSED_TABLES.store(1, Ordering::Relaxed);
+    assert!(host.kill(top));
+    go_on(&mut host, |_| false);
+    assert_eq!(REFUSED_TABLES.swap(0, Ordering::Relaxed), 0);
+    let why = b"no memory to keep it".to_vec();
+    assert_eq!(told_unkept(), [(first, why.clone()), (second, why)]);
     assert!(host.tree().is_empty());
 }
 
@@ -902,11 +1141,11 @@ fn cells_below_an_ended_one_run_until_they_are_counted() {
     assert!(host.tree().is_empty());
 }
 
-/// An end that promotes a cell, found last, is applied whole and leaves no
+/// An end that promotes a cell, found last, goes by parts and leaves no
 /// seal: cells that ended meanwhile, below the promoted one too, take
 /// their own children with them, and the promoted one, refused a child
 /// until then, gets one.
-fn an_end_that_promotes_a_cell_is_applied_whole() {
+fn an_end_that_promotes_a_cell_goes_by_parts() {
     let mut host = looking_host();
     host.end_by_parts();
     let promoted = spawn(&mut host, "asker", &[b"child", b"goes-on"]);
@@ -961,7 +1200,14 @@ fn an_end_that_promotes_a_cell_is_applied_whole() {
         assert!(host.finished(child).is_none(), "its end waits");
     }
 
-    assert_eq!(host.go_on_walks(), None, "whole, and no walk left");
+    let mut most = 0;
+    let mut nodes = host.tree().iter().count();
+    while host.go_on_walks().is_some() {
+        let now = host.tree().iter().count();
+        most = most.max(nodes - now);
+        nodes = now;
+    }
+    assert!((1..=PART_CELLS).contains(&most), "{most} in a part");
     host.tree().check().expect("consistent");
     assert_eq!(host.tree().iter().count(), 1);
     assert!(host.tree().get(promoted).is_some_and(|n| n.is_root()));
