@@ -44,3 +44,34 @@ changes once made, no cell can see which others hold the same one, and what
 a cell counts and what its calls do are the same whether it is shared or not. The
 count of its holders changes only with the tree or with a copy, never at a
 switch or a packet.
+
+## D3. The networks follow in one pass
+
+After a change, the network of each cell of the subtree gets its cell's
+policy, and connections the new one denies are reset. The policies are kept
+in the order of their networks, so one is found by search, for a packet too,
+and `Net::set_egresses` sets those of many networks with one pass over the
+policies and one over the sockets. Only cells whose egress policy changed
+are given to it (`Tree::repoliced`): a parent that narrows a crowd again
+takes no lock.
+
+The kernel gives it some thousands at a time and lets go of the sockets' lock
+in between. What holds between two batches:
+
+- **Until when the old policy counts.** The request is answered after the
+  last batch, and every CPU finds a policy under the same lock: once a parent
+  is told its child is cut, no CPU sends for it. Before the answer, a cell
+  whose batch has not come may still send as before the request.
+- **No other change comes between.** A change of the tree, a fork, a resume
+  and a placement all need the host, borrowed until the last batch. Each
+  batch still reads the policy from the tree, not from the plan.
+- **A new socket** of a cell not reached yet has the old policy until its
+  batch, which looks at every socket there then.
+- **Open connections** a policy denies, closing ones too, are reset under the
+  same hold of the lock that sets it.
+- **A cell may end on another CPU.** Its network's policy goes with it, and
+  once more when its node leaves the tree, as a batch may have come in
+  between. Identifiers are not used twice, so no other cell meets it.
+
+A copy takes its policy from the tree, never from its source's network. A new
+child's network gets its policy before the child first runs.

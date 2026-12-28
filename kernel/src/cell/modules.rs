@@ -624,8 +624,8 @@ impl Host {
         if let Some(d) = &a.delegate {
             delegated_to(by, a, d);
         }
+        self.sync_networks(id); // before it runs
         self.admit(|s| file(s, None, child));
-        self.sync_networks(id);
         Ok(pid)
     }
 

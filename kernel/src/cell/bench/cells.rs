@@ -303,6 +303,28 @@ pub(super) fn egress_check() -> u64 {
     egress_checks(&rules, [192, 0, 2, 15])
 }
 
+/// Nanoseconds to narrow the policies of `n` networks at once, each with
+/// one of its own (design D3 of `share-narrowed-policies`,
+/// `net.narrow_500_insns` and `net.narrow_4000_insns`).
+pub(super) fn narrow_networks(n: u32) -> u64 {
+    use rhizo_net::{Egress, Proto, Rule};
+    let to = |prefix| {
+        let rule = Rule::new(Proto::Tcp, [192, 0, 2, 0], prefix, 443, 443);
+        Egress::rules(&[rule.expect("a rule")]).unwrap_or_default()
+    };
+    // Networks no cell has: cells' identifiers count up from 1.
+    let nets: Vec<u32> = (0..n).map(|i| u32::MAX - n + i).collect();
+    let narrow = to(32);
+    with_net(|net| {
+        net.set_egresses(&nets, |_| Some(to(24)));
+        let t0 = bench_clock();
+        net.set_egresses(&nets, |_| Some(narrow.clone()));
+        let ns = bench_ns(bench_clock() - t0).unwrap_or(0);
+        net.set_egresses(&nets, |_| Some(Egress::None));
+        ns
+    })
+}
+
 /// [`egress_check`] of a destination the floor holds, opened for this
 /// policy's one rule (design D7 of `floor-openings-per-cell`,
 /// `net.egress_opened_insns`): an agent's way to its model.
