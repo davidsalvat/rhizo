@@ -2,15 +2,29 @@
 
 use super::*;
 
+/// Bytes the steps of one request may ask of [`memory::spare`]'s part, in
+/// all: what a small one takes.
+const SPARE: u64 = 1 << 20;
+
 /// `plan`, a part of a change of the tree, with memory set aside for each
 /// of its steps in turn, or refused: another CPU never takes it in between.
+/// What this CPU holds already stays held.
 fn by_steps<R>(plan: impl FnOnce(rhizo_cap::Room) -> R) -> R {
-    let planned = plan(&mut |bytes| {
+    memory::beside(|| {
+        let mut spare = SPARE;
+        let planned = plan(&mut |bytes| {
+            memory::release_aside();
+            let bytes = bytes as u64;
+            if memory::set_aside_step(bytes, false) {
+                return true;
+            }
+            let left = spare.checked_sub(bytes);
+            spare = left.unwrap_or(spare);
+            left.is_some() && memory::set_aside_step(bytes, true)
+        });
         memory::release_aside();
-        memory::set_aside_spare(bytes as u64)
-    });
-    memory::release_aside();
-    planned
+        planned
+    })
 }
 
 impl Host {
