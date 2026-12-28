@@ -341,6 +341,16 @@ const MESSAGE_ROOM: usize = 96;
 const SESSION_ROOM: usize = 320;
 const QUEUED_ROOM: usize = 128;
 
+/// How many handles section `b`, one that was checked, has.
+pub(crate) fn most_handles(b: &[u8]) -> usize {
+    Reader(b).u32().unwrap_or(0) as usize
+}
+
+/// How many messages section `b` has at most: each has a header.
+pub(crate) fn most_messages(b: &[u8]) -> usize {
+    b.len() / 8
+}
+
 /// The bytes [`decode`] takes at most in memory for `b`. One walk that
 /// allocates nothing; of a damaged section, what decoding takes before it
 /// finds the damage.
