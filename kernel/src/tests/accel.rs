@@ -55,6 +55,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(an_answer_no_message_carries_is_refused),
     ktest_case!(a_copy_of_a_failing_turn_goes_on),
     ktest_case!(loaded_sessions_need_a_binding),
+    ktest_case!(an_entry_bound_at_load_counts_once),
     ktest_case!(a_row_says_the_sessions_of_a_cell),
     ktest_case!(a_late_answer_reaches_no_other_session),
     ktest_case!(late_replies_miss_a_session_not_used_yet),
@@ -923,6 +924,50 @@ fn chat(terms: AccelTerms) -> Vec<AccelBind> {
         rights: Rights::INFER,
         terms,
     }]
+}
+
+/// Spec `cell-hierarchy`, "Handles given by the host": the entry of an
+/// accelerator bound as its cell loads counts as much as one granted to the
+/// cell loaded.
+fn an_entry_bound_at_load_counts_once() {
+    let mut host = Host::new();
+    let terms = AccelTerms {
+        models: 1,
+        budget: HANDLE,
+    };
+    host.register_accel(ACCEL, &[FAKE_MODEL], HANDLE)
+        .expect("register the fake");
+    let id = spawn(&mut host, "idle", &[]);
+    while !host.asleep(id) {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("suspend");
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let given = chat(terms);
+    let counted = [&given[..], &[]].map(|accels| {
+        let machine = crate::arch::user::MACHINE;
+        let loaded = Snapshot::from_bytes(bytes.clone(), machine, crc).expect("valid");
+        let mut bound = Binds {
+            accels,
+            ..Binds::default()
+        };
+        let id = host
+            .resume_bound(loaded, Resume::Eager, true, false, &mut bound)
+            .unwrap_or_else(|_| panic!("load"));
+        if accels.is_empty() {
+            host.grant_accel(id, ACCEL, Rights::INFER, terms, b"chat")
+                .expect("a handle");
+        }
+        // Its tables are its own by now.
+        assert!(host.write_file(id, b"/its", b""));
+        let counted = host.charged_heap(id).expect("live");
+        assert!(host.kill(id));
+        counted
+    });
+    assert_eq!(counted[0], counted[1]);
 }
 
 /// Spec `accelerators`, "Saved and loaded across a restart": a cell
