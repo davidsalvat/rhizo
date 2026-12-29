@@ -194,20 +194,22 @@ Alternatives: 8,192 (`node` leaves room for 900); 32,768, as volumes have
 
 ## D4. One place for hostile layers
 
-`cli/src/image/layers.rs` is the only code that turns archive entries into
+An image is a stranger's file, read on the user's machine with the user's
+rights. `cli/src/image/tar.rs` finds the entries of a layer and knows nothing
+of paths; `cli/src/image/layers.rs` is the only code that turns them into
 paths. Its output is a tree of plain names, and nothing after it parses a
 path of an image. It never touches the host's file system, so a mistake here
 can give a wrong tree to a cell, never a written file on the host.
 
 | In a layer | Decision |
 |---|---|
-| Leading `/` or `./`, repeated `/` | removed: names are relative to the root |
-| A `..` part, a zero byte, a part over 255 bytes, a path over 4,095 | the image is refused |
+| Leading `/`, repeated `/`, a part that is `.` | removed: names are relative to the root |
+| A `..` part, a zero byte, a part over 255 bytes, a path over 4,095 or of more than 128 parts | the image is refused |
 | An entry below a link or a file | refused. A link is never followed while merging: `a -> /etc` then `a/passwd` is the classic way out |
 | A directory where a directory is | kept, its entries stay |
 | Any other entry at a taken path | replaces it, and all below it |
 | The same path twice in one layer | the last one, as `tar` does |
-| `.wh.NAME` | removes `NAME` of earlier layers, not of its own; a name that is `.`, `..` or empty is refused |
+| `.wh.NAME`, an empty file | removes `NAME` of earlier layers, not of its own; a name that is `.`, `..` or empty is refused, as are data in it, another kind of entry and a path below it |
 | `.wh..wh..opq` | removes what earlier layers left in the directory; any other `.wh..wh.` name is refused |
 | A symbolic link | kept as it is, wherever it points: only the cell follows it, in its own tree. Empty or over 4,095 bytes is refused |
 | A hard link | to a file already in the tree, by a path under these same rules; to anything else refused |
@@ -215,13 +217,29 @@ can give a wrong tree to a cell, never a written file on the host.
 | Owner, group, mode, times, extended attributes | dropped |
 | The size an entry states | read as many bytes and no more; ended early is refused |
 | Sparse files | refused |
+| Two paths, targets or sizes for one entry, data after a link or a directory, entries behind the archive's end | refused: two readers could see two images |
 | Anything at or under `run/rhizo` | refused: the kernel keeps it |
-| Anything at or under `dev` | left out, before any other row: nearly every image brings an empty `/dev`, and the kernel shows its own only where the files have none. `rhizo` says so in one line |
+| Anything at or under `dev` | left out, before the rows on what an entry is: nearly every image brings an empty `/dev`, and the kernel shows its own only where the files have none. `rhizo` says so in one line |
 
-**Limits**, checked while reading, whatever a header says: 16,384 entries,
-256 MiB of blocks, 1 GiB decompressed per image, 128 layers, 4 MiB for a
-manifest, an index or a configuration, 1 GiB compressed on disk. What a
-later layer replaces still counts in the 1 GiB.
+**Limits**, each checked before what it bounds is kept or gone through,
+whatever a header says:
+
+| | At most | Checked |
+|---|---|---|
+| Layers | 128 | before a layer is read |
+| Bytes unpacked, all layers, replaced files among them | 1 GiB | at each read |
+| Entries read, all layers, whiteouts among them | 65,536 | at each entry |
+| Files, directories and links | 16,384 (`INODES_MAX`) | before each is added, a missing directory above it among them |
+| Blocks of files | 256 MiB (`DATA_MAX`) | on the size an entry states, before its data; the memory then grows with the data that is there |
+| A long name, a long target, an entry's `pax` records | 1 MiB each | on the size stated, before they are read; then a path and a target have their own bounds |
+| A path | 4,095 bytes, 128 parts, 255 bytes a part | before it is looked up |
+| A link's target | 1 to 4,095 bytes, no zero byte | before it is kept; never looked up on the host |
+| A manifest, an index, a configuration | 4 MiB | task 2.2 |
+| Bytes on disk | 1 GiB | task 2.2 |
+
+The entries read are bounded apart from the names, as a whiteout goes through
+what its directory holds. The 128 parts bound how deep a walk of the tree
+recurses; the deepest path of `python` and `node` has 12.
 
 **One reading.** What is shown is what is used: the manifest, the
 configuration and the layers come from one reading of the image's file, kept
@@ -281,9 +299,10 @@ is not read: it can name programs to run.
 
 - `flate2` with `miniz_oxide` (permissive licenses, checked by `cargo deny`):
   all layers seen are gzip, and the standard library has no decoder.
-- `tar` (the same), without its default features, for its reader of
-  entries, long names and PAX records. Its `unpack` is never called, and
-  `disallowed-methods` in `clippy.toml` forbids it.
+- Not `tar`, as planned before. Its reader keeps a long name or an entry's
+  records whole before it hands them out, up to the 1 GiB of the image, and
+  settles an entry with two names by itself. Reading the headers takes under
+  300 lines, all in safe Rust, with no code in them that writes a file.
 - `serde_json`, `sha2`, `ureq` and `rustls` are there already.
 
 zstd layers are refused by name until an image needs them. No code comes from
