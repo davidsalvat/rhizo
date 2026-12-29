@@ -1169,6 +1169,7 @@ impl Share for Fair {
 
     #[inline(always)]
     fn stay(&mut self, cpu: usize, key: u32, ns: u64, arrival: u64) -> bool {
+        self.clocks[cpu].ran %= LOOK_NS;
         self.put(cpu, key, ns, arrival)
     }
 
@@ -2826,6 +2827,58 @@ mod fair_shares {
                     two.charge(c, e, ns, now);
                     two.requeue(c, e);
                 }
+            }
+        }
+
+        /// The same while other CPUs run cells too, and take from each other's
+        /// queues, with slices too short for a look at the other CPUs, one
+        /// domain or more, cells that wait, and the tables learnt again at any
+        /// time.
+        #[test]
+        fn short_slices_are_charged_alike_in_one_call_or_two(
+            cpus in 2usize..5,
+            of in prop::collection::vec(0u32..3, 1..10),
+            steps in prop::collection::vec((0usize..5, 1..100_000u64, 0..20u32), 1..300),
+        ) {
+            let mut both = [Scheduler::fair(cpus), Scheduler::fair(cpus)];
+            for s in &mut both {
+                for (e, &d) in (0..).zip(&of) {
+                    s.shares().set_domain(d, 100 * (d + 1));
+                    s.shares().set_cell(e, d, WHOLE / 2, Vec::new());
+                    s.place(e);
+                }
+            }
+            let (mut now, mut runs) = (0, alloc::vec![None::<u32>; cpus]);
+            for (c, ns, again) in steps {
+                let c = c % cpus;
+                now += ns;
+                let [one, two] = &mut both;
+                if again == 0 {
+                    one.shares().set_domain(of[0], 100 * (of[0] + 1));
+                    two.shares().set_domain(of[0], 100 * (of[0] + 1));
+                }
+                if again == 1 {
+                    for s in [&mut *one, &mut *two] {
+                        (0..of.len() as u32).for_each(|k| _ = s.wake(c, k, |_| ()));
+                    }
+                }
+                if let Some(e) = runs[c].filter(|_| (2..6).contains(&again)) {
+                    for s in [&mut *one, &mut *two] {
+                        s.charge(c, e, ns, now);
+                        s.wait(e, e, None);
+                    }
+                } else if let Some(e) = runs[c] {
+                    two.charge(c, e, ns, now);
+                    prop_assert_eq!(one.requeue_charged(c, e, || (ns, now)), two.requeue(c, e));
+                }
+                runs[c] = one.next(c, now);
+                prop_assert_eq!(runs[c], two.next(c, now));
+                // What each domain is owed on each CPU.
+                let owed = |s: &mut Scheduler<u32, Fair>| -> Vec<u64> {
+                    let lanes = s.shares().domains.iter().flat_map(|d| &d.lanes);
+                    lanes.map(|l| l.account.vtime).collect()
+                };
+                prop_assert_eq!(owed(one), owed(two));
             }
         }
 
