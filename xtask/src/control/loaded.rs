@@ -3,7 +3,7 @@
 //! would.
 
 use super::*;
-use rhizo_control::{Budgets, Error, Limits, NetBudget, OnDeadline, State};
+use rhizo_control::{Budgets, Error, Limits, NetBudget, OnDeadline, OnParentEnd, State};
 
 const WAIT: Duration = Duration::from_secs(60);
 /// The digest the image is loaded under. The kernel takes the host's word.
@@ -238,7 +238,7 @@ pub(super) fn check(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     let of = format!("run motd.tar of image sha256:{}", "5a".repeat(32));
     let count = |what: &str| records.iter().filter(|r| r.contains(what)).count();
     match (count(&of), count("load image sha256:5a5a")) {
-        (7, 2) if SECRETS.iter().all(|s| count(s) == 0) => Ok(()),
+        (8, 2) if SECRETS.iter().all(|s| count(s) == 0) => Ok(()),
         _ => Err(format!("audited {records:?}")),
     }
 }
@@ -286,7 +286,17 @@ fn budgets_come_with_the_run(vm: &mut Vm) -> Result {
     if cells(vm)? != before {
         return Err("a run whose budget was refused left a cell".into());
     }
-    let id = vm.submit(&Request::Run(run(None, 300_000_000)))?;
+    // Its deadline reaches the child it leaves behind.
+    let mut short = run(None, 2_000_000_000);
+    short.placement = placed(0, 32 << 20, 2);
+    let short = vm.submit(&Request::Run(short))?;
+    let short = ready(vm, &[short])?[0].0;
+    let mut child = motd(DIGEST, &[]);
+    child.placement = placed(short, 8 << 20, 0);
+    child.placement.on_parent_end = OnParentEnd::Promote;
+    let id = vm.submit(&Request::Run(child))?;
+    ready(vm, &[id])?;
+    done(vm, &Request::Kill(short))?;
     loop {
         match vm.next(WAIT) {
             Some(Event::Frame(f)) if f.id == id => match Message::decode(&f) {
@@ -294,12 +304,11 @@ fn budgets_come_with_the_run(vm: &mut Vm) -> Result {
                     state: State::Killed,
                     ..
                 }) => break,
-                Ok(Message::Done { .. } | Message::Output { .. }) => {}
-                other => return Err(format!("a run with a deadline: {other:?}")),
+                other => return Err(format!("a child left by a run with a deadline: {other:?}")),
             },
             Some(Event::Frame(f)) => vm.keep_audit(&f),
             Some(Event::Text(t)) => vm.console.extend(t),
-            other => return Err(format!("a run with a deadline: {other:?}")),
+            other => return Err(format!("a child left by a run with a deadline: {other:?}")),
         }
     }
     Ok(())

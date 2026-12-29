@@ -866,7 +866,12 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         false => placement(&mut client, &place)?.unwrap_or_else(Placement::root),
     };
     let whole = placement.clone();
-    let (placement, asked) = held(placement, &place);
+    // A kernel of the version before has them in a request after it.
+    let at_once = run.image.is_none() && client.protocol == rhizo_control::VERSION;
+    let (placement, asked) = match at_once {
+        true => (placement, None),
+        false => held(placement, &place),
+    };
     run.publish.take(&mut client)?;
     let log = audit::dir(&dir.0);
     let before = audit::end(&log);
@@ -883,6 +888,10 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
                 volumes: run.volumes.clone(),
                 builder: run.builder,
                 cpu_profile: run.cpu_profile,
+                budgets: match at_once {
+                    true => place.budgets()?,
+                    false => rhizo_control::Budgets::NONE,
+                },
                 ..template(run)?
             }))?;
             match reply.body {
@@ -892,7 +901,9 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         }
     };
     let published = run.publish.name(&mut client, id)?;
-    give_budgets(&mut client, id, &place, asked)?;
+    if !at_once {
+        give_budgets(&mut client, id, &place, asked)?;
+    }
     screen::say(&format!("cell {id} started in {}", reply.timing()));
     published.iter().for_each(|line| screen::say(line));
     if run.detach {
@@ -1588,7 +1599,8 @@ fn limits_now(
     })
 }
 
-/// The placement to send for `run` or `load`: with a network budget its
+/// The placement to send for a `run` that cannot carry its budgets, or a
+/// `load`: with a network budget its
 /// egress and ceiling are held at `none`, and given back as the second
 /// part, until [`give_budgets`] has set the budget (decision 5 of
 /// `add-budgets-v2`).
