@@ -214,8 +214,20 @@ the pot are no longer set aside, and no frame is freed: `RESERVE` falls and
 there is nothing to admit. Giving one of
 these pages back credits nobody, and a copy of one is counted
 (`CopyFrames`, as #367 does for cached pages). A copy of the template
-starts with count 1. When the template goes, its frames are free for
-anybody.
+starts with count 1.
+
+**After such a template ended** what its copies share with it is still the
+host's. They count what they counted before, in one domain or in several.
+The memory comes back when the last of them ends, or sooner where they wrote
+or unmapped all of it; a published template's stays until the last one ends.
+It is at most what the template held. Forks of a copy are copies here, and a
+copy kept when its parent ends, too. The file data copies share with a
+template, and that of a file-only module that was unloaded, stays in the same
+way: a cell that mounts one counts the names.
+
+Only what the operator loaded or froze can be held so, and no cell can add to
+it; a cell that ends may end a template placed below it. A cell that lives on
+can keep it held; the operator ends that by ending the cell.
 
 **A template without a limit** is marked once, at its first copy that has
 one, not at `freeze`: most templates never have such a copy, and the copies
