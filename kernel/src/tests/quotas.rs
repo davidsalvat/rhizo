@@ -419,7 +419,8 @@ fn pages_given_up_in_the_snapshot_stop_counting() {
             ..Quota::NONE
         };
         assert!(host.set_quota(id, quota));
-        host.run(|h| h.output(id) == Some(b"mapped\n"));
+        host.run_to_pause(id, b"mapped", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
         let all = host.counted_frames(id).expect("live");
         assert!(all > size * PAGES, "{all}");
         let snapshot = host.suspend(id).expect("live");
