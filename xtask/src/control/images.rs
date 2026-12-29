@@ -177,10 +177,11 @@ pub(super) fn docker(file: &Path, rhizo: &Rhizo<'_>) -> Result {
     let saved = t0.elapsed();
     let path = file.to_string_lossy();
     let (_, question) = rhizo(&["run", "--image", &path])?;
-    let config = config(file, &question)?;
-    if config != PYTHON_CONFIG {
+    let found = config(file, &question);
+    if found.as_deref() != Ok(PYTHON_CONFIG) {
         return Err(format!(
-            "{path} holds the image {config}, not {PYTHON_CONFIG}"
+            "{path} does not hold the image {PYTHON_CONFIG} ({found:?}): remove it, and it is \
+             saved again"
         ));
     }
     let args = [
