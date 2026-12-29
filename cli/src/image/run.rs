@@ -1,9 +1,11 @@
 //! `rhizo run --image FILE` (design D1 of `add-images`): a cell of a saved
 //! image, made of a template that goes as soon as the cell is there.
 
+use super::ask;
 use super::saved::Saved;
 use super::start::{self, Asked};
 use crate::client::{Client, Reply};
+use crate::state::{Dir, Info};
 use crate::unfinished::Unfinished;
 use crate::{args, floor, keys, screen, send_load, size};
 use rhizo_cell::elf::Machine;
@@ -17,30 +19,28 @@ pub struct Image {
     pub file: PathBuf,
     pub entrypoint: Option<String>,
     pub dns: Vec<Ipv4Addr>,
+    /// Whether it runs without a question.
+    pub yes: bool,
 }
 
 /// Memory a VM needs beside what a template of `bytes` takes while it loads.
 const BESIDE: u64 = 32 << 20;
 
 /// Starts a cell of `image` at `placement` as `run` says: its number, and the
-/// reply to the request that made it, which watches it if `watch`.
+/// reply to the request that made it, which watches it if `watch`. `whole` is
+/// the placement with what its budgets hold back.
 pub fn start(
     client: &mut Client,
     image: &Image,
     run: &args::Run,
     files: &[(Vec<u8>, Vec<u8>)],
     placement: Placement,
+    whole: &Placement,
     watch: bool,
 ) -> Result<(u32, Reply), String> {
     let at = |e: String| format!("{}: {e}", image.file.display());
-    let bytes = template(client, image, run, files).map_err(at)?;
-    room(bytes.len() as u64, client.info.memory_mib.into()).map_err(at)?;
-    for &server in &image.dns {
-        let why = floor::no_dns(client.info.floor.as_ref(), &placement.egress, server);
-        if let Some(why) = why {
-            screen::warn(&format!("--dns {server}: the cell cannot reach it: {why}"));
-        }
-    }
+    let ask = ask::at_terminal;
+    let bytes = allowed(&client.dir, &client.info, image, run, files, whole, ask).map_err(at)?;
     let cells = Unfinished::new(&client.dir);
     let (template, ()) = cells
         .start(|| {
@@ -69,15 +69,18 @@ pub fn start(
     }
 }
 
-/// The snapshot file of the template, of the image's part for the kernel's
-/// architecture.
-fn template(
-    client: &Client,
+/// The snapshot file of the template, once the operator let the image run.
+/// The file at the image's path is not read again after the question.
+pub(super) fn allowed(
+    dir: &Dir,
+    vm: &Info,
     image: &Image,
     run: &args::Run,
     files: &[(Vec<u8>, Vec<u8>)],
+    placement: &Placement,
+    ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
 ) -> Result<Vec<u8>, String> {
-    let kernel = client.info.arch.as_str();
+    let kernel = vm.arch.as_str();
     if kernel != std::env::consts::ARCH {
         return Err(format!(
             "the VM is {kernel} and this host {}: images start on a VM of the host's architecture",
@@ -105,9 +108,21 @@ fn template(
     };
     let start = &saved.config.config;
     let (bytes, note) = start::template(&tree, start, &asked, machine, keys::random()?)?;
+    room(bytes.len() as u64, vm.memory_mib.into())?;
     if let Some(note) = note {
         screen::warn(&note);
     }
+    for &server in &image.dns {
+        if let Some(why) = floor::no_dns(vm.floor.as_ref(), &placement.egress, server) {
+            screen::warn(&format!("--dns {server}: the cell cannot reach it: {why}"));
+        }
+    }
+    let takes = ask::takes(bytes.len());
+    let given = ask::given(image, run, placement)?;
+    let question = ask::question(image, (&saved, &tree), kernel, &takes, &given);
+    let of = (&*saved.digest.to_string(), kernel);
+    ask::agreed(dir, of, &question, &given, image, ask)?;
+    screen::warn(&format!("the image takes {takes}"));
     Ok(bytes)
 }
 

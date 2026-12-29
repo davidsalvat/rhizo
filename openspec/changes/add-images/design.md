@@ -62,21 +62,18 @@ writes. `load --template` and `fork` do the rest, as they are today. The
 kernel checks the file as any other hostile snapshot, so a mistake in this
 code is no new way into it.
 
-The host keeps the file under `<state>/images/`, named by the image's digest
-and the command: a second `rhizo run` of the same forks the template that is
-loaded, or loads the file, and reads no layer.
-
-**That file is what really runs the second time**, so it is checked. Its
-SHA-256 is kept with the operator's approval (D5), and `rhizo` compares it
-with the hash of the bytes it sends: it reads the file into memory once,
-hashes that and sends that. A file that does not match is deleted and made
-again from the image, or refused if the image is gone. The directory has mode
-0700 and its files 0600.
+**The host keeps no file of it, and no template stays loaded.** Each `run`
+reads the image again and ends the template once its cell is there. A kept
+file would save the reading of the layers, 0.7 s of `python:3.13-slim` in a
+release build; the load that remains takes about 3 s in a VM without KVM (not
+measured with it yet). It would cost 124 MiB of disk for each command of each
+image, or that much of the VM. And it is what would run the second time: it
+would need a check of its own, hold the values of `--env` on disk, and give
+every later cell the same `AT_RANDOM`. D7 replaces it anyway.
 
 The command line is in the snapshot's stack, so another command is another
-file and another load of the whole image. For `python -c ...` that is wrong,
-and D7 mends it. It comes later because it needs a protocol version, and
-this does not.
+load of the whole image. For `python -c ...` that is wrong, and D7 mends it.
+It comes later because it needs a protocol version, and this does not.
 
 ### From the tree to a template
 
@@ -434,23 +431,42 @@ the layers in through descriptors, the snapshot out, no files, no sockets.
 log. All its text goes through the same escaping as what a cell prints.
 
 ```
-image    python:3.13-slim
-digest   sha256:...
-layers   4, 43.1 MB, 120.2 MiB of files in 5,632 entries
-command  python3
-env      PATH, LANG, GPG_KEY, PYTHON_VERSION, PYTHON_SHA256
-not kept user app; ports 80/tcp; volume /data
-given    egress api.example.com:443; view ./data at /data (read only); memory 512 MiB
+an image that has not run here before
+  image:       python.tar
+  digest:      sha256:...
+  for:         x86_64
+  layers:      4, 41.1 MiB
+  files:       5632, 120.2 MiB
+  command:     python3
+  in:          /
+  env:         PATH, LANG, GPG_KEY, PYTHON_VERSION, PYTHON_SHA256
+  not kept:    user app, port 80/tcp, volume /data
+this run gives it
+  network:     tcp:192.0.2.1/32:443
+  files:       /data/in from /home/me/in
+  memory:      512 MiB
+  ...
+it takes 124.4 MiB of the VM's memory until its cell ends, beside what --mem
+lets the cell use; another start takes as much again
 ```
 
 At a terminal it asks; `--yes` answers, and without a terminal and without
-`--yes` it stops. The answer is kept with the digest: the same image does not
-ask twice, and a tag that comes to mean another digest does.
+`--yes` it stops. The answer is kept in `<state>/images/` under the digest and
+the architecture, for its owner alone: the same image does not ask twice, and
+a tag that comes to mean another digest does.
 
-The approval covers the digest and what the image says. The rights come from
-the command line: the question shows them beside the image, and the audit
-record of every start, asked or not, carries the digest and the options given
-(network, views, limits).
+The answer is for the image, not for what a run gives it, and the question
+says so: the operator types those options each time. The audit record of every
+start carries the digest, the options given (of `--env` the names only) and
+where the answer came from: asked, kept or `--yes`.
+
+**The image's memory is the VM's, not the cell's.** A cell shares its files
+with the template it was made of, and they stay the host's after the template
+ends: charged to the cell, an image larger than `--mem` would be past its limit
+at once. So the question and each start say how much it takes, once per start.
+
+The question comes once the whole image is read and its cell made, so nothing
+is read from the file after it.
 
 **An image gives no rights.** Network, views, handles and limits are only
 what the options of `run` say, as for any cell. The environment reaches the
@@ -546,7 +562,8 @@ without layers: a few lines after phase 2.
    an older kernel, which says it is corrupt.
 3. A saved file first, the registry later. The file has every hostile layer of
    the other, and no network, credentials or pins.
-4. Phase 2 loads the image again for each command; phase 3 replaces that step.
+4. Phase 2 reads and loads the image again for each run, and keeps only the
+   operator's answer; phase 3 replaces that step.
 5. A device node outside `dev` refuses the image. The kernel has its own
    `/dev`, so what an image brings there is left out, and `rhizo` says so.
 6. An absolute link in a view is `EXDEV`. The cost: a view of `/usr` of an

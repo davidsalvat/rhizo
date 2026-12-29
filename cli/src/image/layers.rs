@@ -92,6 +92,16 @@ impl Tree {
         &self.root
     }
 
+    /// Names of files, directories and links.
+    pub fn names(&self) -> usize {
+        self.names
+    }
+
+    /// Bytes its files take.
+    pub fn data(&self) -> u64 {
+        self.data
+    }
+
     /// Whether `/dev` of the image was left out.
     pub fn left_out_dev(&self) -> bool {
         self.dev

@@ -865,12 +865,16 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         true => builder_placement(&client, run)?,
         false => placement(&mut client, &place)?.unwrap_or_else(Placement::root),
     };
+    let whole = placement.clone();
     let (placement, asked) = held(placement, &place);
     run.publish.take(&mut client)?;
     let log = audit::dir(&dir.0);
     let before = audit::end(&log);
     let (id, reply) = match &run.image {
-        Some(image) => image::run::start(&mut client, image, run, &files(run)?, placement, watch)?,
+        Some(image) => {
+            let files = files(run)?;
+            image::run::start(&mut client, image, run, &files, placement, &whole, watch)?
+        }
         None => {
             let reply = client.call(&Request::Run(Run {
                 placement,
