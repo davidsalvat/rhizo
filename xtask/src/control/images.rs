@@ -1,4 +1,5 @@
-//! `rhizo run --image` on an image this makes (tasks 2.3 and 2.4 of `add-images`).
+//! `rhizo run --image` (change `add-images`): on an image this makes, and
+//! with `RHIZO_DOCKER` set on one that `docker save` wrote.
 
 use super::Result;
 use crate::cpython::sha256;
@@ -6,6 +7,16 @@ use crate::tools::run;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
+
+/// `python:3.13-slim` of 19 December 2026.
+const PYTHON: &str =
+    "python@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f";
+
+/// The configuration of its x86_64 image, which names its layers unpacked: the
+/// same whichever store Docker saves it from, where the manifests differ.
+const PYTHON_CONFIG: &str =
+    "sha256:1aa6f25f1b9e3956c73e545a3d8077d93cde4396a8455a7fb29e46842bd3ca13";
 
 /// An image in `file`, as `docker save` writes one without a layout: two C
 /// programs in `/usr/bin`, which `/bin` is a link to. It starts `command`.
@@ -49,22 +60,27 @@ fn image(dir: &Path, file: &Path, command: &str) -> Result {
 /// Runs `rhizo` with some words: whether it succeeded, and what it said.
 type Rhizo<'a> = dyn Fn(&[&str]) -> Result<(bool, String)> + 'a;
 
+/// Runs image `path` with the options `more`, to its end as told, and finds
+/// each of `said` in what `rhizo` says.
+fn says(rhizo: &Rhizo<'_>, path: &str, more: &[&str], succeeds: bool, said: &[&str]) -> Result {
+    let words = [&["run", "--image", path], more].concat();
+    let (succeeded, out) = rhizo(&words)?;
+    match succeeded == succeeds && said.iter().all(|s| out.contains(s)) {
+        true => Ok(()),
+        false => Err(format!(
+            "`rhizo {}`: not {said:?} in `{out}`",
+            words.join(" ")
+        )),
+    }
+}
+
 /// Runs the image's command, others of it, and one that cannot be placed.
 pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     let file = files.join("image.tar");
     image(&files.join("image"), &file, "greet")?;
     let path = file.to_string_lossy();
-    let says = |more: &[&str], succeeds: bool, said: &[&str]| -> Result {
-        let words = [&["run", "--image", &path], more].concat();
-        let (succeeded, out) = rhizo(&words)?;
-        match succeeded == succeeds && said.iter().all(|s| out.contains(s)) {
-            true => Ok(()),
-            false => Err(format!(
-                "`rhizo {}`: not {said:?} in `{out}`",
-                words.join(" ")
-            )),
-        }
-    };
+    let says =
+        |more: &[&str], succeeds: bool, said: &[&str]| says(rhizo, &path, more, succeeds, said);
     let cells = || -> Result<Vec<String>> {
         let (_, out) = rhizo(&["ps"])?;
         let id = |l: &str| {
@@ -123,5 +139,85 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     match (answers("--yes"), answers("kept")) {
         (1, 4) => Ok(()),
         _ => Err(format!("one `--yes` and four kept answers, not `{log}`")),
+    }?;
+    // What the policy allows is in reach also while a budget for the network
+    // holds it back.
+    let dns = |egress: &str| -> Result<bool> {
+        let given = ["--dns", "1.1.1.1", "--egress", egress, "--net-rate", "1M"];
+        let words = [&["run", "--yes", "--image", &path], &given[..]].concat();
+        let (_, out) = rhizo(&words)?;
+        // Said before the start, which is not looked at: this program may
+        // end before its budget is set.
+        match out.contains("the image takes ") {
+            true => Ok(out.contains("--dns 1.1.1.1: the cell cannot reach it")),
+            false => Err(format!("`rhizo {}`: `{out}`", words.join(" "))),
+        }
+    };
+    if dns("udp:1.1.1.1:53")? || !dns("udp:9.9.9.9:53")? {
+        return Err("`--dns` is not told of when, and only when, its policy bars it".into());
     }
+    Ok(())
+}
+
+/// Runs [`PYTHON`] from `file`, which `docker save` writes unless it did
+/// before (task 2.5).
+pub(super) fn docker(file: &Path, rhizo: &Rhizo<'_>) -> Result {
+    let t0 = Instant::now();
+    if !file.exists() {
+        let at = |e: std::io::Error| format!("{}: {e}", file.display());
+        fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(at)?;
+        run(Command::new("docker").args(["pull", "--quiet", PYTHON]))?;
+        // Under its name once whole.
+        let partial = file.with_extension("partial");
+        run(Command::new("docker")
+            .args(["save", PYTHON, "--output"])
+            .arg(&partial))?;
+        fs::rename(&partial, file).map_err(at)?;
+    }
+    let saved = t0.elapsed();
+    let path = file.to_string_lossy();
+    let (_, question) = rhizo(&["run", "--image", &path])?;
+    let found = config(file, &question);
+    if found.as_deref() != Ok(PYTHON_CONFIG) {
+        return Err(format!(
+            "{path} does not hold the image {PYTHON_CONFIG} ({found:?}): remove it, and it is \
+             saved again"
+        ));
+    }
+    let args = [
+        "--yes",
+        "--",
+        "python3",
+        "-c",
+        "import json, ssl; print(6 * 7)",
+    ];
+    says(rhizo, &path, &args, true, &["\n42\n", " exited 0"])?;
+    crate::report::text(&format!(
+        "[xtask] python:3.13-slim: {:.1} s to have its file, {:.1} s to ask and run",
+        saved.as_secs_f64(),
+        (t0.elapsed() - saved).as_secs_f64()
+    ));
+    Ok(())
+}
+
+/// The configuration that the manifest `rhizo` shows in `question` names in
+/// `file`.
+fn config(file: &Path, question: &str) -> Result<String> {
+    let bad = || format!("no digest of a manifest in `{question}`");
+    let (_, rest) = question.split_once("  digest:").ok_or_else(bad)?;
+    let (digest, _) = rest.split_once("  for:").ok_or_else(bad)?;
+    let digest: String = digest.split_whitespace().collect();
+    let name = digest.replacen("sha256:", "blobs/sha256/", 1);
+    let out = Command::new("tar")
+        .arg("-xOf")
+        .arg(file)
+        .arg(&name)
+        .output()
+        .map_err(|e| format!("cannot run tar: {e}"))?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("{name}: {e}"))?;
+    let config = manifest["config"]["digest"].as_str();
+    config
+        .map(String::from)
+        .ok_or_else(|| format!("{name} names no configuration"))
 }

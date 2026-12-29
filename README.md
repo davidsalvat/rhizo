@@ -97,7 +97,7 @@ no internet: [Errno 13] Permission denied
 
 | You want to | You type |
 |---|---|
-| Run a program from a Docker image, without Docker | `docker save my-tool -o tool.tar`<br>`rhizo run --image tool.tar`<br>It shows you what is inside and asks first |
+| Run a program from a Docker image, without Docker | `docker save my-tool -o tool.tar`<br>`rhizo up --memory 512`<br>`rhizo run --image tool.tar`<br>It shows you what is inside and asks first, or says how much memory the VM needs |
 | Open a page an agent serves | `rhizo run python --publish 8080:8000 …`<br>then `http://127.0.0.2:8080` |
 | Keep files after the agent ends | `rhizo up --store data.img`<br>`rhizo volume create notes --size 1G`<br>`rhizo run python --volume notes:/notes:rw …` |
 | Let it talk to your model and nothing else | `rhizo run python --egress model --llm http://127.0.0.1:11434 …` |
