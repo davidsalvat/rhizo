@@ -224,6 +224,9 @@ jobs:
           - {vmm: cloud-hypervisor, step: ktest}
     env:
       RHIZO_NODE: "1"
+      # `control` also runs `python:3.13-slim`, pinned by its digest, from a
+      # file the runner's `docker save` writes (change `add-images`).
+      RHIZO_DOCKER: "1"
     steps:
       - uses: actions/checkout@v4
       - id: setup
