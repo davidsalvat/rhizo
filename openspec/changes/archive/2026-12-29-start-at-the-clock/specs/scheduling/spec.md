@@ -34,4 +34,4 @@ runs and whatever the others do.
 
 #### Scenario: On several CPUs
 - **WHEN** the same run on two to four CPUs
-- **THEN** the cells with work get at least half of their part, and none waits more than two slices longer for each CPU
+- **THEN** the cells with work, all of one weight, get at least half of their part, and none waits more than two slices longer for each CPU
