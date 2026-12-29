@@ -1,4 +1,4 @@
-//! `rhizo run --image` on an image this makes (task 2.3 of `add-images`).
+//! `rhizo run --image` on an image this makes (tasks 2.3 and 2.4 of `add-images`).
 
 use super::Result;
 use crate::cpython::sha256;
@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 /// An image in `file`, as `docker save` writes one without a layout: two C
-/// programs in `/usr/bin`, which `/bin` is a link to.
-fn image(dir: &Path, file: &Path) -> Result {
+/// programs in `/usr/bin`, which `/bin` is a link to. It starts `command`.
+fn image(dir: &Path, file: &Path, command: &str) -> Result {
     let at = |e: std::io::Error| format!("{}: {e}", dir.display());
     let layer = dir.join("layer");
     let parts = dir.join("parts");
@@ -34,7 +34,7 @@ fn image(dir: &Path, file: &Path) -> Result {
     let config = serde_json::json!({
         "architecture": arch,
         "os": "linux",
-        "config": {"Cmd": ["greet"], "WorkingDir": "/srv/new"},
+        "config": {"Cmd": [command], "WorkingDir": "/srv/new"},
         "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", sha256(&layer_tar)?)]},
     });
     let path = parts.join("config");
@@ -52,10 +52,10 @@ type Rhizo<'a> = dyn Fn(&[&str]) -> Result<(bool, String)> + 'a;
 /// Runs the image's command, others of it, and one that cannot be placed.
 pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     let file = files.join("image.tar");
-    image(&files.join("image"), &file)?;
-    let file = file.to_string_lossy();
+    image(&files.join("image"), &file, "greet")?;
+    let path = file.to_string_lossy();
     let says = |more: &[&str], succeeds: bool, said: &[&str]| -> Result {
-        let words = [&["run", "--image", &file], more].concat();
+        let words = [&["run", "--image", &path], more].concat();
         let (succeeded, out) = rhizo(&words)?;
         match succeeded == succeeds && said.iter().all(|s| out.contains(s)) {
             true => Ok(()),
@@ -79,10 +79,21 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
         Ok(out.lines().filter_map(id).collect())
     };
     let before = cells()?;
+    let new = "is new here, and there is no terminal to ask at: `--yes` lets it run";
+    says(&[], false, &["  command:     greet\n", new])?;
+    says(
+        &["--yes", "--", "/bin/greet"],
+        true,
+        &["first /bin/greet\n"],
+    )?;
     says(
         &[],
         true,
-        &["hello from libc, 1 argument, first greet\n", " exited 0"],
+        &[
+            "the image takes ",
+            "hello from libc, 1 argument, first greet\n",
+            " exited 0",
+        ],
     )?;
     let args = ["--", "/bin/greet", "a", "b"];
     says(
@@ -92,9 +103,9 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     )?;
     says(&["--entrypoint", "exit3"], true, &[" exited 3"])?;
     let ran = cells()?;
-    // Three cells more, and none of their templates.
-    if ran.len() != before.len() + 3 {
-        return Err(format!("three images run left {ran:?} beside {before:?}"));
+    // Four cells more, and none of their templates.
+    if ran.len() != before.len() + 4 {
+        return Err(format!("four images run left {ran:?} beside {before:?}"));
     }
     says(&["--", "gone"], false, &["the image has no program gone"])?;
     // Refused with its template loaded.
@@ -103,5 +114,14 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     match left == ran {
         true => Ok(()),
         false => Err(format!("a refused image left {left:?}, not {ran:?}")),
+    }?;
+    // Another image in its place is another question.
+    image(&files.join("other-image"), &file, "exit3")?;
+    says(&[], false, &["  command:     exit3\n", new])?;
+    let (_, log) = rhizo(&["audit", "tail"])?;
+    let answers = |by: &str| log.matches(&format!("\"answer\":\"{by}\"")).count();
+    match (answers("--yes"), answers("kept")) {
+        (1, 4) => Ok(()),
+        _ => Err(format!("one `--yes` and four kept answers, not `{log}`")),
     }
 }

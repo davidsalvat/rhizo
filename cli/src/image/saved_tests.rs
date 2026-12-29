@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-const OCI: &str = "application/vnd.oci.image.layer.v1.tar";
+pub(super) const OCI: &str = "application/vnd.oci.image.layer.v1.tar";
 
 fn sum(bytes: &[u8]) -> String {
     let hex = Sha256::digest(bytes)
@@ -26,13 +26,13 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     out.finish().unwrap()
 }
 
-fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
     [entries.concat(), vec![0; 1024]].concat()
 }
 
 /// The files of a layout, by name.
 #[derive(Clone, Default)]
-struct Layout(Vec<(String, Vec<u8>)>);
+pub(super) struct Layout(Vec<(String, Vec<u8>)>);
 
 impl Layout {
     /// Adds a part and returns what names it.
@@ -50,6 +50,16 @@ impl Layout {
 
     /// Adds an image of `layers`, and returns what names its manifest.
     fn image(&mut self, arch: &str, layers: &[(&str, Vec<u8>)]) -> Value {
+        self.image_saying(arch, layers, &json!({}))
+    }
+
+    /// [`Self::image`], whose configuration says `more` or something else.
+    pub(super) fn image_saying(
+        &mut self,
+        arch: &str,
+        layers: &[(&str, Vec<u8>)],
+        more: &Value,
+    ) -> Value {
         let ids: Vec<_> = layers.iter().map(|(_, l)| sum(l)).collect();
         let parts: Vec<_> = (layers.iter())
             .map(|(kind, l)| match kind.ends_with("gzip") {
@@ -57,17 +67,21 @@ impl Layout {
                 false => self.part(kind, l.clone()),
             })
             .collect();
-        let config = self.json(&config(arch, &ids));
+        let mut config = config(arch, &ids);
+        for (key, value) in more.as_object().into_iter().flatten() {
+            config["config"][key] = value.clone();
+        }
+        let config = self.json(&config);
         self.json(&json!({"schemaVersion": 2, "config": config, "layers": parts}))
     }
 
-    fn index(&mut self, parts: &[Value]) {
+    pub(super) fn index(&mut self, parts: &[Value]) {
         let index = json!({"schemaVersion": 2, "manifests": parts});
         self.0
             .push(("index.json".into(), index.to_string().into_bytes()));
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         let entries = self
             .0
             .iter()
