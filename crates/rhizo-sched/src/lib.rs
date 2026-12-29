@@ -412,7 +412,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
                     break;
                 };
                 match entry {
-                    Some(entry) => self.push(0, key, entry, true),
+                    Some(entry) => self.push(0, key, entry),
                     None => self.holes -= 1,
                 }
             }
@@ -574,34 +574,30 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     }
 
     /// Puts `entry`, known by `key`, at the end of `cpu`'s queue, with one
-    /// test of how entries share: by weight, one that `arrives` (it did not
-    /// just run) is not owed back what it did not use while idle, and one a
-    /// cap holds sleeps until its period ends.
+    /// test of how entries share: by weight, one a cap holds sleeps until its
+    /// period ends.
     #[inline(always)]
-    fn push(&mut self, cpu: usize, key: u32, entry: T, arrives: bool) {
+    fn push(&mut self, cpu: usize, key: u32, entry: T) {
         let cpu = match self.sets {
             Some(_) => self.fit(cpu, key),
             None => cpu,
         };
-        self.push_at(cpu, key, entry, arrives);
+        self.push_at(cpu, key, entry);
     }
 
     /// [`push`](Self::push) to `cpu`, which the entry may run on.
     #[inline(always)]
-    fn push_at(&mut self, cpu: usize, key: u32, entry: T, arrives: bool) {
+    fn push_at(&mut self, cpu: usize, key: u32, entry: T) {
         if self.share.by_weight() {
-            return self.push_by_weight(cpu, key, entry, arrives);
+            return self.push_by_weight(cpu, key, entry);
         }
         self.queue(cpu, key, entry);
     }
 
     /// [`push`](Self::push) while entries share by weight.
     #[inline(never)]
-    fn push_by_weight(&mut self, cpu: usize, key: u32, entry: T, arrives: bool) {
+    fn push_by_weight(&mut self, cpu: usize, key: u32, entry: T) {
         self.refresh();
-        if arrives {
-            self.share.arrive(cpu, key);
-        }
         self.enqueue(cpu, key, entry);
     }
 
@@ -664,7 +660,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             Some(_) => self.shortest_in(self.allowed(key)),
             None => self.shortest(),
         };
-        self.push_at(cpu, key, entry, true);
+        self.push_at(cpu, key, entry);
         cpu
     }
 
@@ -676,7 +672,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     pub fn requeue(&mut self, cpu: usize, entry: T) -> usize {
         let key = entry.key();
         let cpu = self.back_to(cpu, key);
-        self.push_at(cpu, key, entry, false);
+        self.push_at(cpu, key, entry);
         cpu
     }
 
@@ -889,7 +885,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             return false;
         };
         f(&mut entry);
-        self.push(cpu, key, entry, true);
+        self.push(cpu, key, entry);
         true
     }
 
@@ -961,14 +957,14 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         while let Some((_, _, key, Some(mut entry))) = self.sleeping.pop_front_if(|e| e.0 <= now) {
             self.trim();
             f(&mut entry);
-            self.push(cpu, key, entry, true);
+            self.push(cpu, key, entry);
         }
         while let Some(&(d, key)) = self.deadlines.first()
             && d <= now
         {
             if let Some(mut entry) = self.take_waiting(key) {
                 f(&mut entry);
-                self.push(cpu, key, entry, true);
+                self.push(cpu, key, entry);
             }
         }
     }
@@ -1002,8 +998,18 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     #[inline(always)]
     fn next_by_weight(&mut self, cpu: usize, now: u64) -> Option<T> {
         self.wake_due(cpu, now, |_| {});
-        let from = self.next_from(cpu)?;
+        let Some(from) = self.next_from(cpu) else {
+            self.nothing(cpu);
+            return None;
+        };
         self.take_by_weight(cpu, from..from + 1)
+    }
+
+    /// `cpu` finds nothing to run while entries share by weight.
+    #[cold]
+    fn nothing(&mut self, cpu: usize) {
+        self.refresh();
+        self.share.idle(cpu);
     }
 
     /// The queue `cpu` takes from: its own, or the one of its class whose
@@ -1026,7 +1032,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
         if self.share.by_weight() {
             self.wake_due(0, now, |_| {});
-            self.oldest(None, u64::MAX)?;
+            if !self.has_runnable() {
+                self.nothing(0);
+                return None;
+            }
             return self.take_by_weight(0, 0..self.queues.len());
         }
         self.wake_sleepers(0, now, |_| {});

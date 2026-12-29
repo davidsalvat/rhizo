@@ -464,6 +464,8 @@ fn a_move_refused_copies_nothing() {
         leave(&mut host, id, 16);
     }
     let mut held = Vec::new();
+    // The same free memory, whatever ran before.
+    crate::cell::drop_images();
     while memory::free_for_cells() > MIB / FRAME_SIZE {
         held.push(memory::alloc_for_cell(1).expect("free"));
     }
@@ -544,6 +546,8 @@ fn a_family_moves_with_room_for_one_copy() {
         };
         let (aside, copied) = (memory::RESERVE.frames(), COPIED.load(Ordering::Relaxed));
         let mut held = Vec::new();
+        // The same free memory, whatever ran before.
+        crate::cell::drop_images();
         while memory::free_for_cells() > MIB / FRAME_SIZE {
             held.push(memory::alloc_for_cell(1).expect("free"));
         }
@@ -642,6 +646,8 @@ fn a_template_without_room_refuses_after_the_others_copied() {
     assert!(!apart(&mut host, &copies), "shared copy-on-write");
 
     let mut held = Vec::new();
+    // The same free memory, whatever ran before.
+    crate::cell::drop_images();
     while memory::free_for_cells() > MIB / FRAME_SIZE {
         held.push(memory::alloc_for_cell(1).expect("free"));
     }
