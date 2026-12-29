@@ -141,7 +141,9 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
         let given = ["--dns", "1.1.1.1", "--egress", egress, "--net-rate", "1M"];
         let words = [&["run", "--yes", "--image", &path], &given[..]].concat();
         let (_, out) = rhizo(&words)?;
-        match out.contains(" exited 3") {
+        // Said before the start, which is not looked at: this program may
+        // end before its budget is set.
+        match out.contains("the image takes ") {
             true => Ok(out.contains("--dns 1.1.1.1: the cell cannot reach it")),
             false => Err(format!("`rhizo {}`: `{out}`", words.join(" "))),
         }
@@ -149,16 +151,12 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     if dns("udp:1.1.1.1:53")? || !dns("udp:9.9.9.9:53")? {
         return Err("`--dns` is not told of when, and only when, its policy bars it".into());
     }
-    docker(files, rhizo)
+    Ok(())
 }
 
 /// The image `docker save` writes of [`PYTHON`], of the store the host's
-/// Docker has (task 2.5).
-fn docker(files: &Path, rhizo: &Rhizo<'_>) -> Result {
-    if std::env::var_os("RHIZO_DOCKER").is_none() {
-        crate::report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped");
-        return Ok(());
-    }
+/// Docker has (task 2.5), run twice.
+pub(super) fn docker(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     let file = files.join("docker.tar");
     run(Command::new("docker").args(["pull", "--quiet", PYTHON]))?;
     run(Command::new("docker")
