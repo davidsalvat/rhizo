@@ -510,7 +510,7 @@ from its files.** The host's `kill` or `down` ends it. Control protocol 19.
 rhizo run --image FILE
   host    reads the index, the manifest and the configuration: the digest
   host    the operator's answer (D5): asked, kept or --yes
-  host -> kernel   run, files of image sha256:..., argv, env, directory
+  host -> kernel   run, files of image sha256:..., argv, env
   kernel  has it:  starts the cell
           has not: "no such image"
   host    reads the layers, sends them (load, as image sha256:...)

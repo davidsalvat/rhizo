@@ -23,7 +23,7 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 
 ## 3. A command without another load (control protocol: number from the coordinator)
 
-- [ ] 3.1 The lookup of an image's program in `rhizo-abi`, one name a step (D7). Verify: the host tests and the fuzz test of 2.3 run it there; `each_step_looks_up_one_name`.
+- [x] 3.1 The lookup of an image's program in `rhizo-abi`, one name a step (D7). Verify: the host tests and the fuzz test of 2.3 run it there; `each_step_looks_up_one_name`.
 - [ ] 3.1b Protocol 19: `load` as an image, not published, and `run` from its files by digest, which marks it as copied to another domain so that its files stay (D7). Verify: control and in-kernel tests of two commands of one image; of a secret of one run (argument, `--env`, `--file`, a file written) not found by the next; of two loads of one digest; of both requests refused to a scoped client; of two runs that map no frame in common; and of a write that copies after the image was killed and the other domain's cell ended.
 - [ ] 3.1c `rhizo run --image` on it, `ps`, `stats` and the texts (D7). Verify: control tests of two first runs at once, of a run after `kill`, and of a refusal for want of memory that names the image.
 - [ ] 3.2 A benchmark of a start from a loaded image, in `bench/README.md`. Verify: the metric in a `bench` run.
