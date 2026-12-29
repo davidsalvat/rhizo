@@ -55,6 +55,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_limited_copy_counts_what_it_writes),
     ktest_case!(running_copies_leave_memory_free_beside_a_limited_one),
     ktest_case!(a_childs_template_gives_its_limit_back),
+    ktest_case!(what_copies_share_of_a_template_stays_the_hosts),
     ktest_case!(a_reserved_root_resumes_beside_a_hog),
     ktest_case!(a_page_shared_as_it_comes_back_counts),
     ktest_case!(a_full_copy_of_a_template_resumes_beside_a_hog),
@@ -1743,6 +1744,122 @@ fn a_childs_template_gives_its_limit_back() {
     assert!(host.write_file(copy, b"/go", b""));
     until_said(&mut host, copy, b"exhausted\n");
     takes(&mut host, promised, 32);
+}
+
+/// Spec `isolation`, "Who has what copies share of a template that ended": in
+/// one domain and in two, below a parent that ends, and of a child frozen.
+fn what_copies_share_of_a_template_stays_the_hosts() {
+    templates_end_before_their_copies(); // what the kernel keeps from then on
+    let before = memory_balance();
+    templates_end_before_their_copies();
+    assert_eq!(memory_balance(), before, "all came back with the last copy");
+}
+
+/// One round of [`what_copies_share_of_a_template_stays_the_hosts`].
+fn templates_end_before_their_copies() {
+    /// Where the template and its copies are.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum At {
+        OneDomain,
+        TwoDomains,
+        /// Below a parent, that ends: the second copy is kept, as a root.
+        Parent,
+        /// As `Parent`, of a child that had its limit before it was frozen.
+        Child,
+    }
+    const MIB: u64 = 1 << 20;
+    const FILE: usize = 2 << 20;
+    const PAGES: u64 = 16 * MIB / FRAME_SIZE;
+    const HOLDS: u64 = PAGES + FILE as u64 / FRAME_SIZE;
+    let spec = |memory, on_parent_end| rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory,
+            cpu_ns: 1 << 40,
+            sockets: 8,
+            cells: 0,
+        },
+        on_parent_end,
+        ..Default::default()
+    };
+    let free = || memory::free_bytes() / FRAME_SIZE;
+    for at in [At::OneDomain, At::TwoDomains, At::Parent, At::Child] {
+        let mut host = Host::new();
+        // Room for all that is placed below each, and for the template beside.
+        let (parents, memory) = match at {
+            At::TwoDomains => (2, 24 * MIB),
+            _ => (1, 60 * MIB),
+        };
+        let parents: Vec<u32> = (0..parents)
+            .map(|_| {
+                let parent = spawn(&mut host, "idle", &[]);
+                let quota = Quota {
+                    memory,
+                    sockets: 32,
+                    ..Quota::DEFAULT
+                };
+                assert!(host.set_limits(parent, quota, 4));
+                parent
+            })
+            .collect();
+        let template = spawn(&mut host, "ballast", &[b"all", b"16", b"hold"]);
+        until_said(&mut host, template, b"filled\n");
+        assert!(host.write_file(template, b"/data", &alloc::vec![7; FILE]));
+        let below = spec(19 * MIB, rhizo_cap::OnParentEnd::Cascade);
+        let kept = spec(19 * MIB, rhizo_cap::OnParentEnd::Promote);
+        if at == At::Child {
+            host.place(template, parents[0], below.clone(), 0)
+                .expect("placed");
+        }
+        assert!(host.freeze(template));
+        match at {
+            At::TwoDomains => host.publish(template, true).expect("published"),
+            At::Parent => host
+                .place(template, parents[0], below.clone(), 0)
+                .expect("placed"),
+            At::OneDomain | At::Child => {}
+        }
+        let copies = [0, 1].map(|n| {
+            let copy = host.spawn_from_template(template, true, true);
+            let copy = copy.expect("a copy");
+            if at != At::OneDomain {
+                let parent = parents[n % parents.len()];
+                let spec = [&below, &kept][n].clone();
+                host.place(copy, parent, spec, 0).expect("placed");
+            }
+            copy
+        });
+        let counts = |host: &mut Host| copies.map(|c| host.charged_frames(c));
+        let before = (counts(&mut host), free());
+        for count in before.0 {
+            let count = count.expect("live");
+            let whole = at == At::Child;
+            assert_eq!(
+                count >= HOLDS,
+                whole,
+                "{at:?}: a copy counts {count} frames"
+            );
+            assert!(whole || count < 64, "{at:?}: a copy counts {count} frames");
+        }
+        match at {
+            At::OneDomain | At::TwoDomains => assert!(host.drop_template(template)),
+            At::Parent | At::Child => assert!(host.kill(parents[0])),
+        }
+        assert!(
+            host.tree().get(template).is_none(),
+            "{at:?}: the template ended"
+        );
+        let after = (counts(&mut host), free());
+        let ends = matches!(at, At::Parent | At::Child);
+        let same = [before.0[0].filter(|_| !ends), before.0[1]];
+        assert_eq!(after.0, same, "{at:?}: what lives counts as before");
+        assert!(after.1 >= before.1, "{at:?}: {before:?}, then {after:?}");
+        for copy in copies {
+            let gave = free() - after.1;
+            assert!(gave < HOLDS, "{at:?}: {gave} frames back, and a copy lives");
+            host.kill(copy); // `false` of one that ended with its parent
+        }
+        assert!(free() - after.1 >= HOLDS, "{at:?}: back with the last copy");
+    }
 }
 
 /// Suspends cell `id`, has another cell take all the memory it can, and
