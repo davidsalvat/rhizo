@@ -425,6 +425,11 @@ fn benchmarks(console: &mut impl Console) {
             "rhizo-volume-hit read_ns={hit}"
         );
     }
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-file make_ns={}",
+        make_file()
+    );
     // By the cell's own clock, so in timed runs only.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
         let _ = writeln!(

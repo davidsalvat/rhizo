@@ -190,7 +190,7 @@ impl Tables {
             self.put_back(dir, name, ino);
             return None;
         };
-        self.inodes[ino as usize] = None;
+        self.empty(ino);
         self.names -= NAME_COST + name.len() as u64;
         match kept {
             Kept::Socket(h) => {
@@ -322,7 +322,7 @@ impl Tables {
             && matches!(&self.inode(dir).node, Node::Dir { entries, .. } if entries.is_empty())
         {
             self.unname_sub(rhizo, dir);
-            self.inodes[dir as usize] = None;
+            self.empty(dir);
         }
         added
     }
