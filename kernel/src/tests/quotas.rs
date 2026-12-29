@@ -1332,7 +1332,9 @@ fn waits_for_a_report() {
     use rhizo_mm::paging::PageSize;
     static HELD: AtomicU64 = AtomicU64::new(0);
     fn hold(_: u64) -> u64 {
-        crate::balloon::hold_as_reported(1, 50_000_000, |n| HELD.store(n, Ordering::Release));
+        crate::balloon::hold_as_reported(1, crate::balloon::hold_a_while, |n| {
+            HELD.store(n, Ordering::Release)
+        });
         0
     }
     let fill = |host: &mut Host, bytes: u64| {

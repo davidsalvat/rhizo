@@ -152,17 +152,35 @@ pub(super) enum Unparked {
 /// permissions and references under a new root. [`Unparked::Refused`],
 /// leaving it parked, if memory cannot hold its tables.
 pub(super) fn unpark(live: &mut Live) -> Unparked {
+    unpark_from(live, KernelFrames)
+}
+
+/// [`unpark`] under the scheduler's lock: refused at once where that would
+/// wait or drop images. The caller does so without the lock, then tries
+/// again, as `last`. Out of line: an operation on a cell that is not
+/// parked carries none of it.
+#[inline(never)]
+pub(super) fn unpark_at_once(live: &mut Live, last: bool) -> Unparked {
+    unpark_from(live, ImageFrames::new(last))
+}
+
+fn unpark_from(live: &mut Live, mut frames: impl Frames) -> Unparked {
     let Some(list) = live.parked.take() else {
         return Unparked::Back;
     };
     let half = user::cell_kernel_half();
-    let built = match live.frames.is_family() {
-        // Those set aside for it.
-        _ if live.frames.limit() < Quota::NONE.frames() => live.frames.restoring(0, || {
-            list.unpark(&mut DirectMap, &mut cell_frames(&live.frames), &half)
-        }),
-        true => list.unpark(&mut DirectMap, &mut cell_frames(&live.frames), &half),
-        false => list.unpark(&mut DirectMap, &mut KernelFrames, &half),
+    let meter = &live.frames;
+    let limited = meter.limit() < Quota::NONE.frames();
+    let built = match limited || meter.is_family() {
+        true => {
+            let mut frames = Metered::<_> { frames, meter };
+            let build = || list.unpark(&mut DirectMap, &mut frames, &half);
+            match limited {
+                true => meter.restoring(0, build), // those set aside for it
+                false => build(),
+            }
+        }
+        false => list.unpark(&mut DirectMap, &mut frames, &half),
     };
     match built {
         Ok(pt) => {
@@ -177,6 +195,19 @@ pub(super) fn unpark(live: &mut Live) -> Unparked {
             Unparked::Refused
         }
     }
+}
+
+/// Tries `take` again, refused memory for a parked cell's tables, once
+/// there may be more: images dropped, closing sockets given way, then as
+/// the rounds of a balloon report come back. Called with no lock held, so
+/// `take` takes the scheduler's for each try only: the cell keeps its place
+/// there, and what wakes it meanwhile finds it.
+#[cold]
+#[inline(never)]
+pub(super) fn with_room<T>(take: impl FnMut() -> Option<T>) -> Option<T> {
+    drop_images();
+    closing_gives_way(0);
+    memory::after_report(take)
 }
 
 /// [`unpark`] for a look at `live`'s memory under the scheduler's lock,
@@ -197,4 +228,43 @@ pub(super) fn release(live: &mut Live) -> bool {
         list.release::<Format>(&mut DirectMap, &mut cell_frames(&live.frames))
     });
     true
+}
+
+/// What the in-kernel tests do from another CPU to a cell the host is
+/// operating on.
+#[cfg(feature = "ktest")]
+impl Host {
+    /// Runs `f` with other CPUs able to reach the cells, as during a run,
+    /// through [`look_from_here`].
+    pub fn beside_others<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        sched::RUNNING.store(&raw const self.shared as u64, Ordering::Release);
+        self.others = true;
+        let r = f(self);
+        self.others = false;
+        sched::RUNNING.store(0, Ordering::Release);
+        r
+    }
+}
+
+/// What this CPU does as it looks for cells during a run: those whose
+/// deadline passed wake, and so does cell `id`, as for a socket of its that
+/// changed. Waits for [`Host::beside_others`] to start, then 50 ms more for
+/// what it runs to be under way; what that is must end after this look.
+#[cfg(feature = "ktest")]
+pub fn look_from_here(id: u32) {
+    let shared = loop {
+        match sched::RUNNING.load(Ordering::Acquire) {
+            0 => core::hint::spin_loop(),
+            at => break at as *const Global<Shared>,
+        }
+    };
+    crate::balloon::hold_a_while();
+    // SAFETY: the address of the `shared` of the host `beside_others`
+    // borrows, which outlives this look (above).
+    let shared = unsafe { &*shared };
+    let (cpu, now) = (crate::arch::cpu::index(), now_ns());
+    shared.with(|s| {
+        s.sched.wake_due(cpu, now, |_| ());
+        NET.with(|_| sched::wake_one(s, cpu, now, id));
+    });
 }

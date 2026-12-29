@@ -522,7 +522,7 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
 
 /// Wakes cell `id`, or nudges it: under the sockets' lock too.
 #[inline(always)]
-fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
+pub(super) fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
     let look = |live: &mut Box<Live>| {
         live.cell.threads.wake_io();
         live.ready = live.ready.net_change(now);
