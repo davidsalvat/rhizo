@@ -210,6 +210,13 @@ impl Host {
         self.walks.ends = true;
     }
 
+    /// The promoted cell whose files are half copied, and the block of a file
+    /// its copies are at.
+    #[cfg(feature = "ktest")]
+    pub fn copying_files(&self) -> Option<(u32, usize)> {
+        self.walks.leaving.map(|(id, at)| (id, at.block()))
+    }
+
     /// Whether `end` waits for a walk: its cell's own, opened here if the
     /// cell is above more than a part's nodes, under no walk and above
     /// none, or one above it that still counts, or that goes over a top

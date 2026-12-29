@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
     ktest_case!(promoted_cells_have_files_of_their_own),
     ktest_case!(promoted_cells_at_their_limit_are_kept),
+    ktest_case!(a_promoted_cell_is_written_beside_and_killed_half_way),
     ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
@@ -589,6 +590,55 @@ fn promoted_cells_at_their_limit_are_kept() {
         for id in [a, b] {
             assert!(host.finished(id).is_none() && host.kill(id));
         }
+    }
+}
+
+/// Between two parts of the copies of a promoted cell's files, its fork
+/// writes the file: the cell keeps the bytes of before. Killed there, it
+/// gives back all it took.
+fn a_promoted_cell_is_written_beside_and_killed_half_way() {
+    half_way(true); // what the kernel keeps from then on
+    let before = memory_balance();
+    for killed in [false, true] {
+        half_way(killed);
+        assert_eq!(memory_balance(), before, "killed {killed}");
+    }
+}
+
+fn half_way(killed: bool) {
+    const SIZE: usize = 1 << 20;
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let parent = walks::root_for_many(&mut host);
+    let a = spawn(&mut host, "idle", &[]);
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; SIZE]));
+    walks::place_kept(&mut host, a, parent, walks::limits(6, 0));
+    let b = host.fork(a, 1).expect("fork")[0];
+    walks::place_many(&mut host, parent);
+    let ns = WALK_NS.swap(0, Ordering::Relaxed); // a block or a cell a part
+    assert!(host.kill(parent));
+    walks::go_on(&mut host, |h| {
+        h.copying_files().is_some_and(|(_, block)| block >= 100)
+    });
+    let (id, _) = host.copying_files().expect("half way");
+    let other = if id == a { b } else { a };
+    assert!(host.write_file(other, b"/data", &alloc::vec![9; SIZE]));
+    if killed {
+        assert!(host.kill(id));
+    }
+    walks::go_on(&mut host, |_| false);
+    WALK_NS.store(ns, Ordering::Relaxed);
+    let is = |h: &mut Host, id, byte| {
+        let file = h.read_file(id, b"/data").expect("live").expect("there");
+        file.len() == SIZE && file.iter().all(|&b| b == byte)
+    };
+    assert!(is(&mut host, other, 9), "what it wrote");
+    match killed {
+        true => assert!(host.finished(id).is_some()),
+        false => assert!(is(&mut host, id, 7), "as it was"),
+    }
+    for id in [a, b] {
+        assert!(host.finished(id).is_some() || host.kill(id));
     }
 }
 

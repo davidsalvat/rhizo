@@ -32,6 +32,13 @@ pub struct Templates<'a> {
     pub ended: &'a [HeldFiles],
 }
 
+impl Leaving {
+    /// The next block of the inode it is at.
+    pub fn block(&self) -> usize {
+        self.block
+    }
+}
+
 impl Templates<'_> {
     /// The records each has of inode `ino`: a copy's files keep their
     /// numbers.
