@@ -3456,6 +3456,10 @@ mod fair_shares {
         }
     }
 
+    /// How many CPUs, the domains' weights, and each cell's domain and weight
+    /// in it.
+    type Mix = (usize, &'static [u32], &'static [(u32, u64)]);
+
     /// What [`all_busy`] saw.
     #[derive(Debug)]
     struct Seen {
@@ -3583,7 +3587,7 @@ mod fair_shares {
     /// more time but has as much.
     #[test]
     fn cells_go_where_there_is_less() {
-        let mixes: [(usize, &[u32], &[(u32, u64)]); 2] = [
+        let mixes: [Mix; 2] = [
             (
                 8,
                 &[5, 137, 3889, 9955],
@@ -3812,7 +3816,7 @@ mod fair_shares {
     /// are owed stays.
     #[test]
     fn small_cells_lose_nothing_as_they_go_about() {
-        let all: [(usize, &[u32], &[(u32, u64)]); 2] = [
+        let all: [Mix; 2] = [
             (
                 4,
                 &[1686, 3427, 6702],
@@ -4016,16 +4020,16 @@ mod fair_shares {
             .expect("the heavy one");
         for turn in 1..200 {
             let now = turn * SLICE_NS;
-            for c in 0..4 {
+            for (c, held) in held.iter_mut().enumerate() {
                 if c == gang {
                     // Two CPUs run it.
                     s.charge(c, 0, SLICE_NS, now);
                     s.charge((c + 1) % 4, 0, SLICE_NS, now);
                 } else {
-                    let k = held[c].take().expect("work");
+                    let k = held.take().expect("work");
                     assert_ne!(k, 0);
                     s.requeue_charged(c, k, || (SLICE_NS, now));
-                    held[c] = s.next(c, now);
+                    *held = s.next(c, now);
                 }
                 parts_add_up(&mut s);
                 assert_eq!(s.shares().cells[0].on, gang as u32);
