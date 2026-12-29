@@ -770,10 +770,12 @@ pub trait Share {
         false
     }
 
-    /// Moves one entry that waits on `cpu` to the least loaded CPU of
-    /// `allowed` with number `arrival`: the one that has waited longest for its
-    /// weight, of a few looked at, with which that has less than half of what
-    /// `cpu` has. Returns the number it had and its new CPU.
+    /// Moves one entry that waits on `cpu` to a better CPU of `allowed` with
+    /// number `arrival`: the one that has waited longest for its weight, of a
+    /// few looked at. Better is the least loaded, if with the entry it has
+    /// less than half of what `cpu` has, or else the one that gave most for
+    /// its load, if `cpu` is far behind it. Returns the number the entry had
+    /// and its new CPU.
     fn hand_over(&mut self, _cpu: usize, _allowed: u64, _arrival: u64) -> Option<(u64, usize)> {
         None
     }
