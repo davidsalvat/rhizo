@@ -54,12 +54,13 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rhizo_abi::start::NoStart;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
 use rhizo_control::part::PART_ENTRIES;
 use rhizo_control::{
-    Body, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement, Request,
-    Run, State, Stats, VERSION,
+    Body, Budgets, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement,
+    Request, Run, State, Stats, VERSION,
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
@@ -140,6 +141,8 @@ struct Entry {
     watchers: Vec<u32>,
     /// What a loaded cell takes when it is resumed.
     pending: Option<Pending>,
+    /// The digest a template was loaded under as an image.
+    digest: Option<[u8; 32]>,
     /// The export id of its last tracked save, 0 if none (design D2 of
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
@@ -235,6 +238,12 @@ struct Server {
     /// Saves and loads asked while one moves, not started: they hold
     /// nothing yet.
     waiting: Vec<Waiting>,
+    /// The run at hand, if its image's program is still being loaded.
+    starting: Option<Starting>,
+    /// Those that are, each in its turn, and the one that is whole, asked
+    /// again.
+    starts: VecDeque<Starting>,
+    started: Option<Result<cell::Start, NoStart>>,
     /// Counts that stopped, freed in parts.
     old_counts: Option<rhizo_sched::Counts>,
 }
@@ -303,6 +312,18 @@ struct Waiting {
     scope: Option<u32>,
     request: Request,
 }
+
+/// A run whose image's program is being loaded.
+struct Starting {
+    id: u32,
+    /// When it came, in cycles.
+    t0: u64,
+    run: Box<Run>,
+    start: cell::Start,
+}
+
+/// Programs that may be on their way to cells at once.
+const STARTS_MAX: usize = 32;
 
 /// The control channel: the serial line until the host connects to the
 /// vsock stream, and that stream from then on (design D2 of
@@ -388,6 +409,9 @@ pub fn serve() {
         opened: None,
         arrived: None,
         waiting: Vec::new(),
+        starting: None,
+        starts: VecDeque::new(),
+        started: None,
         old_counts: None,
     };
     // Cells may talk to the host's network as soon as they start, as their
@@ -452,7 +476,7 @@ pub fn serve() {
             .host
             .free_counts(&mut server.old_counts, cell::PART_NS);
         server.expire();
-        let transfer = server.part() | server.go_on();
+        let transfer = server.part() | server.go_on() | server.start_part();
         // Else a save's record would wait behind cells' output.
         let recording = server.recording();
         if moves && !recording {
@@ -540,6 +564,24 @@ pub fn serve() {
     }
 }
 
+/// `files` with what `run` says a cell starts with besides.
+fn with_files(mut files: rhizo_fs::Fs, run: &Run) -> Result<rhizo_fs::Fs, (Error, String)> {
+    if run.input {
+        files
+            .host_input()
+            .map_err(|e| (Error::Failed, format!("standard input: {e:?}")))?;
+    }
+    for (path, data) in &run.files {
+        files.put_file(path, data).map_err(|e| {
+            (
+                Error::Failed,
+                format!("{}: {e:?}", String::from_utf8_lossy(path)),
+            )
+        })?;
+    }
+    Ok(files)
+}
+
 impl Server {
     /// Reads what the host sent up to its next request, cells' bytes for
     /// `most` ns ([`cell::read_frames`]); returns the time those took. Reads
@@ -557,6 +599,9 @@ impl Server {
             self.forget_stored();
             // Their replies would be lost with the connection that asked.
             self.waiting.clear();
+            for s in core::mem::take(&mut self.starts) {
+                self.release(&Request::Run(*s.run));
+            }
             if let Some(m) = self.moving.take() {
                 let names = m.names(self);
                 self.release_all(&names);
@@ -638,6 +683,10 @@ impl Server {
             });
             return shutdown;
         }
+        if let Some(s) = self.starting.take() {
+            self.starts.push_back(Starting { id, t0, ..s });
+            return shutdown;
+        }
         self.release_all(&names);
         reply(id, ns, outcome);
         shutdown
@@ -674,6 +723,31 @@ impl Server {
         }
         self.asks.moved(now_ns() - from);
         self.moving.is_some() || !self.waiting.is_empty()
+    }
+
+    /// Goes on with the oldest of the programs being loaded, as
+    /// [`part`](Self::part) does with a transfer; whole or refused, its run is
+    /// asked again. Returns whether one is left.
+    fn start_part(&mut self) -> bool {
+        let ns = match self.host.any_ready() {
+            true => self.asks.left_ns(),
+            false => ASKS_NS,
+        };
+        if self.starts.is_empty() || ns == 0 {
+            return !self.starts.is_empty();
+        }
+        let from = now_ns();
+        let mut s = self.starts.pop_front().expect("one is left");
+        match s.start.part(from + ns) {
+            Ok(true) => self.starts.push_back(s),
+            end => {
+                self.started = Some(end.map(|_| s.start));
+                self.begin(s.id, Ok(Request::Run(*s.run)), s.t0);
+                self.started = None;
+            }
+        }
+        self.asks.moved(now_ns() - from);
+        !self.starts.is_empty()
     }
 
     /// Replies to the transfer in progress, whose bytes all moved or which
@@ -743,6 +817,73 @@ impl Server {
             .map_err(|_| (Error::NoCell, String::new()))
     }
 
+    /// The cell `run` starts, not placed yet; `None` if its program is still
+    /// being loaded.
+    fn spawn(&mut self, run: &Run) -> Result<Option<u32>, (Error, String)> {
+        let no_start = |e: NoStart| (Error::Failed, format!("{e}"));
+        if let Some(started) = self.started.take() {
+            let cell = started.and_then(|s| s.finish(&mut self.host));
+            return cell.map(Some).map_err(no_start);
+        }
+        if let Some(digest) = &run.digest {
+            let template = self.image(digest).ok_or_else(|| {
+                let why = String::from("no image is loaded under this digest");
+                (Error::NoImage, why)
+            })?;
+            if self.starts.len() == STARTS_MAX {
+                let why = "programs of other cells are being loaded: ask again later";
+                return Err((Error::Full, String::from(why)));
+            }
+            if run.argv.is_empty() {
+                return Err((Error::Invalid, String::from("no program is named")));
+            }
+            let files = self.host.image_files(template).expect("a template");
+            let files = with_files(files, run)?;
+            let (argv, envp) = (run.argv.clone(), run.envp.clone());
+            let mut start = cell::Start::new(files, argv, envp)
+                .ok_or_else(|| (Error::Failed, String::from("no number is left for it")))?;
+            // A program of a common size is whole by then.
+            if start.part(now_ns() + ASKS_NS).map_err(no_start)? {
+                self.starting = Some(Starting {
+                    id: 0,
+                    t0: 0,
+                    run: Box::new(run.clone()),
+                    start,
+                });
+                return Ok(None);
+            }
+            return start.finish(&mut self.host).map(Some).map_err(no_start);
+        }
+        let image = cell::find_image(&run.image)
+            .filter(|i| !i.is_empty())
+            .ok_or((Error::NoImage, String::from_utf8_lossy(&run.image).into()))?;
+        let files = match run.files_from.as_slice() {
+            b"" => Some(cell::no_files()),
+            b"cpython-files" => cell::cpython_files(),
+            b"dynamic-files" => cell::dynamic_files(),
+            _ => None,
+        }
+        .ok_or((
+            Error::NoImage,
+            String::from_utf8_lossy(&run.files_from).into(),
+        ))?;
+        let files = with_files(files, run)?;
+        let argv: Vec<&[u8]> = run.argv.iter().map(Vec::as_slice).collect();
+        let envp: Vec<&[u8]> = run.envp.iter().map(Vec::as_slice).collect();
+        self.host
+            .spawn_with_env(image, &argv, &envp, files, true, false)
+            .map(Some)
+            .map_err(|e| (Error::Failed, format!("{e:?}")))
+    }
+
+    /// The template loaded as the image of `digest`.
+    fn image(&self, digest: &[u8; 32]) -> Option<u32> {
+        self.cells.iter().find_map(|e| match e.place {
+            Place::Template(t) if e.digest.as_ref() == Some(digest) => Some(t),
+            _ => None,
+        })
+    }
+
     fn run(&mut self, id: u32, run: Run) -> Outcome {
         // A builder is a root of its own domain holding nothing from any
         // cell (design D5 of `add-cell-modules`).
@@ -761,44 +902,22 @@ impl Server {
         } else {
             Some(self.target(&run.placement)?)
         };
-        let image = cell::find_image(&run.image)
-            .filter(|i| !i.is_empty())
-            .ok_or((Error::NoImage, String::from_utf8_lossy(&run.image).into()))?;
-        let mut files = match run.files_from.as_slice() {
-            b"" => Some(cell::no_files()),
-            b"cpython-files" => cell::cpython_files(),
-            b"dynamic-files" => cell::dynamic_files(),
-            _ => None,
-        }
-        .ok_or((
-            Error::NoImage,
-            String::from_utf8_lossy(&run.files_from).into(),
-        ))?;
-        if run.input {
-            files
-                .host_input()
-                .map_err(|e| (Error::Failed, format!("standard input: {e:?}")))?;
-        }
-        for (path, data) in &run.files {
-            files.put_file(path, data).map_err(|e| {
-                (
-                    Error::Failed,
-                    format!("{}: {e:?}", String::from_utf8_lossy(path)),
-                )
-            })?;
-        }
-        let argv: Vec<&[u8]> = run.argv.iter().map(Vec::as_slice).collect();
-        let envp: Vec<&[u8]> = run.envp.iter().map(Vec::as_slice).collect();
-        let cell = self
-            .host
-            .spawn_with_env(image, &argv, &envp, files, true, false)
-            .map_err(|e| (Error::Failed, format!("{e:?}")))?;
+        let Some(cell) = self.spawn(&run)? else {
+            return Ok(Body::None); // replied to at the end
+        };
         if let Some((parent, spec)) = to
             && let Err(e) = self.host.place(cell, parent, spec, 0)
         {
             self.host.kill(cell);
             self.reap();
             return Err(tree::tree_error(e));
+        }
+        if run.budgets != Budgets::NONE
+            && let Err(refused) = self.set_budgets(cell, run.budgets)
+        {
+            self.host.kill(cell);
+            self.reap();
+            return Err(refused);
         }
         if let Err(refused) = self.grant_accels(self.next, cell, &run.accel) {
             self.host.kill(cell);
@@ -877,6 +996,7 @@ impl Server {
             lost: 0,
             watchers: Vec::new(),
             pending: None,
+            digest: None,
             tracked: 0,
             signal: None,
             counted: None,

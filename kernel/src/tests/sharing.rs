@@ -35,7 +35,7 @@ pub(super) const ALL: &[TestCase] = &[
 const MIB: u64 = 1 << 20;
 /// Pages a cell may copy, or the kernel take, without that being the
 /// copies of a write over one MiB (256 pages).
-const NOISE: u64 = 64 * FRAME_SIZE;
+pub(super) const NOISE: u64 = 64 * FRAME_SIZE;
 
 /// A `scoped` cell mapping the first `pages` pages of `path` in `files`, a
 /// root of its own domain.
@@ -76,7 +76,7 @@ fn map_again(host: &mut Host, id: u32, round: usize) -> u64 {
 }
 
 /// Runs until cell `id` has printed exactly `out` and sleeps.
-fn until_asleep_with(host: &mut Host, id: u32, out: &[u8]) {
+pub(super) fn until_asleep_with(host: &mut Host, id: u32, out: &[u8]) {
     while host.output(id) != Some(out) || !host.asleep(id) {
         assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
         host.step();

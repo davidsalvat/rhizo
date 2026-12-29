@@ -530,6 +530,32 @@ impl Server {
         Ok(false)
     }
 
+    /// Fetches a template and keeps it as the image of `digest` (design D7 of
+    /// `add-images`).
+    pub(super) fn load_image(
+        &mut self,
+        size: u64,
+        from: rhizo_control::Host,
+        digest: [u8; 32],
+    ) -> Outcome {
+        if self.image(&digest).is_some() {
+            return Err((Error::Invalid, String::from("this image is loaded already")));
+        }
+        if !self.fetch(size, true, from, &Placement::root(), &[])? {
+            return Ok(Body::Bytes(0)); // replied to at the end
+        }
+        if matches!(self.arrived, Some((cell::Loaded::Bundle(_), ..))) {
+            return Err((Error::Invalid, String::from("an image is one cell")));
+        }
+        let loaded = self.load(true, Placement::root(), Default::default())?;
+        if let Body::Cell(id) = loaded {
+            let entry = self.entry(id)?;
+            entry.image = image_name(&digest).into_bytes();
+            entry.digest = Some(digest);
+        }
+        Ok(loaded)
+    }
+
     /// Leaves `loaded`, which the load at hand refused, to go back in parts.
     fn refused(&mut self, loaded: cell::Loaded) {
         let (size, crc) = self.fetched.unwrap_or_default();
@@ -632,6 +658,7 @@ impl Server {
             lost: 0,
             watchers: Vec::new(),
             pending,
+            digest: None,
             tracked: 0,
             signal: None,
             counted: None,
@@ -748,6 +775,15 @@ impl Server {
     }
 }
 
+/// What an image is listed as.
+pub(super) fn image_name(digest: &[u8; 32]) -> String {
+    let mut name = String::from("sha256:");
+    for b in digest {
+        name += &format!("{b:02x}");
+    }
+    name
+}
+
 /// A listing that memory cannot hold.
 pub(super) fn no_memory(error: Error) -> (Error, String) {
     (error, String::from("the list does not fit"))
@@ -759,7 +795,8 @@ pub(super) fn transfer_of(request: &Request) -> Option<Option<u32>> {
         Request::Save { .. }
         | Request::SaveViews { .. }
         | Request::SaveTree { .. }
-        | Request::Load { .. } => Some(None),
+        | Request::Load { .. }
+        | Request::LoadImage { .. } => Some(None),
         Request::Scoped { root, request, .. } => transfer_of(request).map(|_| Some(*root)),
         _ => None,
     }
@@ -768,7 +805,7 @@ pub(super) fn transfer_of(request: &Request) -> Option<Option<u32>> {
 /// Whether `request` is a load, scoped or not.
 pub(super) fn is_load(request: &Request) -> bool {
     match request {
-        Request::Load { .. } => true,
+        Request::Load { .. } | Request::LoadImage { .. } => true,
         Request::Scoped { request, .. } => is_load(request),
         _ => false,
     }

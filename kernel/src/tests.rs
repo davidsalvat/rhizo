@@ -65,6 +65,7 @@ mod smp;
 mod snapshots;
 mod speculation;
 mod stack;
+mod start;
 mod threads;
 mod usage;
 mod views;
@@ -94,6 +95,7 @@ const AREAS: &[&[TestCase]] = &[
     libc::ALL,
     cpu::ALL,
     exec::ALL,
+    start::ALL,
     files::ALL,
     disk::ALL,
     volumes::ALL,
