@@ -60,7 +60,7 @@ fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
     raw(b'x', b"pax", b"", &data)
 }
 
-fn merged(limits: Limits, layers: &[&[Vec<u8>]]) -> Result<Tree, String> {
+pub fn merged(limits: Limits, layers: &[&[Vec<u8>]]) -> Result<Tree, String> {
     let mut tree = Tree::new(limits);
     for layer in layers {
         let mut bytes = layer.concat();
