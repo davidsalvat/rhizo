@@ -204,10 +204,9 @@ pub(super) fn run_slice(
     barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
         match park::unpark(&mut live) {
-            // Its tables do not fit: it ends as a fault on memory would.
             park::Unparked::Refused => {
-                live.short = short(&live.frames);
-                give_back(shared, cpu, live, Back::End(Ending::Fault));
+                let back = signals::refused(&mut live, now);
+                give_back(shared, cpu, live, back);
                 return;
             }
             park::Unparked::Kept => {

@@ -1606,7 +1606,8 @@ type Asked = (rhizo_control::Egress, Option<rhizo_control::Egress>);
 
 /// Gives cell `id`, just made by `run` or `load`, the network budget and
 /// deadline `place` asks for, then the egress `asked` held back (design
-/// D7 of `add-budgets-v2`). If either is refused the cell is killed.
+/// D7 of `add-budgets-v2`). If either is refused the cell is killed, unless
+/// it ended before: then there is nothing to hold.
 fn give_budgets(
     client: &mut Client,
     id: u32,
@@ -1632,13 +1633,24 @@ fn give_budgets(
         }
         Ok(())
     };
-    give(client).map_err(|e| {
+    give(client).or_else(|e| {
+        if has_ended(client, id) {
+            return Ok(());
+        }
         let killed = match client.call(&Request::Kill(id)) {
             Ok(_) => "killed".to_string(),
             Err(k) => format!("not killed either: {k}"),
         };
-        format!("cell {id}'s budget: {e}; the cell is {killed}")
+        Err(format!("cell {id}'s budget: {e}; the cell is {killed}"))
     })
+}
+
+fn has_ended(client: &mut Client, id: u32) -> bool {
+    let Ok(Body::List(cells)) = client.list(&Request::List).map(|r| r.body) else {
+        return false;
+    };
+    let cell = cells.iter().find(|c| c.id == id);
+    cell.is_some_and(|c| matches!(c.state, State::Exited(_) | State::Fault | State::Killed))
 }
 
 #[cfg(test)]

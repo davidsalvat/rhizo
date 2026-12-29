@@ -20,6 +20,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_parked_cell_is_woken_short_of_memory),
     ktest_case!(a_parked_cell_is_signalled_short_of_memory),
     ktest_case!(a_signal_that_wakes_nothing_leaves_a_parked_cell),
+    ktest_case!(a_signal_a_cell_ignores_leaves_it_waiting),
+    ktest_case!(a_signal_waits_for_a_parked_cells_memory),
+    ktest_case!(a_host_wake_up_with_nothing_to_end_leaves_a_cell_waiting),
+    ktest_case!(a_signal_that_ends_a_parked_cell_ends_it),
     ktest_case!(sigkill_ends_a_parked_cell_short_of_memory),
     ktest_case!(notices_kept_for_a_parked_cell_stay_bounded),
     ktest_case!(parking_leaves_the_tables_it_frees),
@@ -610,6 +614,121 @@ fn a_signal_that_wakes_nothing_leaves_a_parked_cell() {
         ended(&host, id),
         (Ending::Exit(0), "ready\npending 1\n".into())
     );
+}
+
+/// What the cells of `peers wait` wait for.
+const WAITS: [&[u8]; 3] = [b"input", b"futex", b"nap"];
+
+/// Cell `peers wait how`, parked in its wait, with a handler for `SIGUSR1`
+/// and its standard input written by the host.
+fn parked_in(host: &mut Host, how: &[u8]) -> u32 {
+    let mut files = rhizo_fs::Fs::default();
+    files.host_input().expect("standard input");
+    let argv: &[&[u8]] = &[b"peers", b"wait", how];
+    let image = crate::cell::test_image("peers");
+    let id = host.spawn_with_files(image, argv, files, true, false);
+    let id = id.expect("spawn");
+    while host.output(id) != Some(b"ready\n") {
+        host.step();
+    }
+    park_when_waiting(host, id);
+    id
+}
+
+/// Sends `sig` to cell `id` as another cell would, and runs the host for
+/// 50 ms.
+fn signal_and_run(host: &mut Host, id: u32, sig: u8) {
+    assert!(Host::file_signal(id, sig), "filed");
+    host.post_notices();
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+}
+
+/// Cell `id` of [`parked_in`] is given what it waits for, if a signal did
+/// not end its wait, and ends having run its handler `handled` times.
+fn serves(host: &mut Host, id: u32, how: &[u8], handled: u32) {
+    if how == b"input" {
+        assert_eq!(host.input(id, Some(b"x")), Some(Ok(())));
+    }
+    host.run_until(crate::cell::now_ns() + 2_000_000_000, |h| {
+        h.finished(id).is_some()
+    });
+    let end = match how {
+        b"input" => "input 1 errno 0",
+        b"futex" => "futex -1 errno 4",
+        _ => "nap -1 errno 4",
+    };
+    let out = alloc::format!("ready\n{end} handled {handled}\n");
+    assert_eq!(ended(host, id), (Ending::Exit(0), out));
+}
+
+/// Spec `snapshots`, "A signal a cell ignores": a cell parked as it waits
+/// for its input, on a futex or until a deadline is sent `SIGCHLD`, which
+/// it ignores, short of memory. It waits on, parked, and serves after.
+fn a_signal_a_cell_ignores_leaves_it_waiting() {
+    for how in WAITS {
+        let mut host = Host::new();
+        let id = parked_in(&mut host, how);
+        let held = take_all();
+        signal_and_run(&mut host, id, 17);
+        let waits = (host.is_parked(id), host.waits(id));
+        give_back(held);
+        assert_eq!(waits, (true, true), "{how:?}");
+        if how != b"input" {
+            assert!(Host::file_signal(id, 10), "filed");
+            host.post_notices();
+        }
+        serves(&mut host, id, how, u32::from(how != b"input"));
+    }
+}
+
+/// Spec `snapshots`, "Woken short of memory", the wait for it: the same
+/// cells are sent an ignored signal, then one they handle. They wait on,
+/// parked, for as long as their tables do not fit, then run the handler.
+fn a_signal_waits_for_a_parked_cells_memory() {
+    for how in WAITS {
+        let mut host = Host::new();
+        let id = parked_in(&mut host, how);
+        let held = take_all();
+        signal_and_run(&mut host, id, 17);
+        signal_and_run(&mut host, id, 10);
+        let waits = (host.is_parked(id), host.waits(id));
+        give_back(held);
+        assert_eq!(waits, (true, true), "{how:?}");
+        // No one wakes it again: it finds its memory by itself.
+        host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+        assert!(!host.is_parked(id), "{how:?} has its memory back");
+        serves(&mut host, id, how, 1);
+    }
+}
+
+/// Spec `snapshots`, "Woken by the host": a cell parked as it waits for its
+/// input is woken by the host, with no deadline to end, short of memory. It
+/// waits on, parked, and serves.
+fn a_host_wake_up_with_nothing_to_end_leaves_a_cell_waiting() {
+    let mut host = Host::new();
+    let id = parked_in(&mut host, b"input");
+    let held = take_all();
+    let woken = host.wake(id);
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let waits = (host.is_parked(id), host.waits(id));
+    give_back(held);
+    assert_eq!((woken, waits), (true, (true, true)));
+    serves(&mut host, id, b"input", 0);
+}
+
+/// Spec `snapshots`, "A signal that ends a parked cell": one whose default
+/// action ends the cell ends it by that signal, short of memory too.
+fn a_signal_that_ends_a_parked_cell_ends_it() {
+    for how in WAITS {
+        let mut host = Host::new();
+        let id = parked_in(&mut host, how);
+        let held = take_all();
+        signal_and_run(&mut host, id, 15);
+        let finished = host.finished(id).is_some();
+        give_back(held);
+        assert!(finished, "{how:?} ended");
+        assert_eq!(ended(&host, id).0, Ending::Signal(15), "{how:?}");
+    }
 }
 
 /// Spec `snapshots`, "Woken short of memory": `SIGKILL` sent to a parked

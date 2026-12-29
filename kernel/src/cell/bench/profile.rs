@@ -1,6 +1,7 @@
 //! `bench-cell` with `profile`: where the time of a cell goes.
 
 use super::*;
+use rhizo_hal::PhysicalMemory;
 
 /// `bench-cell` with `profile`: the cost of a copy-on-write fault and the
 /// breakdowns of the workloads (spec `profiling`), measured apart from the
@@ -63,6 +64,16 @@ const SAMPLED_ROUNDS: usize = if cfg!(feature = "sampling") { 5 } else { 1 };
 #[cfg(feature = "sampling")]
 const SAMPLE_ROOM: usize = 1 << 16;
 
+/// Reads a word of every page of the kernel's image. The host maps a page of
+/// the VM at its first use: one first used while a breakdown runs would add
+/// microseconds to the part that touches it, by where the linker put things.
+fn read_kernel_pages() {
+    let (start, end) = crate::arch::boot::layout::kernel_phys();
+    for page in (start..end).step_by(FRAME_SIZE as usize) {
+        core::hint::black_box(DirectMap.read_u64(page));
+    }
+}
+
 /// Runs `f` with every part accounted and prints its breakdown (spec
 /// `profiling`): the parts, the scopes entered, and the system calls that
 /// took most time. `per_trap` is the cost of one entry into cell code and
@@ -76,6 +87,7 @@ fn breakdown(
     f: impl FnOnce(),
 ) {
     use core::fmt::Write;
+    read_kernel_pages();
     cost::start(cost::ALL);
     #[cfg(feature = "sampling")]
     let (sampler, period) = cost::start_sampling(SAMPLE_ROOM);
