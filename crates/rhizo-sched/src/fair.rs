@@ -511,10 +511,11 @@ impl Dom {
 
     /// It comes to CPU `q`, none of its cells there: as far ahead of the
     /// clock, in CPU time, or behind it, as it was when it left. If it left
-    /// the CPU it last ran on too, that comes along. None is ahead by more
+    /// the CPU its cell comes `from`, or the one it last ran on, that comes
+    /// along. None is ahead by more
     /// than a slice on each CPU and two more: a longer lead is a clock that
     /// went round while it slept.
-    fn come(&mut self, q: usize, clocks: &[Clock]) {
+    fn come(&mut self, q: usize, from: u32, clocks: &[Clock]) {
         let lead = |lane: &Lane, q: usize| {
             let lead = lane.account.vtime.wrapping_sub(clocks[q].vtime);
             let lead = if before(lead, 0) { 0 } else { lead };
@@ -522,7 +523,11 @@ impl Dom {
             let most = most.saturating_mul(clocks.len() as u64 + 2);
             lane.account.time(lead.min(most))
         };
-        let home = self.home as usize;
+        let left = self.lanes.get(from as usize);
+        let home = match left.is_some_and(|l| l.count == 0) {
+            true => from as usize,
+            false => self.home as usize,
+        };
         let (mut ahead, mut owed) = (lead(&self.lanes[q], q), self.lanes[q].owed);
         if home != q && self.lanes[home].count == 0 {
             let left = &mut self.lanes[home];
@@ -929,7 +934,7 @@ impl Share for Fair {
         }
         for d in 0..self.domains.len() {
             if self.domains[d].on != 0 {
-                self.part_out(d);
+                self.part_out(d, NOWHERE);
             }
         }
     }
@@ -1144,10 +1149,6 @@ impl Share for Fair {
         let account = &mut self.cells[i].account;
         lane.queued -= account.share;
         account.leave(lane.clock);
-        if lane.count == account.share {
-            // What its domain is owed here goes along, though it did not run.
-            self.domains[d as usize].home = cpu as u32;
-        }
         self.count(i, to);
         self.move_to(i, to);
         self.queue_at(i, to, slot.key, arrival);
@@ -1701,12 +1702,13 @@ impl Fair {
         if to != NOWHERE {
             dom.add(to, share);
         }
-        self.part_out(d);
+        self.part_out(d, from);
     }
 
     /// Parts the weight of domain `d` anew among the CPUs, by the shares of
-    /// its cells that count on each.
-    fn part_out(&mut self, d: usize) {
+    /// its cells that count on each. One of them counted on `from` until now,
+    /// or nowhere.
+    fn part_out(&mut self, d: usize, from: u32) {
         let dom = &mut self.domains[d];
         let (cpus, mut on, mut comes) = (self.clocks.len(), dom.on, 0u64);
         while on != 0 {
@@ -1735,7 +1737,7 @@ impl Fair {
             comes |= u64::from(was == 0) << q;
         }
         while comes != 0 {
-            dom.come(comes.trailing_zeros() as usize, &self.clocks);
+            dom.come(comes.trailing_zeros() as usize, from, &self.clocks);
             comes &= comes - 1;
         }
     }
@@ -3278,13 +3280,13 @@ mod fair_shares {
             }
             // Cell 2 waits on `home`, so that the others both go to `cpu`.
             for (to, key) in [(home, 2), (cpu, stays), (cpu, moves)] {
-                assert_eq!(s.requeue(to, key), to);
+                s.enqueue(to, key, key);
             }
             let mut got = [0u32; 3];
             for _ in 0..100 {
                 let key = slice(&mut s, cpu, &mut now);
                 got[key as usize] += 1;
-                s.requeue(cpu, key);
+                s.enqueue(cpu, key, key);
             }
             assert!(got[0].abs_diff(got[1]) <= 2, "{home} {stolen}: {got:?}");
         }
@@ -3316,26 +3318,70 @@ mod fair_shares {
         }
     }
 
-    /// Runs `cells`, each its domain, one of equal weight, which all share
-    /// alike and always have work, on `cpus` CPUs whose slices do not end
-    /// together. Returns the least part of its due that a cell got, and the
-    /// longest that one waited, in slices of its due.
-    fn all_busy(cpus: usize, cells: &[u32], slices: u64, seed: u64) -> (f64, f64) {
-        let domains = *cells.iter().max().expect("some") + 1;
-        let of = |d: u32| cells.iter().filter(|&&c| c == d).count() as u64;
+    /// Of `cpus` CPUs' time, what each cell of these weights is due: by
+    /// weight, at most one CPU, and what those leave shared again.
+    fn due(cpus: usize, weights: &[f64]) -> Vec<f64> {
+        let mut due = vec![0.0; weights.len()];
+        let mut open: Vec<usize> = (0..weights.len()).collect();
+        loop {
+            let left = cpus as f64 - (weights.len() - open.len()) as f64;
+            let sum: f64 = open.iter().map(|&i| weights[i]).sum();
+            let (full, rest): (Vec<_>, Vec<_>) =
+                open.iter().partition(|&&i| weights[i] * left >= sum);
+            full.iter().for_each(|&i| due[i] = 1.0);
+            if full.is_empty() {
+                rest.iter().for_each(|&i| due[i] = weights[i] * left / sum);
+            }
+            if full.is_empty() || rest.is_empty() {
+                return due;
+            }
+            open = rest;
+        }
+    }
+
+    /// What [`all_busy`] saw.
+    #[derive(Debug)]
+    struct Seen {
+        /// The least part of its due that a cell got, three slices more
+        /// counted for each.
+        least: f64,
+        /// The least that a cell due a whole CPU got.
+        whole: f64,
+        /// The longest that one waited, in slices of its due.
+        wait: f64,
+        /// How many went to another CPU, for each slice.
+        moves: f64,
+    }
+
+    /// Runs `cells`, each its domain and its weight in it, which always have
+    /// work, on `cpus` CPUs whose slices do not end together, for `slices`;
+    /// `domains` are the domains' weights.
+    fn all_busy(
+        cpus: usize,
+        domains: &[u32],
+        cells: &[(u32, u64)],
+        slices: u64,
+        seed: u64,
+    ) -> Seen {
+        let sum = |d: u32| cells.iter().filter(|c| c.0 == d).map(|c| c.1).sum::<u64>();
         let mut s: Scheduler<u32, Fair> = Scheduler::fair(cpus);
-        for (k, &d) in (0..).zip(cells) {
-            s.shares().set_cell(k, d, WHOLE / of(d), Vec::new());
+        for (d, &weight) in (0..).zip(domains) {
+            s.shares().set_domain(d, weight);
+        }
+        for (k, &(d, weight)) in (0..).zip(cells) {
+            let share = WHOLE / sum(d) * weight;
+            s.shares().set_cell(k, d, share, Vec::new());
         }
         (0..cells.len() as u32).for_each(|k| _ = s.place(k));
-        // None is due more than a CPU: no domain has a cell alone.
-        let due = |d: u32| (cpus as f64 / f64::from(domains) / of(d) as f64).min(1.0);
+        let weight =
+            |&(d, w): &(u32, u64)| f64::from(domains[d as usize]) * w as f64 / sum(d) as f64;
+        let due = due(cpus, &cells.iter().map(weight).collect::<Vec<_>>());
         let mut got = vec![0u64; cells.len()];
         let mut last = vec![0u64; cells.len()];
         // When each CPU's slice ends, and whose it is.
         let mut ends: Vec<(u64, Option<u32>)> =
             (0..cpus as u64).map(|c| (c * SLICE_NS / 9, None)).collect();
-        let (mut wait, mut lens) = (0f64, vec![0; cpus]);
+        let (mut wait, mut moves, mut lens) = (0f64, 0, vec![0; cpus]);
         // Up to a fifth longer each, as slices are.
         let mut x = seed | 1;
         let mut longer = || {
@@ -3351,14 +3397,15 @@ mod fair_shares {
                 break;
             }
             if let Some(k) = ran {
-                s.requeue_charged(cpu, k, || (lens[cpu], now));
+                let to = s.requeue_charged(cpu, k, || (lens[cpu], now));
+                moves += u64::from(to != cpu);
                 got[k as usize] += lens[cpu];
                 last[k as usize] = now;
             }
             let next = s.next(cpu, now);
             if let Some(k) = next.map(|k| k as usize) {
                 let waited = (now - last[k]) as f64 / SLICE_NS as f64;
-                wait = wait.max(waited * due(cells[k]));
+                wait = wait.max(waited * due[k]);
             }
             // With nothing to run, it looks again soon.
             let run = match next {
@@ -3368,29 +3415,138 @@ mod fair_shares {
             lens[cpu] = run;
             ends[cpu] = (now + run, next);
         }
-        let parts = got.iter().zip(cells);
-        let parts = parts.map(|(&g, &d)| g as f64 / (slices * SLICE_NS) as f64 / due(d));
-        (parts.fold(f64::INFINITY, f64::min), wait)
+        let all = (slices * SLICE_NS) as f64;
+        let part = |more: u64| {
+            let parts = got.iter().zip(&due);
+            parts.map(move |(&g, &due)| ((g + more * SLICE_NS) as f64 / all / due, due))
+        };
+        let whole = part(0).filter(|p| p.1 == 1.0);
+        Seen {
+            least: part(3).map(|p| p.0).fold(f64::INFINITY, f64::min),
+            whole: whole.map(|p| p.0).fold(f64::INFINITY, f64::min),
+            wait,
+            moves: moves as f64 / (slices * cpus as u64) as f64,
+        }
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
-        /// Two to six roots of equal weight, each with two to five cells
-        /// that always have work, however they come to the CPUs' queues:
-        /// each cell gets two fifths of its due at least, and waits no more
-        /// than five slices of it. No more, as the queues hold as many cells
-        /// each, not as much weight.
+        /// One to six roots, each with one to five cells that always have
+        /// work, of any weights, however they come: each cell gets three
+        /// quarters of its due at least, less three slices, one due a whole
+        /// CPU nearly all of it, and none waits more than five slices of its
+        /// due. Few change CPU.
         #[test]
         fn every_cell_runs_whatever_the_queues_hold(
             cpus in 2usize..=8,
-            cells in prop::collection::vec(2usize..=5, 2..=6)
-                .prop_map(|of| (0u32..).zip(of).flat_map(|(d, n)| vec![d; n]).collect::<Vec<_>>())
-                .prop_shuffle(),
+            most in prop::sample::select(vec![1u32, 3, 30, 10_000]),
+            domains in prop::collection::vec((0f64..1.0, prop::collection::vec(0f64..1.0, 1..=5)), 1..=6),
+            order: u64,
             seed: u64,
         ) {
-            let (least, wait) = all_busy(cpus, &cells, 1000, seed);
-            prop_assert!(least >= 0.4, "{least} of its due");
-            prop_assert!(wait <= 5.0, "waited {wait} slices of its due");
+            let weight = |part: f64| 1 + (part * f64::from(most)) as u32;
+            let weights: Vec<u32> = domains.iter().map(|d| weight(d.0)).collect();
+            let cells = (0u32..).zip(&domains);
+            let cells = cells.flat_map(|(d, of)| of.1.iter().map(move |&w| (d, weight(w).into())));
+            let mut cells: Vec<(u32, u64)> = cells.collect();
+            // In some other order.
+            let len = cells.len();
+            (0..len).for_each(|i| cells.swap(i, (order >> i) as usize % len));
+            let seen = all_busy(cpus, &weights, &cells, 2000, seed);
+            prop_assert!(seen.least >= 0.75, "{seen:?}");
+            prop_assert!(seen.whole >= 0.95, "{seen:?}");
+            prop_assert!(seen.wait <= 5.0, "{seen:?}");
+            prop_assert!(seen.moves <= 0.2, "{seen:?}");
+        }
+    }
+
+    /// Cells of one weight, one or two more than the CPUs, or one more than
+    /// twice as many: no way to queue them is even, and yet all get the same.
+    #[test]
+    fn cells_that_do_not_divide_evenly_take_turns() {
+        for n in [5, 6, 9] {
+            for one_domain in [false, true] {
+                let domains = vec![100; if one_domain { 1 } else { n }];
+                let cells: Vec<_> = (0..n as u32)
+                    .map(|k| (if one_domain { 0 } else { k }, 1))
+                    .collect();
+                let seen = all_busy(4, &domains, &cells, 4000, 1);
+                assert!(seen.least >= 0.95, "{n}, {one_domain}: {seen:?}");
+            }
+        }
+    }
+
+    /// Runs a cell of weight 10,000 and `busy` of weight 100 that always have
+    /// work, and `light` of weight 100 that run for `run` and sleep for
+    /// `nap`, on `cpus` CPUs; all are roots, and the light ones always wake
+    /// on CPU 0, where the heavy one starts. Returns the part of a CPU that
+    /// the heavy one, the least of the busy ones and the least of the light
+    /// ones got, and the longest that a light one waited, in slices.
+    fn light_beside_heavy(cpus: usize, busy: u32, light: u32, run: u64, nap: u64) -> [f64; 4] {
+        let mut s: Scheduler<u32, Fair> = Scheduler::fair(cpus);
+        let cells = 1 + busy + light;
+        for k in 0..cells {
+            s.shares().set_domain(k, if k == 0 { 10_000 } else { 100 });
+            s.shares().set_cell(k, k, WHOLE, Vec::new());
+        }
+        (0..cells).for_each(|k| _ = s.place(k));
+        let mut ends: Vec<(u64, u64, Option<u32>)> = (0..cpus as u64)
+            .map(|c| (c * SLICE_NS / 9, 0, None))
+            .collect();
+        let mut got = vec![0u64; cells as usize];
+        let mut ready = vec![0u64; cells as usize];
+        let mut longest = 0;
+        let until = 4000 * SLICE_NS;
+        loop {
+            let cpu = (0..cpus).min_by_key(|&c| ends[c].0).expect("a CPU");
+            let (now, ns, ran) = ends[cpu];
+            if now > until {
+                break;
+            }
+            if let Some(k) = ran {
+                got[k as usize] += ns;
+                if k <= busy {
+                    s.requeue_charged(cpu, k, || (ns, now));
+                } else {
+                    s.charge(cpu, k, ns, now);
+                    s.sleep(k, now + nap);
+                }
+            }
+            s.wake_due(0, now, |&mut k| ready[k as usize] = now);
+            let next = s.next(cpu, now);
+            let ns = match next {
+                Some(k) if k > busy => {
+                    longest = longest.max(now - ready[k as usize]);
+                    run
+                }
+                Some(_) => SLICE_NS,
+                None => 50_000,
+            };
+            ends[cpu] = (now + ns, ns, next);
+        }
+        let part = |k: u32| got[k as usize] as f64 / until as f64;
+        let least = |of: core::ops::Range<u32>| of.map(part).fold(f64::INFINITY, f64::min);
+        let longest = longest as f64 / SLICE_NS as f64;
+        [part(0), least(1..busy + 1), least(busy + 1..cells), longest]
+    }
+
+    /// Light cells that run briefly and sleep, and always wake on the CPU of
+    /// a heavy one, get their due beside others that always have work, or as
+    /// much as they can use if they wait for one slice each time. The heavy
+    /// one keeps its CPU.
+    #[test]
+    fn light_cells_do_not_wait_behind_a_heavy_one() {
+        const MS: u64 = 1_000_000;
+        for (cpus, busy, light) in [(4, 4, 1), (4, 4, 6), (4, 8, 20), (8, 12, 10)] {
+            for (run, nap) in [(MS, 5 * MS), (MS, MS / 10), (5 * MS, MS)] {
+                let due = (cpus as f64 - 1.0) / f64::from(busy + light);
+                let can = run as f64 / (run + nap + SLICE_NS) as f64;
+                let got = light_beside_heavy(cpus, busy, light, run, nap);
+                let case = std::format!("{cpus} {busy} {light} {run} {nap}: {got:?}");
+                assert!(got[0] >= 0.95, "the heavy one, {case}");
+                assert!(got[2] >= 0.75 * due.min(can), "of {due}, {can}, {case}");
+                assert!(got[1] >= 0.75 * due, "the busy ones, {case}");
+            }
         }
     }
 
