@@ -173,11 +173,15 @@ One constant. What it costs:
 
 - A cell that uses few files pays nothing: the tables grow with use.
 - The first change in a copy copies the table of entries, 8 bytes each and one
-  count to raise each: 31 us with the files of `python` (on the host), once per
-  copy that opens a file. At 16,384 it is 131 KB and about 90 us, by the same
-  slope.
+  count to raise each: 131 KB and 97 us for a full one (24 us at 4,096; on the
+  host), once per copy that opens a file. Its first change of a directory
+  copies that directory's entries: at most 0.3 ms more, for one that holds all
+  16,383 (0.04 ms at 4,096).
   The memory for it is asked for and counted (`bound-file-copies`), so a fork
   bomb is refused, not served.
+- Taking away a mounted copy of 16,183 files walks and frees them in one
+  step: 1.5 ms with 1,000 descriptors open in it (0.2 ms at 4,096), of a
+  10 ms slice.
 - The largest a cell can make the tables is 164 KB, 66 KB today. The names
   and targets count against its memory (`NAME_COST` and their bytes).
 

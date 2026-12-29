@@ -150,7 +150,7 @@ fn a_copied_directory_shares_its_names() {
     copy.unlink(None, &name(1), false).unwrap();
     copy.end_grant();
     let took = HELD.get().1 - start;
-    assert!(took < 256 << 10, "{took} bytes");
+    assert!(took < 64 * INODES_MAX as i64, "{took} bytes");
 }
 
 /// What a change to a shared directory asks for covers what its copy takes,
