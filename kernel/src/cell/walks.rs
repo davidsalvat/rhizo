@@ -55,8 +55,6 @@ pub(super) struct Walks {
     /// The cells ends promoted, in the order their walks go: one walk goes
     /// over one after another.
     promoted: VecDeque<Promoted>,
-    /// How far the files of the promoted cell a part stopped in are copied.
-    leaving: Option<(u32, Leaving)>,
     /// The promoted top whose cells end, not admitted ([`HOST`]: none).
     ending: u32,
     /// A part runs: how cells share the CPUs, computed from the whole tree,
@@ -75,6 +73,8 @@ struct Promoted {
     from: u32,
     /// Its handles passed the exposure check.
     admitted: bool,
+    /// The cell of it a part stopped in, and how far its files are copied.
+    leaving: Option<(u32, Leaving)>,
 }
 
 #[derive(Debug)]
@@ -142,7 +142,6 @@ impl Walks {
             ends: false,
             counting: Vec::new(),
             promoted: VecDeque::new(),
-            leaving: None,
             ending: HOST,
             in_part: false,
             unshared: false,
@@ -214,7 +213,8 @@ impl Host {
     /// its copies are at.
     #[cfg(feature = "ktest")]
     pub fn copying_files(&self) -> Option<(u32, usize)> {
-        self.walks.leaving.map(|(id, at)| (id, at.block()))
+        let (id, at) = self.walks.promoted.front()?.leaving?;
+        Some((id, at.block()))
     }
 
     /// Whether `end` waits for a walk: its cell's own, opened here if the
@@ -459,6 +459,7 @@ impl Host {
                 top: p,
                 from: top,
                 admitted,
+                leaving: None,
             });
         }
         ended.unfit.reverse();
@@ -586,14 +587,15 @@ impl Host {
         let to = self.tree.get().get(p.top).map_or(HOST, |n| n.parent());
         let own = to != HOST || {
             // Its files come after its pages, which its limit may refuse.
-            let begun = self.walks.leaving.take().filter(|l| l.0 == id);
+            let begun = p.leaving.filter(|l| l.0 == id);
             let mut at = begun.map_or(Leaving::default(), |l| l.1);
             let files = match begun.is_some() || self.unshare(id) {
                 true => self.own_files(id, &mut at, || late(start)),
                 false => Owned::NoMemory,
             };
             if files == Owned::Part {
-                self.walks.leaving = Some((id, at));
+                let p = self.walks.promoted.front_mut().expect("it is moved");
+                p.leaving = Some((id, at));
                 return false;
             }
             files == Owned::All

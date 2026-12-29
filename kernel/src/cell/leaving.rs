@@ -23,7 +23,9 @@ impl Host {
     }
 
     /// Goes on from `at` with the copies cell `id`, which does not run, takes
-    /// of what it shares of its files, until `late`.
+    /// of what it shares of its files, until `late`. Not inlined: an end that
+    /// promotes no cell does without its stack.
+    #[inline(never)]
     pub(super) fn own_files(
         &mut self,
         id: u32,

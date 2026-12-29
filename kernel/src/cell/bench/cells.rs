@@ -1551,6 +1551,7 @@ pub(super) fn crowd() -> [u64; 6] {
 /// The end of a parent whose two children, a cell with 8 MiB of files of its
 /// own and its fork, are promoted: the first takes copies of the files
 /// (change `copy-files-on-move`).
+#[inline(never)] // the figures before it keep their stack
 pub(super) fn promote_files() -> u64 {
     const MIB: u64 = 1 << 20;
     let mut samples = Vec::with_capacity(ROUNDS);
