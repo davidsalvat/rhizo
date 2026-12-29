@@ -173,6 +173,7 @@ impl<F: EntryFormat> Machine<F> {
         space::map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, RO, FRAME_SIZE, user).unwrap();
         let mut fs = rhizo_fs::Fs::new();
         fs.put_file(b"/f", &[7; 5000]).unwrap();
+        fs.symlink(b"f", None, b"/l").unwrap();
         let how = rhizo_fs::OpenFlags {
             read: true,
             write: true,
@@ -181,6 +182,7 @@ impl<F: EntryFormat> Machine<F> {
             truncate: false,
             append: false,
             directory: false,
+            nofollow: false,
         };
         assert_eq!(fs.open(None, b"/f", how, 2).unwrap() as u64, FILE_FD);
         Self {
@@ -372,7 +374,7 @@ const SHAPES: [u64; 40] = {
     w[6] = 16; // LEN
     w[7] = SPARE; // IOV
     w[8] = 64;
-    w[9] = u64::from_le_bytes(*b"/d\0\0\0\0\0\0"); // SUBDIR
+    w[9] = u64::from_le_bytes(*b"/d\0/l\0\0\0"); // SUBDIR, LINK
     (w[12], w[13]) = (IOV, 1); // MSG
     w[18] = 100_000; // TIME: 0.1 ms, or 0.1 s where it is a `timeval`
     w[20] = 1 << 10; // SET: a signal
@@ -397,6 +399,7 @@ const POLL: u64 = DATA + 23 * 8;
 const CLONE: u64 = DATA + 24 * 8;
 const ACTION: u64 = DATA + 35 * 8;
 const SUBDIR: u64 = DATA + 9 * 8;
+const LINK: u64 = SUBDIR + 3;
 /// Room of the cell's own, for results.
 const SPARE: u64 = DATA + 2048;
 /// Where [`Machine::open_every_kind`] gets its descriptors.
@@ -424,6 +427,8 @@ const SOUND: &[(u64, [u64; 6])] = &[
     (2, [PATH, 0, 0, 0, 0, 0]), (4, [PATH, SPARE, 0, 0, 0, 0]), // open, stat
     (3, [PEER, 0, 0, 0, 0, 0]), (5, [FILE_FD, SPARE, 0, 0, 0, 0]), // close, fstat
     (6, [PATH, SPARE, 0, 0, 0, 0]), (7, [POLL, 1, 0, 0, 0, 0]), // lstat, poll
+    (88, [PATH, NEW, 0, 0, 0, 0]), (89, [LINK, SPARE, 64, 0, 0, 0]), // symlink, readlink
+    (266, [PATH, AT_FDCWD, NEW, 0, 0, 0]), (267, [AT_FDCWD, LINK, SPARE, 64, 0, 0]), // symlinkat, readlinkat
     (8, [FILE_FD, 9, 0, 0, 0, 0]), // lseek
     (9, [0, 0x3000, 3, 0x22, u64::MAX, 0]), (9, [0, 0x1000, 1, 2, FILE_FD, 0]), // mmap
     (10, [DATA, 0x1000, 3, 0, 0, 0]), (11, [HEAP, 0x1000, 0, 0, 0, 0]), // mprotect, munmap
@@ -605,6 +610,8 @@ fn pointer_calls(p: u64, n: u64) -> Vec<(u64, u64, [u64; 6])> {
         (56, 257, [cwd, p, 0x42, 0, 0, 0]),          // openat (O_CREAT)
         (34, 258, [cwd, p, 0o755, 0, 0, 0]),         // mkdirat
         (35, 263, [cwd, p, 0, 0, 0, 0]),             // unlinkat
+        (36, 266, [p, cwd, p, 0, 0, 0]),             // symlinkat
+        (78, 267, [cwd, p, p, 64, 0, 0]),            // readlinkat
         (49, 80, [p, 0, 0, 0, 0, 0]),                // chdir
         (48, 269, [cwd, p, 0, 0, 0, 0]),             // faccessat
         (79, 262, [cwd, p, DATA, 0, 0, 0]),          // newfstatat (path)
@@ -887,10 +894,11 @@ fn file_calls(arch: Arch) -> impl Strategy<Value = Vec<Call>> {
     // x86_64: read, write, close, fstat, poll, lseek, mmap, pread64,
     // pwrite64, readv, writev, pipe, dup, dup2, fcntl, ftruncate,
     // getdents64, getcwd, chdir, epoll_wait, epoll_ctl, openat, mkdirat,
-    // unlinkat, renameat, eventfd2, newfstatat, ioctl, connect, bind.
+    // unlinkat, renameat, eventfd2, newfstatat, ioctl, connect, bind,
+    // symlinkat, readlinkat.
     let nr = [
         0u64, 1, 3, 5, 7, 8, 9, 17, 18, 19, 20, 22, 32, 33, 72, 77, 217, 79, 80, 232, 233, 257,
-        258, 263, 264, 290, 262, 16, 42, 49,
+        258, 263, 264, 290, 262, 16, 42, 49, 266, 267,
     ];
     let nr = nr.into_iter().filter_map(|nr| same_call(nr, arch));
     let nr = prop::sample::select(nr.collect::<Vec<_>>());

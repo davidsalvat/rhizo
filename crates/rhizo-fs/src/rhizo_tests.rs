@@ -10,6 +10,7 @@ const RDONLY: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 
 fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {

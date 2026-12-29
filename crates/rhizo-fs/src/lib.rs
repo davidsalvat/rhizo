@@ -501,6 +501,9 @@ pub struct OpenFlags {
     pub truncate: bool,
     pub append: bool,
     pub directory: bool,
+    /// The link itself, if the last name is one: fails (`Loop`), or opens it
+    /// with [`O_PATH_FLAG`].
+    pub nofollow: bool,
 }
 
 /// `fstat` data.

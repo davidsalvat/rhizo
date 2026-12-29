@@ -207,6 +207,51 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "links",
+        "make: ok ok ok ok ok ok EEXIST EEXIST ENOENT ENOENT ENOENT ENAMETOOLONG ok ok\n\
+         file: file, itself link link, target d/f, size 3, mode 777\n\
+         dir: directory, itself link link, target d, size 1, mode 777\n\
+         dir/: directory, itself directory directory, target EINVAL\n\
+         dir/up: file, itself link link, target ../d/f, size 6, mode 777\n\
+         dangling: ENOENT, itself link link, target none, size 4, mode 777\n\
+         absolute: ENOENT, itself link link, target /none/such, size 10, mode 777\n\
+         loop: ELOOP, itself link link, target loop, size 4, mode 777\n\
+         d: directory, itself directory directory, target EINVAL\n\
+         file/: ENOTDIR, itself ENOTDIR, target ENOTDIR\n\
+         none: ENOENT, itself ENOENT, target ENOENT\n\
+         listed: ./ ../ absolute@ d/ dangling@ dir@ file@ loop@\n\
+         read: 2 d/ EINVAL EFAULT ENOENT\n\
+         lstat: link, stat: file\n\
+         open file, to read: file\n\
+         open file, O_NOFOLLOW: ELOOP\n\
+         open d/f, O_NOFOLLOW: file\n\
+         open dir/f, O_NOFOLLOW: file\n\
+         open dir/, O_NOFOLLOW: directory\n\
+         open dir, O_NOFOLLOW | O_DIRECTORY: ENOTDIR\n\
+         open file, O_PATH: file\n\
+         open file, O_PATH | O_NOFOLLOW: link\n\
+         open dir, O_PATH | O_NOFOLLOW | O_DIRECTORY: ENOTDIR\n\
+         open dangling, O_CREAT | O_EXCL: EEXIST\n\
+         open dangling, O_CREAT | O_NOFOLLOW: ELOOP\n\
+         open loop, O_CREAT: ELOOP\n\
+         dangling: ENOENT, itself link link, target none, size 4, mode 777\n\
+         open dangling, O_CREAT: file\n\
+         dangling: file, itself link link, target none, size 4, mode 777\n\
+         none: file, itself file file, target EINVAL\n\
+         the link itself: 3 d/f EBADF ENOTDIR ENOTDIR ok 3 ok\n\
+         from a descriptor: 6 ENOENT EBADF\n\
+         access: ELOOP ok 0\n\
+         run: ELOOP ok\n\
+         mkdir: EEXIST ok\n\
+         rename: ok ok ok ENOTDIR\n\
+         loop: file, itself file file, target EINVAL\n\
+         dir: ENOENT, itself link link, target /none/such, size 10, mode 777\n\
+         file: ENOENT, itself link link, target d/f, size 3, mode 777\n\
+         remove: ENOTDIR ENOTDIR ok ok\n\
+         listed: ./ ../ d/ file@ loop none\n",
+        Ending::Exit(0),
+    ),
+    (
         "locks",
         "flock: ok ok EAGAIN ok EAGAIN ok ok EINVAL\n\
          ranges: ok ok ok ok EAGAIN\n\

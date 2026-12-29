@@ -15,6 +15,7 @@ mod devices;
 mod exec;
 mod execve;
 mod files;
+mod links;
 mod locks;
 mod maps;
 mod packets;
@@ -371,6 +372,8 @@ impl Abi {
                 | Sys::Getdents64
                 | Sys::Mkdirat
                 | Sys::Mkdir
+                | Sys::Symlinkat
+                | Sys::Symlink
                 | Sys::Unlinkat
                 | Sys::Unlink
                 | Sys::Rmdir
@@ -595,8 +598,10 @@ impl Abi {
             Some(Sys::Rseq) => -ENOSYS,
             Some(Sys::Prlimit64) => rlimit(cx, &cell.quota, a[1], a[3]),
             Some(Sys::Getrlimit) => rlimit(cx, &cell.quota, a[0], a[1]),
-            // No symbolic links exist.
-            Some(Sys::Readlink | Sys::Readlinkat) => -ENOENT,
+            Some(Sys::Readlink) => links::readlinkat(cx, AT_FDCWD, a[0], a[1], a[2]),
+            Some(Sys::Readlinkat) => links::readlinkat(cx, a[0], a[1], a[2], a[3]),
+            Some(Sys::Symlink) => links::symlinkat(cx, a[0], AT_FDCWD, a[1]),
+            Some(Sys::Symlinkat) => links::symlinkat(cx, a[0], a[1], a[2]),
             // Cells run as root of their own world: uid, gid 0; no parent.
             Some(Sys::Ids | Sys::Getppid) => 0,
             // Files keep fixed modes (0644, directories 0755): the mask
@@ -620,8 +625,10 @@ impl Abi {
             },
             Some(Sys::Fstat) => files::fstat(cx, self.arch, a[0], a[1]),
             Some(Sys::Newfstatat) => files::newfstatat(cx, self.arch, a[0], a[1], a[2], a[3]),
-            Some(Sys::Stat | Sys::Lstat) => {
-                files::newfstatat(cx, self.arch, AT_FDCWD, a[0], a[1], 0)
+            Some(Sys::Stat) => files::newfstatat(cx, self.arch, AT_FDCWD, a[0], a[1], 0),
+            Some(Sys::Lstat) => {
+                let flags = files::AT_SYMLINK_NOFOLLOW;
+                files::newfstatat(cx, self.arch, AT_FDCWD, a[0], a[1], flags)
             }
             Some(Sys::Openat) => files::openat(cx, self.arch, cell, a[0], a[1], a[2]),
             Some(Sys::Open) => files::openat(cx, self.arch, cell, AT_FDCWD, a[0], a[1]),
@@ -697,9 +704,9 @@ impl Abi {
             }
             Some(Sys::Fcntl) => files::fcntl(cx, (cell.pid, cell.id), a[0], a[1], a[2]),
             Some(Sys::Flock) => locks::flock(cx, cell.id, a[0], a[1]),
-            Some(Sys::Faccessat) => files::faccessat(cx, a[0], a[1], a[2]),
-            Some(Sys::Faccessat2) => files::faccessat(cx, a[0], a[1], a[2]),
-            Some(Sys::Access) => files::faccessat(cx, AT_FDCWD, a[0], a[1]),
+            Some(Sys::Faccessat) => files::faccessat(cx, a[0], a[1], a[2], 0),
+            Some(Sys::Faccessat2) => files::faccessat(cx, a[0], a[1], a[2], a[3]),
+            Some(Sys::Access) => files::faccessat(cx, AT_FDCWD, a[0], a[1], 0),
             Some(Sys::SchedYield) => {
                 cell.regs_mut().gpr[0] = 0;
                 return Outcome::Yield;
