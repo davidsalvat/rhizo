@@ -1,0 +1,32 @@
+name: Two ways to start an image
+on:
+  push:
+    branches: [two-ways-to-start]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - name: The machine
+        run: ls -l /dev/kvm; echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+      - name: The image
+        run: |
+          image=python:3.13-slim@$(grep -o 'sha256:[0-9a-f]\{64\}' xtask/src/control/images.rs | head -1)
+          docker pull -q "$image"; docker save -o "$RUNNER_TEMP/python.tar" "$image"
+      - run: cargo build --release -p rhizo-cli
+      - run: python3 probe/run.py "$RUNNER_TEMP/python.tar" 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
+      - if: failure()
+        run: |
+          [ -f ci.log ] || touch ci.log
+          echo "::error title=log::$(tail -c 3000 ci.log | sed -e 's/%/%25/g' | tr '\n' '|')"

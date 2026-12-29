@@ -763,6 +763,10 @@ fn files(run: &args::Run) -> Result<Vec<Put>, String> {
 fn template(run: &args::Run) -> Result<Run, String> {
     let (image, files_from, argv0) = match run.template.as_str() {
         "python" => ("cpython", "cpython-files", "/usr/bin/python3"),
+        name if name.starts_with("image:") => {
+            let (_, path) = name.rsplit_once(':').unwrap();
+            (path, name, path)
+        }
         name => (name, "", name),
     };
     Ok(Run {

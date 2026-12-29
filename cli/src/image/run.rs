@@ -59,9 +59,7 @@ pub fn start(
     });
     // Whatever came of it: the cell keeps its share. The first ends it, the
     // second takes it out of the list.
-    if cells.end(client, template).is_ok() {
-        let _ = client.call(&Request::Kill(template));
-    }
+    cells.keep();
     let reply = reply?;
     match &reply.body {
         Body::Cells(made) if made.len() == 1 => Ok((made[0], reply)),

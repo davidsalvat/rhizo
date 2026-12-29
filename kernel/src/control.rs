@@ -761,10 +761,22 @@ impl Server {
         } else {
             Some(self.target(&run.placement)?)
         };
-        let image = cell::find_image(&run.image)
-            .filter(|i| !i.is_empty())
-            .ok_or((Error::NoImage, String::from_utf8_lossy(&run.image).into()))?;
+        let of_image = run.files_from.strip_prefix(b"image:").map(|r| {
+            let n = r.split(|&b| b == b':').next().unwrap();
+            core::str::from_utf8(n).unwrap().parse::<u32>().unwrap()
+        });
+        let image: &'static [u8] = match of_image {
+            Some(_) => b"",
+            None => cell::find_image(&run.image)
+                .filter(|i| !i.is_empty())
+                .ok_or((Error::NoImage, String::from_utf8_lossy(&run.image).into()))?,
+        };
+        let from = match of_image {
+            Some(n) => Some(self.cells[self.index(n)?].cell),
+            None => None,
+        };
         let mut files = match run.files_from.as_slice() {
+            _ if from.is_some() => self.host.template_files(from.unwrap()),
             b"" => Some(cell::no_files()),
             b"cpython-files" => cell::cpython_files(),
             b"dynamic-files" => cell::dynamic_files(),
@@ -791,8 +803,8 @@ impl Server {
         let envp: Vec<&[u8]> = run.envp.iter().map(Vec::as_slice).collect();
         let cell = self
             .host
-            .spawn_with_env(image, &argv, &envp, files, true, false)
-            .map_err(|e| (Error::Failed, format!("{e:?}")))?;
+            .spawn_either(from.map(|_| run.image.as_slice()), image, &argv, &envp, files)
+            .map_err(|e| (Error::Failed, e))?;
         if let Some((parent, spec)) = to
             && let Err(e) = self.host.place(cell, parent, spec, 0)
         {

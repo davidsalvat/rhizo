@@ -790,6 +790,33 @@ impl Host {
         Ok(id)
     }
 
+    pub fn template_files(&self, id: u32) -> Option<Fs> {
+        self.templates.iter().find(|(c, ..)| c.id == id).map(|(_, fs, _)| fs.clone())
+    }
+
+    pub fn spawn_either(
+        &mut self,
+        path: Option<&[u8]>,
+        image: &'static [u8],
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        files: Fs,
+    ) -> Result<u32, alloc::string::String> {
+        match path {
+            Some(p) => {
+                let t = now_ns();
+                let f = memory::free_bytes();
+                let r = self.spawn_file(files, p, argv, envp, true, false);
+                let d = alloc::format!("start at {t} exec {} us, {} KiB", (now_ns() - t) / 1000, (f - memory::free_bytes()) >> 10);
+                crate::audit::caused(rhizo_control::audit::Kind::Moved, 0, 0, d.as_bytes());
+                r.map_err(|e| alloc::format!("{e:?}"))
+            }
+            None => self
+                .spawn_with_env(image, argv, envp, files, true, false)
+                .map_err(|e| alloc::format!("{e:?}")),
+        }
+    }
+
     /// Runs one scheduling step on this CPU alone: the cell that has waited
     /// longest for one slice (until it ends, yields, sleeps or is
     /// preempted), or, if every cell sleeps, a wait for the first to wake.
