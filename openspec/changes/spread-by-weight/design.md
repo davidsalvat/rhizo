@@ -21,11 +21,29 @@ One that goes back after a slice, or wakes, stays on the CPU that has it unless
    cell that came last for this stays where it is, and one alone on its CPU does
    too.
 
-A cell with more weight than a CPU is worth holds its CPU, and those that wait
-there would never have a reason to go: they do not run. So when a cell goes back
-to a CPU that has more than the least loaded one by an eighth of the mean, one
-that waits there goes to the least loaded, by rule 1. One look at one cell for
-each slice, never a walk of the queue.
+A cell that just ran and weighs less than an eighth of the load here does not go
+by rule 2: one that waits goes in its place. One that ran owes its slice, and
+takes that along (D4). If the small ones always left as they owe, those that
+stay would be owed all of it, and all fall due at once behind a heavy one.
+
+**One that waits is handed over** when a cell goes back to a CPU with more than
+twice the least load, for a cell with more weight than a CPU is worth holds its
+CPU, and those that wait there do not run and so never look; or in place of a
+small one, as above. It goes by rule 1 if one can, else by rule 2, and by that
+only if it weighs no more than a CPU's part of the whole load. Of those that may
+go, it is the one that has waited longest for its weight: the product of its
+weight and of how many cells joined a queue since it did. By age alone a heavy
+one waits for a crowd, by weight alone a light one for ever.
+
+The search is bounded: 64 domains, on from where the last one stopped, and the
+first three cells in line of each. Three, as where the least loaded CPU has less
+than a sixth of the load, two of a domain at most are too heavy to go.
+
+**One domain alone.** While no other domain has work, cells go by the length of
+the queues, as in round robin: this change shares between domains. Any other
+domain's first cell with work brings the rules above, its last one's sleep ends
+them, and what each cell is owed stays as it was both times. So a domain that
+comes and goes gets no more than its part.
 
 An idle CPU needs no rule: it takes a waiting cell from any queue itself, as it
 does in round robin. So no CPU idles while a cell that may run there waits.
@@ -52,6 +70,9 @@ counts as no more than sixteen slices behind the furthest, whatever it was. The
 same holds for the CPU of a cell due more than a whole CPU, which falls behind
 for good.
 
+A clock may also jump while a cell runs that was not in its queue. That cell is
+not owed the jump: nobody was given that time.
+
 ## D4. What goes along
 
 A cell that always has work and changes CPU takes along the CPU time it is owed
@@ -73,17 +94,17 @@ changes CPU just before its turn. A cell that slept starts as before
 
 ## D6. The bounds
 
-**Between cells.** Each cell that always has work gets at least three quarters of
-its due, whatever the weights and however the cells came. One due a whole CPU
-gets 95 % of it. This holds between roots and inside a domain alike.
+**Shares.** While two domains or more have work, each cell that always has work
+gets at least three quarters of its due, whatever the weights and however the
+cells came. One due a whole CPU gets 95 % of it.
 
-**The longest wait**, in slices of a cell's due, while the set of cells does not
-change. By rule 1 a queue holds at most twice the least load and twice the cell's
-own, and the least load is no more than the mean: 2, and 2 more at most. The
-slice that runs as it queues is 1. Its domain's turn may go to another cell of
-the domain once: 1. A change of CPU puts it behind the slice that runs there: 1.
-Seven in all. The eight slices of rule 2 add nothing to a wait: they are CPU time
-that one CPU gave less than another, and D4 keeps each cell's account.
+**The longest wait**, while the set of cells does not change: a root with one
+cell waits eight slices of its due at most, however many they are, and five if
+all weigh the same. The tests look for longer ones (`waits_grow_no_longer`,
+`a_crowd_of_roots_waits_no_longer_than_a_few`). No bound is given yet for the
+wait among the cells of one domain with other weights: their order is that of
+`account-on-each-cpu`, and with a heavy cell that gets its due a wait there can
+be longer than before.
 
 **Changes of CPU.** A cell that wakes takes no CPU from the one that runs. It
 goes elsewhere only by D1, at a look, and only where there is far less. What

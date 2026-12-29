@@ -674,6 +674,20 @@ impl Clock {
     }
 }
 
+/// What a CPU sees of those a cell may run on, as it looks for a better one.
+struct View {
+    /// The least loaded, and its load: the CPU itself among equals.
+    light: usize,
+    low: u64,
+    /// The one whose load got the most time for its weight, and how many
+    /// slices the CPU that looks is behind it.
+    far: usize,
+    lag: u64,
+    /// The load of all of them, and how many they are.
+    sum: u64,
+    cpus: u64,
+}
+
 /// How the entries of a [`Scheduler`](crate::Scheduler) share the CPUs.
 /// `()` is round robin, at no cost: every hook does nothing and is
 /// compiled away. `Option<Fair>` chooses at run time: round robin while
@@ -730,6 +744,14 @@ pub trait Share {
     /// that no CPU ran before is queued.
     fn lightest(&self, _allowed: u64) -> usize {
         0
+    }
+
+    /// Whether the entry known by `key`, that `cpu` ran last, goes where the
+    /// load is less ([`after`](Self::after)): while another domain than its
+    /// own has work. The cells of one domain alone go by the length of the
+    /// queues.
+    fn spreads(&self, _cpu: usize, _key: u32) -> bool {
+        false
     }
 
     /// The CPU of `allowed` to queue the entry known by `key` on, which
@@ -842,6 +864,11 @@ impl Share for Option<Fair> {
     }
 
     #[inline]
+    fn spreads(&self, cpu: usize, key: u32) -> bool {
+        self.as_ref().is_some_and(|f| f.spreads(cpu, key))
+    }
+
+    #[inline]
     fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {
         self.as_mut()
             .map_or((cpu, false), |f| f.after(cpu, key, allowed))
@@ -894,6 +921,8 @@ pub struct Fair {
     /// The longest slice charged so far, on any CPU: the slice a domain's
     /// finishing virtual time counts (see [`Share::pick`]).
     longest: u64,
+    /// How many domains have a cell with work.
+    working: usize,
     /// Set by every change of the tables: the queues are learnt again.
     dirty: bool,
     /// The lanes of domains to come ([`Fair::room`]).
@@ -923,6 +952,7 @@ impl Share for Fair {
             caps: Vec::new(),
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
             longest: 0,
+            working: 0,
             dirty: true,
             spare: Vec::new(),
             spent: Vec::new(),
@@ -992,7 +1022,9 @@ impl Share for Fair {
             }
             self.queue_at(i, cpu, key, arrival);
         }
+        self.working = 0;
         for d in 0..self.domains.len() {
+            self.working += usize::from(self.domains[d].busy != 0);
             if self.domains[d].on != 0 {
                 self.part_out(d);
             }
@@ -1098,6 +1130,15 @@ impl Share for Fair {
         allowed.min_by_key(|(_, k)| k.load).map_or(0, |(c, _)| c)
     }
 
+    #[inline]
+    fn spreads(&self, cpu: usize, key: u32) -> bool {
+        let Some(i) = self.cell_of(cpu, key) else {
+            return false;
+        };
+        let own = &self.domains[self.cells[i].dom as usize];
+        self.working > usize::from(own.busy != 0)
+    }
+
     fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {
         self.goes(cpu, self.cell_of(cpu, key), key, allowed)
     }
@@ -1122,67 +1163,29 @@ impl Share for Fair {
     #[cold]
     #[inline(never)]
     fn hand_over(&mut self, cpu: usize, allowed: u64, arrival: u64) -> Option<(u64, usize)> {
-        let to = self.lightest(allowed);
-        let clock = &self.clocks[cpu];
-        let (there, here, n) = (self.clocks[to].load, clock.load, clock.present.len());
-        let (mut most, mut found) = (0, None);
-        for at in 0..n.min(LOOKS) {
-            let d = clock.present[(clock.next + at) % n];
-            // The first in line, and those after it: the first may be the one
-            // that just ran.
-            let heap = &self.domains[d as usize].lanes[cpu].heap;
-            for (at, slot) in heap.iter().enumerate().take(3) {
-                let own = self.weighs(slot.cell as usize);
-                // How long it waits, by how many joined a queue since.
-                let waits = u128::from(own) * u128::from(arrival - slot.arrival);
-                if waits > most && much_less(there + own, here) {
-                    (most, found) = (waits, Some((d, at)));
-                }
-            }
-        }
-        self.clocks[cpu].next = (self.clocks[cpu].next + LOOKS) % n.max(1);
-        let clock = &self.clocks[cpu];
-        let mut to = to;
-        if found.is_none() {
-            // Behind another: to that one.
-            let pace = clock.pace();
-            let allowed_far =
-                self.clocks.iter().enumerate().filter(|&(c, k)| {
-                    allowed & 1 << c != 0 && k.load != 0 && before(pace, k.pace())
-                });
-            let (far, there) = allowed_far
-                .max_by_key(|(_, k)| k.pace().wrapping_sub(pace))
-                .map(|(c, k)| (c, k.load))?;
-            let slice = paced(crate::SLICE_NS, clock.inv);
-            if self.clocks[far].pace().wrapping_sub(pace) <= LAG * slice || there >= here {
-                return None;
-            }
-            let (sum, cpus) = self
-                .clocks
-                .iter()
-                .enumerate()
-                .filter(|&(c, _)| allowed & 1 << c != 0)
-                .fold((0, 0), |(s, n), (_, k)| (s + k.load, n + 1));
-            for at in 0..n.min(LOOKS) {
-                let d = clock.present[(clock.next + at) % n];
-                for (at, slot) in self.domains[d as usize].lanes[cpu]
-                    .heap
-                    .iter()
-                    .enumerate()
-                    .take(3)
-                {
-                    let own = self.weighs(slot.cell as usize);
-                    let waits = u128::from(own) * u128::from(arrival - slot.arrival);
-                    if waits > most && own * cpus <= sum && clock.came != Some(slot.key) {
-                        (most, found) = (waits, Some((d, at)));
-                    }
-                }
-            }
+        let View {
+            light,
+            low,
+            far,
+            lag,
+            sum,
+            cpus,
+        } = self.view(cpu, allowed);
+        let here = self.clocks[cpu].load;
+        let mut to = light;
+        let mut found = self.waits_longest(cpu, arrival, |own, _| much_less(low + own, here));
+        if found.is_none() && lag > LAG && self.clocks[far].load < here {
             to = far;
+            let came = self.clocks[cpu].came;
+            let goes = |own, key| own * cpus <= sum && came != Some(key);
+            found = self.waits_longest(cpu, arrival, goes);
             if let Some((d, at)) = found {
-                self.clocks[far].came = Some(self.domains[d as usize].lanes[cpu].heap[at].key);
+                let lane = &self.domains[d as usize].lanes[cpu];
+                self.clocks[far].came = Some(lane.heap[at].key);
             }
         }
+        let clock = &mut self.clocks[cpu];
+        clock.next = (clock.next + LOOKS) % clock.present.len().max(1);
         let (d, at) = found?;
         let lane = &mut self.domains[d as usize].lanes[cpu];
         let slot = lane.remove(at);
@@ -1736,17 +1739,63 @@ impl Fair {
         if self.clocks.len() == 1 || self.joint && allowed & 1 << cpu != 0 {
             return (cpu, false);
         }
+        let View {
+            light,
+            low,
+            far,
+            lag,
+            ..
+        } = self.view(cpu, allowed);
+        if allowed & 1 << cpu == 0 {
+            return (light, false);
+        }
+        let here = &mut self.clocks[cpu];
+        let load = here.load;
+        if lag > LONGEST_LAG {
+            let slice = paced(crate::SLICE_NS, here.inv);
+            here.set_pace(here.pace().wrapping_add((lag - LONGEST_LAG) * slice));
+        }
+        if light == cpu && lag <= LAG {
+            return (cpu, false);
+        }
+        let Some(i) = i else {
+            return (cpu, false);
+        };
+        let counts = self.cells[i].on;
+        let own = match counts {
+            NOWHERE => self.would_weigh(i),
+            _ => self.weighs(i),
+        };
+        if much_less(low + own, load) {
+            return (light, much_less(low, load));
+        }
+        let ran = counts == cpu as u32;
+        let alone = ran && own == load;
+        let behind = lag > LAG && !alone && self.clocks[far].load < load;
+        // One that ran leaves what it owes to those that stay, as credit: a
+        // small one lets one that waits go instead.
+        let small = ran && 8 * own < load;
+        if behind && !small && self.clocks[cpu].came != Some(key) {
+            self.clocks[far].came = Some(key);
+            return (far, much_less(low, load));
+        }
+        (cpu, much_less(low, load) || behind && small)
+    }
+
+    /// The CPUs `allowed` as `cpu` sees them.
+    fn view(&self, cpu: usize, allowed: u64) -> View {
         let (mut light, mut low) = (cpu, u64::MAX);
         if allowed & 1 << cpu != 0 {
             low = self.clocks[cpu].load;
         }
-        let (mut far, mut most) = (cpu, self.clocks[cpu].pace());
-        let (mut sum, mut n) = (0, 0);
+        let pace = self.clocks[cpu].pace();
+        let (mut far, mut most) = (cpu, pace);
+        let (mut sum, mut cpus) = (0, 0);
         for (c, clock) in self.clocks.iter().enumerate() {
             if allowed & 1 << c == 0 {
                 continue;
             }
-            (sum, n) = (sum + clock.load, n + 1);
+            (sum, cpus) = (sum + clock.load, cpus + 1);
             if clock.load < low {
                 (light, low) = (c, clock.load);
             }
@@ -1754,42 +1803,43 @@ impl Fair {
                 (far, most) = (c, clock.pace());
             }
         }
-        if allowed & 1 << cpu == 0 {
-            return (light, false);
+        let slice = paced(crate::SLICE_NS, self.clocks[cpu].inv).max(1);
+        View {
+            light,
+            low,
+            far,
+            lag: most.wrapping_sub(pace).div_ceil(slice),
+            sum,
+            cpus,
         }
-        let here = &mut self.clocks[cpu];
-        let (load, here_came) = (here.load, here.came);
-        let crowded = much_less(low, load);
-        let slice = paced(crate::SLICE_NS, here.inv);
-        let lag = most.wrapping_sub(here.pace());
-        if lag > LONGEST_LAG * slice {
-            here.set_pace(most.wrapping_sub(LONGEST_LAG * slice));
+    }
+
+    /// Of the cells that wait on `cpu` and may go, by what they weigh and
+    /// their key, the one that has waited longest for its weight, by how many
+    /// joined a queue since: its domain and place there. It looks at
+    /// [`LOOKS`] domains, on from where it last stopped, and at the first
+    /// three of each: two at most are too heavy to go to a CPU with less than
+    /// a sixth of the load.
+    fn waits_longest(
+        &self,
+        cpu: usize,
+        arrival: u64,
+        goes: impl Fn(u64, u32) -> bool,
+    ) -> Option<(u32, usize)> {
+        let clock = &self.clocks[cpu];
+        let (mut most, mut found) = (0, None);
+        let domains = clock.present.iter().cycle().skip(clock.next);
+        for &d in domains.take(clock.present.len().min(LOOKS)) {
+            let heap = &self.domains[d as usize].lanes[cpu].heap;
+            for (at, slot) in heap.iter().enumerate().take(3) {
+                let own = self.weighs(slot.cell as usize);
+                let waits = u128::from(own) * u128::from(arrival - slot.arrival);
+                if waits > most && goes(own, slot.key) {
+                    (most, found) = (waits, Some((d, at)));
+                }
+            }
         }
-        if light == cpu && lag <= LAG * slice {
-            return (cpu, false);
-        }
-        let Some(i) = i else {
-            return (cpu, false);
-        };
-        let (own, others) = match self.cells[i].on {
-            NOWHERE => (self.would_weigh(i), load),
-            on if on == cpu as u32 => (self.weighs(i), load - self.weighs(i)),
-            _ => (self.weighs(i), load),
-        };
-        if much_less(low + own, load) {
-            return (light, crowded);
-        }
-        // One that waits goes, not the one that ran: that one would leave what
-        // it owes to those that stay, as credit.
-        let less = self.clocks[far].load < load;
-        let behind = lag > LAG * slice && others > 0 && less;
-        let ran = self.cells[i].on == cpu as u32;
-        let whole = own * n > sum - load + own + others;
-        if behind && !whole && here_came != Some(key) && (!ran || 8 * own >= load) {
-            self.clocks[far].came = Some(key);
-            return (far, crowded);
-        }
-        (cpu, crowded || behind && ran && 8 * own < load)
+        found
     }
 
     /// The cell at `i` counts on `cpu` from now on, and nowhere else: it is
@@ -1874,6 +1924,7 @@ impl Fair {
         let Some(dom) = self.domains.get_mut(d) else {
             return;
         };
+        let had = dom.busy != 0;
         if from != NOWHERE {
             dom.busy -= share;
             dom.lanes[from as usize].count -= share;
@@ -1881,6 +1932,7 @@ impl Fair {
         if to != NOWHERE {
             dom.add(to, share);
         }
+        self.working = self.working + usize::from(dom.busy != 0) - usize::from(had);
         self.part_out(d);
     }
 
@@ -3479,13 +3531,13 @@ mod fair_shares {
             }
             // Cell 2 waits on `home`, so that the others both go to `cpu`.
             for (to, key) in [(home, 2), (cpu, stays), (cpu, moves)] {
-                s.enqueue(to, key, key);
+                assert_eq!(s.requeue(to, key), to);
             }
             let mut got = [0u32; 3];
             for _ in 0..100 {
                 let key = slice(&mut s, cpu, &mut now);
                 got[key as usize] += 1;
-                s.enqueue(cpu, key, key);
+                s.requeue(cpu, key);
             }
             assert!(got[0].abs_diff(got[1]) <= 2, "{home} {stolen}: {got:?}");
         }
@@ -3517,6 +3569,84 @@ mod fair_shares {
         }
     }
 
+    /// Runs `cells`, each its domain, one of equal weight, which all share
+    /// alike and always have work, on `cpus` CPUs whose slices do not end
+    /// together. Returns the least part of its due that a cell got, and the
+    /// longest that one waited, in slices of its due.
+    fn all_busy(cpus: usize, cells: &[u32], slices: u64, seed: u64) -> (f64, f64) {
+        let domains = *cells.iter().max().expect("some") + 1;
+        let of = |d: u32| cells.iter().filter(|&&c| c == d).count() as u64;
+        let mut s: Scheduler<u32, Fair> = Scheduler::fair(cpus);
+        for (k, &d) in (0..).zip(cells) {
+            s.shares().set_cell(k, d, WHOLE / of(d), Vec::new());
+        }
+        (0..cells.len() as u32).for_each(|k| _ = s.place(k));
+        // None is due more than a CPU: no domain has a cell alone.
+        let due = |d: u32| (cpus as f64 / f64::from(domains) / of(d) as f64).min(1.0);
+        let mut got = vec![0u64; cells.len()];
+        let mut last = vec![0u64; cells.len()];
+        // When each CPU's slice ends, and whose it is.
+        let mut ends: Vec<(u64, Option<u32>)> =
+            (0..cpus as u64).map(|c| (c * SLICE_NS / 9, None)).collect();
+        let (mut wait, mut lens) = (0f64, vec![0; cpus]);
+        // Up to a fifth longer each, as slices are.
+        let mut x = seed | 1;
+        let mut longer = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % (SLICE_NS / 5)
+        };
+        loop {
+            let cpu = (0..cpus).min_by_key(|&c| ends[c].0).expect("a CPU");
+            let (now, ran) = ends[cpu];
+            if now > slices * SLICE_NS {
+                break;
+            }
+            if let Some(k) = ran {
+                s.requeue_charged(cpu, k, || (lens[cpu], now));
+                got[k as usize] += lens[cpu];
+                last[k as usize] = now;
+            }
+            let next = s.next(cpu, now);
+            if let Some(k) = next.map(|k| k as usize) {
+                let waited = (now - last[k]) as f64 / SLICE_NS as f64;
+                wait = wait.max(waited * due(cells[k]));
+            }
+            // With nothing to run, it looks again soon.
+            let run = match next {
+                Some(_) => SLICE_NS + longer(),
+                None => 50_000,
+            };
+            lens[cpu] = run;
+            ends[cpu] = (now + run, next);
+        }
+        let parts = got.iter().zip(cells);
+        let parts = parts.map(|(&g, &d)| g as f64 / (slices * SLICE_NS) as f64 / due(d));
+        (parts.fold(f64::INFINITY, f64::min), wait)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+        /// Two to six roots of equal weight, each with two to five cells
+        /// that always have work, however they come to the CPUs' queues:
+        /// each cell gets two fifths of its due at least, and waits no more
+        /// than five slices of it. No more, as the queues hold as many cells
+        /// each, not as much weight.
+        #[test]
+        fn every_cell_runs_whatever_the_queues_hold(
+            cpus in 2usize..=8,
+            cells in prop::collection::vec(2usize..=5, 2..=6)
+                .prop_map(|of| (0u32..).zip(of).flat_map(|(d, n)| vec![d; n]).collect::<Vec<_>>())
+                .prop_shuffle(),
+            seed: u64,
+        ) {
+            let (least, wait) = all_busy(cpus, &cells, 1000, seed);
+            prop_assert!(least >= 0.4, "{least} of its due");
+            prop_assert!(wait <= 5.0, "waited {wait} slices of its due");
+        }
+    }
+
     /// Of `cpus` CPUs' time, what each cell of these weights is due: by
     /// weight, at most one CPU, and what those leave shared again.
     fn due(cpus: usize, weights: &[f64]) -> Vec<f64> {
@@ -3542,7 +3672,7 @@ mod fair_shares {
     /// in it.
     type Mix = (usize, &'static [u32], &'static [(u32, u64)]);
 
-    /// What [`all_busy`] saw.
+    /// What [`by_weight`] saw.
     #[derive(Debug)]
     struct Seen {
         /// The least part of its due that a cell got, three slices more
@@ -3559,7 +3689,7 @@ mod fair_shares {
     /// Runs `cells`, each its domain and its weight in it, which always have
     /// work, on `cpus` CPUs whose slices do not end together, for `slices`;
     /// `domains` are the domains' weights.
-    fn all_busy(
+    fn by_weight(
         cpus: usize,
         domains: &[u32],
         cells: &[(u32, u64)],
@@ -3634,16 +3764,16 @@ mod fair_shares {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
-        /// One to six roots, each with one to five cells that always have
+        /// Two to six roots, each with one to five cells that always have
         /// work, of any weights, however they come: each cell gets three
-        /// quarters of its due at least, less three slices, one due a whole
-        /// CPU nearly all of it, and none waits more than ten slices of its
-        /// due, or five if all weigh the same. Few change CPU.
+        /// quarters of its due at least, less three slices, and one due a
+        /// whole CPU nearly all of it. None waits long, though no bound is
+        /// promised but where all weigh the same. Few change CPU.
         #[test]
-        fn every_cell_runs_whatever_the_queues_hold(
+        fn every_cell_gets_its_due_whatever_the_weights(
             cpus in 2usize..=8,
             most in prop::sample::select(vec![1u32, 3, 30, 10_000]),
-            domains in prop::collection::vec((0f64..1.0, prop::collection::vec(0f64..1.0, 1..=5)), 1..=6),
+            domains in prop::collection::vec((0f64..1.0, prop::collection::vec(0f64..1.0, 1..=5)), 2..=6),
             order: u64,
             seed: u64,
         ) {
@@ -3655,7 +3785,7 @@ mod fair_shares {
             // In some other order.
             let len = cells.len();
             (0..len).for_each(|i| cells.swap(i, (order >> i) as usize % len));
-            let seen = all_busy(cpus, &weights, &cells, 2000, seed);
+            let seen = by_weight(cpus, &weights, &cells, 2000, seed);
             prop_assert!(seen.least >= 0.75, "{seen:?}");
             prop_assert!(seen.whole >= 0.95, "{seen:?}");
             let longest = if most == 1 { 5.0 } else { 10.0 };
@@ -3692,7 +3822,7 @@ mod fair_shares {
         ];
         for (cpus, domains, cells) in mixes {
             for seed in 0..20 {
-                let seen = all_busy(cpus, &domains, &cells, 4000, seed << 40 | 1);
+                let seen = by_weight(cpus, &domains, &cells, 4000, seed << 40 | 1);
                 assert!(seen.wait <= 10.0, "{}, {seed}: {seen:?}", cells.len());
                 assert!(seen.least >= 0.75, "{}, {seed}: {seen:?}", cells.len());
             }
@@ -3705,9 +3835,16 @@ mod fair_shares {
     /// waits for the crowd.
     #[test]
     fn the_one_that_waited_longest_for_its_weight_goes() {
-        let small = [(0, 441), (0, 425), (0, 43260), (0, 426), (0, 589_642)];
+        let small = [
+            (0, 441),
+            (0, 425),
+            (0, 43260),
+            (0, 426),
+            (0, 589_642),
+            (1, 1),
+        ];
         let mixes = [
-            (4, vec![53720], small.to_vec(), 5049458963479944973),
+            (4, vec![53720, 30], small.to_vec(), 5049458963479944973),
             (
                 4,
                 vec![4, 3, 1, 6, 7, 2, 4, 829, 4424, 286, 27066],
@@ -3754,7 +3891,7 @@ mod fair_shares {
             ),
         ];
         for (cpus, domains, cells, seed) in mixes {
-            let seen = all_busy(cpus, &domains, &cells, 1500, seed);
+            let seen = by_weight(cpus, &domains, &cells, 1500, seed);
             assert!(seen.wait <= 5.0 && seen.least >= 0.75, "{seen:?}");
         }
     }
@@ -3762,10 +3899,211 @@ mod fair_shares {
     /// The loads of the heaviest domains do not overflow.
     #[test]
     fn any_weight_can_be_parted() {
-        let cells = [(0, 742), (0, 716), (0, 1_000_000), (0, 556)];
+        let cells = [(0, 742), (0, 716), (0, 1_000_000), (0, 556), (1, 1)];
         for weight in [97765, 1 << 31, u32::MAX] {
-            let seen = all_busy(2, &[weight], &cells, 1500, 1);
+            let seen = by_weight(2, &[weight, weight / 100], &cells, 1500, 1);
             assert!(seen.wait <= 5.0 && seen.least >= 0.75, "{weight}: {seen:?}");
+        }
+    }
+
+    /// What the longest waits are now, so that they grow no more unseen: in
+    /// the worst mix that a search found, in which cells of one domain wait
+    /// for another of their own, and in any thousand mixes.
+    #[test]
+    fn waits_grow_no_longer() {
+        let cells = [
+            (0, 6841),
+            (0, 6853),
+            (0, 12239),
+            (1, 976),
+            (1, 6050),
+            (1, 8198),
+            (1, 2687),
+        ];
+        let seen = by_weight(4, &[177, 8773], &cells, 6000, 13808416148659754311);
+        assert!(seen.wait <= 8.0 && seen.least >= 0.9, "{seen:?}");
+        let mut x = 1u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for i in 0..1000 {
+            let cpus = 2 + below(7) as usize;
+            let top = [1, 3, 30, 10_000][i % 4];
+            let domains: Vec<u32> = (0..2 + below(5)).map(|_| 1 + below(top) as u32).collect();
+            let mut cells = Vec::new();
+            for _ in 0..5 {
+                for d in 0..domains.len() as u32 {
+                    if cells.len() < domains.len() || below(2) == 0 {
+                        cells.push((d, 1 + below(top)));
+                    }
+                }
+            }
+            let seen = by_weight(cpus, &domains, &cells, 2000, below(u64::MAX));
+            let case = std::format!("{cpus} {domains:?} {cells:?}: {seen:?}");
+            assert!(seen.wait <= 5.0 && seen.least >= 0.9, "{case}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+        /// Two to eighty roots of one cell each that always has work, of any
+        /// weights: none waits more than eight slices of its due.
+        #[test]
+        fn no_root_waits_more_than_eight_slices(
+            cpus in 2usize..=8,
+            top in prop::sample::select(vec![3f64, 100.0, 10_000.0]),
+            parts in prop::collection::vec((0f64..1.0).prop_map(|p| p * p * p), 2..=80),
+            seed: u64,
+        ) {
+            let domains: Vec<u32> = parts.iter().map(|p| 1 + (p * top) as u32).collect();
+            let cells: Vec<_> = (0..domains.len() as u32).map(|d| (d, 1)).collect();
+            let seen = by_weight(cpus, &domains, &cells, 2000, seed);
+            prop_assert!(seen.wait <= 8.0 && seen.least >= 0.75, "{seen:?}");
+        }
+    }
+
+    /// The wait does not grow with a crowd of roots, whatever the weights of
+    /// a few others beside it.
+    #[test]
+    fn a_crowd_of_roots_waits_no_longer_than_a_few() {
+        for cpus in [2, 4] {
+            for small in [10u32, 40, 640] {
+                for heavy in [&[7611, 1582, 1582, 1582][..], &[7611], &[5000, 5000, 5000]] {
+                    let sum: u32 = heavy.iter().sum();
+                    let part = |h: &u32| (u64::from(h * small) * 3000 / u64::from(sum)) as u32;
+                    let mut domains = vec![100; small as usize];
+                    domains.extend(heavy.iter().map(part));
+                    let cells: Vec<_> = (0..domains.len() as u32).map(|d| (d, 1)).collect();
+                    let slices = 2000 + 20 * u64::from(small);
+                    let seen = by_weight(cpus, &domains, &cells, slices, 77);
+                    let case = std::format!("{cpus}, {small}, {heavy:?}: {seen:?}");
+                    assert!(seen.wait <= 3.5 && seen.least >= 0.9, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Two mixes in which a cell with more weight than a CPU's part of it all
+    /// waits: it is not handed on to a CPU that got more time, where others
+    /// would wait for it in turn.
+    #[test]
+    fn a_cell_due_a_cpu_is_not_handed_on() {
+        let mixes: [(Mix, u64); 2] = [
+            (
+                (
+                    8,
+                    &[1, 2, 3, 1],
+                    &[
+                        (2, 3),
+                        (0, 2),
+                        (1, 1),
+                        (1, 2),
+                        (1, 1),
+                        (2, 1),
+                        (3, 3),
+                        (0, 2),
+                        (0, 1),
+                        (0, 1),
+                        (0, 2),
+                    ],
+                ),
+                6498770245402985283,
+            ),
+            (
+                (
+                    7,
+                    &[9, 4, 4, 1, 9],
+                    &[
+                        (0, 5),
+                        (0, 28),
+                        (4, 12),
+                        (4, 29),
+                        (2, 9),
+                        (1, 25),
+                        (3, 25),
+                        (3, 30),
+                    ],
+                ),
+                3761698028546799766,
+            ),
+        ];
+        for ((cpus, domains, cells), seed) in mixes {
+            let seen = by_weight(cpus, domains, cells, 4000, seed);
+            assert!(seen.wait <= 3.0, "{seen:?}");
+        }
+    }
+
+    /// While one domain alone has work its cells go by the length of the
+    /// queues, whatever their weights: the queues stay even beside a heavy
+    /// one, until another domain comes.
+    #[test]
+    fn the_cells_of_one_domain_fill_the_queues_evenly() {
+        let mut s: Scheduler<u32, Fair> = Scheduler::fair(3);
+        for k in 0..9 {
+            let share = if k == 0 { WHOLE / 2 } else { WHOLE / 16 };
+            s.shares().set_cell(k, 0, share, Vec::new());
+        }
+        s.shares().set_cell(9, 1, WHOLE, Vec::new());
+        (0..9).for_each(|k| _ = s.place(k));
+        let round = |s: &mut Scheduler<u32, Fair>, now: u64| {
+            let ran: Vec<_> = (0..3).map(|cpu| s.next(cpu, now)).collect();
+            for (cpu, k) in ran
+                .into_iter()
+                .enumerate()
+                .filter_map(|(c, k)| Some((c, k?)))
+            {
+                s.requeue_charged(cpu, k, || (SLICE_NS, now + SLICE_NS));
+            }
+            let lens = s.queues.iter().map(|q| q.len());
+            lens.clone().max().unwrap() - lens.min().unwrap()
+        };
+        for i in 0..300 {
+            assert!(round(&mut s, i * SLICE_NS) <= 1);
+        }
+        s.place(9);
+        let uneven = (300..600).filter(|i| round(&mut s, i * SLICE_NS) > 1);
+        assert!(uneven.count() > 150, "by weight");
+    }
+
+    /// A crowd of one domain, one of them heavy, goes by the length of the
+    /// queues while alone and by weight while another domain has work. That
+    /// one comes and goes over and over: it gets no more than its part of the
+    /// time, and no cell of the crowd gets more, or waits longer, than under
+    /// the better, or the worse, of the two rules.
+    #[test]
+    fn one_domain_or_two_over_and_over_buys_nothing() {
+        const CROWD: usize = 9;
+        let run = |visitor: Option<(u64, u64)>| {
+            let mut s: Scheduler<u32, Fair> = Scheduler::fair(2);
+            for k in 0..CROWD as u32 {
+                let share = if k == 0 { WHOLE / 2 } else { WHOLE / 16 };
+                s.shares().set_cell(k, 0, share, Vec::new());
+            }
+            s.shares().set_cell(CROWD as u32, 1, WHOLE, Vec::new());
+            // Its part, of two CPUs.
+            s.shares().set_domain(1, 25);
+            let mut habits = vec![(0, 0); CROWD];
+            habits.extend(visitor);
+            (0..habits.len() as u32).for_each(|k| _ = s.place(k));
+            side(&mut s, 2, &habits, 0, (0, 8000))
+        };
+        let (alone, both) = (run(None), run(Some((0, 0))));
+        for (runs, naps) in [(1, 1), (10, 10), (100, 100), (1, 30), (30, 1), (300, 700)] {
+            let habit = (runs * SLICE_NS / 10, naps * SLICE_NS / 10);
+            let seen = run(Some(habit));
+            let case = std::format!("{habit:?}: {:?} {:?}", seen.got, seen.turn);
+            assert!(seen.got[CROWD] <= 0.4 * 1.05, "{case}");
+            // The heavy one, and the longest of the others.
+            for of in [0..1, 1..CROWD] {
+                let most = |v: &[f64]| v[of.clone()].iter().copied().fold(0.0, f64::max);
+                let got = most(&alone.got).max(most(&both.got));
+                let turn = most(&alone.turn).max(most(&both.turn));
+                assert!(most(&seen.got) <= 1.05 * got, "{got}: {case}");
+                assert!(most(&seen.turn) <= turn + 1.0, "{turn}: {case}");
+            }
         }
     }
 
@@ -3812,7 +4150,7 @@ mod fair_shares {
         ];
         for (cpus, domains, cells) in mixes {
             for seed in 0..40 {
-                let seen = all_busy(cpus, domains, cells, 2000, (seed + 1) << 40 | 1);
+                let seen = by_weight(cpus, domains, cells, 2000, (seed + 1) << 40 | 1);
                 assert!(seen.least >= 0.85, "{seed}: {seen:?}");
                 assert!(seen.wait <= 5.0, "{seed}: {seen:?}");
             }
@@ -3820,17 +4158,17 @@ mod fair_shares {
     }
 
     /// Cells of one weight, one or two more than the CPUs, or one more than
-    /// twice as many: no way to queue them is even, and yet all get the same.
+    /// twice as many, each in its domain or all but one in one: no way to
+    /// queue them is even, and yet all get the same.
     #[test]
     fn cells_that_do_not_divide_evenly_take_turns() {
         for n in [5, 6, 9] {
-            for one_domain in [false, true] {
-                let domains = vec![100; if one_domain { 1 } else { n }];
-                let cells: Vec<_> = (0..n as u32)
-                    .map(|k| (if one_domain { 0 } else { k }, 1))
-                    .collect();
-                let seen = all_busy(4, &domains, &cells, 4000, 1);
-                assert!(seen.least >= 0.95, "{n}, {one_domain}: {seen:?}");
+            let each: Vec<_> = (0..n).map(|k| (k, 1)).collect();
+            let but_one: Vec<_> = (0..n).map(|k| (u32::from(k + 1 == n), 1)).collect();
+            let weights = [vec![100; n as usize], vec![100 * (n - 1), 100]];
+            for (domains, cells) in weights.iter().zip([each, but_one]) {
+                let seen = by_weight(4, domains, &cells, 4000, 1);
+                assert!(seen.least >= 0.95, "{domains:?}: {seen:?}");
             }
         }
     }
@@ -3845,6 +4183,9 @@ mod fair_shares {
         moves: Vec<u32>,
         /// The longest each waited from when it woke until it ran, in slices.
         wait: Vec<f64>,
+        /// The longest from one slice to the next of each that always has
+        /// work, in slices.
+        turn: Vec<f64>,
     }
 
     /// Runs the entries of `s` from slice `from` to slice `until`. Each runs
@@ -3866,6 +4207,7 @@ mod fair_shares {
         let (mut got, mut on) = (vec![0u64; n], vec![0u64; n]);
         let (mut last, mut moves) = (vec![usize::MAX; n], vec![0; n]);
         let (mut due, mut wait) = (vec![0; n], vec![0u64; n]);
+        let (mut ran_at, mut turn) = (vec![start; n], vec![0u64; n]);
         loop {
             let cpu = (0..cpus).min_by_key(|&c| ends[c].0).expect("a CPU");
             let (now, ns, ran) = ends[cpu];
@@ -3876,6 +4218,7 @@ mod fair_shares {
             if let Some(k) = ran {
                 let (i, (run, nap)) = (k as usize, habits[k as usize]);
                 got[i] += ns;
+                ran_at[i] = now;
                 left[i] = left[i].saturating_sub(ns);
                 if nap != 0 && left[i] == 0 {
                     left[i] = run;
@@ -3898,6 +4241,9 @@ mod fair_shares {
                 let i = k as usize;
                 let woke = u64::MAX - core::mem::replace(&mut due[i], 0);
                 wait[i] = wait[i].max(now.saturating_sub(woke));
+                if habits[i].1 == 0 {
+                    turn[i] = turn[i].max(now - ran_at[i]);
+                }
                 moves[i] += u32::from(last[i] != cpu && last[i] != usize::MAX);
                 (last[i], on[i]) = (cpu, on[i] | 1 << cpu);
                 match habits[i].1 {
@@ -3917,6 +4263,7 @@ mod fair_shares {
             on,
             moves,
             wait: wait.iter().map(|&w| w as f64 / SLICE_NS as f64).collect(),
+            turn: turn.iter().map(|&t| t as f64 / SLICE_NS as f64).collect(),
         }
     }
 
@@ -4042,7 +4389,7 @@ mod fair_shares {
             ),
         ];
         for (cpus, domains, cells) in all {
-            let seen = all_busy(cpus, domains, cells, 20_000, 1);
+            let seen = by_weight(cpus, domains, cells, 20_000, 1);
             assert!(seen.least >= 0.9, "{seen:?}");
         }
     }

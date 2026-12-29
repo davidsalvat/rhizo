@@ -8,7 +8,8 @@ end of its CPU's queue unless that queue holds more cells than the shortest one;
 then to the end of the shortest. A new, resumed or forked cell SHALL join the
 shortest queue (the lowest-numbered CPU on ties). A sleeper whose time has come
 SHALL join the queue of the CPU that finds it. While cells share the CPUs by
-weight, queues SHALL be filled by weight instead ("Queues filled by weight").
+weight and more than one domain has work, queues SHALL be filled by weight
+instead ("Queues filled by weight").
 
 #### Scenario: Nobody starves
 - **WHEN** in every round each CPU takes a cell and gives it back, in any order
@@ -17,15 +18,23 @@ weight, queues SHALL be filled by weight instead ("Queues filled by weight").
 ## ADDED Requirements
 
 ### Requirement: Queues filled by weight
-While cells share the CPUs by weight, a new, resumed or forked cell SHALL join
+While cells of more than one domain share the CPUs by weight, a new, resumed or forked cell SHALL join
 the queue of the CPU, of those it may use, with the least weight. One that goes
 back or wakes SHALL go to another CPU only where that has much less weight, or
 gave more CPU time for a weight. What it is owed SHALL go along. A CPU SHALL not
 idle while a cell that may run there waits.
 
 #### Scenario: Any weights
-- **WHEN** one to six domains with one to five cells each, of any weights, that always have work, share two to eight CPUs, however the cells came to the queues
-- **THEN** each cell gets at least three quarters of its due, one due a whole CPU gets at least 95 % of it, and none waits longer than seven slices of its due
+- **WHEN** two to six domains with one to five cells each, of any weights, that always have work, share two to eight CPUs, however the cells came to the queues
+- **THEN** each cell gets at least three quarters of its due, and one due a whole CPU gets at least 95 % of it
+
+#### Scenario: Many roots
+- **WHEN** roots with one cell each, of any weights and however many, always have work
+- **THEN** none waits longer than eight slices of its due, or five if all weigh the same; no bound is given yet for the wait among the cells of one domain with other weights
+
+#### Scenario: One domain or two, over and over
+- **WHEN** a second domain gets work and leaves it, over and over, beside one whose cells always have work
+- **THEN** it gets no more than its part, and no cell of the other gets more, or waits longer, than under the more favourable, or the less favourable, of the two ways to fill the queues
 
 #### Scenario: A light cell beside a heavy one
 - **WHEN** light cells that run for microseconds or milliseconds and sleep always wake on the CPU of a cell of a hundred times their weight, on four or eight CPUs

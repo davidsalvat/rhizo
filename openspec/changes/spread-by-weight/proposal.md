@@ -14,6 +14,8 @@ many times its weight, so the queues have to be filled by weight.
 - Where no way to fill the queues is even, cells take turns on the CPUs that
   give more for a weight.
 - What a cell is owed goes along with it.
+- While one domain alone has work, its cells go by the length of the queues, as
+  they did.
 - While all weigh the same (round robin), nothing changes.
 
 ## Impact

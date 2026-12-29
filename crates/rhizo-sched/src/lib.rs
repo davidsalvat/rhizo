@@ -595,9 +595,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.refresh();
         let allowed = self.allowed(key);
         let stays = self.queues[cpu].is_empty() && allowed & 1 << cpu != 0;
-        let cpu = match stays {
-            true => cpu,
-            false => self.share.after(cpu, key, allowed).0,
+        let cpu = match self.share.spreads(cpu, key) {
+            _ if stays => cpu,
+            true => self.share.after(cpu, key, allowed).0,
+            false => self.fit(cpu, key),
         };
         self.enqueue(cpu, key, entry);
     }
@@ -659,7 +660,11 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         let key = entry.key();
         if self.share.by_weight() {
             self.refresh();
-            let cpu = self.share.lightest(self.allowed(key));
+            let allowed = self.allowed(key);
+            let cpu = match self.share.spreads(0, key) {
+                true => self.share.lightest(allowed),
+                false => self.shortest_in(allowed),
+            };
             self.enqueue(cpu, key, entry);
             return cpu;
         }
@@ -728,7 +733,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
         self.refresh();
         let (allowed, arrival) = (self.allowed(key), self.arrivals);
-        if self.share.put_back(cpu, key, ns, allowed, arrival) {
+        let stays = self.share.spreads(cpu, key) || self.back_to(cpu, key) == cpu;
+        if stays && self.share.put_back(cpu, key, ns, allowed, arrival) {
             self.queue(cpu, key, entry);
             return cpu;
         }
@@ -740,7 +746,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     #[inline]
     fn back_by_weight(&mut self, cpu: usize, key: u32, entry: T) -> usize {
         let allowed = self.allowed(key);
-        let (to, crowded) = self.share.after(cpu, key, allowed);
+        let (to, crowded) = match self.share.spreads(cpu, key) {
+            true => self.share.after(cpu, key, allowed),
+            false => (self.back_to(cpu, key), false),
+        };
         self.enqueue(to, key, entry);
         if crowded {
             self.hand_over(cpu, allowed);
