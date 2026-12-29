@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cell_handles),
     ktest_case!(handles_across_suspend_and_fork),
     ktest_case!(tcp_tool_server_behind_a_channel),
+    ktest_case!(a_refused_child_gives_its_limit_back),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -1061,4 +1062,55 @@ fn tcp_tool_server_behind_a_channel() {
     until_printed(&mut host, tool, "conn 1 lines 2\nconn 2 lines 1\n");
     assert!(host.kill(tool));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Failures leave a consistent tree": a copy a cell
+/// asks for that is refused once it was made, for whatever reason, leaves as
+/// much set aside as before.
+fn a_refused_child_gives_its_limit_back() {
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "asker", &[b"refused-child"]);
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("a kernel endpoint");
+    let limits = Limits {
+        memory: 32 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 64,
+        cells: 1,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.place(asker, HOST, spec, 0).expect("placed");
+    let until_asleep = |host: &mut Host| {
+        while !host.asleep(asker) {
+            host.step();
+        }
+    };
+    until_asleep(&mut host);
+    // What is set aside, and what the asker has used of its own limit.
+    let promised =
+        |host: &mut Host| memory::RESERVE.frames() + host.charged_frames(asker).expect("live");
+    let mut left = Vec::new();
+    for n in 0..4 {
+        if n == 3 {
+            // Until its files take no more.
+            let mut full =
+                |i: &u32| !host.write_file(asker, alloc::format!("/{i}").as_bytes(), b"");
+            assert!((0..1 << 16).any(|i| full(&i)));
+        }
+        let had = promised(&mut host);
+        assert!(host.wake(asker));
+        host.step();
+        until_asleep(&mut host);
+        left.push(promised(&mut host) as i64 - had as i64);
+    }
+    let out = String::from_utf8_lossy(host.output(asker).expect("live")).into_owned();
+    let refused: Vec<&str> = out.lines().filter(|l| l.starts_with("refused")).collect();
+    // EACCES, EEXIST twice, ENOMEM.
+    let want = ["refused 13", "refused 17", "refused 17", "refused 12"];
+    assert_eq!((left, refused), (alloc::vec![0; 4], want.to_vec()));
+    assert_eq!(host.tree().len(), 1, "no child");
+    assert!(host.kill(asker));
 }

@@ -519,6 +519,7 @@ impl Meter {
     /// back, so that nobody takes in between what is promised to the parent.
     /// The meter counts nothing and has no limit left.
     #[inline]
+    #[must_use]
     pub fn end(&self) -> u64 {
         let aside = held(0, self.limit()) + self.budget.get();
         // Outside a family it gave back what others shared with it too, and
