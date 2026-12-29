@@ -83,6 +83,8 @@ mod slice;
 pub use slice::RESTED;
 mod snapshot;
 mod sockets;
+#[cfg(any(feature = "ktest", feature = "bench-cell", feature = "control"))]
+mod start;
 mod stopped;
 mod transfer;
 pub use saves::Saved;
@@ -161,6 +163,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(any(feature = "ktest", feature = "bench-cell", feature = "control"))]
+pub use start::Start;
 #[cfg(feature = "ktest")]
 pub use stopped::REFUSED_TABLES;
 use stopped::*;

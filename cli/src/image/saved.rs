@@ -28,7 +28,7 @@ const INDEXES_MAX: usize = 3;
 
 /// A SHA-256, as images name what they hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Sum([u8; 32]);
+pub struct Sum(pub [u8; 32]);
 
 impl Sum {
     fn of(bytes: &[u8]) -> Self {

@@ -112,6 +112,56 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
     Some((robust(&mut run), robust(&mut warm)))
 }
 
+/// The same `hello` as a command of an image that stays loaded (design D7 of
+/// `add-images`): looked up in the image's files and started a step at a
+/// time, to its exit. Of an image that is not published, which `rhizo run
+/// --image` loads, its cell copying the pages it maps; and of the same image
+/// published. Robust figures over 25 runs; `None` as in [`dynamic`], and
+/// nothing stays.
+pub(super) fn image_runs() -> Option<[u64; 2]> {
+    const RUNS: usize = 25;
+    let bytes = test_image("dynamic-files");
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut files = Fs::decode(bytes).expect("xtask packs a valid file system");
+    rhizo_files(&mut files);
+    let mut host = Host::new();
+    let image = host
+        .spawn_with_files(test_image("idle"), &[b"idle"], files, false, false)
+        .expect("spawn");
+    host.run(|h| h.asleep(image));
+    assert!(host.freeze(image));
+    let figures = [false, true].map(|published| {
+        if published {
+            host.publish(image, true).expect("published");
+        }
+        let mut run = Vec::with_capacity(RUNS);
+        for i in 0..=RUNS {
+            host.finished.clear();
+            let t0 = bench_clock();
+            let files = host.image_files(image).expect("a template");
+            let env = Vec::from([b"PATH=/usr/local/bin:/usr/bin".to_vec()]);
+            let mut start =
+                crate::cell::Start::new(files, Vec::from([b"hello".to_vec()]), env, u64::MAX)
+                    .expect("a number");
+            assert_eq!(start.part(u64::MAX).ok(), Some(false));
+            let id = start.finish(&mut host).expect("a cell");
+            host.run(|h| h.finished(id).is_some());
+            let t = bench_ns(bench_clock() - t0).unwrap_or(0);
+            assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
+            if i > 0 {
+                run.push(t);
+            }
+        }
+        robust(&mut run)
+    });
+    assert!(host.drop_template(image));
+    drop(host);
+    PAGES.with(|pages| pages.trim(&mut ImageFrames::default()));
+    Some(figures)
+}
+
 /// A real program (`libc_warm`, static glibc) answering one request: started
 /// cold from its executable (warm-up included), and forked from a template
 /// frozen after its warm-up. Medians over 7 rounds.

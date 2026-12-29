@@ -6,7 +6,7 @@ use crate::cpython::sha256;
 use crate::tools::run;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 /// `python:3.13-slim` of 19 December 2026.
@@ -75,7 +75,7 @@ fn says(rhizo: &Rhizo<'_>, path: &str, more: &[&str], succeeds: bool, said: &[&s
 }
 
 /// Runs the image's command, others of it, and one that cannot be placed.
-pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
+pub(super) fn check(files: &Path, (tool, state): (&Path, &Path), rhizo: &Rhizo<'_>) -> Result {
     let file = files.join("image.tar");
     image(&files.join("image"), &file, "greet")?;
     let path = file.to_string_lossy();
@@ -94,22 +94,56 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
         };
         Ok(out.lines().filter_map(id).collect())
     };
+    // The image's own row, one if it is loaded.
+    let loaded = || -> Result<Vec<String>> {
+        let (_, out) = rhizo(&["ps"])?;
+        let rows = out
+            .lines()
+            .filter(|l| l.contains(" image ") && l.contains(" sha256:"));
+        let id = |l: &str| l.split_whitespace().next().unwrap_or_default().to_string();
+        Ok(rows.map(id).collect())
+    };
     let before = cells()?;
     let new = "is new here, and there is no terminal to ask at: `--yes` lets it run";
     says(&[], false, &["  command:     greet\n", new])?;
-    says(
-        &["--yes", "--", "/bin/greet"],
-        true,
-        &["first /bin/greet\n"],
-    )?;
+    // Two first runs at once.
+    let first = || {
+        let mut run = Command::new(tool);
+        run.args(["run", "--image", &path, "--yes", "--", "/bin/greet"]);
+        run.env("RHIZO_STATE", state).stdin(Stdio::null());
+        let run = run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        run.spawn().map_err(|e| e.to_string())
+    };
+    let two = [first()?, first()?].map(|run| {
+        let out = run.wait_with_output().map_err(|e| e.to_string())?;
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        Ok::<_, String>((out.status.success(), text))
+    });
+    let [one, other] = two;
+    let (one, other) = (one?, other?);
+    let stays = "the image stays loaded as ";
+    for (succeeded, out) in [&one, &other] {
+        if !succeeded || !out.contains("first /bin/greet\n") {
+            return Err(format!("one of two first runs said `{out}`"));
+        }
+    }
+    let image_rows = loaded()?;
+    let said = [&one.1, &other.1]
+        .iter()
+        .filter(|o| o.contains(stays))
+        .count();
+    let [id] = &image_rows[..] else {
+        return Err(format!("two first runs left the images {image_rows:?}"));
+    };
+    if said != 1 {
+        return Err(format!("two first runs, `{}` and `{}`", one.1, other.1));
+    }
+    let exited = " exited 0";
     says(
         &[],
         true,
-        &[
-            "the image takes ",
-            "hello from libc, 1 argument, first greet\n",
-            " exited 0",
-        ],
+        &["hello from libc, 1 argument, first greet\n", exited],
     )?;
     let args = ["--", "/bin/greet", "a", "b"];
     says(
@@ -119,38 +153,48 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     )?;
     says(&["--entrypoint", "exit3"], true, &[" exited 3"])?;
     let ran = cells()?;
-    // Four cells more, and none of their templates.
-    if ran.len() != before.len() + 4 {
-        return Err(format!("four images run left {ran:?} beside {before:?}"));
+    // Five cells more, and the image.
+    if ran.len() != before.len() + 6 {
+        return Err(format!("five runs left {ran:?} beside {before:?}"));
     }
     says(&["--", "gone"], false, &["the image has no program gone"])?;
-    // Refused with its template loaded.
     says(&["--parent", "99999"], false, &["no such cell"])?;
+    // Want of memory names what holds it, and how much.
+    let ends = format!("MiB: `rhizo kill {id}` ends it");
+    let held = ["an image is loaded, sha256:", &ends];
+    says(&["--mem", "8K"], false, &held)?;
+    let (_, stats) = rhizo(&["stats", id])?;
+    if !stats.contains(" sha256:") {
+        return Err(format!("`stats {id}` of an image said `{stats}`"));
+    }
     let left = cells()?;
-    match left == ran {
-        true => Ok(()),
-        false => Err(format!("a refused image left {left:?}, not {ran:?}")),
-    }?;
+    if left != ran {
+        return Err(format!("refused runs left {left:?}, not {ran:?}"));
+    }
+    // Ended, it is loaded again, with the answer kept.
+    rhizo(&["kill", id])?;
+    if !loaded()?.is_empty() {
+        return Err(format!("image {id} is there after `kill`"));
+    }
+    says(&[], true, &[stays, exited])?;
     // Another image in its place is another question.
     image(&files.join("other-image"), &file, "exit3")?;
     says(&[], false, &["  command:     exit3\n", new])?;
     let (_, log) = rhizo(&["audit", "tail"])?;
     let answers = |by: &str| log.matches(&format!("\"answer\":\"{by}\"")).count();
+    // Of two at once, the second may find the first's answer or its own.
     match (answers("--yes"), answers("kept")) {
-        (1, 4) => Ok(()),
-        _ => Err(format!("one `--yes` and four kept answers, not `{log}`")),
+        (1, 8) | (2, 7) => Ok(()),
+        _ => Err(format!("one or two `--yes`, nine starts, not `{log}`")),
     }?;
     // What the policy allows is in reach also while a budget for the network
     // holds it back.
     let dns = |egress: &str| -> Result<bool> {
         let given = ["--dns", "1.1.1.1", "--egress", egress, "--net-rate", "1M"];
         let words = [&["run", "--yes", "--image", &path], &given[..]].concat();
-        let (_, out) = rhizo(&words)?;
-        // Said before the start, which is not looked at: this program may
-        // end before its budget is set.
-        match out.contains("the image takes ") {
-            true => Ok(out.contains("--dns 1.1.1.1: the cell cannot reach it")),
-            false => Err(format!("`rhizo {}`: `{out}`", words.join(" "))),
+        match rhizo(&words)? {
+            (true, out) => Ok(out.contains("--dns 1.1.1.1: the cell cannot reach it")),
+            (false, out) => Err(format!("`rhizo {}`: `{out}`", words.join(" "))),
         }
     };
     if dns("udp:1.1.1.1:53")? || !dns("udp:9.9.9.9:53")? {

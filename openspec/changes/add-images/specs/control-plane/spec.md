@@ -12,6 +12,20 @@ fork and plain save SHALL NOT depend on that path.
 - **WHEN** a cell receives a live view in a directory whose path takes more than 4,096 bytes, and is suspended and saved with `--with-views`
 - **THEN** the save is refused, naming the cell and that the path of a directory shared with it is too long, while a plain save and a resume of it go on as for any other
 
+### Requirement: Budgets from the start
+A `run` request SHALL carry the cell's own network budget and deadline, which
+the cell SHALL have before its first instruction. If the kernel refuses them,
+no cell of that request SHALL run. `rhizo run --net-rate` and `--deadline`
+SHALL ask so, but of a kernel of the version before.
+
+#### Scenario: A program that ends at once
+- **WHEN** a program runs with `--deadline 1h`, starts a child to be promoted at its end, and ends at once
+- **THEN** the child has that deadline
+
+#### Scenario: More than its parent has
+- **WHEN** a run under a cell with a network budget of 1 MiB a second asks for one of 2 MiB
+- **THEN** it is refused, and leaves no cell
+
 ## MODIFIED Requirements
 
 ### Requirement: State after down

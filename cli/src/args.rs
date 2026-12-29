@@ -158,10 +158,11 @@ Commands:
                              in place of the image's CMD. The program runs
                              alone, as user 0, with no USER, EXPOSE, VOLUME
                              or HEALTHCHECK of the image kept; the options
-                             are `run`'s, but not --accel, --volume,
-                             --modules, --builder and --cpu-profile. Each
-                             start takes the image's size of the VM's memory
-                             until its cell ends, beside what --mem gives
+                             are `run`'s, but not --builder. The first run
+                             leaves the image loaded, where `ps` shows it,
+                             and later ones start from it: it takes its size
+                             of the VM's memory once, beside what --mem lets
+                             each cell use, until `kill` ends it
       --entrypoint <program> Start this in place of the image's ENTRYPOINT
                              and CMD, for one that is a shell script: a cell
                              runs one program
@@ -1965,15 +1966,11 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             word => run.args.push(word.into()),
         }
     }
-    if !image.file.as_os_str().is_empty() {
-        of_image(&mut run, accel.is_some())?;
-        run.image = Some(image);
-        return Ok(run);
-    }
-    if image != Default::default() {
+    let of_a_file = !image.file.as_os_str().is_empty();
+    if !of_a_file && image != Default::default() {
         return Err("--entrypoint, --dns and --yes are for `run --image`".into());
     }
-    if run.template.is_empty() {
+    if !of_a_file && run.template.is_empty() {
         return Err("usage: rhizo run <template> [options] [-- args...]".into());
     }
     run.publish.check()?;
@@ -1983,6 +1980,11 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
         label,
         budget,
     });
+    if of_a_file {
+        of_image(&mut run)?;
+        run.image = Some(image);
+        return Ok(run);
+    }
     if run.template == "python-agent" {
         if run.llm.is_none() || run.model.is_none() {
             return Err("python-agent needs --llm http://HOST:PORT and --model NAME".into());
@@ -2009,20 +2011,13 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
 }
 
 /// Checks `run`, of a saved image: no word before `--` is a template's name,
-/// and nothing is asked for that a template's copy does not take.
-fn of_image(run: &mut Run, accel: bool) -> Result<(), String> {
+/// and a builder's files are not an image's.
+fn of_image(run: &mut Run) -> Result<(), String> {
     let none = |given: bool, what: &str| match given {
-        true => Err(format!("{what} does not go with --image yet")),
+        true => Err(format!("{what} does not go with --image")),
         false => Ok(()),
     };
-    none(accel, "--accel")?;
-    none(!run.volumes.is_empty(), "--volume")?;
-    none(run.modules.is_some(), "--modules")?;
     none(run.builder, "--builder")?;
-    none(
-        run.cpu_profile != rhizo_control::CpuProfile::Host,
-        "--cpu-profile",
-    )?;
     none(
         run.model.is_some() || run.transcript,
         "python-agent's --model or --transcript",
@@ -2033,7 +2028,7 @@ fn of_image(run: &mut Run, accel: bool) -> Result<(), String> {
     if !run.template.is_empty() {
         run.args.insert(0, std::mem::take(&mut run.template));
     }
-    run.publish.check()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2069,16 +2064,12 @@ mod tests {
         let refused = |words: &str, error: &str| {
             assert_eq!(parse_words(&format!("run {words}")).unwrap_err(), error);
         };
-        for (words, what) in [
-            ("--accel fake:infer", "--accel"),
-            ("--volume data:/data", "--volume"),
-            ("--modules m.toml", "--modules"),
-            ("--builder", "--builder"),
-            ("--cpu-profile baseline", "--cpu-profile"),
-        ] {
-            let error = format!("{what} does not go with --image yet");
-            refused(&format!("--image a.tar {words}"), &error);
-        }
+        let all = "--accel fake:infer --volume data:/data --modules m.toml --cpu-profile baseline";
+        let r = run(all);
+        assert!(r.accel.is_some() && r.volumes.len() == 1 && r.modules.is_some());
+        assert_eq!(r.cpu_profile, rhizo_control::CpuProfile::Baseline);
+        let builder = "--builder does not go with --image";
+        refused("--image a.tar --builder", builder);
         let name = "--dns one.one: expected an address, A.B.C.D";
         refused("--image a.tar --dns one.one", name);
         let only = "--entrypoint, --dns and --yes are for `run --image`";
