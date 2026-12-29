@@ -132,6 +132,19 @@ if 'pack' in how:
 if 'frames' in how:
     # Every frame cells take while the fork is timed: how many, how many beside
     # the one before, and the first write of each of their 4 KiB.
+    ed('/crates/rhizo-mm/src/frames.rs',('const BITS: usize = 64;\n','''const BITS: usize = 64;
+/// Frames freed in this boot, and those of them the host got since.
+pub static WAS: [[core::sync::atomic::AtomicU64; 16384]; 2] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 16384] }; 2];
+fn was(first: usize, count: usize, back: bool) {
+    for f in first..(first + count).min(16384 * 64) {
+        let bit = 1 << (f % 64);
+        WAS[usize::from(back)][f / 64].fetch_or(bit, core::sync::atomic::Ordering::Relaxed);
+        WAS[usize::from(!back)][f / 64].fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+'''),('        if count == 1 {\n            // Most frees','        was(first, count, false);\n        if count == 1 {\n            // Most frees'),
+    ('        self.update_range(first, first + BLOCK_FRAMES, true);\n','        self.update_range(first, first + BLOCK_FRAMES, true);\n        was(first, BLOCK_FRAMES, true);\n'))
     p=t+'/kernel/src/memory.rs'; s=open(p).read()
     a='            1 => f.alloc(),\n            _ => f.alloc_large(),\n        }\n    })\n    .flatten()\n'; assert s.count(a)==1
     s=s.replace(a,a+'    .inspect(|&at| crate::heap::seen(at, count))\n')
@@ -140,7 +153,7 @@ if 'frames' in how:
     a='            return None;\n        }\n        f.alloc()\n    })\n    .flatten()\n'; assert s.count(a)==1
     s=s.replace(a,a+'    .inspect(|&at| crate::heap::seen(at, 1))\n')
     open(p,'w').write(s)
-    ed('/kernel/src/heap.rs',('#[derive(Debug)]\nstruct FramePages;','''pub static F: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    ed('/kernel/src/heap.rs',('#[derive(Debug)]\nstruct FramePages;','''pub static F: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 #[cfg(feature = "cells")]
 pub fn seen(at: u64, count: usize) {
     use core::sync::atomic::Ordering::Relaxed;
@@ -158,8 +171,17 @@ pub fn seen(at: u64, count: usize) {
         unsafe { to.write_volatile(0) };
         let d = crate::arch::timer::Counter.cycles() - t0;
         F[4].fetch_add(d, Relaxed);
+        // 0: never used in this boot, 1: used and still ours, 2: the host's since.
+        let f = at / 4096 + i;
+        let has = |w: usize| {
+            rhizo_mm::frames::WAS[w][f as usize / 64].load(Relaxed) & (1 << (f % 64)) != 0
+        };
+        let kind = if has(0) { 1 } else if has(1) { 2 } else { 0 };
+        F[8 + kind].fetch_add(1, Relaxed);
+        F[11 + kind].fetch_add(d, Relaxed);
         if crate::arch::timer::cycles_to_ns(d).unwrap_or(0) > 400 {
             F[5].fetch_add(1, Relaxed);
+            F[14 + kind].fetch_add(1, Relaxed);
         }
     }
     F[6].fetch_min(at, Relaxed);
@@ -174,8 +196,8 @@ struct FramePages;'''))
     let _ = core::fmt::Write::write_fmt(
         &mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
         format_args!(
-            "rhizo-frames small={} large={} beside={} ns={} slow={} low={} high={}\\n",
-            f(0), f(1), f(3), ns(0, f(4)), f(5), f(6) >> 12, f(7) >> 12
+            "rhizo-frames small={} large={} beside={} ns={} slow={} low={} high={} new={} mine={} back={} new_ns={} mine_ns={} back_ns={} new_slow={} mine_slow={} back_slow={}\\n",
+            f(0), f(1), f(3), ns(0, f(4)), f(5), f(6) >> 12, f(7) >> 12, f(8), f(9), f(10), ns(0, f(11)), ns(0, f(12)), ns(0, f(13)), f(14), f(15), f(16)
         ),
     );
     let _ = core::fmt::Write::write_fmt(

@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1]
+        n: [1, 2]
     steps:
       - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
       - uses: actions/checkout@v4
@@ -59,7 +59,7 @@ jobs:
           all=($(cat probe/why-variants)); n=${#all[@]}
           for i in $(seq 40); do for j in $(seq 0 $((n-1))); do
               k=${all[$(( (j * (i % 2 ? 1 : n-1) + i * 3) % n ))]}
-              [ $SECONDS -gt 1700 ] && continue
+              [ $SECONDS -gt 2400 ] && continue
               echo "RUN $i $k $SECONDS" >> out.txt
               (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xtB" --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
               grep -a '^PROBE' one.log >> out.txt || tail -30 one.log | tee -a out.txt
