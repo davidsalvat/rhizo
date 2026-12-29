@@ -861,10 +861,10 @@ regenerates the chart in the README from a fresh measurement (or from stored
 results with `--from`). Prefer numbers from the `dedicated` environment.
 A second `--from` with the AArch64 job's results adds a table of
 instructions per operation on both architectures (a metric in both files
-is an error); `python3 docs/img/gen.py bench-results.json
-bench-results-aarch64.json` draws the same as `docs/img/arches.svg`, with
-the README's other charts. The README's hand-drawn diagrams, which hold no
-measurements, come from `python3 docs/img/diagrams.py`. `node
-docs/img/check.js` renders every image in light and dark and fails on text
-without 12 units of padding, clipped or overlapping elements, misplaced
+is an error). `python3 docs/img/gen.py bench-results.json` draws the README's
+charts. The hand-drawn diagrams, which hold no measurements, come from
+`python3 docs/img/diagrams.py`; those that move are SVGs with a CSS animation,
+drawn so that they tell the whole story standing still. `node
+docs/img/check.js` renders every image, still, in light and dark and fails on
+text without 12 units of padding, clipped or overlapping elements, misplaced
 arrows and contrast under WCAG AA.
