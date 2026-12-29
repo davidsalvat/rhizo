@@ -190,6 +190,8 @@ pub(super) enum Back {
     Requeue,
     /// Its threads block: runnable or asleep, as they say.
     File,
+    /// Parked, its tables refused: as it was.
+    Parked,
     /// It ended.
     End(Ending),
     /// Its thread made another: other CPUs may run them (design D2 of
@@ -620,6 +622,11 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             (None, Some((live, false)))
         }
         Back::File | Back::Share => (None, Some((live, true))),
+        // Apart, so that no other way back carries it.
+        Back::Parked => {
+            shared.with(|s| back_parked(s, cpu, live));
+            (None, None)
+        }
     };
     let was_end = ended.is_some();
     // One critical section puts the cell back and does the bookkeeping.
@@ -659,6 +666,18 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
     });
     wake_cpus(wake);
+}
+
+/// Puts back `live`, refused its tables on `cpu`: as it was, or to the host
+/// that waits for it.
+#[cold]
+#[inline(never)]
+fn back_parked(s: &mut Shared, cpu: usize, live: Box<Live>) {
+    charge_if_shared(s, cpu, live.cell.id);
+    match claimed(live.cell.id) {
+        true => s.claimed = Some(live),
+        false => signals::file_parked(s, live),
+    }
 }
 
 /// [`give_back`]'s CPUs to wake with exclusive CPU sets (design D17 of
@@ -714,9 +733,10 @@ pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
         }
     }
     nudge(s, &mut live);
-    if cpu.is_none() {
+    if cpu.is_none() && live.parked.is_none() {
         // New to the scheduler (forked, resumed, woken by the host), it is
-        // on no wait queue yet: its threads make their calls again.
+        // on no wait queue yet: its threads make their calls again. A parked
+        // one is on them still, and to run it would take its tables.
         live.cell.threads.wake_io();
     }
     if live.cell.threads.is_runnable() {
