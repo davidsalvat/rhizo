@@ -847,8 +847,11 @@ impl Share for Fair {
                 lane.heap.clear();
                 (lane.listed, lane.count) = (false, 0);
             }
-            for (clock, lane) in self.clocks.iter_mut().zip(&d.lanes) {
-                clock.load += lane.load;
+            let mut on = d.on;
+            while on != 0 {
+                let q = on.trailing_zeros() as usize;
+                on &= on - 1;
+                self.clocks[q].load += d.lanes[q].load;
             }
         }
         for i in 0..self.cells.len() {
@@ -880,7 +883,9 @@ impl Share for Fair {
             self.queue_at(i, cpu, key, arrival);
         }
         for d in 0..self.domains.len() {
-            self.part_out(d);
+            if self.domains[d].on != 0 {
+                self.part_out(d);
+            }
         }
     }
 
@@ -1125,12 +1130,12 @@ impl Fair {
     /// runs `share` of its domain's time (out of [`WHOLE`], as [`Flat`]
     /// places it) and counts against the caps of the `capped` nodes.
     pub fn set_cell(&mut self, key: u32, domain: u32, share: u64, capped: Vec<u32>) {
-        // There before any cell's `dom` is learnt: one added then would move
-        // the domains after it.
-        self.domain_at(domain);
         let at = match self.cells.binary_search_by_key(&key, |m| m.key) {
             Ok(at) => at,
             Err(at) => {
+                // There before any cell's `dom` is learnt: one added then
+                // would move the domains after it.
+                self.domain_at(domain);
                 let member = Member {
                     key,
                     domain,
@@ -1162,10 +1167,12 @@ impl Fair {
             (member.capped, self.dirty) = (capped, true);
             return;
         }
-        let home = member.home as usize;
-        let dom = self.domains.binary_search_by_key(&domain, |d| d.id);
-        let lane = dom.ok().and_then(|d| self.domains[d].lanes.get(home));
-        let clock = lane.filter(|_| member.domain == domain).map(|l| l.clock);
+        let home = self.cells[at].home as usize;
+        let d = self.domain_at(domain); // there, as for a new cell
+        let lane = self.domains[d].lanes.get(home);
+        let clock = lane
+            .filter(|_| self.cells[at].domain == domain)
+            .map(|l| l.clock);
         let member = &mut self.cells[at];
         match clock {
             Some(clock) => member.account.reweigh(share, clock),
