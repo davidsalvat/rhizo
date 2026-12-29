@@ -2020,8 +2020,9 @@ impl Tables {
         let views = self.views().map_or(&[][..], |v| &v.detached);
         let marked: Vec<Ino> = marked.into_iter().map(|i| views[i].at).collect();
         for at in marked {
-            // Refused only for a socket's name in it, which no cell's files
-            // have in a directory it shares: then a plain directory.
+            // Refused only for a socket's name or a lock in it, which no
+            // saved cell has in a directory it shares: such a file was made
+            // by hand, and gets a plain directory, as if it did not say so.
             if let Ok((mount, volume)) = self.share_at(at, &lock) {
                 volume.set_written();
                 self.live_mut(mount).alone = true;

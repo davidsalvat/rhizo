@@ -161,6 +161,18 @@ whose the volume of a mount point is.
 | A diff against a base (`--since`) | its files are whole in it, never a difference: the road of a file | as a file |
 | Promotion, another parent | the cell's files are not touched | none of its own |
 
+What each road makes of the three values of the byte, for a cell that has the
+directory at `/w`:
+
+| Road | 0, another cell's | 1, its own | 2, its own, written by another |
+|---|---|---|---|
+| Save | 0; no files of it in the file | 1 | 2 |
+| Load without its view (another kernel) | not there; the directory is empty | plain files of the cell | with a link: a volume of the cell alone, marked; without: plain files |
+| Load beside its view (`--with-views`, a bundle) | mounted again, 0 | mounted again, 1 | mounted again, 2 |
+| Fork | 0, for the copy too | the copy can write the source's: 2 | 2 |
+| View given to write, or a second cell that writes | 0 for who gets it | becomes 2 | 2 |
+| Promotion, another parent | as before it | as before it | as before it |
+
 A marked directory in which no link is left becomes a plain one when it is
 resumed without its view: there is nothing to refuse, and no other cell can
 write there any more.
