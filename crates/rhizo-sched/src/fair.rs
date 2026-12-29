@@ -580,6 +580,11 @@ fn ends_sooner(sooner: &mut Vec<u64>, until: u64) {
 #[derive(Debug, Clone, Default)]
 struct Clock {
     vtime: u64,
+    /// The CPU time it gave over its load then, in the units of
+    /// [`vtime`](Self::vtime), which goes on by more than that.
+    pace: u64,
+    /// The cell that came last for being behind: another goes next.
+    came: Option<u32>,
     /// The parts of the domains' weights here, and their [`reciprocal`].
     load: u64,
     inv: u64,
@@ -645,6 +650,39 @@ pub trait Share {
     /// `cpu` found nothing to run.
     fn idle(&mut self, _cpu: usize) {}
 
+    /// The least loaded of the CPUs `allowed`, one bit each: where an entry
+    /// that no CPU ran before is queued.
+    fn lightest(&self, _allowed: u64) -> usize {
+        0
+    }
+
+    /// The CPU of `allowed` to queue the entry known by `key` on, which
+    /// wakes on `cpu` where others wait.
+    fn woken(&self, cpu: usize, _key: u32, _allowed: u64) -> usize {
+        cpu
+    }
+
+    /// The CPU of `allowed` to queue the entry known by `key` on, which
+    /// comes back from `cpu`, and whether `cpu` has too much, so that a
+    /// waiting entry of it is to go too ([`hand_over`](Self::hand_over)).
+    fn after(&mut self, cpu: usize, _key: u32, _allowed: u64) -> (usize, bool) {
+        (cpu, false)
+    }
+
+    /// Moves one entry that waits on `cpu`, of the domain of the one known
+    /// by `first`, to the least loaded CPU of `allowed` with number
+    /// `arrival`, if that leaves it less loaded than `cpu` was: returns the
+    /// number it had and its new CPU.
+    fn hand_over(
+        &mut self,
+        _cpu: usize,
+        _first: u32,
+        _allowed: u64,
+        _arrival: u64,
+    ) -> Option<(u64, usize)> {
+        None
+    }
+
     /// Lets the caps whose period ended by `now` run again.
     fn release(&mut self, _now: u64) {}
 
@@ -652,22 +690,6 @@ pub trait Share {
     /// known by `key`; returns whether it used up a cap
     /// ([`spent`](Self::spent) says which).
     fn charge(&mut self, _cpu: usize, _key: u32, _ns: u64, _now: u64) -> bool {
-        false
-    }
-
-    /// [`charge`](Self::charge) then [`queued`](Self::queued) on `to`
-    /// with number `arrival`, for an entry put back after its slice on
-    /// `cpu`, if no cap counts it: returns whether it did both. When it
-    /// returns false it did neither (a cap counts the entry, or it is not
-    /// known): the caller charges and queues it apart.
-    fn charge_queued(
-        &mut self,
-        _cpu: usize,
-        _to: usize,
-        _key: u32,
-        _ns: u64,
-        _arrival: u64,
-    ) -> bool {
         false
     }
 
@@ -742,6 +764,31 @@ impl Share for Option<Fair> {
     }
 
     #[inline]
+    fn lightest(&self, allowed: u64) -> usize {
+        self.as_ref().map_or(0, |f| f.lightest(allowed))
+    }
+
+    fn woken(&self, cpu: usize, key: u32, allowed: u64) -> usize {
+        self.as_ref().map_or(cpu, |f| f.woken(cpu, key, allowed))
+    }
+
+    #[inline]
+    fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {
+        self.as_mut()
+            .map_or((cpu, false), |f| f.after(cpu, key, allowed))
+    }
+
+    fn hand_over(
+        &mut self,
+        cpu: usize,
+        first: u32,
+        allowed: u64,
+        arrival: u64,
+    ) -> Option<(u64, usize)> {
+        self.as_mut()?.hand_over(cpu, first, allowed, arrival)
+    }
+
+    #[inline]
     fn release(&mut self, now: u64) {
         if let Some(f) = self {
             f.release(now);
@@ -751,12 +798,6 @@ impl Share for Option<Fair> {
     #[inline]
     fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) -> bool {
         self.as_mut().is_some_and(|f| f.charge(cpu, key, ns, now))
-    }
-
-    #[inline]
-    fn charge_queued(&mut self, cpu: usize, to: usize, key: u32, ns: u64, arrival: u64) -> bool {
-        self.as_mut()
-            .is_some_and(|f| f.charge_queued(cpu, to, key, ns, arrival))
     }
 
     fn spent(&mut self) -> Option<u32> {
@@ -797,6 +838,9 @@ pub struct Fair {
     /// Whether the last pick was over several queues: a domain's clocks on
     /// them go on as one.
     joint: bool,
+    /// The CPUs whose load was nothing and is not now, one bit each: their
+    /// [`Clock::pace`] is of another time ([`Fair::settle`]).
+    fresh: u64,
     /// The [`reciprocal`] of what all the queues of that pick weigh.
     all: u64,
     stamp: u32,
@@ -818,6 +862,7 @@ impl Share for Fair {
             spent: Vec::new(),
             sooner: Vec::new(),
             joint: false,
+            fresh: 0,
             all: 0,
             stamp: 0,
             passed: 0,
@@ -974,6 +1019,141 @@ impl Share for Fair {
         self.left(cpu);
     }
 
+    fn lightest(&self, allowed: u64) -> usize {
+        // One CPU takes from every queue: in one, all share exactly.
+        if self.joint && allowed & 1 != 0 {
+            return 0;
+        }
+        let clocks = self.clocks.iter().enumerate();
+        let allowed = clocks.filter(|(c, _)| allowed & 1 << c != 0);
+        allowed.min_by_key(|(_, k)| k.load).map_or(0, |(c, _)| c)
+    }
+
+    /// There, unless the least loaded CPU has much less with it
+    /// ([`much_less`]).
+    #[inline(never)]
+    fn woken(&self, cpu: usize, key: u32, allowed: u64) -> usize {
+        let light = self.lightest(allowed);
+        if allowed & 1 << cpu == 0 {
+            return light;
+        }
+        let Some(i) = self.cell_at(key).filter(|_| !self.joint) else {
+            return cpu;
+        };
+        let Member { dom, account, .. } = &self.cells[i];
+        let dom = &self.domains[*dom as usize];
+        let (share, busy) = (account.share, dom.busy + account.share);
+        let own = part(dom.weight, share, busy, self.clocks.len());
+        match much_less(self.clocks[light].load + own, self.clocks[cpu].load) {
+            true => light,
+            false => cpu,
+        }
+    }
+
+    /// - To the least loaded CPU, if that has less than `cpu` has without
+    ///   the entry.
+    /// - Or to the CPU whose load got the most time for its weight
+    ///   ([`Clock::pace`]), if `cpu` is more than [`LAG`] slices behind it:
+    ///   where no way to fill the queues is even, cells take turns in the
+    ///   better ones. Not one that is due a CPU by itself, nor one alone.
+    #[inline]
+    fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {
+        if self.clocks.len() == 1 || self.joint && allowed & 1 << cpu != 0 {
+            return (cpu, false);
+        }
+        if self.fresh & allowed != 0 {
+            self.settle(allowed);
+        }
+        let (mut light, mut low) = (cpu, u64::MAX);
+        if allowed & 1 << cpu != 0 {
+            low = self.clocks[cpu].load;
+        }
+        let (mut far, mut most) = (cpu, self.clocks[cpu].pace);
+        let (mut sum, mut n) = (0, 0);
+        for (c, clock) in self.clocks.iter().enumerate() {
+            if allowed & 1 << c == 0 {
+                continue;
+            }
+            (sum, n) = (sum + clock.load, n + 1);
+            if clock.load < low {
+                (light, low) = (c, clock.load);
+            }
+            if clock.load != 0 && before(most, clock.pace) {
+                (far, most) = (c, clock.pace);
+            }
+        }
+        if allowed & 1 << cpu == 0 {
+            return (light, false);
+        }
+        let here = &mut self.clocks[cpu];
+        let (load, here_came) = (here.load, here.came);
+        let crowded = 8 * n * (load - low) > sum;
+        let slice = paced(crate::SLICE_NS, here.inv);
+        let lag = most.wrapping_sub(here.pace);
+        if lag > LONGEST_LAG * slice {
+            here.pace = most.wrapping_sub(LONGEST_LAG * slice);
+        }
+        if light == cpu && lag <= LAG * slice {
+            return (cpu, false);
+        }
+        let Some(i) = self.cell_of(cpu, key) else {
+            return (cpu, false);
+        };
+        let own = match self.cells[i].on == cpu as u32 {
+            true => self.weighs(i),
+            false => 0,
+        };
+        if much_less(low + own, load) {
+            return (light, crowded);
+        }
+        if lag > LAG * slice && load > own {
+            if own * n >= sum {
+                // It stays, and the turn passes to the others.
+                self.clocks[cpu].came = None;
+            } else if here_came != Some(key) && self.clocks[far].load < load {
+                self.clocks[far].came = Some(key);
+                return (far, crowded);
+            }
+        }
+        (cpu, crowded)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hand_over(
+        &mut self,
+        cpu: usize,
+        first: u32,
+        allowed: u64,
+        arrival: u64,
+    ) -> Option<(u64, usize)> {
+        let to = self.lightest(allowed);
+        let d = self.cells[self.cell_at(first)?].dom;
+        let lane = &self.domains[d as usize].lanes[cpu];
+        // The last of the heap: none waits for it, and it runs late.
+        let slot = *lane.heap.last()?;
+        if Some(slot.key) == self.clocks[cpu].came {
+            return None;
+        }
+        let i = slot.cell as usize;
+        if !much_less(self.clocks[to].load + self.weighs(i), self.clocks[cpu].load) {
+            return None;
+        }
+        let lane = &mut self.domains[d as usize].lanes[cpu];
+        lane.heap.pop();
+        let account = &mut self.cells[i].account;
+        lane.queued -= account.share;
+        account.leave(lane.clock);
+        if lane.count == account.share {
+            // What its domain is owed here goes along, though it did not run.
+            self.domains[d as usize].home = cpu as u32;
+        }
+        self.count(i, to);
+        self.move_to(i, to);
+        self.queue_at(i, to, slot.key, arrival);
+        Some((slot.arrival, to))
+    }
+
     /// Charges `ns` of CPU time on `cpu`, ending at `now`, to the cell
     /// known by `key`, its domain and its capped nodes.
     #[inline]
@@ -1007,25 +1187,6 @@ impl Share for Fair {
         any
     }
 
-    #[inline]
-    fn charge_queued(&mut self, cpu: usize, to: usize, key: u32, ns: u64, arrival: u64) -> bool {
-        let Some(i) = self.cell_of(cpu, key) else {
-            return false;
-        };
-        if !self.cells[i].capped.is_empty() {
-            return false;
-        }
-        self.charge_at(i, cpu, ns);
-        if !self.dirty {
-            self.count(i, to);
-            if self.cells[i].home != to as u32 {
-                self.move_to(i, to);
-            }
-            self.queue_at(i, to, key, arrival);
-        }
-        true
-    }
-
     fn spent(&mut self) -> Option<u32> {
         self.spent.pop()
     }
@@ -1039,6 +1200,21 @@ impl Share for Fair {
         self.cell(key).is_some_and(|m| m.capped.contains(&node))
     }
 }
+
+/// Whether a CPU that would have a load of `there` has so much less than
+/// `here` that a cell goes over: less than half. For less, it would soon go
+/// back, and the least loaded CPUs would always have the same cells.
+fn much_less(there: u64, here: u64) -> bool {
+    there < here / 2
+}
+
+/// How many slices of its load a CPU may be behind another before a cell
+/// goes over.
+const LAG: u64 = 8;
+
+/// How many a CPU is counted behind at most: one that has a cell due more
+/// than a CPU is behind for good.
+const LONGEST_LAG: u64 = 16;
 
 impl Fair {
     /// How many cells it knows.
@@ -1545,6 +1721,7 @@ impl Fair {
             if load == was {
                 continue;
             }
+            self.fresh |= u64::from(clock.load == 0) << q;
             clock.load = clock.load - was + load;
             clock.inv = reciprocal(clock.load);
             if load == 0 {
@@ -1563,6 +1740,34 @@ impl Fair {
         }
     }
 
+    /// What the cell at `i` adds to the load of the CPU it counts on.
+    fn weighs(&self, i: usize) -> u64 {
+        let Member {
+            dom, on, account, ..
+        } = &self.cells[i];
+        let lane = &self.domains[*dom as usize].lanes[*on as usize];
+        match lane.count == account.share {
+            true => lane.load,
+            false => lane.load * account.share / lane.count,
+        }
+    }
+
+    /// The CPUs of `allowed` that had no load and have some now go on at
+    /// the pace of the furthest of the others.
+    #[cold]
+    #[inline(never)]
+    fn settle(&mut self, allowed: u64) {
+        let (fresh, clocks) = (self.fresh, self.clocks.iter().enumerate());
+        let others = clocks.filter(|(c, k)| allowed & !fresh & 1 << c != 0 && k.load != 0);
+        let most = others.map(|(_, k)| k.pace).reduce(later);
+        for (c, clock) in self.clocks.iter_mut().enumerate() {
+            if allowed & fresh & 1 << c != 0 {
+                clock.pace = most.unwrap_or(0);
+            }
+        }
+        self.fresh &= !allowed;
+    }
+
     /// Charges `ns` of CPU time on `cpu` to the cell at `i` and its
     /// domain, not its caps.
     #[inline(always)]
@@ -1575,7 +1780,9 @@ impl Fair {
                 clock.vtime = clock.vtime.wrapping_add(on);
             }
         } else if clock.load != 0 {
-            clock.vtime = clock.vtime.wrapping_add(paced(ns, clock.inv));
+            let on = paced(ns, clock.inv);
+            clock.vtime = clock.vtime.wrapping_add(on);
+            clock.pace = clock.pace.wrapping_add(on);
         }
         if ns > self.longest {
             self.lengthen(ns);

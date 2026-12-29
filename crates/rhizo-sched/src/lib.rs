@@ -578,26 +578,27 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// period ends.
     #[inline(always)]
     fn push(&mut self, cpu: usize, key: u32, entry: T) {
+        if self.share.by_weight() {
+            return self.push_by_weight(cpu, key, entry);
+        }
         let cpu = match self.sets {
             Some(_) => self.fit(cpu, key),
             None => cpu,
         };
-        self.push_at(cpu, key, entry);
-    }
-
-    /// [`push`](Self::push) to `cpu`, which the entry may run on.
-    #[inline(always)]
-    fn push_at(&mut self, cpu: usize, key: u32, entry: T) {
-        if self.share.by_weight() {
-            return self.push_by_weight(cpu, key, entry);
-        }
         self.queue(cpu, key, entry);
     }
 
-    /// [`push`](Self::push) while entries share by weight.
+    /// [`push`](Self::push) while entries share by weight: on another CPU if
+    /// it would wait behind much more there.
     #[inline(never)]
     fn push_by_weight(&mut self, cpu: usize, key: u32, entry: T) {
         self.refresh();
+        let allowed = self.allowed(key);
+        let stays = self.queues[cpu].is_empty() && allowed & 1 << cpu != 0;
+        let cpu = match stays {
+            true => cpu,
+            false => self.share.woken(cpu, key, allowed),
+        };
         self.enqueue(cpu, key, entry);
     }
 
@@ -656,11 +657,17 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     #[inline(always)]
     pub fn place(&mut self, entry: T) -> usize {
         let key = entry.key();
+        if self.share.by_weight() {
+            self.refresh();
+            let cpu = self.share.lightest(self.allowed(key));
+            self.enqueue(cpu, key, entry);
+            return cpu;
+        }
         let cpu = match self.sets {
             Some(_) => self.shortest_in(self.allowed(key)),
             None => self.shortest(),
         };
-        self.push_at(cpu, key, entry);
+        self.queue(cpu, key, entry);
         cpu
     }
 
@@ -671,8 +678,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     #[inline(always)]
     pub fn requeue(&mut self, cpu: usize, entry: T) -> usize {
         let key = entry.key();
+        if self.share.by_weight() {
+            self.refresh();
+            return self.back_by_weight(cpu, key, entry);
+        }
         let cpu = self.back_to(cpu, key);
-        self.push_at(cpu, key, entry);
+        self.queue(cpu, key, entry);
         cpu
     }
 
@@ -715,16 +726,40 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
                 return to;
             }
         }
-        self.refresh();
-        let to = self.back_to(cpu, key);
-        if self.share.charge_queued(cpu, to, key, ns, self.arrivals) {
-            self.queue(to, key, entry);
-            return to;
-        }
         self.charge_share(cpu, key, ns, now);
-        let to = self.back_to(cpu, key);
+        self.back_by_weight(cpu, key, entry)
+    }
+
+    /// [`requeue`](Self::requeue) while entries share by weight.
+    #[inline]
+    fn back_by_weight(&mut self, cpu: usize, key: u32, entry: T) -> usize {
+        let allowed = self.allowed(key);
+        let (to, crowded) = self.share.after(cpu, key, allowed);
         self.enqueue(to, key, entry);
+        if crowded {
+            self.hand_over(cpu, allowed);
+        }
         to
+    }
+
+    /// `cpu` has too much: one entry that waits there goes to the least
+    /// loaded of the CPUs `allowed` to it, of the domain of the one that has
+    /// waited longest.
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self, cpu: usize, allowed: u64) {
+        self.refresh();
+        let Some(&(_, first, _)) = self.queues[cpu].front() else {
+            return;
+        };
+        let arrival = self.arrivals;
+        let Some((was, to)) = self.share.hand_over(cpu, first, allowed, arrival) else {
+            return;
+        };
+        let at = self.queues[cpu].partition_point(|e| e.0 < was);
+        if let Some((_, key, entry)) = self.queues[cpu].remove(at) {
+            self.queue(to, key, entry);
+        }
     }
 
     /// Where the entry known by `key`, which just ran on `cpu`, goes back:
