@@ -1,0 +1,4 @@
+breakdown.cpython_cold.fault_us and breakdown.parallel.* at 4eefbc1 (A) and 5de3327
+(B), and at both with one word of each page of the kernel's own image read before a
+breakdown starts (Atouch, Btouch). Deciding figure: fault_us of Btouch against B; at
+A's value, the step is the host mapping a page of the kernel at its first use.
