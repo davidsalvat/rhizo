@@ -638,6 +638,9 @@ struct Clock {
     ran: u64,
     /// The cell that came last for being behind: another goes next.
     came: Option<u32>,
+    /// Where in [`present`](Self::present) the next look at those that wait
+    /// begins.
+    next: usize,
     /// The parts of the domains' weights here, and their [`reciprocal`],
     /// 0 for none: a cell that runs then, as its domain left, takes the clock
     /// nowhere.
@@ -1124,7 +1127,7 @@ impl Share for Fair {
         let (there, here, n) = (self.clocks[to].load, clock.load, clock.present.len());
         let (mut most, mut found) = (0, None);
         for at in 0..n.min(LOOKS) {
-            let d = clock.present[(arrival as usize + at) % n];
+            let d = clock.present[(clock.next + at) % n];
             // The first in line, and those after it: the first may be the one
             // that just ran.
             let heap = &self.domains[d as usize].lanes[cpu].heap;
@@ -1135,6 +1138,49 @@ impl Share for Fair {
                 if waits > most && much_less(there + own, here) {
                     (most, found) = (waits, Some((d, at)));
                 }
+            }
+        }
+        self.clocks[cpu].next = (self.clocks[cpu].next + LOOKS) % n.max(1);
+        let clock = &self.clocks[cpu];
+        let mut to = to;
+        if found.is_none() {
+            // Behind another: to that one.
+            let pace = clock.pace();
+            let allowed_far =
+                self.clocks.iter().enumerate().filter(|&(c, k)| {
+                    allowed & 1 << c != 0 && k.load != 0 && before(pace, k.pace())
+                });
+            let (far, there) = allowed_far
+                .max_by_key(|(_, k)| k.pace().wrapping_sub(pace))
+                .map(|(c, k)| (c, k.load))?;
+            let slice = paced(crate::SLICE_NS, clock.inv);
+            if self.clocks[far].pace().wrapping_sub(pace) <= LAG * slice || there >= here {
+                return None;
+            }
+            let (sum, cpus) = self
+                .clocks
+                .iter()
+                .enumerate()
+                .filter(|&(c, _)| allowed & 1 << c != 0)
+                .fold((0, 0), |(s, n), (_, k)| (s + k.load, n + 1));
+            for at in 0..n.min(LOOKS) {
+                let d = clock.present[(clock.next + at) % n];
+                for (at, slot) in self.domains[d as usize].lanes[cpu]
+                    .heap
+                    .iter()
+                    .enumerate()
+                    .take(3)
+                {
+                    let own = self.weighs(slot.cell as usize);
+                    let waits = u128::from(own) * u128::from(arrival - slot.arrival);
+                    if waits > most && own * cpus <= sum && clock.came != Some(slot.key) {
+                        (most, found) = (waits, Some((d, at)));
+                    }
+                }
+            }
+            to = far;
+            if let Some((d, at)) = found {
+                self.clocks[far].came = Some(self.domains[d as usize].lanes[cpu].heap[at].key);
             }
         }
         let (d, at) = found?;
@@ -1733,14 +1779,17 @@ impl Fair {
         if much_less(low + own, load) {
             return (light, crowded);
         }
-        // One due a whole CPU: its CPU is behind for good.
-        let whole = own * n > sum - load + own + others;
+        // One that waits goes, not the one that ran: that one would leave what
+        // it owes to those that stay, as credit.
         let less = self.clocks[far].load < load;
-        if lag > LAG * slice && others > 0 && !whole && less && here_came != Some(key) {
+        let behind = lag > LAG * slice && others > 0 && less;
+        let ran = self.cells[i].on == cpu as u32;
+        let whole = own * n > sum - load + own + others;
+        if behind && !whole && here_came != Some(key) && (!ran || 8 * own >= load) {
             self.clocks[far].came = Some(key);
             return (far, crowded);
         }
-        (cpu, crowded)
+        (cpu, crowded || behind && ran && 8 * own < load)
     }
 
     /// The cell at `i` counts on `cpu` from now on, and nowhere else: it is
