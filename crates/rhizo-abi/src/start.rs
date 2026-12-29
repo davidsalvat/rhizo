@@ -3,12 +3,17 @@
 //! a script's interpreter. The image is hostile input: each step looks up one
 //! name.
 
-use crate::{ExecError, first_line};
+use crate::exec::Loading;
+use crate::{ExecError, FilePages, first_line};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-use rhizo_cell::elf::ElfError;
+use rhizo_cell::elf::{ElfError, Machine};
+use rhizo_cell::space::Frames;
+use rhizo_cell::{Cell, start_at};
 use rhizo_fs::{Fs, Kind, PATH_MAX};
+use rhizo_hal::{PhysicalMemory, Tlb};
+use rhizo_mm::paging::{EntryFormat, PageTable};
 
 /// Programs whose scripts start others: not until a cell can (design D8).
 const SHELLS: [&[u8]; 6] = [b"sh", b"ash", b"bash", b"dash", b"ksh", b"zsh"];
@@ -129,9 +134,92 @@ impl Lookup {
     }
 }
 
+/// A command on its way to a cell of its own: looked up, then loaded a piece
+/// at a time. It is ended by [`finish`](Self::finish) or
+/// [`give_up`](Self::give_up), which give back what it took.
+#[derive(Debug)]
+pub struct Starting {
+    lookup: Lookup,
+    loading: Option<(Program, Loading)>,
+}
+
+impl Starting {
+    /// [`Lookup::new`].
+    pub fn new(argv: Vec<Vec<u8>>, path: &[u8]) -> Self {
+        Self {
+            lookup: Lookup::new(argv, path),
+            loading: None,
+        }
+    }
+
+    /// Looks up the next name in `fs`, or maps the next piece of the program
+    /// it found there with pages from `pages`. Returns whether something is
+    /// left.
+    pub fn step<F: EntryFormat, M: PhysicalMemory, A: Frames>(
+        &mut self,
+        fs: &Fs,
+        machine: Machine,
+        mem: &mut M,
+        tlb: &mut impl Tlb,
+        frames: &mut A,
+        pages: &mut impl FilePages<M, A>,
+    ) -> Result<bool, NoStart> {
+        if let Some((program, loading)) = &mut self.loading {
+            let left = loading.step::<F, _, _>(mem, tlb, frames, pages);
+            return left.map_err(|e| NoStart::Refused(program.file.clone(), e.into()));
+        }
+        let Some(found) = self.lookup.step(fs) else {
+            return Ok(true);
+        };
+        let program = found?;
+        let main = fs.held_file(None, &program.file).map_err(ExecError::File);
+        match main.and_then(|main| Loading::new::<F>(fs, main, machine, mem, frames)) {
+            Ok(loading) => self.loading = Some((program, loading)),
+            Err(e) => return Err(NoStart::Refused(program.file, e)),
+        }
+        Ok(true)
+    }
+
+    /// Cell `id` of the program, once no step is left, with the path it was
+    /// found at. On failure every frame is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish<F: EntryFormat>(
+        self,
+        id: u32,
+        machine: Machine,
+        kernel: Option<&PageTable<F>>,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+        envp: &[&[u8]],
+        random: [u8; 16],
+    ) -> Result<(Cell, Vec<u8>), NoStart> {
+        let (Program { file, argv }, loading) = self.loading.expect("no step is left");
+        let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        let (pt, layout) = loading.load.finish::<F>();
+        match start_at::<F, false>(
+            id, &layout, machine, pt, kernel, mem, frames, &argv, envp, random,
+        ) {
+            Ok(cell) => Ok((cell, file)),
+            Err(e) => Err(NoStart::Refused(file, e.into())),
+        }
+    }
+
+    /// Returns every frame taken so far.
+    pub fn give_up<F: EntryFormat>(self, mem: &mut impl PhysicalMemory, frames: &mut impl Frames) {
+        if let Some((_, loading)) = self.loading {
+            loading.load.give_up::<F>(mem, frames);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{PageCache, exec};
+    use rhizo_cell::memory;
+    use rhizo_cell::testing::{CountingFrames, elf_with};
+    use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
+    use rhizo_mm::paging::Aarch64;
 
     /// What `name` starts with `path`, and in how many steps.
     fn starts(fs: &Fs, name: &str, path: &str) -> (Result<String, String>, usize) {
@@ -175,5 +263,117 @@ mod tests {
         assert_eq!(starts(&fs, "dir", "/bin"), (none("dir"), 1));
         assert_eq!(starts(&fs, "/round", "/bin:/no"), (none("/round"), 1));
         assert_eq!(starts(&fs, "gone", &":".repeat(999)), (none("gone"), 1000));
+    }
+
+    /// A command started in steps is the cell that `exec` makes of the same
+    /// program, though its file is gone meanwhile; one that is refused, or
+    /// given up at any step, leaves no frame behind.
+    #[test]
+    fn a_start_in_steps_is_the_same_cell() {
+        let machine = Machine::Aarch64;
+        // Its `.bss` crosses into another 2 MiB region, where a piece ends.
+        let app = elf_with(
+            183,
+            2,
+            &[(0x40_0000, 5, b"CODE", 4), (0x5f_f000, 6, b"D", 0x3000)],
+            None,
+        );
+        let mut fs = Fs::new();
+        fs.mkdir(None, b"/bin").unwrap();
+        fs.put_file(b"/bin/app", &app).unwrap();
+        fs.put_file(b"/bin/text", b"no program").unwrap();
+        let mut mem = FakePhysicalMemory::new();
+        let mut frames = CountingFrames::new(1024);
+        let mut pages = PageCache::new();
+        let mut tlb = RecordingTlb::default();
+        let env: [&[u8]; 1] = [b"A=1"];
+        let words = |name: &str| alloc::vec![name.into(), b"-v".to_vec()];
+        let whole = exec::<Aarch64, _, _>(
+            7,
+            machine,
+            &fs,
+            b"/bin/app",
+            None,
+            &mut mem,
+            &mut tlb,
+            &mut frames,
+            &mut pages,
+            &[b"app", b"-v"],
+            &env,
+            [1; 16],
+        );
+        let whole = whole.unwrap();
+        let took = frames.outstanding();
+
+        let mut steps = 0;
+        for cut in 0.. {
+            let mut fs = fs.clone();
+            let mut start = Starting::new(words("app"), b"/no:/bin");
+            let (before, mut left) = (frames.outstanding(), true);
+            for i in 0..cut {
+                left = start
+                    .step::<Aarch64, _, _>(
+                        &fs,
+                        machine,
+                        &mut mem,
+                        &mut tlb,
+                        &mut frames,
+                        &mut pages,
+                    )
+                    .unwrap();
+                if i == 1 {
+                    fs.unlink(None, b"/bin/app", false).unwrap();
+                }
+                if !left {
+                    break;
+                }
+            }
+            if left {
+                start.give_up::<Aarch64>(&mut mem, &mut frames);
+                assert_eq!(frames.outstanding(), before, "given up after {cut}");
+                continue;
+            }
+            let made =
+                start.finish::<Aarch64>(7, machine, None, &mut mem, &mut frames, &env, [1; 16]);
+            let (cell, file) = made.unwrap();
+            assert_eq!(file, b"/bin/app");
+            assert_eq!(cell.regs(), whole.regs());
+            assert_eq!((cell.brk, cell.mmap_next), (whole.brk, whole.mmap_next));
+            assert_eq!(frames.outstanding(), 2 * took);
+            let read = |cell: &Cell| {
+                let mut out = alloc::vec![0; (0x7fff_ffff_f000 - cell.regs().sp) as usize];
+                let pt = PageTable::<Aarch64>::from_root(cell.root);
+                memory::copy_from(&pt, &mem, cell.regs().sp, &mut out).unwrap();
+                out
+            };
+            assert_eq!(read(&cell), read(&whole), "its stack");
+            steps = cut;
+            break;
+        }
+        assert!(steps > 3, "two names and the pieces: {steps}");
+
+        let before = frames.outstanding();
+        for (name, why) in [
+            ("text", "/bin/text is no program"),
+            ("gone", "the image has no program gone"),
+        ] {
+            let mut start = Starting::new(words(name), b"/bin");
+            let refused = loop {
+                match start.step::<Aarch64, _, _>(
+                    &fs,
+                    machine,
+                    &mut mem,
+                    &mut tlb,
+                    &mut frames,
+                    &mut pages,
+                ) {
+                    Ok(left) => assert!(left),
+                    Err(e) => break e,
+                }
+            };
+            start.give_up::<Aarch64>(&mut mem, &mut frames);
+            assert_eq!(alloc::format!("{refused}"), why);
+            assert_eq!(frames.outstanding(), before);
+        }
     }
 }
