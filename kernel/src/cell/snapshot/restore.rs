@@ -338,10 +338,10 @@ impl Host {
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it
-        // owned.
+        // owned, but for one whose links may be another cell's.
         if live.fs.has_detached() {
             live.wait_again();
-            live.fs.forget_detached();
+            live.fs.forget_detached(spin);
         }
         // Loaded from bytes, its files are its own (a template's copies
         // share the template's).

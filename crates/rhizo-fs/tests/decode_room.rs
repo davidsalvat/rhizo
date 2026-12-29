@@ -703,3 +703,36 @@ fn as_many_entries_as_there_can_be_fit() {
         assert!(fits("entries", &bytes), "accepted");
     }
 }
+
+/// A resumed cell's files decode, and a directory of theirs with links that
+/// may be another cell's becomes a volume again, in the memory counted for
+/// decoding: many small directories, or one of everything.
+#[test]
+fn a_marked_directory_is_paid_for() {
+    for dirs in [1, 1000] {
+        let mut fs = Fs::new();
+        fs.mkdir(None, b"/w").unwrap();
+        let volume = fs.share(b"/w", |t| locked(Tree::new(t))).unwrap();
+        let mut other = Fs::new();
+        other.mount_live(b"/v", &volume, true).unwrap();
+        for d in 0..dirs {
+            other.mkdir(None, format!("/v/{d}").as_bytes()).unwrap();
+        }
+        for i in 0..INODES_MAX - dirs - 10 {
+            let at = format!("/v/{}/{i}", i % dirs);
+            other.symlink(b"/x", None, at.as_bytes()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let room = Fs::decode_room(&bytes) as i64;
+        let mut back = None;
+        let (took, _) = takes(|| {
+            let mut fs = Fs::decode_trusted(&bytes).unwrap();
+            fs.forget_detached(|t| locked(Tree::new(t)));
+            back = Some(fs);
+        });
+        assert!(took <= room, "{dirs}: {took} of {room}");
+        let through = back.unwrap().stat(None, b"/w/0/0");
+        assert_eq!(through.err(), Some(Error::CrossDevice));
+    }
+}
