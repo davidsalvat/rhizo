@@ -964,6 +964,11 @@ pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
     cell.threads.iter().any(|t| t.wait.is_ready())
 }
 
+/// See [`Abi::notice_ends`](crate::Abi::notice_ends).
+pub(crate) fn notice_ends(cell: &Cell, n: &Notice) -> bool {
+    waits::ends(cell, n)
+}
+
 /// See [`Abi::notice_wakes`](crate::Abi::notice_wakes).
 pub(crate) fn notice_wakes(cell: &Cell, n: &Notice) -> bool {
     waits::wakes(cell, n)
@@ -2502,6 +2507,65 @@ mod tests {
             };
             assert!(notice_wakes(&w.cell, &n), "thread {me}, record {record}");
             assert!(w.notice(n), "woken when posted, record {record}");
+        }
+    }
+
+    /// `notice_ends` says which notices end a waiting cell: those whose
+    /// delivery, once posted, does.
+    #[test]
+    fn signals_notice_ends_what_it_says() {
+        let usr2 = signals::bit(SIGUSR2);
+        let ignore = signals::SIG_IGN;
+        // The signal, its action, what the thread blocks, and what it waits
+        // for in `rt_sigtimedwait`, if it does.
+        for (sig, handler, mask, set, ends) in [
+            (SIGTERM, None, 0, None, true),
+            (SIGRTMIN, None, 0, None, true),
+            (SIGTERM, Some(0x1000), 0, None, false),
+            (SIGTERM, Some(ignore), 0, None, false),
+            (signals::SIGCHLD, None, 0, None, false),
+            (SIGUSR2, None, usr2, None, false),
+            (SIGUSR2, None, usr2, Some(usr2), false),
+            (SIGUSR2, None, 0, Some(usr2), false),
+            (SIGTERM, None, 0, Some(usr2), true),
+        ] {
+            let mut w = one_thread();
+            if let Some(handler) = handler {
+                act(&mut w, DATA, handler, 0, 0, 0);
+                let r = w.call(RT_SIGACTION, &[sig.into(), DATA, 0, 8]);
+                assert_eq!(r.0, 0);
+            }
+            if mask != 0 {
+                w.poke(DATA, &mask.to_le_bytes());
+                assert_eq!(w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]).0, 0);
+            }
+            w.poke(
+                DATA + 64,
+                &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+            );
+            let blocked = match set {
+                Some(set) => {
+                    w.poke(DATA, &set.to_le_bytes());
+                    w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 128, DATA + 64, 8])
+                }
+                None => w.call(NANOSLEEP, &[DATA + 64, 0]),
+            };
+            assert_eq!(blocked.1, Outcome::Block);
+            let n = Notice {
+                target: w.cell.id,
+                tid: 0,
+                sig,
+                domain: 0,
+                info: Info::default(),
+            };
+            let case = (sig, handler, mask, set);
+            assert_eq!(notice_ends(&w.cell, &n), ends, "{case:x?}");
+            let runs = w.notice(n);
+            let delivered = match runs {
+                true => w.deliver(),
+                false => Delivered::Nothing,
+            };
+            assert_eq!(delivered == Delivered::Ends(sig), ends, "{case:x?}");
         }
     }
 

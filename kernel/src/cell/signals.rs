@@ -70,6 +70,50 @@ pub(super) fn post_kept(live: &mut Live) -> bool {
     runs
 }
 
+/// How often a cell that waits on with notices kept for it tries to get its
+/// tables back.
+const RETRY_NS: u64 = 10_000_000;
+
+/// Puts `live`, parked and out of the scheduler, back as it was. With
+/// notices kept for it, it sleeps until it tries for its tables again: a
+/// change on a socket it waits on nudges it, which it sees then.
+#[cold]
+#[inline(never)]
+pub(super) fn file_parked(s: &mut Shared, mut live: Box<Live>) {
+    nudge(s, &mut live);
+    if live.cell.threads.is_runnable() || !has_kept(live.cell.id) {
+        return file(s, None, live);
+    }
+    let retry = now_ns() + RETRY_NS;
+    let wake = live.cell.threads.wake_at().unwrap_or(retry).min(retry);
+    live.ready = Ready::event(wake);
+    s.sched.sleep(live, wake);
+}
+
+/// How `live`, picked to run at `now` and refused memory for its tables,
+/// goes back. Kept notices alone do not end it for that: it waits on, unless
+/// one of them ends it by its default action, which needs no tables.
+#[cold]
+#[inline(never)]
+pub(super) fn refused(live: &mut Live, now: u64) -> Back {
+    let id = live.cell.id;
+    if has_kept(id) {
+        let ends = KEPT.with(|k| {
+            let mut kept = k.of(id);
+            kept.find(|n| live.abi.notice_ends(&live.cell, n))
+                .map(|n| n.sig)
+        });
+        if let Some(sig) = ends {
+            return Back::End(Ending::Signal(sig.into()));
+        }
+        if !live.cell.threads.next(now) {
+            return Back::Parked;
+        }
+    }
+    live.short = short(&live.frames);
+    Back::End(Ending::Fault)
+}
+
 /// Drops the notices kept for cell `id`, which ends: called where every
 /// cell ends (`sched::end`), its record still in hand, so that no notice
 /// is kept for it after.
@@ -175,9 +219,10 @@ impl Host {
     /// `SIGKILL` ends a live one at once. A parked one whose tables do not
     /// fit (change `park-idle-cells`) stays parked: a notice that wakes
     /// none of its threads is posted into its records, which needs no
-    /// tables; one that wakes a thread is kept, and the cell runs next,
-    /// to get it with its tables ([`post_kept`]), or end as a fault if
-    /// they still do not fit, as it would at its deadline.
+    /// tables; one that wakes a thread is kept, to be posted with its tables
+    /// ([`post_kept`]). Either way it waits on as it did, trying again for
+    /// its tables while one is kept; one that ends it by its default action
+    /// has it run next, to end ([`refused`]).
     fn post_notice(&mut self, notice: Notice) -> Posted {
         if self.is_suspended(notice.target) {
             return match self.held_signals.hold(notice) {
@@ -197,8 +242,13 @@ impl Host {
                 park::Unparked::Refused
                     if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
                 {
+                    let ends = live.abi.notice_ends(&live.cell, &notice);
                     keep_notice(notice);
-                    self.requeue(live, None);
+                    // Not if it was dropped, past a bound.
+                    match ends && has_kept(live.cell.id) {
+                        true => self.requeue(live, None),
+                        false => self.admit(|s| file_parked(s, live)),
+                    }
                     return Posted::Live;
                 }
                 park::Unparked::Refused | park::Unparked::Back => {}
@@ -214,7 +264,10 @@ impl Host {
                 self.end(live, Ending::Signal(sig.into()));
                 return Posted::Live;
             }
-            self.requeue(live, if runs { None } else { wake });
+            match live.parked.is_some() {
+                true => self.admit(|s| file_parked(s, live)),
+                false => self.requeue(live, if runs { None } else { wake }),
+            }
             return Posted::Live;
         }
         Posted::Gone
