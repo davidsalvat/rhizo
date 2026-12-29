@@ -10,11 +10,13 @@
     )
 )]
 
+use super::leaving::Owned;
 use super::tree::{by_steps, fresh_domain, tell_kept, tell_unkept};
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_cap::walk::{Act, Kind, Walk};
 use rhizo_cap::{Actor, Error as TreeError, HOST, Kept, OnParentEnd};
+use rhizo_fs::Leaving;
 
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
@@ -53,6 +55,8 @@ pub(super) struct Walks {
     /// The cells ends promoted, in the order their walks go: one walk goes
     /// over one after another.
     promoted: VecDeque<Promoted>,
+    /// How far the files of the promoted cell a part stopped in are copied.
+    leaving: Option<(u32, Leaving)>,
     /// The promoted top whose cells end, not admitted ([`HOST`]: none).
     ending: u32,
     /// A part runs: how cells share the CPUs, computed from the whole tree,
@@ -138,6 +142,7 @@ impl Walks {
             ends: false,
             counting: Vec::new(),
             promoted: VecDeque::new(),
+            leaving: None,
             ending: HOST,
             in_part: false,
             unshared: false,
@@ -503,7 +508,7 @@ impl Host {
                         self.remove_dead(id);
                         true
                     }
-                    _ if p.admitted => self.move_promoted(id, &p),
+                    _ if p.admitted => self.move_promoted(id, &p, start),
                     _ => {
                         self.end_promoted(id, &p);
                         true
@@ -563,15 +568,28 @@ impl Host {
     /// domain it left (design D21 of `add-cell-hierarchy`), or ends, with
     /// those below it once they may run. `false` if it must be asked again:
     /// without memory for its copies while what ends with its former parent
-    /// still frees some.
-    fn move_promoted(&mut self, id: u32, p: &Promoted) -> bool {
+    /// still frees some, or if the part that began at `start` ends in its
+    /// files.
+    fn move_promoted(&mut self, id: u32, p: &Promoted, start: u64) -> bool {
         if id != p.top {
             self.tree_mut(|t| t.apply_lag(id)).expect(BELOW_FIRST);
         }
         let more = self.sync(id);
         memory::RESERVE.add(more);
         let to = self.tree.get().get(p.top).map_or(HOST, |n| n.parent());
-        if to == HOST && !self.unshare(id) {
+        let mut files = Owned::All;
+        if to == HOST {
+            let before = self.walks.leaving.take().filter(|l| l.0 == id);
+            let mut at = before.unwrap_or_default().1;
+            files = self.own_files(id, &mut at, || late(start));
+            if files != Owned::All {
+                self.walks.leaving = Some((id, at));
+            }
+            if files == Owned::Part {
+                return false;
+            }
+        }
+        if to == HOST && (files != Owned::All || !self.unshare(id)) {
             if self.walks.open.iter().any(|w| w.walk.top() == p.from) {
                 return false;
             }

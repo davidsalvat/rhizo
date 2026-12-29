@@ -23,6 +23,7 @@ mod copies;
 mod descriptors;
 mod dev;
 mod io;
+mod leaving;
 mod links;
 mod locks;
 mod names;
@@ -45,6 +46,7 @@ pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
+pub use leaving::{Leaving, Next, Templates};
 pub use links::TARGET_MAX;
 pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
 pub use rhizo::{Kept, Place};
@@ -315,16 +317,21 @@ impl HeldFile {
 }
 
 /// What others shared of the files of a cell that is gone, held while they do
-/// ([`Fs::leave_shared`]).
+/// ([`Fs::leave_shared`]), by number.
 #[derive(Debug)]
-pub struct HeldFiles(Vec<Arc<Inode>>);
+pub struct HeldFiles(Vec<(Ino, Arc<Inode>)>);
 
 impl HeldFiles {
+    fn record(&self, ino: usize) -> Option<&Arc<Inode>> {
+        let at = self.0.binary_search_by_key(&ino, |r| r.0 as usize);
+        at.ok().map(|at| &self.0[at].1)
+    }
+
     /// Whether others still share something of them. It lets go of what it
     /// finds nobody does and goes on there the next time: what nobody shares
     /// is not shared again, so all its looks together are one at each block.
     pub fn are_shared(&mut self) -> bool {
-        while let Some(last) = self.0.last_mut() {
+        while let Some((_, last)) = self.0.last_mut() {
             if Arc::strong_count(last) > 1 {
                 return true;
             }
@@ -757,6 +764,8 @@ mod copies_tests;
 mod dev_tests;
 #[cfg(test)]
 mod io_tests;
+#[cfg(test)]
+mod leaving_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]

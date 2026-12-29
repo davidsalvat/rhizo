@@ -339,7 +339,11 @@ impl Host {
                     // It left its domain (design D21): a cell that cannot
                     // take private copies of what it shared there ends,
                     // suspended or not.
-                    let kept = !admitted || to != HOST || self.unshare(cell);
+                    let mut files = || {
+                        let at = &mut rhizo_fs::Leaving::default();
+                        self.own_files(cell, at, || false) == leaving::Owned::All
+                    };
+                    let kept = !admitted || to != HOST || files() && self.unshare(cell);
                     if !kept {
                         tell_unkept(cell, "no memory for its own copies");
                     }
