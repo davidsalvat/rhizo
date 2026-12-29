@@ -2,6 +2,9 @@
 //! is a stranger's, and only [`layers`] turns it into paths.
 
 mod layers;
+mod saved;
+#[cfg(test)]
+mod saved_tests;
 mod tar;
 #[cfg(test)]
 mod tests;

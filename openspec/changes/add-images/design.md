@@ -234,11 +234,14 @@ whatever a header says:
 | A long name, a long target, an entry's `pax` records | 1 MiB each | on the size stated, before they are read; then a path and a target have their own bounds |
 | A path | 4,095 bytes, 128 parts, 255 bytes a part | before it is looked up |
 | A link's target | 1 to 4,095 bytes, no zero byte | before it is kept; never looked up on the host |
-| A manifest, an index, a configuration | 4 MiB | task 2.2 |
-| Bytes on disk | 1 GiB | task 2.2 |
+| A saved image's file | 1 GiB, 4,096 entries | as its entries are listed |
+| A manifest, an index, a configuration | 4 MiB each, at most three indexes in one another | on the size the archive states, before it is read |
+| Layers as they are in the file, one named twice counted twice | 1 GiB | before the first is read |
 
 The entries read are bounded apart from the names, as a whiteout goes through
-what its directory holds. The 128 parts bound how deep a walk of the tree
+what its directory holds, but once for each layer: after that nothing of an
+earlier layer is left there. The worst archives of 65,536 entries found take
+0.24 s in a release build; without that rule, 12 s. The 128 parts bound how deep a walk of the tree
 recurses; the deepest path of `python` and `node` has 12.
 
 **One reading.** What is shown is what is used: the manifest, the
@@ -251,6 +254,15 @@ its manifest's; so are the configuration and the manifest itself, and the
 decompressed layer against the configuration's `diff_ids`. An image from a
 file says its own digests, so for it they prove that the file is whole, not
 who made it.
+
+**What names what.** `index.json` names a manifest or an index of several,
+those a configuration and layers, each by digest and size. The part for the
+kernel's architecture is chosen by what the index says, and the
+configuration must say the same. A document that is an index and a manifest
+at once is refused, as are several images in one file, two files of one name
+in it, and a file that is compressed whole. A `docker save` from before
+layouts has `manifest.json` instead: its configuration is named by its hash,
+and holds the layers' digests, so that hash is what is shown.
 
 The reader is safe Rust. From phase 4, when anyone's image comes by name, it
 runs in a child confined as the package proxy's (`confine-package-proxy`):
