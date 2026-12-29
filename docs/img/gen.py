@@ -2,16 +2,12 @@
 """Generate the README graphics (light and dark SVGs) in docs/img/ from one
 benchmark run, so the charts agree with the README's generated tables:
 
-    python3 docs/img/gen.py bench-results.json [bench-results-aarch64.json]
+    python3 docs/img/gen.py bench-results.json
 
 `bench-results.json` is what `cargo xtask bench --output` writes (CI
 publishes it as the `bench-results` artifact); regenerate the tables
 from the same file with `cargo xtask bench --from bench-results.json
 --readme`. Figures use the Firecracker column; ranges span every VMM.
-
-The optional second file is the AArch64 job's instruction counts (the
-`bench-aarch64-results-N` annotations): with it, `arches.svg` shows them
-next to x86_64's (pass it to `--readme` too, as a second `--from`).
 """
 import json
 import math
@@ -20,8 +16,6 @@ import sys
 sys.dont_write_bytecode = True  # no __pycache__ next to the images
 from svg import OUT, Svg, both  # noqa: E402
 RESULTS = json.load(open(sys.argv[1]))
-for extra in sys.argv[2:]:
-    RESULTS["metrics"] += json.load(open(extra))["metrics"]
 
 
 def median(name, guest="rhizo", vmm="firecracker", required=True):
@@ -94,9 +88,6 @@ GV_RUN = median("sandbox.run_ms", "gvisor", "runsc", required=False)
 GV_RESTORE = median("snapshot.restore_ms", "gvisor", "runsc", required=False)
 GV_RUN = GV_RUN and GV_RUN * 1000
 GV_RESTORE = GV_RESTORE and GV_RESTORE * 1000
-THREADS = median("cell.thread_create_us", required=False)
-SCALING = median("cell.scaling_pct", required=False)
-LOOPBACK = median("cell.loopback_rtt_us", required=False)
 CPY_COLD = median("workload.cpython_cold_us", required=False)
 CPY_WARM = median("workload.cpython_warm_us", required=False)
 LX_CPY_COLD = median("workload.cpython_cold_us", "linux-process", required=False)
@@ -108,7 +99,6 @@ LX_NP_WARM = median("workload.numpy_warm_us", "linux-process", required=False)
 NODE_COLD = median("workload.node_cold_us", required=False)
 NODE_WARM = median("workload.node_warm_us", required=False)
 LX_NODE_COLD = median("workload.node_cold_us", "linux-process", required=False)
-SECURITY = (OUT.parent / "security.md").exists()
 PY_COLD = median("workload.python_cold_us")
 PY_WARM = median("workload.python_warm_us")
 IDLE_KB = median("cell.idle_bytes", vmm=None) / 1000
@@ -267,243 +257,42 @@ def scorecard(t):
     return s
 
 
-# ---------------------------------------------------------------- arches
-ARCH_OPS = [
-    ("cell.syscall_insns", "System call round trip"),
-    ("cell.switch_insns", "Switch between two cells"),
-    ("cell.run_insns", "Run hello, start to exit"),
-    ("cell.fork_insns", "Fork a 50 MiB cell"),
-    ("cell.resume_insns", "Resume 8 MiB, lazy"),
-    ("cell.resume_eager_insns", "Resume 8 MiB, eager"),
-    ("cell.pipe_rtt_insns", "Pipe round trip"),
-    ("workload.warm_insns", "glibc program, warm"),
-]
-
-
-def arches(t):
-    """Instructions per operation under QEMU -icount on both architectures,
-    or None without AArch64 figures."""
-    rows = [(label, median(name, vmm="qemu-microvm-icount", required=False),
-             median(name, vmm="qemu-virt-icount", required=False))
-            for name, label in ARCH_OPS]
-    rows = [r for r in rows if r[1] and r[2]]
-    if not rows:
-        return None
-    x0, x1, gh = 230, 650, 64
-    top = 104
-    h = top + gh * len(rows) + 52
-    s = Svg(t, h, "Both architectures, in instructions",
-            "Bar chart of retired instructions per operation under QEMU -icount, lower is "
-            "better, bars to scale within each operation. "
-            + " ".join(f"{label}: x86_64 {x:,.0f}, AArch64 {a:,.0f}." for label, x, a in rows))
-    s.text(24, 40, "Both architectures, in instructions", 20, weight=700)
-    s.text(24, 64, "Retired instructions per operation under QEMU -icount; bars to scale "
-           "within each operation", 14, fill=t["muted"])
-    s.rect(24, 78, 14, 14, t["bar"], t["bar"], rx=3, sw=0)
-    s.text(44, 90, "AArch64 (virt)", 14)
-    s.rect(160, 78, 14, 14, t["other"], t["other"], rx=3, sw=0)
-    s.text(180, 90, "x86_64 (microvm)", 14)
-    y = top
-    for label, x86, arm in rows:
-        s.text(x0 - 12, y + 30, label, 15, weight=700, anchor="end")
-        longest = max(x86, arm)
-        for k, (v, c) in enumerate([(arm, t["bar"]), (x86, t["other"])]):
-            by = y + 8 + k * 24
-            w = max(3.0, v / longest * (x1 - x0))
-            s.rect(x0, by, round(w, 1), 18, c, c, rx=3, sw=0)
-            s.text(round(x0 + w + 8, 1), by + 14, f"{v:,.0f}", 14,
-                   weight=700 if k == 0 else 400)
-        y += gh
-    s.text(24, h - 22, "Exact counts: the same on every run and host. GitHub's ARM64 runners "
-           "have no KVM, so no AArch64 timings.", 13, fill=t["muted"])
-    return s
-
-
-# ---------------------------------------------------------------- highlights
-# `laptop.memory_bytes` on Firecracker before snapshots referred to shared
-# frames (PR #87, `add-shared-snapshots`): no longer measured, so quoted.
-LAPTOP_FULL_COPY = 60_424_192
-
-
-def rhizo_values(name):
-    return [m["median"] for m in RESULTS["metrics"] if m["name"] == name and m["guest"] == "rhizo"]
-
-
-def highlights(t):
-    """The README's headline figures as cards, or None without them."""
-    node_jit = median("workload.node_jit_cold_us", required=False)
-    laptop = median("laptop.memory_bytes", required=False)
-    loaded = median("snapshot.loaded_answer_us", vmm="qemu-microvm", required=False)
-    cold_answer = median("snapshot.cold_answer_us", vmm="qemu-microvm", required=False)
-    stall = median("cell.host_op_stall_us", required=False)
-    stopped = median("cell.host_op_stall_stopped_us", required=False)
-    wake = rhizo_values("density.wake_p99_us")
-    slowest = max((m for m in RESULTS["metrics"]
-                   if m["name"] == "density.wake_p99_us" and m["guest"] == "rhizo"),
-                  key=lambda m: m["median"], default={}).get("vmm")
-    slowest = {"qemu-microvm": "QEMU microvm", "qemu-q35": "QEMU q35",
-               "firecracker": "Firecracker",
-               "cloud-hypervisor": "Cloud Hypervisor"}.get(slowest, slowest)
-    ops = rhizo_values("density.ops_per_s")
-    need = [NODE_WARM, NODE_COLD, node_jit, NP_WARM, LX_NP_WARM, laptop, loaded,
-            cold_answer, stall, stopped, wake, ops]
-    if not all(need):
-        return None
-    jit = round((1 - node_jit / NODE_COLD) * 100)
-    cards = [
-        ("Node.js, ready to answer", "forked from a warm template", us(NODE_WARM),
-         [("warm fork", NODE_WARM, us(NODE_WARM), True),
-          ("cold start", NODE_COLD, us(NODE_COLD), False)],
-         f"with its JIT, cold is {jit}% faster"),
-        ("numpy from PyPI wheels", "forked after import numpy", us(NP_WARM),
-         [("Rhizo cell", NP_WARM, us(NP_WARM), True),
-          ("Linux process", LX_NP_WARM, us(LX_NP_WARM), False)],
-         # One unit for both when they share it, so the line fits its card.
-         f"cold: cell {us(NP_COLD).removesuffix(' ' + us(LX_NP_COLD).split()[-1])}, "
-         f"Linux {us(LX_NP_COLD)}"),
-        ("50 agents on a laptop", "45 of them suspended", f"{laptop / 1e6:.1f} MB",
-         [("shared snapshots", laptop, f"{laptop / 1e6:.1f} MB", True),
-          ("full copies (before)", LAPTOP_FULL_COPY, f"{LAPTOP_FULL_COPY / 1e6:.0f} MB",
-           False)],
-         "snapshots point at shared pages"),
-        ("A template saved to a file", "loaded into a fresh VM",
-         f"{cold_answer / loaded:.1f}× sooner",
-         [("loaded template", loaded, us(loaded), True),
-          ("cold agent", cold_answer, us(cold_answer), False)],
-         "to its first answer (QEMU)"),
-        ("Host operation on one cell", "how long other cells stall", us(stall),
-         [("now", stall, us(stall), True),
-          ("every CPU stopped", stopped, us(stopped), False)],
-         f"{stopped / stall:.0f}× shorter"),
-        ("10,000 busy cells, 1 vCPU", "99th percentile wait to wake",
-         # Microseconds below a millisecond: "0.1–0.1 ms" would hide the range.
-         (f"{min(wake):.0f}–{max(wake):.0f} µs" if max(wake) < 1000
-          else f"{min(wake) / 1000:.1f}–{max(wake) / 1000:.1f} ms"), None,
-         f"{min(ops) / 1000:.0f}k–{max(ops) / 1000:.0f}k operations/s"),
+# ---------------------------------------------------------------- numbers
+def numbers(t):
+    """The README's headline figures: Rhizo against the usual way."""
+    rows = [
+        ("Start a small program", "Linux process", RUN, LINUX_SPAWN),
+        ("Copy a program that holds 50 MiB", "Linux process", FORK, LINUX_CALL),
+        ("Python answers a request, from a warm copy", "Linux process", CPY_WARM, LX_CPY_WARM),
+        # Node.js cannot fork itself: a Linux process can only start cold.
+        ("Node.js answers a request, from a warm copy", "Linux, cold", NODE_WARM, LX_NODE_COLD),
+        ("Boot the whole system", "Linux kernel",
+         median("boot.time_to_ready_ms") * 1000,
+         median("boot.time_to_ready_ms", "linux") * 1000),
     ]
-    cw, ch, gap, top = 240, 196, 16, 84
-    h = top + 2 * ch + gap + 44
-    s = Svg(t, h, "The numbers that matter",
-            "Six headline figures from one benchmark run. " + " ".join(
-                f"{a}, {b}: {v}" + (" (" + ", ".join(f"{n} {lab}" for n, _, lab, _ in bars)
-                                    + ")" if bars else "") + f"; {foot}."
-                for a, b, v, bars, foot in cards))
-    s.text(24, 40, "The numbers that matter", 20, weight=700)
-    s.text(24, 64, "Medians from one CI run with KVM (Firecracker unless noted); "
-           "bars to scale within each card", 14, fill=t["muted"])
-    for i, (a, b, v, bars, foot) in enumerate(cards):
-        x = 24 + (i % 3) * (cw + gap)
-        y = top + (i // 3) * (ch + gap)
-        s.rect(x, y, cw, ch, t["box"], t["boxline"], rx=14)
-        s.text(x + 16, y + 26, a, 14.5, weight=700)
-        s.text(x + 16, y + 45, b, 12.5, fill=t["muted"])
-        s.text(x + 16, y + 84, v, 28, weight=700, fill=t["accent"])
-        if bars:
-            longest = max(val for _, val, _, _ in bars)
-            for j, (name, val, lab, rh) in enumerate(bars):
-                by = y + 112 + j * 32
-                s.text(x + 16, by, name, 12.5, fill=t["text"] if rh else t["muted"])
-                s.text(x + cw - 16, by, lab, 12.5, anchor="end", weight=700 if rh else 400,
-                       fill=t["text"] if rh else t["muted"])
-                c = t["bar"] if rh else t["other"]
-                s.rect(x + 16, by + 6, round(max(3.0, val / longest * (cw - 32)), 1), 10,
-                       c, c, rx=3, sw=0)
-        else:
-            s.text(x + 16, y + 116, "range over four VMMs,", 12.5, fill=t["muted"])
-            s.text(x + 16, y + 136, f"the slowest: {slowest}", 12.5, fill=t["muted"])
-        s.text(x + 16, y + ch - 16, foot, 12.5, weight=700, fill=t["accent"])
-    s.text(24, h - 18, "Shared runners are noisy: figures move between runs. The tables "
-           "hold every value.", 12.5, fill=t["muted"])
+    if not all(a and b for _, _, a, b in rows):
+        return None
+    x0, wide, top, rh = 24, 560, 96, 84
+    s = Svg(t, top + rh * len(rows) + 24, "How long it takes, against Linux",
+            "Bar chart, shorter is better, bars to scale within each pair. " + " ".join(
+                f"{name}: Rhizo {us(a)}, {other} {us(b)}." for name, other, a, b in rows))
+    s.text(24, 40, "How long it takes", 20, weight=700)
+    s.text(24, 64, "Shorter is better. Same machine, same kind of virtual machine.", 14,
+           fill=t["muted"])
+    for i, (name, other, a, b) in enumerate(rows):
+        y = top + i * rh
+        s.text(x0, y + 14, name, 16, weight=700)
+        s.text(776, y + 14, times(a, b), 16, weight=700, anchor="end",
+               fill=t["accent"] if "faster" in times(a, b) else t["muted"])
+        for k, (who, v) in enumerate([("Rhizo", a), (other, b)]):
+            by, w = y + 26 + k * 24, max(4, round(v / max(a, b) * wide, 1))
+            c = t["bar"] if k == 0 else t["other"]
+            s.rect(x0, by, w, 16, c, c, rx=3, sw=0)
+            s.text(x0 + w + 10, by + 13, f"{who} {us(v)}", 14, weight=700 if k == 0 else 400)
     return s
 
 
-# ---------------------------------------------------------------- roadmap
-BOOT_MS = median("boot.time_to_ready_ms")
-AGENT_FORK = median("workload.agent_fork_us", required=False)
-DENSITY = median("density.cells", required=False)
-MODULE_ADD = median("module.add_us", required=False)
-
-
-def has(name, vmm="firecracker"):
-    return median(name, vmm=vmm, required=False) is not None
-
-
-# Stages a newcomer can follow. Each lists the internal milestones it groups
-# (not drawn): a stage is done when every one of them has its metric (or
-# document) in the results; otherwise it shows its planned state. Metric names
-# of milestones still in progress are the ones their changes add.
-STAGES = [
-    ("The foundations", "Boots in milliseconds on Arm and x86, tested on every change",
-     [True], "next", (f"{BOOT_MS:.0f} ms", "to boot (Firecracker)")),
-    ("The cell", "Runs ordinary Linux programs, each sealed off from the rest",
-     [True], "next", (f"{IDLE_KB:.0f} KB", "per idle cell")),
-    ("Native operations", "Pause, resume or copy a running cell in microseconds",
-     [True], "next", (us(FORK), "to fork a 50 MiB agent")),
-    ("Real programs", "Threads, networking, Python and every processor core",
-     [THREADS, LOOPBACK, CPY_WARM, SCALING], "next",
-     (us(CPY_WARM), "a Python request, warm") if CPY_WARM else None),
-    ("Proven with numbers", "Compared fairly with Linux, VMs and sandboxes; reviewed",
-     [GV_RUN, CALL_AT == "same VM", SECURITY], "next",
-     (times(RUN, LINUX_SPAWN).replace("≈ ", "") if LINUX_SPAWN else "",
-      "to start a program")),
-    ("A real agent", "Calls a model, explores branches, pauses between turns",
-     [has("net.tcp_rtt_us"), has("cell.tcp_resume_us"), has("workload.agent_turn_us"),
-      has("workload.agent_fork_us")], "now",
-     (us(AGENT_FORK), "to fork a live agent three ways") if AGENT_FORK else None),
-    ("Scale and compatibility", "Thousands of busy agents and everyday software, safely shared",
-     [has("cell.shootdown_us"), has("density.wake_p99_us"),
-      has("workload.dynamic_run_us"), has("workload.node_warm_us"),
-      has("workload.numpy_warm_us"), has("cell.syscall_kpti_ns")], "now",
-     (f"{DENSITY:,.0f}", "busy cells in one VM") if DENSITY else None),
-    ("Families and modules", "Agents in walled families; abilities added as signed modules",
-     [has("module.add_us"), has("module.add_numpy_us")], "now",
-     (us(MODULE_ADD), "to add a Python module") if MODULE_ADD else None),
-    ("The product", "Download a ready agent in two clicks, bring your own model",
-     [False], "vision", None),
-]
-
-
-def roadmap(t):
-    rows = [(name, line, "done" if all(parts) else planned, fig)
-            for name, line, parts, planned, fig in STAGES]
-    ndone = sum(1 for r in rows if r[2] == "done")
-    rh, top = 62, 100
-    h = top + rh * len(rows) + 16
-    s = Svg(t, h, "Where Rhizo stands",
-            f"{ndone} of {len(rows)} stages done. " + " ".join(
-                f"{name} ({ {'done': 'done', 'now': 'in progress', 'next': 'next', 'vision': 'vision'}[k]}): "
-                f"{line.lower()}" + (f", {f[0]} {f[1]}" if f and k == "done" else "") + "."
-                for name, line, k, f in rows))
-    s.text(24, 40, f"Where Rhizo stands: {ndone} of {len(rows)} stages done", 20, weight=700)
-    for lx, kind, lab in [(24, "done", "Done"), (110, "now", "In progress"),
-                          (236, "next", "Designed"), (350, "vision", "Vision")]:
-        dot(s, t, lx + 9, 70, kind)
-        s.text(lx + 24, 75, lab, 14, fill=t["muted"])
-    rail = 52
-    s.line(rail, top + rh / 2, rail, top + rh * (len(rows) - 0.5), color=t["boxline"],
-           arrow=False, sw=2)
-    y = top
-    for name, line, kind, fig in rows:
-        cy = y + rh / 2
-        dot(s, t, rail, cy, kind)
-        s.text(80, cy - 4, name, 16, weight=700,
-               fill=t["warn"] if kind == "now" else
-               t["muted"] if kind in ("next", "vision") else t["text"])
-        s.text(80, cy + 17, line, 14, fill=t["muted"])
-        if fig and kind == "done" and fig[0]:
-            s.text(776, cy - 4, fig[0], 16, weight=700, fill=t["accent"], anchor="end")
-            s.text(776, cy + 17, fig[1], 13, fill=t["muted"], anchor="end")
-        elif kind == "now":
-            s.text(776, cy - 4, "in progress", 14, weight=700, fill=t["warn"], anchor="end")
-        elif kind == "vision":
-            s.text(776, cy - 4, "vision", 14, weight=700, fill=t["muted"], anchor="end")
-        elif kind == "next":
-            s.text(776, cy - 4, "designed", 14, weight=700, fill=t["warn"], anchor="end")
-            s.text(776, cy + 17, "docs/cell-hierarchy.md", 13, fill=t["muted"], anchor="end")
-        y += rh
-    return s
-
-
+# ---------------------------------------------------------------- marks
 def dot(s, t, x, y, kind):
     if kind == "done":
         s.add(f'<circle cx="{x}" cy="{y}" r="9" fill="{t["done"]}"/>')
@@ -522,7 +311,6 @@ def dot(s, t, x, y, kind):
               f'stroke="{t["pending"]}" stroke-width="2" stroke-dasharray="3 2.5"/>')
 
 
-for name, fn in [("highlights", highlights), ("measured", chart), ("scorecard", scorecard),
-                 ("roadmap", roadmap), ("arches", arches)]:
+for name, fn in [("numbers", numbers), ("measured", chart), ("scorecard", scorecard)]:
     both(name, fn)
 print("ok")
