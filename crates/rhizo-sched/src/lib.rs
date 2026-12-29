@@ -726,6 +726,15 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
                 return to;
             }
         }
+        self.refresh();
+        let (allowed, arrival) = (self.allowed(key), self.arrivals);
+        if let Some((to, crowded)) = self.share.put_back(cpu, key, ns, allowed, arrival) {
+            self.queue(to, key, entry);
+            if crowded {
+                self.hand_over(cpu, allowed);
+            }
+            return to;
+        }
         self.charge_share(cpu, key, ns, now);
         self.back_by_weight(cpu, key, entry)
     }
