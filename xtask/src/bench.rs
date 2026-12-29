@@ -948,6 +948,7 @@ fn measure_cells(
         let mut crowded: [Vec<f64>; 6] = Default::default();
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
+        let (mut image_run, mut image_published) = (Vec::new(), Vec::new());
         let mut fsync_busy = Vec::new();
         let mut volume_speed: [Vec<f64>; 9] = Default::default();
         let mut exposure_check = Vec::new();
@@ -1173,6 +1174,12 @@ fn measure_cells(
                     if let Some(ns) = field("rhizo-child", "spawn_ns") {
                         child_spawn.push(ns as f64 / 1000.0);
                     }
+                    if let Some(ns) = field("rhizo-image", "run_ns") {
+                        image_run.push(ns as f64 / 1000.0);
+                    }
+                    if let Some(ns) = field("rhizo-image", "published_ns") {
+                        image_published.push(ns as f64 / 1000.0);
+                    }
                     if let Some(ns) = field("rhizo-volume-busy", "fsync_ns") {
                         fsync_busy.push(ns as f64 / 1000.0);
                     }
@@ -1383,6 +1390,12 @@ fn measure_cells(
             ("workload.agent_fork_us", "us", &mut agent_fork),
             ("workload.dynamic_run_us", "us", &mut dyn_run),
             ("workload.dynamic_template_us", "us", &mut dyn_template),
+            ("workload.image_run_us", "us", &mut image_run),
+            (
+                "workload.image_run_published_us",
+                "us",
+                &mut image_published,
+            ),
             ("cell.thread_create_us", "us", &mut thread_create),
             ("cell.futex_wake_ns", "ns", &mut futex_wake),
             ("signal.raise_us", "us", &mut raise),
