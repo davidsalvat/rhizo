@@ -160,7 +160,9 @@ fn public_library_always_hits() {
 /// share its frames, and each counts what one did before.
 fn published_pages_come_back_after_a_shortage() {
     let files = crate::cell::dynamic_files().expect("xtask packs the dynamic hello");
-    let (path, argv) = ("/usr/bin/hello", ["hello", "wait"]);
+    // Each stays until it is killed: one that naps may end before the other
+    // has started.
+    let (path, argv) = ("/usr/bin/hello", ["hello", "hold"]);
     let mut host = Host::new();
     let start = |host: &mut Host| {
         let id = super::dynamic::spawn_dynamic(host, &files, path, &argv);
