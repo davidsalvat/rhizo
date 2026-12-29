@@ -2352,6 +2352,7 @@ fn policies_narrowed_without_memory_stay() {
 /// Every free frame but 1 MiB, the kernel's own among them: a list, each
 /// holding the address of the one before.
 fn take_all_frames() -> u64 {
+    crate::heap::trim();
     let mut last = 0;
     while memory::free_bytes() > 1 << 20 {
         let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() else {
