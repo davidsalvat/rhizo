@@ -245,7 +245,12 @@ pub struct Metric {
 /// or between them. Their baselines hold the lowest boot's value and the
 /// gate compares it with the run's. A metric that is only noisy does not
 /// belong here (bench/README.md, "Figures with two levels").
-const LOWEST_OF_BOOTS: [&str; 2] = ["cell.switch_untagged_ns", "chat.turn_us"];
+const LOWEST_OF_BOOTS: [&str; 4] = [
+    "cell.switch_untagged_ns",
+    "chat.turn_us",
+    "workload.agent_cpython_model_us",
+    "workload.agent_cpython_turn_us",
+];
 
 impl Metric {
     /// The value the gate compares: the median, or the lowest boot's for a

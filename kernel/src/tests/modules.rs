@@ -233,7 +233,8 @@ fn module_budgets_are_set_aside() {
     whole(host, 48, &[agent], 0, "given");
     // `lua` cannot take the 2 MiB it wipes within its limit.
     let big = spawn(host, "asker", &[b"secret"]);
-    host.run(|h| h.output(big) == Some(b"ready\n"));
+    host.run_to_pause(big, b"ready", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(big));
     let least = Limits { memory: MIB, ..MIN };
     host.load_module(big, b"lua", b"", &[0; 64], false, Egress::None, least)
