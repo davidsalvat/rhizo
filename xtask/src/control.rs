@@ -16,6 +16,7 @@ mod busy;
 mod chat;
 mod images;
 mod link;
+mod loaded;
 mod loads;
 mod modules;
 mod parts;
@@ -290,6 +291,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .expected("what `add-volumes` says of each request")
             .actual(why)
             .hint("`kernel/src/control/volumes.rs`")
+            .reproduce(reproduce)
+            .into_error()
+    })?;
+    loaded::check(vmm, accel, kernel).map_err(|why| {
+        Failure::new("control", "an image stays loaded, and its runs are apart")
+            .expected("cells of it by its digest, for the host alone, none with another's secrets")
+            .actual(why)
+            .hint("`Server::spawn` in `kernel/src/control.rs` and `kernel/src/cell/start.rs`")
             .reproduce(reproduce)
             .into_error()
     })?;
