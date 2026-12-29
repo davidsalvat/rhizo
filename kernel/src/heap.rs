@@ -250,6 +250,13 @@ pub fn trimmed_for(take: impl FnOnce() -> Option<u64>) -> Option<u64> {
         .flatten()
 }
 
+/// Gives back every idle page, for a test that then takes all memory: they
+/// would serve a request it wants refused ([`trimmed_for`]).
+#[cfg(feature = "ktest")]
+pub fn trim() {
+    ALLOCATOR.heap.with(|heap| heap.trim());
+}
+
 /// Frees the page tables the window of large allocations retired, now that
 /// every CPU can be asked to flush (after a host run).
 #[cfg(feature = "cells")]

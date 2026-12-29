@@ -516,6 +516,7 @@ fn a_parked_cell_wakes_on_its_deadline() {
 /// [`give_back`].
 fn take_all() -> u64 {
     crate::cell::drop_images();
+    crate::heap::trim();
     let mut held = u64::MAX;
     while memory::cell_may_hold(FRAME_SIZE, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");

@@ -279,6 +279,7 @@ fn a_resume_refused_leaves_the_save_and_the_cell() {
     assert!(held - aside >= 2048, "its 8 MiB");
     // No frame is left for its page tables; each names the one before.
     let mut taken = u64::MAX;
+    crate::heap::trim();
     while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {
         DirectMap.write_u64(frame, taken);
         taken = frame;

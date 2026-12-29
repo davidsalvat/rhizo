@@ -892,6 +892,7 @@ fn queues_find_the_room_they_count() {
 fn take_all() -> Vec<u64> {
     crate::cell::drop_images();
     let mut taken = Vec::with_capacity((free_for_cells() / rhizo_mm::FRAME_SIZE) as usize);
+    crate::heap::trim();
     while let Some(phys) = memory::alloc_for_cell(1) {
         taken.push(phys);
     }
