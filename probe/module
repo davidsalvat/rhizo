@@ -1,0 +1,4 @@
+module.add_us and module.add_numpy_us at d7d6c1d (before), 544df4e (#1029),
+43a0514 (#1039) and 4eefbc1. Only the packages' kernel runs, in turns on one
+machine. Deciding figure: the step of module.add_numpy_us from one commit to the
+next, geometric mean over the VMMs within a round, median over a machine's rounds.
