@@ -36,7 +36,7 @@
 //!
 //! A delta file (design D4, task 2.3) loads against the module its base
 //! digest names: its base page records share that module's template's
-//! frames, public since the module was loaded ([`Host::read_snapshot`]).
+//! frames, public since the module was loaded ([`Host::base`]).
 
 use super::asks::*;
 use super::*;
@@ -52,7 +52,6 @@ use rhizo_control::cell::{
     Add, Approval, CellReply, Grants, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
 };
 use rhizo_fs::{Kept, Place};
-use rhizo_snapshot::FormatError;
 
 /// A module of the kernel's table (design D4): template `template`
 /// registered by the host as `name` at `version`, its file's digest
@@ -288,34 +287,16 @@ impl Host {
         Ok(())
     }
 
-    /// Validates `bytes`, an exported snapshot, as [`Snapshot::from_bytes`]
-    /// does; a delta file (design D4) loads against the loaded module
-    /// whose file has the base digest it names, published, its base page
-    /// records sharing that module's template's frames. Refused `NoBase`
-    /// when no such module is loaded, and `NoMemory` when the kernel has no
-    /// room for what decoding copies ([`Snapshot::decode_room`]): its
-    /// files, as they are checked and again as they are restored, or the
-    /// whole file of the previous version, as it is upgraded.
-    #[cfg_attr(
-        not(any(feature = "control", feature = "ktest")),
-        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
-    )]
-    pub fn read_snapshot(&self, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
-        let _aside = hold(Snapshot::decode_room(&bytes)).ok_or(FormatError::NoMemory)?;
-        let base = |digest: &[u8; 64]| {
-            let m = self.modules.iter().find(|m| {
-                m.digest == *digest && m.template != 0 && self.is_published(m.template)
-            })?;
-            let (cell, ..) = self.templates.iter().find(|(c, ..)| c.id == m.template)?;
-            Some(BaseTemplate(PageTable::from_root(cell.root)))
-        };
-        Snapshot::from_bytes_on(
-            bytes,
-            user::MACHINE,
-            crate::arch::mem::crc32c,
-            base,
-            release_frame,
-        )
+    /// The template of the published module whose file has `digest`: a diff
+    /// against it (design D4) loads with its base page records sharing that
+    /// template's frames.
+    pub(super) fn base(&self, digest: &[u8; 64]) -> Option<BaseTemplate> {
+        let m = self
+            .modules
+            .iter()
+            .find(|m| m.digest == *digest && m.template != 0 && self.is_published(m.template))?;
+        let (cell, ..) = self.templates.iter().find(|(c, ..)| c.id == m.template)?;
+        Some(BaseTemplate(PageTable::from_root(cell.root)))
     }
 
     /// Puts beside each cell of `cells`, in rising order, which module of
@@ -1150,7 +1131,7 @@ fn reply(p: &Pending, made: Result<u32, u16>) {
 
 /// A loaded module's template as the base of a delta file (design D4):
 /// published, its frames are public.
-struct BaseTemplate(PageTable<Format>);
+pub(super) struct BaseTemplate(PageTable<Format>);
 
 impl rhizo_snapshot::Base for BaseTemplate {
     fn share(&mut self, virt: u64, size: PageSize) -> Option<u64> {

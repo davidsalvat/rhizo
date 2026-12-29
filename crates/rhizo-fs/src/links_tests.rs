@@ -80,7 +80,7 @@ fn a_linked_directory_leads_to_its_files() {
     }
     // A working directory and a descriptor are those of the directory.
     fs.chdir(b"/usr/abs").unwrap();
-    assert_eq!(fs.getcwd(), b"/usr/lib");
+    assert_eq!(fs.getcwd().unwrap(), b"/usr/lib");
     let dir = fs.open(None, b"/lib/", READ, 0).unwrap();
     assert_eq!(fs.stat(Some(dir), b"up"), fs.stat(None, b"/usr/lib/a.so"));
     // Made, removed and moved through it.
@@ -364,7 +364,7 @@ fn a_shared_directorys_own_links_lead_out_until_another_writes() {
         assert_eq!(fs.stat(Some(dir), b"up/f"), fs.stat(None, b"/share/f"));
         fs.close(dir).unwrap();
         fs.chdir(b"/usr/share/up").unwrap();
-        assert_eq!(fs.getcwd(), b"/share");
+        assert_eq!(fs.getcwd().unwrap(), b"/share");
         fs.chdir(b"/").unwrap();
     };
     leads(&mut fs);
@@ -396,6 +396,27 @@ fn a_shared_directorys_own_links_lead_out_until_another_writes() {
     copy.is_a_copy();
     stops(&mut fs);
     stops(&mut copy);
+}
+
+/// A link that leads up out of a directory the cell shares, to one whose
+/// path is too long to give, fails as that path does.
+#[test]
+fn a_link_up_to_a_path_too_long_is_refused() {
+    let name = [b'd'; NAME_MAX];
+    for (down, up) in [(15, Ok(b"up".to_vec())), (16, Err(Error::NameTooLong))] {
+        let mut fs = Fs::new();
+        for _ in 0..down {
+            fs.mkdir(None, &name).unwrap();
+            fs.chdir(&name).unwrap();
+        }
+        fs.mkdir(None, b"v").unwrap();
+        let fd = fs.open(None, b"f", NEW, 1).unwrap();
+        fs.write(fd, b"up", None).unwrap();
+        fs.close(fd).unwrap();
+        fs.symlink(b"../f", None, b"v/up").unwrap();
+        fs.share(b"v", beside(|_| ())).unwrap();
+        assert_eq!(read(&mut fs, b"v/up"), up);
+    }
 }
 
 /// Spec `files`, "Programs of a shared directory": none starts from one the
@@ -526,7 +547,7 @@ proptest! {
                         fs.close(fd).unwrap();
                     }
                     if fs.chdir(path).is_ok() {
-                        prop_assert!(fs.getcwd().starts_with(b"/m"));
+                        prop_assert!(fs.getcwd().unwrap().starts_with(b"/m"));
                         fs.chdir(base).unwrap();
                     }
                 }

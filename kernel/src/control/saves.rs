@@ -19,6 +19,7 @@ pub(super) struct Save {
     body: Body,
 }
 
+#[expect(clippy::large_enum_variant, reason = "one at a time")]
 enum Stage {
     /// The checksum is taken.
     Sum,
@@ -125,7 +126,7 @@ impl Server {
     /// Goes on with save `id`, asked at `since`, whose stage ended (`end`).
     pub(super) fn save_ended(
         &mut self,
-        id: u32,
+        id: Option<u32>,
         since: u64,
         mut save: Box<Save>,
         end: Result<(), cell::Transfer>,
@@ -178,7 +179,8 @@ impl Server {
         }
     }
 
-    /// Ends transfer `m` before its last byte, for `why`.
+    /// Ends transfer `m` before its last byte, for `why`. What a load held
+    /// goes back in parts, and nobody waits for its reply.
     pub(super) fn cut(&mut self, m: Moving, why: String) {
         match m.work {
             Work::Save(save) => return self.cut_save(m.id, m.since, save, why),
@@ -186,9 +188,20 @@ impl Server {
                 record_cut(&cut, stream.sent());
                 stream.cut();
             }
-            Work::Load(stream, _) => stream.cut(),
+            Work::Load(mut stream, _) | Work::Refused(mut stream, _) => {
+                stream.end();
+                let work = Work::Refused(stream, refuse(Error::Failed));
+                self.moving = Some(Moving {
+                    id: None,
+                    since: m.since,
+                    work,
+                });
+                return;
+            }
         }
-        failed(m.id, 0, Error::Failed, why);
+        if let Some(id) = m.id {
+            failed(id, 0, Error::Failed, why);
+        }
     }
 
     /// Keeps the record of the save `how` that `cut` describes, for the scope
@@ -244,9 +257,11 @@ impl Server {
 
     /// Replies to save `id` and gives back what it holds, its frames in
     /// steps.
-    fn reply_save(&mut self, id: u32, since: u64, mut save: Box<Save>, outcome: Outcome) {
+    fn reply_save(&mut self, id: Option<u32>, since: u64, mut save: Box<Save>, outcome: Outcome) {
         save.saved.settle();
-        reply(id, now_ns() - since, outcome);
+        if let Some(id) = id {
+            reply(id, now_ns() - since, outcome);
+        }
         if save.saved.pages() > 0 {
             save.stage = Stage::Over(save.saved.pages());
             self.moving = Some(Moving {
@@ -258,7 +273,7 @@ impl Server {
     }
 
     /// Ends save `id` before its last byte, for `why`.
-    fn cut_save(&mut self, id: u32, since: u64, mut save: Box<Save>, why: String) {
+    fn cut_save(&mut self, id: Option<u32>, since: u64, mut save: Box<Save>, why: String) {
         match core::mem::replace(&mut save.stage, Stage::Sum) {
             // Its reply is sent.
             stage @ Stage::Over(_) => {

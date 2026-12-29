@@ -68,14 +68,14 @@ proptest! {
                         cells[at].1.insert(next);
                         next += 1;
                     } else {
-                        prop_assert_eq!(cells[at].0.used(), LIMIT);
+                        assert_eq!(cells[at].0.used(), LIMIT);
                     }
                 }
                 Op::Rewrite(n) => {
                     let Some(block) = pick(n).filter(|&b| others(&cells, at, b)) else {
                         continue;
                     };
-                    prop_assert_eq!(cells[at].0.start_file_copy(), Ok(()), "never refused");
+                    assert_eq!(cells[at].0.start_file_copy(), Ok(()), "never refused");
                     cells[at].0.end_file_copy(true);
                     cells[at].1.remove(&block);
                     cells[at].1.insert(next);
@@ -83,7 +83,7 @@ proptest! {
                 }
                 Op::Fail(n) => {
                     if pick(n).is_some_and(|b| others(&cells, at, b)) {
-                        prop_assert_eq!(cells[at].0.start_file_copy(), Ok(()));
+                        assert_eq!(cells[at].0.start_file_copy(), Ok(()));
                         cells[at].0.end_file_copy(false);
                     }
                 }
@@ -115,14 +115,14 @@ proptest! {
                 }
             }
             for (meter, has) in &cells {
-                prop_assert_eq!(meter.used(), has.len() as u64);
+                assert_eq!(meter.used(), has.len() as u64);
             }
             let blocks: BTreeSet<u64> = cells.iter().flat_map(|c| c.1.clone()).collect();
             let limits = cells.len() as u64 * LIMIT;
-            prop_assert_eq!(RESERVE.frames() - base + blocks.len() as u64, limits);
+            assert_eq!(RESERVE.frames() - base + blocks.len() as u64, limits);
         }
         drop(cells);
-        prop_assert_eq!(RESERVE.frames(), base, "nothing stays set aside");
+        assert_eq!(RESERVE.frames(), base, "nothing stays set aside");
     }
 }
 

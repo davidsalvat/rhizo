@@ -235,7 +235,7 @@ fn snapshot_view_is_counted_and_revoked() {
     receiver.unmount(b"/data").unwrap();
     // The mount point stays, empty; what was opened through it fails.
     assert_eq!(names(&mut receiver, b"/data"), list(&[".", ".."]));
-    assert_eq!(receiver.getcwd(), b"/data");
+    assert_eq!(receiver.getcwd().unwrap(), b"/data");
     let mut buf = [0u8; 4];
     assert_eq!(receiver.read(file, &mut buf, None), Err(Error::Io));
     assert_eq!(receiver.fstat(file), Err(Error::Io));
@@ -600,7 +600,7 @@ fn live_view_owner_sees_no_difference() {
     let stat = owner.stat(None, b"/work/a").unwrap();
     owner.share(b"/work", lock).unwrap();
     assert_eq!(owner.charged(), charged);
-    assert_eq!(owner.getcwd(), b"/work/sub");
+    assert_eq!(owner.getcwd().unwrap(), b"/work/sub");
     assert_eq!(read_all(&mut owner, b"b").unwrap(), b"B");
     assert_eq!(read_all(&mut owner, b"../a").unwrap(), b"hello");
     assert_eq!(owner.read(file, &mut buf, None), Ok(2));
@@ -626,7 +626,7 @@ fn live_view_owner_sees_no_difference() {
         list(&[".", "..", "dev", "keep", "work"])
     );
     owner.chdir(b"/").unwrap();
-    assert_eq!(owner.getcwd(), b"/");
+    assert_eq!(owner.getcwd().unwrap(), b"/");
 }
 
 /// Spec `files`, "Climbing out", on a live view: from its root, from a
@@ -658,7 +658,7 @@ fn live_view_climbing_out() {
     assert!(owner.stat(None, b"/work/made").is_ok());
     assert_eq!(owner.stat(None, b"/made").err(), Some(Error::NotFound));
     receiver.chdir(b"/v/sub").unwrap();
-    assert_eq!(receiver.getcwd(), b"/v/sub");
+    assert_eq!(receiver.getcwd().unwrap(), b"/v/sub");
     assert_eq!(read_all(&mut receiver, b"../../../a").unwrap(), b"A");
     assert_eq!(
         read_all(&mut receiver, b"../../mine/secret").err(),
@@ -708,7 +708,7 @@ fn live_view_revoked() {
     receiver.unmount(b"/v").unwrap();
     assert_eq!(open_in(&volume), held);
     assert_eq!(names(&mut receiver, b"/v"), list(&[".", ".."]));
-    assert_eq!(receiver.getcwd(), b"/v");
+    assert_eq!(receiver.getcwd().unwrap(), b"/v");
     let mut buf = [0u8; 1];
     assert_eq!(receiver.read(file, &mut buf, None), Err(Error::Io));
     assert_eq!(receiver.write(file, b"x", None), Err(Error::Io));
@@ -771,7 +771,7 @@ fn copies_that_leave_their_views() {
         assert_eq!(c.write(own, &[b'0' + i as u8], Some(0)), Ok(1));
         assert_eq!(c.read(received, &mut [0], None), Err(Error::Io));
         assert_eq!(names(c, b"/v"), list(&[".", ".."]));
-        assert_eq!(c.getcwd(), b"/work/sub");
+        assert_eq!(c.getcwd().unwrap(), b"/work/sub");
         assert_eq!(read_all(c, b"b").unwrap(), b"B");
         write_file(c, b"/work/mine", b"M").unwrap();
     }
@@ -910,7 +910,7 @@ fn live_view_kept_by_its_owners() {
         assert_eq!(read_all(fs, b"/work/a").unwrap(), b"A");
         assert_eq!(read_all(fs, b"/work/both").unwrap(), b"before");
         assert_eq!(read_fd(fs, gone).unwrap(), b"still here");
-        assert_eq!(fs.getcwd(), b"/work/sub");
+        assert_eq!(fs.getcwd().unwrap(), b"/work/sub");
         assert_eq!(read_all(fs, b"b").unwrap(), b"B");
         assert_eq!(fs.read(long, &mut four, None), Ok(4), "goes on");
         assert_eq!(&four, b"4567");
@@ -1001,7 +1001,7 @@ fn live_view_encoded_and_attached() {
     // Decoded alone, the owner's files are its own, as charged.
     assert_eq!(o2.charged(), owner.charged());
     assert_eq!(read_all(&mut o2, b"/work/c").unwrap(), b"C");
-    assert_eq!(o2.getcwd(), b"/work");
+    assert_eq!(o2.getcwd().unwrap(), b"/work");
     assert_eq!(o2.kind(file), Err(Error::Io));
     assert_eq!(names(&mut r2, b"/v"), list(&[".", ".."]));
     // Attached again: one volume for both.
@@ -1014,7 +1014,7 @@ fn live_view_encoded_and_attached() {
     assert_eq!(read_all(&mut r2, b"/v/d").unwrap(), b"D");
     assert_eq!(read_all(&mut owner, b"/work/d").unwrap(), b"D");
     // A working directory in a live view comes back at its root.
-    assert_eq!(o2.getcwd(), b"/work");
+    assert_eq!(o2.getcwd().unwrap(), b"/work");
     assert_eq!(read_all(&mut o2, b"sub/b").unwrap(), b"B");
     assert_eq!(o2.charged(), owner.charged());
     assert_eq!(r2.open(None, b"/v/e", RW, 2).err(), Some(Error::ReadOnly));
@@ -1185,7 +1185,7 @@ proptest! {
                     if base.is_none() {
                         let _ = receiver.chdir(&p);
                     }
-                    prop_assert!(receiver.getcwd().starts_with(b"/v"));
+                    prop_assert!(receiver.getcwd().unwrap().starts_with(b"/v"));
                 }
                 Op::List(p) => {
                     if let Ok(fd) = receiver.open(base, &p, DIR, 0) {

@@ -8,7 +8,9 @@
 //! file, and prints `made`. With `each` it makes 1500 directories, prints
 //! `ready`, makes one in each of them once woken twice, prints `changed`,
 //! and once woken again asks for more memory than there is and prints
-//! `full`. Never run on Linux.
+//! `full`. With `deep` it makes each directory in the one before, prints
+//! `names full`, and once woken asks for its working directory. Never run on
+//! Linux.
 #![no_std]
 #![no_main]
 
@@ -23,6 +25,16 @@ const MKDIRAT: usize = 258;
 #[cfg(target_arch = "x86_64")]
 const UNLINKAT: usize = 263;
 
+#[cfg(target_arch = "aarch64")]
+const GETCWD: usize = 17;
+#[cfg(target_arch = "aarch64")]
+const CHDIR: usize = 49;
+#[cfg(target_arch = "x86_64")]
+const GETCWD: usize = 79;
+#[cfg(target_arch = "x86_64")]
+const CHDIR: usize = 80;
+
+const ENAMETOOLONG: isize = -36;
 const ENOMEM: isize = -12;
 const ENOSPC: isize = -28;
 const AT_REMOVEDIR: usize = 0x200;
@@ -79,6 +91,19 @@ fn main() -> i32 {
     }
     let mut name = [b'n'; 256];
     name[255] = 0;
+    if arg(1) == Some(b"deep") {
+        let at = name.as_ptr() as usize;
+        while syscall(MKDIRAT, [AT_FDCWD, at, 0o755, 0, 0, 0]) == 0 {
+            check(syscall(CHDIR, [at, 0, 0, 0, 0, 0]) == 0, "goes down");
+        }
+        print(b"names full\n");
+        sleep_ns(3_600_000_000_000);
+        for _ in 0..100 {
+            let r = syscall(GETCWD, [at, 256, 0, 0, 0, 0]);
+            check(r == ENAMETOOLONG, "a path too long to give");
+        }
+        return 0;
+    }
     for i in 0usize.. {
         number(&mut name, i); // a different name each time
         let r = syscall(MKDIRAT, [AT_FDCWD, name.as_ptr() as usize, 0o755, 0, 0, 0]);

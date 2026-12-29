@@ -49,6 +49,7 @@ CPython of `python:3.13-slim` ran from their own images' files.
 
 ### Modified Capabilities
 
+- `control-plane`: a save with views whose path is too long says so.
 - `files`: symbolic links.
 - `isolation`: the bound on a cell's files.
 - `linux-abi`: the calls that read and follow links.
