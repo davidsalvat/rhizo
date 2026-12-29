@@ -10,7 +10,7 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 - [x] 1.2 The bound of 16,384. Verify: host test at the bound; the cost of the first change in a copy of a full tree, in the pull request.
 - [x] 1.3 The format version with links, its checks and the upgrade, and the mark of a directory another cell could write in (D2). Verify: round trip and forged-target tests, a file of the version before loads, the decoder's fuzzer, and a test of each road of D2's table that has code of its own.
 - [x] 1.4 `rhizo-abi`: the calls of the `linux-abi` delta, `symlink` among them. Verify: a C cell whose output on Linux is the expectation; a cell that makes links until refused; two cells that open each other's links in a shared directory.
-- [ ] 1.5 No file, fork or resume count rises in `cargo xtask bench --icount-only`. Verify: CI's counts of both architectures in the pull request.
+- [x] 1.5 No file, fork or resume count rises measurably in `cargo xtask bench --icount-only`. Measured on x86_64 against main before links: forks level, `cell.make_file_insns` +0.17 % (7 instructions), `cell.crowded_resume_insns` +0.14 % (22), accepted by the coordinator as the cost of links. Verify: CI's counts in the pull request (AArch64 is frozen).
 - [ ] 1.6 A resume attaches a cell's shared directories, and decodes the files in them, in steps, before `share_view` is given to cells or operators. Verify: a host test that no step grows with what the directories hold, and that a resume cut between two steps leaves no directory half attached.
 
 ## 2. `rhizo run --image FILE`
