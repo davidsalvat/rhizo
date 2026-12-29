@@ -10,6 +10,7 @@ pub(crate) const RW: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 pub(crate) const RDONLY: OpenFlags = OpenFlags {
     read: true,
@@ -19,6 +20,7 @@ pub(crate) const RDONLY: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 
 pub(crate) fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {

@@ -44,6 +44,8 @@ pub(super) enum Sys {
     Getrlimit,
     Readlink,
     Readlinkat,
+    Symlink,
+    Symlinkat,
     Ids,
     Getppid,
     Umask,
@@ -190,6 +192,8 @@ impl Arch {
             (Arch::Aarch64, 163) | (Arch::X86_64, 97) => Getrlimit,
             (Arch::X86_64, 89) => Readlink,
             (Arch::Aarch64, 78) | (Arch::X86_64, 267) => Readlinkat,
+            (Arch::X86_64, 88) => Symlink,
+            (Arch::Aarch64, 36) | (Arch::X86_64, 266) => Symlinkat,
             // getuid, geteuid, getgid, getegid
             (Arch::Aarch64, 174..=177) | (Arch::X86_64, 102 | 104 | 107 | 108) => Ids,
             (Arch::Aarch64, 173) | (Arch::X86_64, 110) => Getppid,
@@ -383,9 +387,9 @@ impl Sys {
             Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
             | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64
             | Fstat | Lseek | Ftruncate | Fsync | Fcntl | Flock | Fchmod | Fadvise64 | Openat
-            | Mkdirat | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat => {
-                named(0)
-            }
+            | Mkdirat | Unlinkat | Newfstatat | Statx | Faccessat | Faccessat2 | Fchmodat
+            | Readlinkat => named(0),
+            Symlinkat => named(1),
             Renameat | Renameat2 => named(0) || named(2),
             Mmap => named(4) && a[3] & MAP_ANONYMOUS == 0,
             _ => false,

@@ -150,6 +150,12 @@ impl Tables {
             + self.locks_charged()
     }
 
+    /// Bytes its names and its links' targets take, of what
+    /// [`charged`](Self::charged) says.
+    pub fn names(&self) -> u64 {
+        self.names + self.targets
+    }
+
     /// Blocks of file data, without its volumes', shared ones included.
     pub fn blocks(&self) -> u64 {
         self.used

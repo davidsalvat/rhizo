@@ -447,6 +447,7 @@ fn with_cell<R>(
         echo: live.echo,
         random: &mut live.random,
         fp_in_cpu: fp_owner() == key,
+        waited: false,
     };
     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
     let result = sharing(live.shares, || {

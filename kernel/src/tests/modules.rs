@@ -1838,6 +1838,49 @@ fn file_only_module() {
     let before = memory_balance();
     files_module();
     assert_eq!(memory_balance(), before, "every frame came back");
+    many_names();
+}
+
+/// Spec `cell-hierarchy`, "No room for a module's names": the names of a
+/// file-only module count for the agent that adds it, which is refused past
+/// its limit, with nothing mounted.
+fn many_names() {
+    for (mib, answer) in [
+        (2, "kernel 0\nadd 12\n"),
+        (8, "kernel 0\nadd 0 0\nread x\n"),
+    ] {
+        let mut host = Host::new();
+        let mut words = rhizo_fs::Fs::new();
+        words.put_file(b"/hello.txt", b"x").expect("put");
+        for i in 0..3000 {
+            let path = alloc::format!("/{:0>200}", i);
+            words.put_file(path.as_bytes(), b"").expect("put");
+        }
+        host.load_file_module(&words, b"words", b"1", false, None)
+            .expect("a file-only module");
+        let agent = spawn(&mut host, "asker", &[b"files"]);
+        let limits = Quota {
+            memory: mib * MIB,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(agent, limits, 1));
+        let budget = Budget { memory: MIB, ..ONE };
+        let policy = Policy::new(budget, Approver::Host, &[entry(b"words", b"", None)]);
+        host.set_modules(agent, policy.expect("a policy"))
+            .expect("its policy");
+        host.grant_kernel(agent, rhizo_control::cell::kernel::MODULES)
+            .expect("kernel endpoint");
+        let said = |h: &mut Host| h.output(agent).map_or(0, <[u8]>::len);
+        host.run(|h| h.finished(agent).is_some() || said(h) >= answer.len());
+        let counted = host.charged_heap(agent).unwrap_or(0);
+        let out = host.output(agent).map(<[u8]>::to_vec);
+        let out = out.unwrap_or_else(|| super::ended(&host, agent).1.into_bytes());
+        assert!(out.starts_with(answer.as_bytes()), "{mib} MiB: {out:?}");
+        if mib == 8 {
+            assert!(counted > 3000 * 456, "{counted} bytes for its names");
+            assert!(host.kill(agent));
+        }
+    }
 }
 
 /// One round of [`file_only_module`].

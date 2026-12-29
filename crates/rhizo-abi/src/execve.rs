@@ -183,7 +183,14 @@ fn begin<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         path = format!("/dev/fd/{}", from.dir as u32).into_bytes();
         opened(cx.fs.held_fd(from.dir as u32))?
     } else {
-        opened(cx.fs.held_file(files::dirfd(from.dir)?, &path))?
+        let dir = files::dirfd(from.dir)?;
+        let is_link = |s: rhizo_fs::Stat| s.kind == rhizo_fs::Kind::Link;
+        if from.flags & files::AT_SYMLINK_NOFOLLOW != 0
+            && cx.fs.lstat(dir, &path).is_ok_and(is_link)
+        {
+            return Err(files::err(rhizo_fs::Error::Loop));
+        }
+        opened(cx.fs.held_file(dir, &path))?
     };
     let mut script = Vec::new();
     if let Some(line) = file.page(0).bytes().strip_prefix(b"#!") {
@@ -234,7 +241,7 @@ fn begin<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
 /// after `#!`, read as Linux does: up to a newline, a zero or the file's end,
 /// blanks around each left out, the argument whole however many words it has.
 /// `None` if it names none, or its name goes past what is looked at.
-fn first_line(line: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+pub fn first_line(line: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let trim = |mut s: &[u8]| -> Vec<u8> {
         while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = s {
             s = rest;

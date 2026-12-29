@@ -166,6 +166,34 @@ impl Tables {
         }
     }
 
+    /// The target of the link `path`. An empty path is `dirfd` itself, a link
+    /// opened with [`O_PATH_FLAG`].
+    pub fn readlink(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Vec<u8>> {
+        if let (Some(fd), []) = (dirfd, path) {
+            return match self.desc(fd)?.target {
+                Target::Inode(ino) => self.target(ino).ok_or(Error::NotFound),
+                Target::View(_) | Target::Revoked => {
+                    let file = self.through(fd)?.ok_or(Error::Io)?;
+                    file.read(|t, fd| t.readlink(Some(fd), b""))
+                }
+                _ => Err(Error::NotFound),
+            };
+        }
+        let path = &*self.plain(dirfd, path, path.ends_with(b"/"))?;
+        if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
+            return self.read_volume(mount, |t| t.readlink(base, rest));
+        }
+        let ino = self.lookup(dirfd, path)?;
+        self.target(ino).ok_or(Error::Invalid)
+    }
+
+    fn target(&self, ino: Ino) -> Option<Vec<u8>> {
+        match &self.inode(ino).node {
+            Node::Link(target) => Some(target.to_vec()),
+            _ => None,
+        }
+    }
+
     /// Makes `path` a link to `target`, which need not exist. A volume on
     /// disk holds none (`Perm`).
     pub fn symlink(&mut self, target: &[u8], dirfd: Option<Fd>, path: &[u8]) -> Result<()> {
@@ -213,9 +241,13 @@ impl Tables {
 impl OpenFlags {
     /// Whether an open of `path` follows a link its last name is: not one
     /// that must make the file, nor one that is to fail (`IsDir`) as it would
-    /// make a directory.
+    /// make a directory, nor one asked not to. A slash after the name asks for
+    /// what the link leads to.
     pub(super) fn follow(self, path: &[u8]) -> bool {
-        !(self.create && (self.exclusive || path.ends_with(b"/")))
+        match path.ends_with(b"/") {
+            true => !self.create,
+            false => !(self.nofollow || self.create && self.exclusive),
+        }
     }
 }
 

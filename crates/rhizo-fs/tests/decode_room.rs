@@ -9,7 +9,8 @@ use std::cell::Cell;
 use rhizo_fs::store::Growth;
 use rhizo_fs::store::format::{CACHE_MIN, Entry, Shape, TABLE};
 use rhizo_fs::{
-    BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Lock, OpenFlags, Result, Tables, Tree,
+    BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Kept, Lock, OpenFlags, Place, Result,
+    Tables, Tree,
 };
 
 /// Counts the bytes this thread holds, and the most it held.
@@ -150,7 +151,7 @@ fn a_copied_directory_shares_its_names() {
     copy.unlink(None, &name(1), false).unwrap();
     copy.end_grant();
     let took = HELD.get().1 - start;
-    assert!(took < 256 << 10, "{took} bytes");
+    assert!(took < 64 * INODES_MAX as i64, "{took} bytes");
 }
 
 /// What a change to a shared directory asks for covers what its copy takes,
@@ -673,5 +674,65 @@ fn a_growth_without_memory_takes_none() {
         assert_eq!(HELD.get().0 - start, if enough { left } else { 0 });
         drop(growth);
         assert_eq!(HELD.get().0, start);
+    }
+}
+
+/// Files with as many entries of `/run/rhizo` as they can have.
+#[test]
+fn as_many_entries_as_there_can_be_fit() {
+    let subs: [fn(&[u8]) -> Place<'_>; 3] =
+        [|l| Place::Cell(l), |l| Place::Chan(l), |l| Place::Accel(l)];
+    for sub in subs {
+        let mut fs = Fs::new();
+        let mut entries = 0u32;
+        let full = loop {
+            let label = entries.to_string();
+            let place = sub(label.as_bytes());
+            let (had, cost) = (fs.names(), fs.rhizo_put_cost(place));
+            match fs.unasked(|t| t.rhizo_put(place, Kept::Grant(entries))) {
+                Ok(()) if entries > 0 => assert_eq!(fs.names() - had, cost, "what it said"),
+                Ok(()) => {} // with it `/run/rhizo`
+                Err(e) => break e,
+            }
+            entries += 1;
+        };
+        assert_eq!(full, Error::NoSpace);
+        assert!(entries as usize > INODES_MAX - 16, "{entries} entries");
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        assert!(fits("entries", &bytes), "accepted");
+    }
+}
+
+/// A resumed cell's files decode, and a directory of theirs with links that
+/// may be another cell's becomes a volume again, in the memory counted for
+/// decoding: many small directories, or one of everything.
+#[test]
+fn a_marked_directory_is_paid_for() {
+    for dirs in [1, 1000] {
+        let mut fs = Fs::new();
+        fs.mkdir(None, b"/w").unwrap();
+        let volume = fs.share(b"/w", |t| locked(Tree::new(t))).unwrap();
+        let mut other = Fs::new();
+        other.mount_live(b"/v", &volume, true).unwrap();
+        for d in 0..dirs {
+            other.mkdir(None, format!("/v/{d}").as_bytes()).unwrap();
+        }
+        for i in 0..INODES_MAX - dirs - 10 {
+            let at = format!("/v/{}/{i}", i % dirs);
+            other.symlink(b"/x", None, at.as_bytes()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let room = Fs::decode_room(&bytes) as i64;
+        let mut back = None;
+        let (took, _) = takes(|| {
+            let mut fs = Fs::decode_trusted(&bytes).unwrap();
+            fs.forget_detached(|t| locked(Tree::new(t)));
+            back = Some(fs);
+        });
+        assert!(took <= room, "{dirs}: {took} of {room}");
+        let through = back.unwrap().stat(None, b"/w/0/0");
+        assert_eq!(through.err(), Some(Error::CrossDevice));
     }
 }

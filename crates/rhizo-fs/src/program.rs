@@ -118,6 +118,7 @@ mod tests {
         truncate: false,
         append: false,
         directory: false,
+        nofollow: false,
     };
     const WRITE: OpenFlags = OpenFlags {
         write: true,
