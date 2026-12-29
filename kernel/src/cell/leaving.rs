@@ -2,8 +2,7 @@
 //! pages (change `copy-files-on-move`).
 
 use super::*;
-use rhizo_fs::BLOCK;
-use rhizo_fs::{Leaving, Next, Templates};
+use rhizo_fs::{BLOCK, Leaving, Next, Templates};
 
 /// What came of [`Host::own_files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +16,12 @@ pub(super) enum Owned {
 }
 
 impl Host {
+    /// [`own_files`](Self::own_files) of `id` to the end; `false` without
+    /// memory for them.
+    pub(super) fn own_all_files(&mut self, id: u32) -> bool {
+        self.own_files(id, &mut Leaving::default(), || false) == Owned::All
+    }
+
     /// Goes on from `at` with the copies cell `id`, which does not run, takes
     /// of what it shares of its files, until `late`.
     pub(super) fn own_files(
@@ -52,19 +57,27 @@ fn own_files(
     templates: &Templates<'_>,
     late: impl Fn() -> bool,
 ) -> Owned {
-    if live.fs.is_shared() && changes::change(live, |_| Ok(())).is_err() {
-        return Owned::NoMemory;
-    }
-    while let Some(next) = live.fs.next_shared(at, templates) {
-        if late() {
-            return Owned::Part;
+    // It has all that already: its limit refuses none of it.
+    if live.fs.is_shared() {
+        let c = live.fs.own_copies();
+        if !image::cell_may_hold(c.bytes, live.frames.copied()) {
+            return Owned::NoMemory;
         }
+        live.fs.own();
+        live.frames.bring(c.names);
+    }
+    let names = live.fs.count_inherited();
+    live.frames.bring(names);
+    while let Some(next) = live.fs.next_shared(at, templates) {
         let own = match next {
             Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
             Next::Block => own_block(live, at),
         };
         if !own {
             return Owned::NoMemory;
+        }
+        if late() {
+            return Owned::Part; // one at least is done
         }
     }
     live.fs.forget_others();

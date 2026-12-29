@@ -3,7 +3,7 @@
 //! domain.
 
 use super::*;
-use crate::cell::{COPIED, COPIES_LEFT, Refused, kept_pages, test_image};
+use crate::cell::{COPIED, COPIES_LEFT, Refused, WALK_NS, kept_pages, test_image};
 use core::sync::atomic::Ordering;
 use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Spec};
 use rhizo_cell::MMAP_BASE;
@@ -20,6 +20,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_a_cell_copied_ends),
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
+    ktest_case!(promoted_cells_have_files_of_their_own),
+    ktest_case!(promoted_cells_at_their_limit_are_kept),
     ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
@@ -465,6 +467,129 @@ fn promoted_copies_write(how: Promoted, with_parent: bool) -> u64 {
     assert!(host.write_file(a, b"/go", b""));
     host.run(|h| h.output(a) == Some(b"written\n"));
     free.saturating_sub(memory::free_bytes())
+}
+
+/// A cell and its fork, both promoted at their parent's end, at once or in
+/// parts, share no block of the file they shared, and write it in place: a
+/// template they came from that is gone holds none of it. What a template
+/// there holds, one frozen from another fork, neither copies until it writes.
+fn promoted_cells_have_files_of_their_own() {
+    own_files_written(true, Origin::Gone); // what the kernel keeps from then on
+    let before = memory_balance();
+    for by_parts in [false, true] {
+        for origin in [Origin::None, Origin::Gone, Origin::Fork] {
+            let copied = own_files_written(by_parts, origin);
+            let each = if origin == Origin::Fork { MIB } else { 0 };
+            assert!(
+                (copied.iter()).all(|c| (each..each + NOISE).contains(c)),
+                "by parts {by_parts}, template {origin:?}: writes copied {copied:?} bytes"
+            );
+            assert_eq!(memory_balance(), before);
+        }
+    }
+}
+
+/// The template whose blocks two cells about to be promoted have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Origin {
+    None,
+    /// The one they are copies of, dropped before.
+    Gone,
+    /// One made of a fork of them, which outlives the move.
+    Fork,
+}
+
+/// What the writes of two such cells to a file of 1 MiB copied.
+fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let parent = walks::root_for_many(&mut host);
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let mut a = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, a, b"ready\n");
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
+    if origin == Origin::Gone {
+        assert!(host.freeze(a));
+        let copy = host.spawn_from_template(a, true, true).expect("copy");
+        assert!(host.drop_template(a));
+        a = copy;
+    }
+    walks::place_kept(&mut host, a, parent, walks::limits(6, 0));
+    let b = host.fork(a, 1).expect("fork")[0];
+    let template = (origin == Origin::Fork).then(|| host.fork(a, 1).expect("fork")[0]);
+    if let Some(id) = template {
+        assert!(host.freeze(id));
+    }
+    let ns = WALK_NS.load(Ordering::Relaxed);
+    if by_parts {
+        walks::place_many(&mut host, parent);
+        WALK_NS.store(0, Ordering::Relaxed); // a block or a cell a part
+    }
+    assert!(host.kill(parent));
+    let mut parts = 0;
+    while host.go_on_walks().is_some() {
+        host.step();
+        parts += 1;
+    }
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert!(
+        !by_parts || origin == Origin::Fork || parts > 256,
+        "{parts} parts"
+    );
+    assert_ne!(host.domain(a), host.domain(b));
+    if let Some(id) = template {
+        assert!(host.drop_template(id));
+    }
+    [a, b].map(|id| {
+        let free = memory::free_bytes();
+        assert!(host.write_file(id, b"/go", b""));
+        if origin != Origin::Gone {
+            host.wake(id); // a template's copy woke already
+        }
+        host.run(|h| {
+            assert!(h.finished(id).is_none(), "{:?}", ended(h, id));
+            h.output(id).is_some_and(|o| o.ends_with(b"written\n"))
+        });
+        free.saturating_sub(memory::free_bytes())
+    })
+}
+
+/// A cell at its limit, and its fork, are kept at their parent's end: they
+/// have all that is copied already.
+fn promoted_cells_at_their_limit_are_kept() {
+    for by_parts in [false, true] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000)); // cells that stop wake nobody
+        let parent = walks::root_for_many(&mut host);
+        let a = spawn(&mut host, "idle", &[]);
+        assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
+        for n in 0..200 {
+            let path = alloc::format!("/a file with a long name, to count {n}");
+            assert!(host.write_file(a, path.as_bytes(), b""));
+        }
+        walks::place_kept(&mut host, a, parent, walks::limits(6, 0));
+        let b = host.fork(a, 1).expect("fork")[0];
+        for id in [a, b] {
+            let used = host.counted_frames(id).expect("live");
+            let quota = Quota {
+                memory: used * FRAME_SIZE,
+                sockets: 0,
+                ..Quota::DEFAULT
+            };
+            assert!(host.set_limits(id, quota, 0), "all it holds");
+        }
+        if by_parts {
+            walks::place_many(&mut host, parent);
+        }
+        crate::audit::forget();
+        assert!(host.kill(parent));
+        walks::go_on(&mut host, |_| false);
+        assert_eq!(walks::told_unkept(), [], "by parts {by_parts}");
+        assert_ne!(host.domain(a), host.domain(b));
+        for id in [a, b] {
+            assert!(host.finished(id).is_none() && host.kill(id));
+        }
+    }
 }
 
 /// Spec `isolation`, "A template with a limit ends": what is set aside and

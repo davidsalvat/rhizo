@@ -577,19 +577,21 @@ impl Host {
         let more = self.sync(id);
         memory::RESERVE.add(more);
         let to = self.tree.get().get(p.top).map_or(HOST, |n| n.parent());
-        let mut files = Owned::All;
-        if to == HOST {
-            let before = self.walks.leaving.take().filter(|l| l.0 == id);
-            let mut at = before.unwrap_or_default().1;
-            files = self.own_files(id, &mut at, || late(start));
-            if files != Owned::All {
-                self.walks.leaving = Some((id, at));
-            }
+        let own = to != HOST || {
+            // Its files come after its pages, which its limit may refuse.
+            let begun = self.walks.leaving.take().filter(|l| l.0 == id);
+            let mut at = begun.map_or(Leaving::default(), |l| l.1);
+            let files = match begun.is_some() || self.unshare(id) {
+                true => self.own_files(id, &mut at, || late(start)),
+                false => Owned::NoMemory,
+            };
             if files == Owned::Part {
+                self.walks.leaving = Some((id, at));
                 return false;
             }
-        }
-        if to == HOST && (files != Owned::All || !self.unshare(id)) {
+            files == Owned::All
+        };
+        if !own {
             if self.walks.open.iter().any(|w| w.walk.top() == p.from) {
                 return false;
             }

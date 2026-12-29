@@ -91,6 +91,13 @@ impl Fs {
 }
 
 impl Tables {
+    /// The bytes of inherited names the cell has not counted, which count
+    /// from now on: no copy of a record asks for them then.
+    #[must_use = "bytes to count"]
+    pub fn count_inherited(&mut self) -> u64 {
+        core::mem::take(&mut self.owed)
+    }
+
     /// Makes the record at `at` the cell's own, if there is room for it as
     /// for a change of it.
     pub fn own_record(&mut self, at: &Leaving) -> Result<()> {
