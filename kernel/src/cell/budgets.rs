@@ -4,7 +4,7 @@
 //! a first budget or deadline, every hook here is one relaxed load.
 
 use super::*;
-use rhizo_cap::{Error as TreeError, NetBudget, OnDeadline, Tree};
+use rhizo_cap::{Actor, Error as TreeError, NetBudget, OnDeadline, Tree};
 
 /// A budget or a deadline was ever set: only then do tree changes reach
 /// the sockets' buckets. A static, not a field of the host: a control
@@ -46,6 +46,35 @@ pub(super) fn follow(net: &mut Net, tree: &mut Tree) {
 }
 
 impl Host {
+    /// Moving bytes, or pages, for live cell `id` took this CPU `ns`: its CPU
+    /// time, as a slice's is, against its limit from its next slice on.
+    /// Between runs. Only a cell with a limit is looked for among those ready.
+    pub fn charge_moved(&mut self, id: u32, ns: u64) {
+        if self.own_quota(id).1 != u64::MAX {
+            // Past its limit, its next slice ends it.
+            let _ = self.with_live(id, |live| live.cell.charge_cpu(ns));
+        }
+        let cpu = crate::arch::cpu::index();
+        self.locked(|s| {
+            if s.sched.takes_slices() {
+                s.sched.charge(cpu, id, ns, now_ns());
+            }
+        });
+    }
+
+    /// Runs `op`, the host's work for `by`, who asked for it and pays with its
+    /// CPU time, whatever comes of it; nobody does if the host did (design D6
+    /// of `count-inherited-memory`).
+    pub(super) fn at_cost_of<T>(&mut self, by: Actor, op: impl FnOnce(&mut Self) -> T) -> T {
+        let Actor::Cell(by) = by else {
+            return op(self);
+        };
+        let from = now_ns();
+        let done = op(self);
+        self.charge_moved(by, now_ns() - from);
+        done
+    }
+
     /// Sets cell `id`'s own network budget (`Some(None)`: none, it shares
     /// its owner's) and its deadline (`Some(None)`: none), each `None`
     /// left as it is, at the host's request (decision 4: cells never set
