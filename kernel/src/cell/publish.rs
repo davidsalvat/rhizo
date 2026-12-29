@@ -3,6 +3,7 @@
 //! public objects, and cells that leave their domain.
 
 use super::*;
+use rhizo_cap::{Actor, Error as CapError};
 
 /// What the host published, and the memory of dropped templates that other
 /// domains may still share.
@@ -41,16 +42,23 @@ fn full_copy(
     meter: &Meter,
     public: &mut impl FnMut(u64) -> bool,
 ) -> Option<PageTable<Format>> {
-    pt.copy_lower_half(&mut DirectMap, &mut cell_frames(meter), public)
-        .ok()
+    #[cfg(feature = "ktest")]
+    COPIES_LEFT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .ok()?;
+    let copy = pt.copy_lower_half(&mut DirectMap, &mut cell_frames(meter), public);
+    #[cfg(feature = "ktest")]
+    COPIED.fetch_add(meter.used(), Ordering::Relaxed);
+    copy.ok()
 }
 
-/// Bytes `pt`'s user half maps.
-pub(super) fn mapped_bytes(pt: &PageTable<Format>) -> u64 {
-    let mut bytes = 0;
-    pt.for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
-    bytes
-}
+/// Frames that private copies took.
+#[cfg(feature = "ktest")]
+pub static COPIED: AtomicU64 = AtomicU64::new(0);
+
+/// Cells whose private copies are made before one is refused.
+#[cfg(feature = "ktest")]
+pub static COPIES_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 impl Host {
     /// Publishes template `id` (spec `control-plane`, publishing
@@ -170,50 +178,143 @@ impl Host {
     /// changing nothing, if its memory quota or the machine cannot hold
     /// them. A suspended cell's snapshot moves when it is resumed.
     pub(super) fn unshare(&mut self, id: u32) -> bool {
-        let mut public = self.public_frames();
-        if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
-            let old = PageTable::<Format>::from_root(cell.root);
-            let family = (self.held_aside.iter_mut())
-                .find(|h| h.0 == id && h.1.is_family())
-                .map(|h| &mut h.1);
-            if family.is_none() && !shares_private(&old, true, &mut public) {
-                return true;
-            }
-            if !cells_may_take(mapped_bytes(&old)) {
-                return false;
-            }
-            let all = Meter::new(0, u64::MAX);
-            let Some(new) = sharing(true, || full_copy(&old, &all, &mut public)) else {
-                return false;
-            };
-            cell.root = new.root();
-            match family {
-                None => destroy_shared(old),
-                Some(meter) => {
-                    leave_family(old, meter);
-                    meter.set_pages(all.used());
-                }
-            }
-            return true;
-        }
-        let Some((mut live, wake)) = self.take_cell(id) else {
-            return true; // suspended, or gone
-        };
-        let done = unshare_live(&mut live, &mut public);
-        self.requeue(live, wake);
-        done
+        self.unshare_all(&mut [id], |_| Ok(())).is_ok()
     }
 
     /// Gives every cell of `id`'s subtree private copies of what it shares
-    /// before the subtree moves into another domain (design D21):
-    /// `NoMemory` if one of them cannot hold them.
-    pub(super) fn unshare_subtree(&mut self, id: u32) -> Result<(), rhizo_cap::Error> {
-        for cell in self.tree.get().subtree(id)? {
-            if !self.unshare(cell) {
-                return Err(rhizo_cap::Error::NoMemory);
+    /// before the subtree moves into another domain (design D21), at the cost
+    /// of `by`, who asked. Refused before anything is copied if one of them,
+    /// or memory, cannot hold its copies, or if `ready`, asked only if there
+    /// is something to copy, refuses (design D6 of `count-inherited-memory`).
+    pub(super) fn unshare_subtree(
+        &mut self,
+        id: u32,
+        by: Actor,
+        ready: impl FnOnce(&mut Self) -> Result<(), CapError>,
+    ) -> Result<(), CapError> {
+        let mut cells = self.tree.get().subtree(id)?;
+        self.at_cost_of(by, |h| h.unshare_all(&mut cells, ready))
+    }
+
+    /// [`unshare_subtree`](Self::unshare_subtree) of `cells`, whose list it
+    /// uses up. Those copied before a refusal stay so.
+    fn unshare_all(
+        &mut self,
+        cells: &mut [u32],
+        ready: impl FnOnce(&mut Self) -> Result<(), CapError>,
+    ) -> Result<(), CapError> {
+        let mut public = self.public_frames();
+        // Cells with a limit come first: what one copies into comes back with
+        // its old pages, for the next. The rest is taken for good.
+        let (mut limited, mut copies) = (0, 0);
+        let (mut most, mut total) = (0, 0);
+        for i in 0..cells.len() {
+            let id = cells[i];
+            let Some((more, comes_back)) = self.copy_needs(id, &mut public)? else {
+                continue;
+            };
+            cells[copies] = id;
+            if comes_back {
+                cells.swap(limited, copies);
+                limited += 1;
+                most = more.max(most);
+            } else {
+                total += more;
+            }
+            copies += 1;
+        }
+        if copies == 0 {
+            return Ok(());
+        }
+        let mut aside = CopyRoom::default();
+        // Without room for the rest, only its own turn tells whether it still
+        // shares: not if it shared with the cells before it alone.
+        if !aside.up_to(most.max(total), fit) && !aside.up_to(most, fit) {
+            return Err(CapError::NoMemory);
+        }
+        ready(self)?;
+        for &cell in &cells[..copies] {
+            if !self.copy_shared(cell, &mut aside, &mut public) {
+                return Err(CapError::NoMemory);
             }
         }
         Ok(())
+    }
+
+    /// The frames to set aside for private copies of what cell `id` shares,
+    /// besides those its limit has, and whether as many come back with its old
+    /// pages; `None` if it shares nothing. Refused if its limit cannot hold
+    /// them, or memory its page tables.
+    fn copy_needs(
+        &mut self,
+        id: u32,
+        public: &mut impl FnMut(u64) -> bool,
+    ) -> Result<Option<(u64, bool)>, CapError> {
+        if let Some((cell, ..)) = self.templates.iter().find(|(c, ..)| c.id == id) {
+            let (shared, need, tables) = needs(cell.root, true, public);
+            let Some(meter) = self.aside_family(id) else {
+                return Ok(shared.then_some((need, false)));
+            };
+            let own = meter.room_for(need, tables).ok_or(CapError::NoMemory)?;
+            return Ok(Some((need - own, limited(meter))));
+        }
+        let Some((mut live, wake)) = self.take_cell(id) else {
+            // Suspended, or gone; or parked, and memory cannot hold its tables.
+            return match self.with_live(id, |_| ()) {
+                Some(()) => Err(CapError::NoMemory),
+                None => Ok(None),
+            };
+        };
+        let need = live_needs(&mut live, public);
+        let comes_back = limited(&live.frames);
+        self.requeue(live, wake);
+        let need = need.ok_or(CapError::NoMemory)?;
+        Ok(need.map(|(all, own)| (all - own, comes_back)))
+    }
+
+    /// Private copies of what cell `id` shares, out of `aside`; `false`,
+    /// changing nothing, if it needs more by now than there is.
+    fn copy_shared(
+        &mut self,
+        id: u32,
+        aside: &mut CopyRoom,
+        public: &mut impl FnMut(u64) -> bool,
+    ) -> bool {
+        if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
+            let old = PageTable::<Format>::from_root(cell.root);
+            let (shared, need, tables) = needs(cell.root, true, public);
+            let copy = |used: &Meter| sharing(true, || full_copy(&old, used, public));
+            let held = self.held_aside.iter_mut().map(|h| (h.0, &mut h.1));
+            if let Some((_, meter)) = held.into_iter().find(|h| h.0 == id && h.1.is_family()) {
+                let Some(own) = meter.room_for(need, tables) else {
+                    return false;
+                };
+                return aside.up_to(need - own, fit)
+                    && aside.replace(meter, (need, own), copy, |new, meter| {
+                        let old = PageTable::<Format>::from_root(cell.root);
+                        cell.root = new.root();
+                        leave_family(old, meter);
+                    });
+            }
+            if !shared {
+                return true; // those it shared with have their own by now
+            }
+            if !aside.up_to(need, fit) {
+                return false;
+            }
+            let Some((new, _)) = aside.copy(need, copy) else {
+                return false;
+            };
+            cell.root = new.root();
+            destroy_shared(old);
+            return true;
+        }
+        let Some((mut live, wake)) = self.take_cell(id) else {
+            return self.with_live(id, |_| ()).is_none(); // gone
+        };
+        let done = unshare_live(&mut live, aside, public);
+        self.requeue(live, wake);
+        done
     }
 
     /// Tells whether a frame is of a public object (design D21), as they
@@ -231,54 +332,80 @@ impl Host {
     }
 }
 
-/// [`Host::unshare`] for `live`, out of the scheduler (taken, or not yet
-/// run): private copies of every page it shares that `public` does not
-/// name. `false`, changing nothing, if its memory quota or the machine
-/// cannot hold them.
-pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool) -> bool {
-    let old = PageTable::<Format>::from_root(live.cell.root);
+fn limited(meter: &Meter) -> bool {
+    meter.limit() < Quota::NONE.frames()
+}
+
+/// Whether cells may take `frames` more, which are then set aside.
+fn fit(frames: u64) -> bool {
+    admit(frames * FRAME_SIZE)
+}
+
+/// Whether another cell may reach what private copies of the pages at `root`
+/// would copy, the most frames these take, and how many of them are tables that
+/// its 2 MiB pages may not need, under [`SHARING`] if `locked`.
+fn needs(root: u64, locked: bool, public: &mut impl FnMut(u64) -> bool) -> (bool, u64, u64) {
+    let pt = PageTable::<Format>::from_root(root);
+    sharing(locked, || pt.copy_needs(&DirectMap, &KernelFrames, public))
+}
+
+/// The frames private copies of what `live` shares take at most, and how many
+/// of them its limit has set aside; `Some(None)` if it shares nothing, `None`
+/// if its limit cannot hold them. Its pages still in a snapshot are restored
+/// first.
+fn live_needs(live: &mut Live, public: &mut impl FnMut(u64) -> bool) -> Option<Option<(u64, u64)>> {
+    let pt = PageTable::<Format>::from_root(live.cell.root);
     if let Some(lazy) = live.demand.lazy.as_mut()
-        && !lazy.finish(&old, &live.frames)
+        && !lazy.finish(&pt, &live.frames)
     {
-        return false;
+        return None;
     }
     live.demand.lazy = None;
-    if !shares_private(&old, live.shares, public) {
-        return true;
+    let (shared, need, tables) = needs(live.cell.root, live.shares, public);
+    if !shared {
+        return Some(None);
     }
-    // What its limit sets aside is its own to copy into (design D4):
-    // the copy's meter holds it meanwhile.
-    let limit = live.frames.limit();
-    let used = Meter::new(0, u64::MAX);
-    used.bring_queues(0, live.frames.queues());
-    memory::RESERVE.add(live.frames.move_limit(u64::MAX) + used.move_limit(limit));
-    let back = |live: &Live| {
-        memory::RESERVE.add(used.move_limit(u64::MAX) + live.frames.move_limit(limit));
-    };
-    let copy = match may_take(&used, mapped_bytes(&old)) {
-        true => sharing(live.shares, || full_copy(&old, &used, public)),
-        false => None,
-    };
-    let Some(new) = copy else {
-        back(live);
+    Some(Some((need, live.frames.room_for(need, tables)?)))
+}
+
+/// [`Host::unshare`] for `live`, out of the scheduler (taken, or not yet
+/// run): private copies of every page it shares that `public` does not
+/// name, out of `aside` and of what its limit leaves. `false`, changing
+/// nothing, if its memory quota or the machine cannot hold them.
+pub(super) fn unshare_live(
+    live: &mut Live,
+    aside: &mut CopyRoom,
+    public: &mut impl FnMut(u64) -> bool,
+) -> bool {
+    let Some(need) = live_needs(live, public) else {
         return false;
     };
-    live.cell.root = new.root();
-    // Its old translations go before its old frames do.
-    user::flush_user(live.cell.root, live.tag);
-    live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
-    #[cfg(feature = "ktest")]
-    held_by(crate::arch::cpu::index(), live.tag, live.cell.id);
-    match live.frames.is_family() {
-        true => leave_family(old, &mut live.frames),
-        false => sharing(live.shares, || {
-            space::destroy(old, &mut DirectMap, &mut KernelFrames)
-        }),
+    let Some((need, own)) = need else {
+        return true;
+    };
+    if !aside.up_to(need - own, fit) {
+        return false;
     }
-    live.frames.set_pages(used.used());
-    back(live);
-    live.shares = false;
-    true
+    let old = PageTable::<Format>::from_root(live.cell.root);
+    let shares = live.shares;
+    let copy = |used: &Meter| sharing(shares, || full_copy(&old, used, public));
+    let done = aside.replace(&mut live.frames, (need, own), copy, |new, meter| {
+        live.cell.root = new.root();
+        // Its old translations go before its old frames do.
+        user::flush_user(live.cell.root, live.tag);
+        live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+        #[cfg(feature = "ktest")]
+        held_by(crate::arch::cpu::index(), live.tag, live.cell.id);
+        let old = PageTable::<Format>::from_root(old.root());
+        match meter.is_family() {
+            true => leave_family(old, meter),
+            false => sharing(shares, || {
+                space::destroy(old, &mut DirectMap, &mut KernelFrames)
+            }),
+        }
+    });
+    live.shares &= !done;
+    done
 }
 
 /// Gives back `old`, the tables of a cell that has private copies now, by its
@@ -289,16 +416,6 @@ fn leave_family(old: PageTable<Format>, meter: &mut Meter) {
         space::destroy(old, &mut DirectMap, &mut cell_frames(meter))
     });
     meter.leave_family();
-}
-
-/// Whether another cell may reach a page of `pt` that `public` does not
-/// name, under [`SHARING`] if `locked`.
-fn shares_private(
-    pt: &PageTable<Format>,
-    locked: bool,
-    public: &mut impl FnMut(u64) -> bool,
-) -> bool {
-    sharing(locked, || pt.shares(&DirectMap, &KernelFrames, public))
 }
 
 /// Whether another cell may still reach a page of `pt` that no cache of

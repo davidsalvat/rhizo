@@ -352,7 +352,67 @@ CPUs.
   reference and count, copy-on-write. One more reference would count it twice
   until the last page is back.
 - **`unshare_live`** (a move into another domain) makes private copies with
-  the pot's frames and the cell's own limit, and leaves the pot.
+  its own limit and with frames set aside for it, and leaves the pot.
+
+**A move that copies checks that it all fits first, and is charged to who
+asked.** A subtree that goes to another domain takes private copies of what
+it shares, public objects excepted, in two passes:
+
+1. The first copies nothing. It adds up what each cell's copies take, page
+   tables included and a 2 MiB page as D2 counts it. The cell's limit has to
+   hold them, but for the tables of its 2 MiB pages: a copy takes these only
+   where no 2 MiB are free together, and a cell that filled its limit with such
+   pages could never leave its domain otherwise. They are set aside with the
+   rest, before anything is copied. If a copy does take them, the cell counts
+   them past its limit: at most one frame for each 2 MiB page. It gets nothing
+   more until it is below its limit, nor may it move again: its pages are 4 KiB
+   pages then, whose tables the limit has to hold. What a limit leaves is set
+   aside for its cell already; the rest is set aside at once, or the move is
+   refused. A cell with a limit gives its old pages back as it copies, and what
+   they counted stays set aside for the next, less what this one counts past
+   its limit: for all of them it takes the largest of their copies, not the
+   sum. So does a template that is a member of its family. A template whose
+   pages are the host's (D3) and a cell without a limit give back nothing that
+   is known beforehand: those are added up. The larger of the two figures is
+   set aside. Then the scheduler is asked for the room the move needs, and what
+   it gives is let go again: taking a cell out for its copy may use it.
+2. The second takes each cell out, those with a limit first, looks again at
+   what it needs, and copies out of what is set aside. What the copies did not
+   take goes back at the end, whatever comes of the move. The scheduler is
+   asked again, now for the move itself.
+
+A template of the host's that shared with cells of the subtree alone finds
+itself alone at its turn and copies nothing. When memory has room for the
+largest copy but not for the templates' too, the move therefore goes on, and a
+template that does share with others then refuses it.
+
+A move that shares nothing makes the first pass only, which is the look it
+took before.
+
+A refusal after a copy stays possible in four cases: a template without room,
+as above; a cell of the subtree that ran between the passes and grew past its
+limit or past what is free; the scheduler's room, gone since it was first asked
+for; and, where the host places a cell, the tree itself. Only the host puts a
+template whose pages are its own into a subtree, and each try is charged to who
+asks. What was copied by then stays, and is right: each cell counts its own
+copies and shares them with nobody. So the same request made again pays for the
+rest only, but for one case: short of memory, the kernel drops the executables
+it keeps loaded. Their pages, public until then, are now shared by the cells
+alone, and a cell that maps them copies once more. After that it shares
+nothing, and further tries copy nothing. The first pass needs the tables of a
+parked cell, and refuses the move if memory cannot hold them; that is by
+reading, for no run reached it: other checks refuse such moves too.
+
+The time of both passes is CPU time of the cell that asked for the move, or
+that gets the child, also when it is refused: it counts against its limit and
+its share as if it had run. Nobody pays for what the host asks. A first count
+(D2) comes with a limit the host gives, so nobody pays for it either.
+
+A child made of a template of another domain that is not published goes the
+same way: checked, charged, then copied. It is copied at once, not page by page
+at its first writes as a fork is, because until then both domains would map the
+same frames, and the time a read or a write takes would tell each of the other.
+Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`).
 
 ## D7. File data
 

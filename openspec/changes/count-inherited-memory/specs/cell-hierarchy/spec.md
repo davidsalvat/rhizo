@@ -22,6 +22,44 @@ holder goes. A resumed cell SHALL let go of its KV pages at the resume.
 - **WHEN** three forks with a memory limit are suspended with the same KV, one is resumed, and the snapshots of the others are dropped one after the other
 - **THEN** after each step what is set aside is what the limits leave, and the KV once for each snapshot but one that holds it
 
+### Requirement: A move that copies checks first
+A move of cells into another domain SHALL be refused with `ENOMEM` before any
+of them copies what it shares, unless each cell's limit holds its copies,
+memory holds the largest of them, and the scheduler has room for the move. That
+room SHALL stay set aside from each cell's copies to the next, whatever other
+cells take meanwhile.
+
+#### Scenario: Refused before it copies
+- **WHEN** a cell promotes a child whose subtree has two cells that share pages, and the limit of the second, or what memory is free, or the scheduler, has no room
+- **THEN** the promotion is refused, no page was copied, and as much is set aside as before
+
+#### Scenario: A family that shares only within itself
+- **WHEN** a cell whose subtree has a template and eight copies of it, sharing 2 MiB among them, moves into another domain with 2 MiB of memory free, or with less than one copy takes
+- **THEN** it moves and each copy has its own pages, or it is refused and no page was copied
+
+### Requirement: Copies of a refused move stay
+Copies made before a later refusal of the move SHALL stay with the cells that
+made them, which count them. Nothing SHALL stay set aside for the others. Asked
+again, such a cell SHALL copy at most once more, and only if the kernel, short
+of memory, dropped an executable it had kept loaded whose pages the cell maps.
+
+#### Scenario: Asked again after a copy
+- **WHEN** a promotion is refused after one of two cells took its copies, and is asked again
+- **THEN** the first cell copies nothing more, and the second takes its own
+
+#### Scenario: Refused again and again
+- **WHEN** memory lacks room for a template that still shares its pages with a cell that stays, and a cell asks for the promotion again and again
+- **THEN** the other cells copy at most once more, further tries copy nothing and set nothing aside, and each counts for the cell that asks
+
+### Requirement: Who asks for a move pays for it
+The CPU time of the check and of the copies of a move, or of a child made of
+another domain's template, SHALL count for the cell that asked, also when it is
+refused, and for nobody when the host asked.
+
+#### Scenario: Refused, and charged
+- **WHEN** a cell asks for a promotion that is refused for memory, and the host asks for the same
+- **THEN** the cell used CPU time by its request, and no cell did by the host's
+
 ## MODIFIED Requirements
 
 ### Requirement: Pages still in the snapshot count

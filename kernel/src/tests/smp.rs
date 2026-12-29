@@ -48,6 +48,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
     ktest_case!(reserved_cells_take_large_pages_at_once),
     ktest_case!(a_limit_given_to_a_copy_is_set_aside_once),
+    ktest_case!(a_move_keeps_its_room_while_others_take_the_rest),
     ktest_case!(copies_do_not_silence_another_cell),
     ktest_case!(a_limit_is_set_aside_as_it_is_admitted),
     ktest_case!(channels_of_children_that_end_stay_set_aside),
