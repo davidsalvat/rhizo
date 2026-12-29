@@ -20,6 +20,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cell_handles),
     ktest_case!(handles_across_suspend_and_fork),
     ktest_case!(tcp_tool_server_behind_a_channel),
+    ktest_case!(entries_count_for_the_cell_that_has_them),
+    ktest_case!(a_childs_entry_counts_once_it_has_ended),
+    ktest_case!(a_child_without_room_for_its_entry_is_refused),
+    ktest_case!(a_refused_child_gives_its_limit_back),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -1061,4 +1065,280 @@ fn tcp_tool_server_behind_a_channel() {
     until_printed(&mut host, tool, "conn 1 lines 2\nconn 2 lines 1\n");
     assert!(host.kill(tool));
     assert!(host.tree().is_empty());
+}
+
+/// Bytes counted for a name of `len` bytes, or an entry of `/run/rhizo`.
+const fn named(len: usize) -> u64 {
+    rhizo_fs::NAME_COST + len as u64
+}
+
+/// Spec `cell-hierarchy`, "Handles given by the host": what the host
+/// puts there counts as a name the cell made does, and as much after a
+/// suspend and resume, and in a copy.
+fn entries_count_for_the_cell_that_has_them() {
+    let mut host = Host::new();
+    let [top, holder, target] = [(); 3].map(|()| spawn(&mut host, "idle", &[]));
+    let quota = Quota {
+        memory: 64 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 8));
+    let limits = Limits {
+        memory: 16 * MIB,
+        cpu_ns: 1 << 40,
+        sockets: 16,
+        cells: 1,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.adopt(holder, top, spec, Actor::Host).expect("placed");
+    while !host.asleep(holder) {
+        host.step();
+    }
+    let counted = |host: &mut Host, id| host.charged_heap(id).expect("live");
+    // The names it inherited count with the first changes.
+    assert!(host.write_file(holder, b"/its", b""));
+    for label in [b"1", b"2"] {
+        let handle = host.grant(Actor::Host, holder, target, Rights::OBSERVE, label);
+        handle.expect("granted");
+    }
+    let mut had = counted(&mut host, holder);
+    for i in 0..64u8 {
+        let label = [b'a' + i / 16, b'a' + i % 16];
+        let handle = host.grant(Actor::Host, holder, target, Rights::OBSERVE, &label);
+        handle.expect("granted");
+    }
+    let mut more = |host: &mut Host, what, bytes| {
+        let now = counted(host, holder);
+        assert_eq!(now - had, bytes, "{what}");
+        had = now;
+    };
+    more(&mut host, "cell handles", 64 * named(2));
+    let ends = host.grant_channel(holder, target, Rights::SEND, b"peer");
+    ends.expect("a channel");
+    more(&mut host, "a channel", named(4) + named(4));
+    host.grant_kernel(holder, 1).expect("a kernel endpoint");
+    more(&mut host, "the kernel endpoint", named(6));
+    host.grant_kernel(holder, 1).expect_err("has one");
+    more(&mut host, "none", 0);
+    // Of a view its names count: its file's data does not.
+    assert!(host.write_file(target, b"/seen/file", &[1; 9000]));
+    host.grant_snapshot_view(target, b"/seen", holder, b"/view")
+        .expect("a view");
+    more(&mut host, "a view", named(4) + named(4));
+
+    let snapshot = host.suspend(holder).expect("suspended");
+    let back = host.resume(snapshot, crate::cell::Resume::Lazy, true, false);
+    let back = back.unwrap_or_else(|_| panic!("resumed"));
+    // The room of its tables is found anew, and what it copied of tables
+    // others hold is its own: far less than its 67 entries.
+    let now = counted(&mut host, back);
+    assert!(now.abs_diff(had) < 8 * named(0), "{had} bytes, then {now}");
+    host.reparent(back, HOST, Actor::Host).expect("promoted");
+    assert_eq!(counted(&mut host, back), now, "after a promotion");
+    // A copy counts what it inherited once it changes it, and is refused
+    // what its limit has no room for then.
+    let copy = host.fork(back, 1).expect("forked")[0];
+    let full = |host: &mut Host, id| Quota {
+        memory: host.charged_frames(id).expect("live") * FRAME_SIZE,
+        ..quota
+    };
+    let little = full(&mut host, copy);
+    assert!(host.set_limits(copy, little, 1));
+    let had = counted(&mut host, copy);
+    let handle = host.grant(Actor::Host, copy, target, Rights::OBSERVE, b"its");
+    assert_eq!(handle, Err(CapError::NoMemory));
+    assert_eq!(counted(&mut host, copy), had);
+    let room = Quota {
+        memory: 16 * MIB,
+        ..quota
+    };
+    assert!(host.set_limits(copy, room, 1));
+    let handle = host.grant(Actor::Host, copy, target, Rights::OBSERVE, b"its");
+    handle.expect("granted");
+    // The entries themselves are not refused.
+    let little = full(&mut host, back);
+    assert!(host.set_limits(back, little, 1));
+    for i in 0..32u8 {
+        let label = [b'y' + i / 16, b'a' + i % 16];
+        let handle = host.grant(Actor::Host, back, target, Rights::OBSERVE, &label);
+        handle.expect("granted past its limit");
+    }
+    let used = host.charged_frames(back).expect("live") * FRAME_SIZE;
+    assert!(used > little.memory, "{used} of {}", little.memory);
+    let copys = counted(&mut host, copy);
+    assert!(copys >= 66 * named(1), "{copys} bytes in a copy of {had}");
+    // Of a link its target counts too.
+    let mut files = no_files();
+    files.put_file(b"/links/a", b"").expect("a file");
+    files
+        .symlink(&[b'x'; 1000], None, b"/links/b")
+        .expect("a link");
+    let image = crate::cell::test_image("idle");
+    let linker = host.spawn_with_files(image, &[b"idle"], files, true, false);
+    let linker = linker.expect("spawn idle");
+    // Each change counts a part of the names it inherited.
+    for i in 0..16u8 {
+        assert!(host.write_file(top, &[b'/', b'a' + i], b""));
+    }
+    let tops = counted(&mut host, top);
+    host.grant_snapshot_view(linker, b"/links", top, b"/links")
+        .expect("a view");
+    let links = counted(&mut host, top) - tops;
+    assert_eq!(links, named(5) + 2 * named(1) + 1000);
+    for id in [back, copy, target, top, linker] {
+        assert!(host.kill(id));
+    }
+}
+
+/// An `asker` that makes a child each time it is woken, in `mode`, and may
+/// take `own` bytes besides one child's.
+fn asks_for_children(host: &mut Host, mode: &[u8], own: u64) -> u32 {
+    let asker = spawn(host, "asker", &[b"child", mode]);
+    let rights = rhizo_control::cell::kernel::SPAWN;
+    host.grant_kernel(asker, rights).expect("a kernel endpoint");
+    let limits = Limits {
+        memory: 8 * MIB + own,
+        cpu_ns: u64::MAX,
+        sockets: 32,
+        cells: 1,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.place(asker, HOST, spec, 0).expect("placed");
+    while !host.asleep(asker) {
+        host.step();
+    }
+    asker
+}
+
+/// Has `asker` ask for a child, and waits until it was answered and, with
+/// `ended`, the child has ended.
+fn one_child(host: &mut Host, asker: u32, ended: bool) {
+    assert!(host.wake(asker));
+    let mut done = 0;
+    loop {
+        host.step();
+        done += host.take_finished().len();
+        if host.asleep(asker) && (done > 0 || !ended) {
+            break;
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "Children that ended": a child's
+/// entry stays when it ends, and counts for its parent whether it still ran
+/// at the next request or had ended, until the parent drops it.
+fn a_childs_entry_counts_once_it_has_ended() {
+    const CHILDREN: u64 = 200;
+    for (mode, ended) in [(b"goes-on", false), (b"goes-on", true), (b"lets-go", true)] {
+        let mut host = Host::new();
+        let asker = asks_for_children(&mut host, mode, 24 * MIB);
+        // What it inherited counts with the first.
+        (0..2).for_each(|_| one_child(&mut host, asker, true));
+        let before = host.charged_heap(asker).expect("live");
+        (0..CHILDREN).for_each(|_| one_child(&mut host, asker, ended));
+        while host.tree().len() > 1 {
+            host.step(); // the last child
+        }
+        let counted = host.charged_heap(asker).expect("live") - before;
+        let entries = if mode == b"goes-on" { CHILDREN } else { 0 };
+        // A copy of its tables counts until no child has the old ones.
+        let most = entries * named(4) + 4096;
+        assert!(
+            (entries * named(4)..most).contains(&counted),
+            "{counted} bytes for {entries} entries, ended: {ended}"
+        );
+        assert!(host.kill(asker));
+    }
+}
+
+/// Spec `cell-hierarchy`, "No room for an entry": a child whose entry the
+/// limit of its parent has no room for is refused, nothing is left of it,
+/// and the parent goes on.
+fn a_child_without_room_for_its_entry_is_refused() {
+    let mut host = Host::new();
+    let asker = asks_for_children(&mut host, b"goes-on", 512 << 10);
+    let refused = |host: &mut Host| host.output(asker).is_some_and(|o| !o.is_empty());
+    let mut children = 0;
+    while !refused(&mut host) {
+        assert!(children < 1000, "never refused");
+        assert!(host.wake(asker));
+        host.run(|h| h.asleep(asker) && h.tree().len() == 1);
+        children += 1;
+    }
+    let counted = host.charged_heap(asker);
+    let (blocks, held) = (crate::heap::stats().live, host.held(asker).len());
+    for _ in 0..8 {
+        one_child(&mut host, asker, false);
+    }
+    let out = String::from_utf8_lossy(host.output(asker).expect("live")).into_owned();
+    // `ENOMEM`, or `EDQUOT` where the child's own memory no longer fits.
+    let refusals = |l: &str| l == "refused 12" || l == "refused 122";
+    assert!(
+        out.lines().all(refusals) && out.lines().count() == 9,
+        "{out}"
+    );
+    assert!(children > 100, "refused after {children}");
+    assert_eq!(host.charged_heap(asker), counted);
+    assert_eq!(host.held(asker).len(), held, "no handle");
+    assert_eq!(host.tree().len(), 1, "no child");
+    let left = crate::heap::stats().live.saturating_sub(blocks);
+    assert!(left < 8, "{left} blocks of 8 refusals");
+    assert!(host.kill(asker));
+}
+
+/// Spec `cell-hierarchy`, "Failures leave a consistent tree": a copy a cell
+/// asks for that is refused once it was made, for whatever reason, leaves as
+/// much set aside as before.
+fn a_refused_child_gives_its_limit_back() {
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "asker", &[b"refused-child"]);
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("a kernel endpoint");
+    let limits = Limits {
+        memory: 32 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 64,
+        cells: 1,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.place(asker, HOST, spec, 0).expect("placed");
+    let until_asleep = |host: &mut Host| {
+        while !host.asleep(asker) {
+            host.step();
+        }
+    };
+    until_asleep(&mut host);
+    // What is set aside, and what the asker has used of its own limit.
+    let promised =
+        |host: &mut Host| memory::RESERVE.frames() + host.charged_frames(asker).expect("live");
+    let mut left = Vec::new();
+    for n in 0..4 {
+        if n == 3 {
+            // Until its files take no more.
+            let mut full =
+                |i: &u32| !host.write_file(asker, alloc::format!("/{i}").as_bytes(), b"");
+            assert!((0..1 << 16).any(|i| full(&i)));
+        }
+        let had = promised(&mut host);
+        assert!(host.wake(asker));
+        host.step();
+        until_asleep(&mut host);
+        left.push(promised(&mut host) as i64 - had as i64);
+    }
+    let out = String::from_utf8_lossy(host.output(asker).expect("live")).into_owned();
+    let refused: Vec<&str> = out.lines().filter(|l| l.starts_with("refused")).collect();
+    // EACCES, EEXIST twice, ENOMEM.
+    let want = ["refused 13", "refused 17", "refused 17", "refused 12"];
+    assert_eq!((left, refused), (alloc::vec![0; 4], want.to_vec()));
+    assert_eq!(host.tree().len(), 1, "no child");
+    assert!(host.kill(asker));
 }

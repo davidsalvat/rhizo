@@ -467,9 +467,11 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     let len = len.min(MAX_COUNT);
     let mut off = u64::from(core::mem::take(&mut thread.done));
     let mut look = off + SMALL_LOOK;
+    cx.services.expect_output(len.saturating_sub(off));
     while off < len {
         if off >= look {
             if cx.services.wanted(cell) {
+                cx.services.less_output();
                 thread.done = off as u32; // at most `MAX_COUNT`
                 return PIECE;
             }
@@ -478,6 +480,7 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         let n = (len - off).min(CHUNK as u64) as usize;
         let mut buf = [0u8; CHUNK];
         if cx.read(base.wrapping_add(off), &mut buf[..n]).is_err() {
+            cx.services.less_output();
             return if off == 0 { -EFAULT } else { off as i64 };
         }
         cx.services.write_bytes(&buf[..n]);

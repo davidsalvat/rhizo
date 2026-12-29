@@ -331,7 +331,10 @@ impl Host {
             && !binds.accels.is_empty()
             && origin == 0
         {
+            let had = live.fs.names();
             binds.accel_refused = self.load_sessions(&mut live, lazy.snapshot(), binds.accels);
+            // They count with its files, below.
+            live.frames.credit(live.fs.names() - had);
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it
@@ -379,7 +382,8 @@ impl Host {
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
-    /// no trace (no [`Finished`]). What its limit set aside stays so.
+    /// no trace (no [`Finished`]). What its limit set aside stays so: the
+    /// caller gives it back, for a copy of a cell before this.
     pub(in crate::cell) fn discard(live: &Live) {
         // Its file blocks are all its source's.
         let blocks = if live.frames.shares_files() {
@@ -398,7 +402,9 @@ impl Host {
             )
         });
         if live.frames.is_family() {
-            live.frames.end(); // what it counted below tables others share
+            // What it counted below tables others share.
+            let aside = live.frames.end();
+            debug_assert_eq!(aside, 0, "its limit goes back first");
         }
     }
 

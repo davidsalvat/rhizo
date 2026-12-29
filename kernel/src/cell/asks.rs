@@ -699,7 +699,7 @@ impl Host {
             return Ok(s);
         };
         let kept = s.map_or(Kept::Grant(d), Kept::Socket);
-        match self.change_files(cell, |live| live.fs.rhizo_put(p, kept)) {
+        match self.put_entry(cell, p, kept) {
             Some(Ok(())) => Ok(None),
             put => {
                 self.with_handles(|net, tree, grants| {
