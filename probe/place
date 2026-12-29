@@ -1,0 +1,10 @@
+Main's own cells and breakdown at 4eefbc1 (A) and 5de3327 (B), and at the same two
+commits with nothing changed but where the kernel's code or data lie:
+  A, B      as they are
+  Apage     A, one empty page after its code: code stays, all data moves one page
+  Bpage     the same for B
+  A16 A32 A48  A, that many bytes before its code: data stays
+  B32       the same for B
+  Afun Bfun every function on a line of 64 bytes
+Deciding figures: breakdown.cpython_cold.fault_us of Apage against A and B, and
+whether cell.run_us of the A variants spans what A and B differ by.
