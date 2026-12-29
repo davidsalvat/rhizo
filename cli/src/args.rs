@@ -159,12 +159,17 @@ Commands:
                              alone, as user 0, with no USER, EXPOSE, VOLUME
                              or HEALTHCHECK of the image kept; the options
                              are `run`'s, but not --accel, --volume,
-                             --modules, --builder and --cpu-profile
+                             --modules, --builder and --cpu-profile. Each
+                             start takes the image's size of the VM's memory
+                             until its cell ends, beside what --mem gives
       --entrypoint <program> Start this in place of the image's ENTRYPOINT
                              and CMD, for one that is a shell script: a cell
                              runs one program
       --dns <address>        A name server for the cell (none by default);
                              its --egress has to allow it too
+      --yes                  Run it without asking. An image that has not run
+                             here is shown and asked about; without a terminal
+                             it needs this
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -1908,6 +1913,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
             "--image" => image.file = PathBuf::from(value("--image")?),
             "--entrypoint" => image.entrypoint = Some(value("--entrypoint")?),
+            "--yes" => image.yes = true,
             "--dns" => {
                 let server = value("--dns")?;
                 let bad = |_| format!("--dns {server}: expected an address, A.B.C.D");
@@ -1965,7 +1971,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
         return Ok(run);
     }
     if image != Default::default() {
-        return Err("--entrypoint and --dns are for `run --image`".into());
+        return Err("--entrypoint, --dns and --yes are for `run --image`".into());
     }
     if run.template.is_empty() {
         return Err("usage: rhizo run <template> [options] [-- args...]".into());
@@ -2075,9 +2081,11 @@ mod tests {
         }
         let name = "--dns one.one: expected an address, A.B.C.D";
         refused("--image a.tar --dns one.one", name);
-        let only = "--entrypoint and --dns are for `run --image`";
+        let only = "--entrypoint, --dns and --yes are for `run --image`";
         refused("hello --entrypoint x", only);
         refused("hello --dns 1.1.1.1", only);
+        refused("hello --yes", only);
+        assert!(!image.yes && run("--yes").image.unwrap().yes);
     }
 
     #[test]

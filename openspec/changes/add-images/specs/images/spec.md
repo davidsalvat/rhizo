@@ -96,13 +96,13 @@ the network, views and limits given on the command line.
 
 ### Requirement: What was approved is what runs
 The host SHALL use for a cell the same bytes it showed the operator: read
-again, a layer or the configuration SHALL have the digest shown. A snapshot
-the host keeps of an image SHALL be sent only if the bytes sent have the hash
-kept with the approval, and SHALL be readable and writable by its owner only.
+again, a layer or the configuration SHALL have the digest shown. The answer
+SHALL be kept for that digest and architecture only, readable and writable by
+its owner only.
 
-#### Scenario: A kept snapshot replaced
-- **WHEN** an image was approved and run, and its kept snapshot is then replaced by another
-- **THEN** the next run does not load it, and starts from the image again or says that it cannot
+#### Scenario: Another image at the same path
+- **WHEN** an image was approved and run, and its file is then replaced by another image
+- **THEN** the next run asks about the new one, and does not start it under the old answer
 
 #### Scenario: A file that changes between two readings
 - **WHEN** the image's file is replaced while the operator is asked
@@ -116,11 +116,30 @@ volumes, health check), with every character that could steer a terminal
 made visible. An image SHALL NOT give its cell any network, view, handle,
 limit or other right: only the options of `run` do.
 
-It SHALL show beside them the network, views and limits the command line gives.
-
 #### Scenario: An image that exposes a port
 - **WHEN** an image has `EXPOSE 80` and `USER app` and runs without `--egress`
 - **THEN** both are shown as not honored, and its cell reaches no network
+
+### Requirement: The operator sees what an image is given and takes
+Beside what the image asks for, `rhizo` SHALL show the network, views and
+limits the command line gives, and say that the answer covers the image and
+not them. There, and again at every start, it SHALL say how much of the VM's
+memory the image takes: each start holds it once until its cell ends, beside
+what the cell's memory limit lets it use.
+
+#### Scenario: An image larger than the limit
+- **WHEN** an image of 120 MiB runs with `--mem 64M`
+- **THEN** `rhizo` says that it takes 120 MiB of the VM beside those 64 MiB, and the cell starts
+
+### Requirement: An image runs once somebody let it
+Without a terminal to ask at, an image SHALL start only with `--yes` or an
+answer kept.
+The audit record of a start SHALL say which of the three let it start, and
+SHALL hold no value of the environment.
+
+#### Scenario: Nobody to ask
+- **WHEN** a script runs an image not used before, without `--yes`
+- **THEN** `rhizo` shows it, starts nothing and names `--yes`
 
 ### Requirement: Registry credentials stay on the host
 The host SHALL reach a registry over verified TLS only, SHALL send a
