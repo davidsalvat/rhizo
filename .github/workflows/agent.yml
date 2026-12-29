@@ -9,7 +9,7 @@ permissions:
 jobs:
   time:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -20,21 +20,24 @@ jobs:
           fetch-depth: 0
       - run: |
           m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
-          cp probe/whole.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet c36154a && git apply "$RUNNER_TEMP/whole.patch"
-      - uses: ./.github/actions/setup
+          grep -qE '7763|6975P' /proc/cpuinfo || { echo "::notice::another class"; echo SKIP=1 >> "$GITHUB_ENV"; exit 0; }
+          cp probe/whole.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet 0a63c44 && git apply "$RUNNER_TEMP/whole.patch"
+      - if: env.SKIP != 1
+        uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
-      - run: |
+      - if: env.SKIP != 1
+        run: |
           sudo chmod 666 /dev/kvm; { grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu -e; } > host.txt
           for v in cloud-hypervisor firecracker qemu-microvm qemu-q35; do
-            export AGENT_MINUTES=6; unset AGENT_TRACE
+            export AGENT_MINUTES=16; unset AGENT_TRACE
             if [ $v = cloud-hypervisor ] && grep -q 6973P host.txt; then export AGENT_MINUTES=22 AGENT_TRACE=1; fi
             cargo xtask --arch x86_64 bench --cells-only --vmm $v --accel kvm --output x.json > $v.txt 2>&1 || true
             sudo mv /tmp/traces traces-$v || true
             grep -c BOOT $v.txt || { tail -30 $v.txt; exit 1; }
           done
-      - if: always()
+      - if: always() && env.SKIP != 1
         uses: actions/upload-artifact@v4
         with:
           name: agent-${{ matrix.n }}
