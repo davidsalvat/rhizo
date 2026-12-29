@@ -522,7 +522,7 @@
       "cell.suspend_us/rhizo/qemu-microvm": 10.116,
       "cell.suspend_us/rhizo/qemu-q35": 9.438,
       "cell.suspended_bytes": 1287.0,
-      "cell.switch_domains_insns/rhizo/qemu-microvm-icount": 1177.0,
+      "cell.switch_domains_insns/rhizo/qemu-microvm-icount": 1207.0,
       "cell.switch_fp_insns/rhizo/qemu-microvm-icount": 1746.0,
       "cell.switch_insns/rhizo/qemu-microvm-icount": 833.0,
       "cell.switch_ns/rhizo/cloud-hypervisor": 312.0,
