@@ -115,149 +115,157 @@ def heading(s, title, sub=None):
 
 
 # ---------------------------------------------------------------- hero
+def steps(s, y, names, seconds, starts):
+    """Numbered steps across the top; each stands out from its start (a
+    percentage of the loop) to the next one's."""
+    t = s.t
+    w = (s.w - 48) / len(names)
+    for i, name in enumerate(names):
+        x = 24 + i * w
+        with s.group(f"step{i}"):
+            s.circle(x + 15, y, 15, t["accent"])
+            s.text(x + 15, y + 6, str(i + 1), 16, weight=700, fill=t["bg"], anchor="middle")
+            s.text(x + 40, y + 6, name, 18, weight=700)
+        end = starts[i + 1] if i + 1 < len(starts) else 96
+        a, b = starts[i], end
+        frames = {0: "opacity:.3", max(a, 1): "opacity:.3", a + 2: "opacity:1",
+                  b: "opacity:1", b + 2: "opacity:.3", 100: "opacity:.3"}
+        s.move(f"step{i}", seconds, dict(sorted(frames.items())))
+
+
 def hero(t):
-    s = Svg(t, 450, "Rhizo: a home for AI agents",
-            "An AI agent is downloaded ready to use from a catalogue and starts in an "
-            "instant inside a sealed cell. It works with your own model. It can be "
-            "paused and resumed like saving a game, and cloned into branches that try "
-            "different ideas in parallel, keeping the best one.")
-    # The sealed area.
-    s.rect(206, 24, 570, 400, t["bg"], t["cellline"], rx=30, dash=True, sw=2)
-    badge(s, 236, 56, 17, "shield", t["cellline"], t["bg"])
-    s.text(262, 52, "Sealed off", 17, weight=700, fill=t["accent"])
-    s.text(262, 71, "nothing gets in or out unless you allow it", 13, fill=t["muted"])
+    ideas = [("update the library", 262), ("rewrite the query", 170), ("add a retry", 262),
+             ("clear the cache", 120), ("change the parser", 210)]
+    s = Svg(t, 400, "Clone an agent, try five ideas at once, keep the best",
+            "An agent has to fix a failing test. It is cloned into five copies; each "
+            "tries its own idea at the same time. The copy that adds a retry passes "
+            "the tests and is kept; the others are dropped.")
+    steps(s, 42, ["An agent", "Clone it", "Try ideas", "Keep the best"], 12, [0, 14, 30, 66])
+    s.rect(24, 158, 188, 136, t["cell"], t["cellline"], rx=22, sw=2.5)
+    icon(s, "robot", 118, 202, 52, t["accent"], fill=t["bg"])
+    s.text(118, 252, "Your agent", 17, weight=700, anchor="middle")
+    s.text(118, 274, "“fix the failing test”", 14, fill=t["muted"], anchor="middle")
+    for i, (idea, reach) in enumerate(ideas):
+        y, best = 88 + i * 58, i == 2
+        with s.group(f"wire{i}"):
+            s.path(f"M212 226 C 270 226, 270 {y + 24}, 330 {y + 24}", arrow=False,
+                   color=t["gold"] if best else t["cellline"], sw=3 if best else 2)
+        with s.group(f"copy{i}"):
+            s.rect(330, y, 446, 48, t["cell"] if best else t["box"],
+                   t["gold"] if best else t["boxline"], rx=16, sw=2.5 if best else 1.5)
+            icon(s, "robot", 356, y + 24, 26, t["accent"] if best else t["muted"])
+            s.text(380, y + 30, idea, 16, weight=700)
+            s.rect(546, y + 19, 134, 10, t["bg"], t["boxline"], rx=5, sw=1)
+        with s.group(f"bar{i}", "transform-box:fill-box;transform-origin:left"):
+            s.rect(546, y + 19, 134 if best else round(reach * 134 / 290), 10,
+                   t["bar"] if best else t["other"], "none", rx=5, sw=0)
+        with s.group(f"end{i}"):
+            icon(s, "star" if best else "cross", 704, y + 24, 22 if best else 16,
+                 t["gold"] if best else t["muted"])
+            s.text(721, y + 30, "keep" if best else "drop", 15, weight=700,
+                   fill=t["gold"] if best else t["muted"])
+        s.move(f"wire{i}", 12, {0: "opacity:0", 14: "opacity:0", 18: "opacity:1",
+                                96: "opacity:1", 98: "opacity:0", 100: "opacity:0"})
+        last = "opacity:1" if best else "opacity:.35"
+        s.move(f"copy{i}", 12, {
+            0: "opacity:0;transform:translateX(-90px)", 14: "opacity:0;transform:translateX(-90px)",
+            20 + i: "opacity:1;transform:none", 66: "opacity:1;transform:none",
+            70: f"{last};transform:none", 96: f"{last};transform:none",
+            98: "opacity:0;transform:none", 100: "opacity:0;transform:none"})
+        s.move(f"bar{i}", 12, {0: "opacity:0;transform:scaleX(0)", 30: "opacity:1;transform:scaleX(0)",
+                               62: "opacity:1;transform:scaleX(1)", 66: "opacity:1;transform:scaleX(1)",
+                               70: f"{last};transform:scaleX(1)", 96: f"{last};transform:scaleX(1)",
+                               98: "opacity:0;transform:scaleX(1)", 100: "opacity:0;transform:scaleX(0)"})
+        s.move(f"end{i}", 12, {0: "opacity:0", 66: "opacity:0", 70: "opacity:1",
+                               96: "opacity:1", 98: "opacity:0", 100: "opacity:0"})
+    return s
 
-    # Catalogue (left, top) and your model (left, bottom): each reaches the
-    # agent in a straight line, square to both boxes and to the sealed edge.
-    s.rect(24, 60, 158, 156, t["box"], t["boxline"], rx=16)
-    for i, (dx, dy) in enumerate([(-30, 0), (0, -6), (30, 0)]):
-        icon(s, "cube", 103 + dx, 106 + dy, 30, t["blue"] if i == 1 else t["muted"])
-    s.text(103, 156, "Ready-made", 16, weight=700, anchor="middle")
-    s.text(103, 176, "agents", 16, weight=700, anchor="middle")
-    s.text(103, 197, "download and go", 13, fill=t["muted"], anchor="middle")
-    s.line(182, 198, 266, 198, color=t["blue"], sw=2.2)
 
-    s.rect(24, 244, 158, 156, t["box"], t["boxline"], rx=16)
-    icon(s, "chip", 103, 290, 40, t["blue"])
-    s.text(103, 342, "Your own model", 16, weight=700, anchor="middle")
-    s.text(103, 362, "Ollama, llama.cpp,", 13, fill=t["muted"], anchor="middle")
-    s.text(103, 380, "any API", 13, fill=t["muted"], anchor="middle")
-    s.line(182, 262, 266, 262, color=t["blue"], sw=2, dash=True)
+# ---------------------------------------------------------------- travel
+def travel(t):
+    s = Svg(t, 300, "Pause an agent, and carry on somewhere else",
+            "An agent on your laptop has done steps 1, 2 and 3 of its work. It is paused "
+            "and saved to a file. The file is loaded on a server, where the agent carries "
+            "on with steps 4, 5 and 6.")
+    steps(s, 42, ["It works", "Save it to a file", "It carries on there"], 12, [0, 28, 60])
+    for side, x, name, pic, first in [("a", 24, "Your laptop", "laptop", 1),
+                                      ("b", 506, "A server", "server", 4)]:
+        s.rect(x, 84, 270, 156, t["box"], t["boxline"], rx=18)
+        icon(s, pic, x + 34, 114, 26, t["muted"])
+        s.text(x + 58, 120, name, 16, weight=700)
+        with s.group(f"cell{side}"):
+            s.rect(x + 18, 142, 234, 80, t["cell"], t["cellline"], rx=18, sw=2)
+            icon(s, "robot", x + 50, 182, 36, t["accent"], fill=t["bg"])
+        for k in range(3):
+            with s.group(f"n{first + k}"):
+                s.circle(x + 100 + k * 54, 182, 20, t["accent"])
+                s.text(x + 100 + k * 54, 188, str(first + k), 18, weight=700, fill=t["bg"],
+                       anchor="middle")
+            on = (6 + 7 * k) if side == "a" else (66 + 7 * k)
+            s.move(f"n{first + k}", 12, {
+                0: "opacity:0", on: "opacity:0", on + 2: "opacity:1",
+                **({30: "opacity:1", 36: "opacity:.3"} if side == "a" else {}),
+                95: "opacity:.3" if side == "a" else "opacity:1",
+                98: "opacity:0", 100: "opacity:0"})
+    s.move("cella", 12, {0: "opacity:1", 30: "opacity:1", 36: "opacity:.35", 95: "opacity:.35",
+                         98: "opacity:1", 100: "opacity:1"})
+    s.move("cellb", 12, {0: "opacity:0", 58: "opacity:0", 62: "opacity:1", 95: "opacity:1",
+                         98: "opacity:0", 100: "opacity:0"})
+    s.line(294, 190, 506, 190, color=t["blue"], sw=2, dash=True)
+    with s.group("file"):
+        s.rect(338, 104, 124, 64, t["bluefill"], t["blueline"], rx=14, sw=2)
+        icon(s, "file", 362, 136, 26, t["blue"])
+        s.text(378, 141, "agent.snap", 13, weight=700, fill=t["blue"])
+    s.move("file", 12, {0: "opacity:0;transform:translateX(-150px)",
+                        34: "opacity:0;transform:translateX(-150px)",
+                        38: "opacity:1;transform:translateX(-130px)",
+                        46: "opacity:1;transform:none", 50: "opacity:1;transform:none",
+                        58: "opacity:1;transform:translateX(130px)",
+                        62: "opacity:0;transform:translateX(150px)",
+                        100: "opacity:0;transform:translateX(150px)"})
+    s.text(159, 272, "rhizo save 7 agent.snap", 15, fill=t["muted"], anchor="middle")
+    s.text(641, 272, "rhizo load agent.snap", 15, fill=t["muted"], anchor="middle")
+    return s
 
-    # The agent.
-    s.rect(266, 178, 136, 104, t["cell"], t["cellline"], rx=18, sw=2.5)
-    icon(s, "robot", 334, 216, 42, t["accent"], fill=t["bg"])
-    s.text(334, 266, "Your agent", 15, weight=700, anchor="middle")
-    badge(s, 398, 182, 16, "bolt", t["gold"], t["bg"])
-    s.text(334, 132, "Starts in an instant", 15, weight=700, anchor="middle")
-    s.text(334, 151, "milliseconds, not seconds", 13, fill=t["muted"], anchor="middle")
 
-    # Fork into branches; keep the best.
-    ys = [96, 199, 302]
-    for i, y in enumerate(ys):
-        s.path(f"M402 230 C 480 230, 520 {y + 31}, 556 {y + 31} H 592",
-               color=t["gold"] if i == 0 else t["cellline"], sw=2.5 if i == 0 else 2)
-    s.text(496, 98, "Clone it", 15, weight=700, anchor="middle")
-    s.text(496, 117, "try ideas in parallel", 13, fill=t["muted"], anchor="middle")
-    for i, y in enumerate(ys):
-        best = i == 0
-        s.rect(592, y, 172, 62, t["cell"] if best else t["box"],
-               t["gold"] if best else t["pending"], rx=22, sw=2.5 if best else 1.5)
-        icon(s, "robot", 622, y + 31, 26, t["accent"] if best else t["pending"])
-        s.text(644, y + 26, ["Branch A", "Branch B", "Branch C"][i], 14, weight=700,
-               fill=t["text"] if best else t["muted"])
-        s.text(644, y + 45, "the best: keep it" if best else "drop it", 12.5,
-               fill=t["gold"] if best else t["muted"], weight=700 if best else 400)
-        if best:
-            badge(s, 760, y + 4, 13, "star", t["gold"], t["bg"])
+# ---------------------------------------------------------------- walls
+def walls(t):
+    s = Svg(t, 372, "A cell reaches only what you allow",
+            "An agent in its cell tries to reach four things. Your model is allowed, so "
+            "it gets through the wall. The internet, another agent and your own files "
+            "are not, so the wall stops it.")
+    s.rect(24, 24, 330, 324, t["cell"], t["cellline"], rx=26, sw=2)
+    icon(s, "robot", 110, 160, 78, t["accent"], fill=t["bg"])
+    s.text(110, 232, "Your agent", 18, weight=700, anchor="middle")
+    s.text(110, 256, "in its cell", 14, fill=t["muted"], anchor="middle")
+    rows = [("chip", "Your model", "you allowed it", True),
+            ("globe", "The internet", "closed unless you open it", False),
+            ("robot", "Another agent", "cannot even see it", False),
+            ("file", "Your files", "only those you hand over", False)]
+    for i, (pic, name, why, ok) in enumerate(rows):
+        y = 60 + i * 84
+        s.rect(490, y - 32, 286, 64, t["bluefill"] if ok else t["box"],
+               t["blueline"] if ok else t["boxline"], rx=16, sw=2 if ok else 1.5)
+        icon(s, pic, 522, y, 30, t["blue"] if ok else t["muted"])
+        s.text(550, y - 4, name, 16, weight=700)
+        s.text(550, y + 15, why, 13.5, fill=t["muted"])
+        color = t["accent"] if ok else t["red"]
+        if ok:
+            s.line(200, y, 490, y, color=color, sw=2.5)
         else:
-            icon(s, "cross", 744, y + 31, 14, t["pending"])
-
-    # Save slots, like a game.
-    s.text(230, 326, "Pause and resume, like saving a game", 15, weight=700)
-    for i in range(3):
-        x = 230 + i * 108
-        last = i == 2
-        s.rect(x, 340, 100, 64, t["bg"], t["cellline"] if last else t["boxline"], rx=10,
-               sw=2 if last else 1.5)
-        icon(s, "save", x + 24, 372, 22, t["accent"] if last else t["muted"])
-        s.text(x + 44, 368, f"Save {i + 1}", 13, weight=700)
-        s.text(x + 44, 386, ["turn 2", "turn 5", "now"][i], 12, fill=t["muted"])
-    return s
-
-
-# ---------------------------------------------------------------- scenarios
-SW, SH = 360, 190
-
-
-def scene_dev(t):
-    s = Svg(t, SH, "A developer tries ten strategies at once",
-            "A laptop forks one agent into ten copies that each try a different "
-            "strategy; one of them succeeds and is kept.", w=SW)
-    icon(s, "laptop", 62, 95, 64, t["text"])
-    icon(s, "robot", 62, 90, 22, t["accent"])
-    for i in range(10):
-        y = 22 + i * 16.2
-        win = i == 6
-        s.path(f"M100 95 C 160 95, 170 {y}, 236 {y}",
-               color=t["gold"] if win else t["cellline"], arrow=False,
-               sw=2.4 if win else 1.4)
-        s.rect(238, y - 6, 52, 12, t["cell"] if win else t["box"],
-               t["gold"] if win else t["cellline"], rx=6, sw=1.6 if win else 1)
-    badge(s, 312, 22 + 6 * 16.2, 12, "star", t["gold"], t["bg"])
-    s.text(330, 172, "×10", 13, weight=700, fill=t["muted"], anchor="end")
-    return s
-
-
-def scene_company(t):
-    s = Svg(t, SH, "A company runs thousands of isolated agents on little hardware",
-            "One server holds a grid of hundreds of small cells; most of them sleep "
-            "and cost almost nothing, a few are awake and working.", w=SW)
-    icon(s, "server", 52, 95, 56, t["text"])
-    awake = {3, 17, 22, 40, 51, 58, 66, 79, 85, 92}
-    k = 0
-    for r in range(7):
-        for c in range(14):
-            x, y = 104 + c * 17.5, 30 + r * 18
-            on = k in awake
-            s.rect(x, y, 12, 12, t["cellline"] if on else t["bg"],
-                   t["cellline"] if on else t["boxline"], rx=4, sw=1.2)
-            k += 1
-    s.text(104, 178, "awake", 12, fill=t["accent"], weight=700)
-    s.text(150, 178, "asleep: almost free", 12, fill=t["muted"])
-    return s
-
-
-def scene_hobby(t):
-    s = Svg(t, SH, "A hobbyist runs a local assistant",
-            "At home, a laptop runs a local model next to an agent in a cell; "
-            "the agent is suspended when not in use and wakes in an instant.", w=SW)
-    icon(s, "home", 52, 60, 40, t["muted"])
-    s.rect(110, 40, 108, 108, t["cell"], t["cellline"], rx=30, sw=2)
-    icon(s, "robot", 164, 84, 44, t["accent"], fill=t["bg"])
-    s.text(164, 132, "assistant", 13, weight=700, anchor="middle")
-    s.path("M218 94 L 248 94", color=t["blue"], dash=True, arrow=False, sw=2)
-    s.rect(248, 50, 100, 90, t["bluefill"], t["blueline"], rx=14)
-    icon(s, "chip", 298, 84, 34, t["blue"])
-    s.text(298, 124, "local model", 12, anchor="middle", fill=t["blue"], weight=700)
-    icon(s, "pause", 136, 172, 14, t["muted"])
-    s.text(148, 177, "sleeps when idle, wakes at once", 12, fill=t["muted"])
-    return s
-
-
-def scene_research(t):
-    s = Svg(t, SH, "A researcher freezes and replays an experiment",
-            "A timeline of an experiment with saved points; the researcher goes "
-            "back to a saved point and replays the run from it exactly.", w=SW)
-    icon(s, "flask", 46, 60, 40, t["text"])
-    s.line(36, 120, 330, 120, color=t["boxline"], arrow=False, sw=2)
-    for i, x in enumerate([100, 170, 240, 300]):
-        s.circle(x, 120, 7, t["cellline"] if i != 1 else t["gold"])
-    icon(s, "flag", 150, 98, 20, t["gold"])
-    s.text(170, 152, "frozen", 12, weight=700, fill=t["gold"], anchor="middle")
-    s.path("M300 113 C 300 56, 170 56, 170 88 V 113", color=t["accent"], sw=2)
-    s.text(238, 52, "replay from here", 12, weight=700, fill=t["accent"], anchor="middle")
-    s.text(330, 176, "same state, every time", 12, fill=t["muted"], anchor="end")
+            s.line(200, y, 337, y, color=color, arrow=False, sw=2.5, dash=True)
+            badge(s, 354, y, 17, "cross", t["redline"], t["bg"])
+        with s.group(f"try{i}"):
+            s.circle(212, y, 8, color)
+        go, at = (262, 40) if ok else (118, 26)
+        start = 4 + i * 8
+        back = ({start + at + 6: f"opacity:0;transform:translateX({go}px)"} if ok else
+                {start + at + 8: f"opacity:1;transform:translateX({go - 60}px)",
+                 start + at + 14: f"opacity:0;transform:translateX({go - 60}px)"})
+        s.move(f"try{i}", 7, {0: "opacity:0;transform:none", start: "opacity:0;transform:none",
+                              start + 3: "opacity:1;transform:none",
+                              start + at: f"opacity:1;transform:translateX({go}px)", **back,
+                              100: "opacity:0;transform:none"})
     return s
 
 
@@ -344,112 +352,51 @@ def compare(t):
     return s
 
 
-# ---------------------------------------------------------------- story
-STEPS = [
-    ("spark", "Create", ["an unmodified Linux", "program becomes a cell"]),
-    ("play", "Run", ["threads, files,", "network, every CPU"]),
-    ("pause", "Suspend", ["its whole state", "frozen in memory"]),
-    ("resume", "Resume", ["it carries on", "where it stopped"]),
-    ("fork", "Fork", ["copies share memory", "until they write"]),
-    ("snow", "Freeze as template", ["warm it up once,", "start many from it"]),
-    ("save", "Save to a file", ["a checked file", "you can copy"]),
-    ("download", "Load elsewhere", ["another machine", "carries on"]),
-]
-
-
-def story(t):
-    s = Svg(t, 450, "The life of a cell",
-            "A cell's life in eight steps: " + "; ".join(
-                f"{i + 1}. {n}: {' '.join(c)}" for i, (_, n, c) in enumerate(STEPS)) + ".")
-    heading(s, "The life of a cell", "Every step is a native operation of the kernel.")
-    cw, ch = 168, 146
-    xs = [24, 218, 412, 606]
-    rows = [92, 280]
-    for i, (ic, name, cap) in enumerate(STEPS):
-        x, y = xs[i % 4], rows[i // 4]
-        other = i == 7
-        s.rect(x, y, cw, ch, t["bluefill"] if other else t["cell"],
-               t["blueline"] if other else t["cellline"], rx=16, sw=2)
-        c = t["blue"] if other else t["accent"]
-        s.circle(x + 22, y + 22, 12, c)
-        s.text(x + 22, y + 27, str(i + 1), 13, weight=700, fill=t["bg"], anchor="middle")
-        s.circle(x + cw / 2, y + 42, 22, t["bg"], c, sw=2)
-        icon(s, ic, x + cw / 2, y + 42, 25, c)
-        s.text(x + cw / 2, y + 87, name, 15.5, weight=700, anchor="middle")
-        for j, ln in enumerate(cap):
-            s.text(x + cw / 2, y + 108 + j * 17, ln, 12.5, fill=t["muted"], anchor="middle")
-        if i % 4 != 3:
-            s.line(x + cw + 1, y + ch / 2, x + 194, y + ch / 2, sw=2)
-    # Row 1 to row 2.
-    s.path(f"M{606 + cw / 2} {92 + ch} V 259 H {24 + cw / 2} V 280", sw=2)
-    return s
-
-
 # ---------------------------------------------------------------- memory
 def memory(t):
-    s = Svg(t, 470, "Memory: shared until written",
-            "A template holds its pages once. Three forks start from it and share every "
-            "page; when a fork writes a page, it gets its own copy of that page only. "
-            "Snapshots of suspended forks store only their own pages and refer to the "
-            "shared ones, so fifty agents of one template cost little more than one.")
-    heading(s, "Memory: shared until written",
-            "Forks and snapshots only pay for the pages they change.")
-    n, ps, gap = 6, 20, 5
+    s = Svg(t, 330, "Copies share memory until they change it",
+            "A warm agent holds six pages of memory. Three copies of it point at the same "
+            "six pages. When a copy writes to a page it gets its own version of that page "
+            "only: here copy 1 has one and copy 3 another. Four agents take eight pages, "
+            "not twenty-four.")
+    steps(s, 42, ["A warm agent", "Three copies", "Only changes cost"], 10,
+          [0, 20, 52])
 
-    def strip(x, y, kinds):
-        for i, k in enumerate(kinds):
-            xx = x + i * (ps + gap)
-            if k == "own":
-                s.rect(xx, y, ps, ps, t["cellline"], t["cellline"], rx=4, sw=1.2)
-            elif k == "shared":
-                s.rect(xx, y, ps, ps, t["cell"], t["cellline"], rx=4, sw=1.2, dash=True)
-            elif k == "copy":
-                # Hatched as well as coloured, so it never relies on colour alone.
-                s.rect(xx, y, ps, ps, t["copy"], t["copy"], rx=4, sw=1.2)
-                s.path(f"M{xx + 5} {y + ps - 5} L {xx + ps - 5} {y + 5}", color=t["bg"],
-                       arrow=False, sw=2)
+    def pages(x, y, own=(), full=False):
+        for k in range(6):
+            mine = k in own
+            if mine or full:
+                s.rect(x + k * 34, y, 26, 26, t["copy"] if mine else t["cellline"],
+                       t["copy"] if mine else t["cellline"], rx=6)
             else:
-                s.rect(xx, y, ps, ps, "none", t["pending"], rx=4, sw=1.2, dash=True)
+                s.rect(x + k * 34, y, 26, 26, "none", t["cellline"], rx=6, dash=True)
 
-    # Template.
-    tx, ty = 24, 186
-    s.rect(tx, ty, 196, 116, t["cell"], t["cellline"], rx=18, sw=2.5)
-    icon(s, "snow", tx + 26, ty + 28, 20, t["accent"])
-    s.text(tx + 46, ty + 33, "Template", 16, weight=700)
-    s.text(tx + 18, ty + 56, "warmed up once", 13, fill=t["muted"])
-    strip(tx + 25, ty + 76, ["own"] * n)
-    # Forks.
-    forks = [("Fork 1", "running", [1]), ("Fork 2", "running", [3, 4]),
-             ("Fork 3", "suspended", [0])]
-    fx = 316
-    fys = [96, 216, 336]
-    for (name, state, writes), fy in zip(forks, fys):
-        s.path(f"M{tx + 196} {ty + 58} C 252 {ty + 58}, 258 {fy + 44}, 288 {fy + 44} H {fx}")
-        s.rect(fx, fy, 196, 88, t["bg"], t["cellline"], rx=18, sw=2)
-        s.text(fx + 18, fy + 28, name, 15, weight=700)
-        s.text(fx + 178, fy + 28, state, 12.5, anchor="end",
-               fill=t["accent"] if state == "running" else t["muted"], weight=700)
-        strip(fx + 25, fy + 48, ["copy" if i in writes else "shared" for i in range(n)])
-    # Snapshot of the suspended fork.
-    sx, sy = 596, 316
-    s.line(fx + 196, fys[2] + 44, sx, fys[2] + 44)
-    s.text(554, 362, "suspend", 12.5, fill=t["muted"], weight=700, anchor="middle")
-    s.rect(sx, sy, 180, 136, t["box"], t["boxline"], rx=14)
-    icon(s, "file", sx + 24, sy + 26, 22, t["text"])
-    s.text(sx + 44, sy + 32, "Snapshot", 15, weight=700)
-    strip(sx + 16, sy + 52, ["copy"] + ["ref"] * 5)
-    s.text(sx + 16, sy + 96, "keeps its own page;", 12.5, fill=t["muted"])
-    s.text(sx + 16, sy + 114, "points at the others", 12.5, fill=t["muted"])
-    # Legend.
-    ly = 104
-    for i, (k, lab) in enumerate([("own", "a page in memory, once"),
-                                  ("shared", "shared: no extra memory"),
-                                  ("copy", "copied on its first write"),
-                                  ("ref", "a reference, not a copy")]):
-        y = ly + i * 34
-        strip(596, y, [k])
-        s.text(626, y + 15, lab, 13)
-    s.text(596, 88, "Pages", 14, weight=700, fill=t["muted"])
+    s.rect(24, 128, 250, 110, t["cell"], t["cellline"], rx=20, sw=2.5)
+    s.text(44, 162, "Python, already started", 16, weight=700)
+    pages(48, 188, full=True)
+    for i in range(3):
+        y = 84 + i * 68
+        with s.group(f"share{i}"):
+            s.path(f"M274 183 C 330 183, 330 {y + 27}, 384 {y + 27}", color=t["cellline"],
+                   arrow=False, sw=2)
+            s.rect(384, y, 392, 54, t["box"], t["boxline"], rx=16)
+            icon(s, "robot", 412, y + 27, 26, t["accent"])
+            s.text(436, y + 33, f"Copy {i + 1}", 16, weight=700)
+            pages(552, y + 14)
+        s.move(f"share{i}", 10, {0: "opacity:0", 20 + 6 * i: "opacity:0", 26 + 6 * i: "opacity:1",
+                                 96: "opacity:1", 99: "opacity:0", 100: "opacity:0"})
+    for i, k in [(0, 1), (2, 4)]:
+        with s.group(f"write{i}"):
+            s.rect(552 + k * 34, 98 + i * 68, 26, 26, t["copy"], t["copy"], rx=6)
+        at = 54 + 5 * i
+        s.move(f"write{i}", 10, {0: "opacity:0", at: "opacity:0", at + 4: "opacity:1",
+                                 96: "opacity:1", 99: "opacity:0", 100: "opacity:0"})
+    s.text(24, 306, "Four agents, eight pages of memory instead of twenty-four", 16, weight=700,
+           fill=t["accent"])
+    s.rect(560, 294, 14, 14, "none", t["cellline"], rx=4, dash=True)
+    s.text(582, 306, "shared", 14, fill=t["muted"])
+    s.rect(652, 294, 14, 14, t["copy"], t["copy"], rx=4)
+    s.text(674, 306, "its own", 14, fill=t["muted"])
     return s
 
 
@@ -868,9 +815,8 @@ def modules(t):
     return s
 
 
-for name, fn in [("hero", hero), ("scene-dev", scene_dev), ("scene-company", scene_company),
-                 ("scene-hobby", scene_hobby), ("scene-research", scene_research),
-                 ("compare", compare), ("story", story), ("memory", memory),
+for name, fn in [("hero", hero), ("travel", travel), ("walls", walls), ("memory", memory),
+                 ("compare", compare),
                  ("architecture", arch), ("hostops", hostops),
                  ("snapshot-path", snapshot_path), ("security", security),
                  ("hierarchy", hierarchy), ("modules", modules)]:

@@ -33,6 +33,13 @@ from the *rhizome*: an underground stem that branches into independent shoots
 (fork), can regrow a whole plant from a fragment (snapshot) and lies dormant
 until it sprouts again (suspend and resume).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/compare-dark.svg">
+    <img src="img/compare.svg" alt="Three stacks side by side. Container: agents on a host Linux kernel shared by every container; starts fast, but the walls are one shared kernel and pausing and cloning are added from outside. MicroVM: each agent on its own guest Linux and VMM over host Linux and KVM; strong walls, but a whole operating system boots per agent and pausing and cloning copy whole VMs. Rhizo cell: many cells on one Rhizo kernel, which creates, pauses, resumes and clones them, over one VMM; walls are the cells' own address spaces, starts take microseconds, and pause and clone are built in." width="800">
+  </picture>
+</p>
+
 ## Two kinds of users, one engine
 
 - **Platforms that run many agents on servers**, where density, cost per agent
@@ -216,7 +223,7 @@ stand:
 The figures other projects publish, next to the targets. They were measured
 on different hardware with different methods, so they are orders of
 magnitude to aim at, not a like-for-like comparison; the like-for-like numbers
-are in the [README](../README.md#the-numbers-that-matter).
+are in the [README](../README.md#how-fast).
 
 | Metric | Rhizo target | Firecracker | Unikraft | Hyperlight |
 |---|---|---|---|---|
@@ -260,6 +267,104 @@ the same run:
   other figures. Pushed until memory runs out (about 46,000 to 48,000 idle
   cells), the kernel refuses new cells cleanly and gets every byte back, its
   heap included.
+
+## The numbers, in ranges
+
+What recent CI runs gave, up to 26 December 2026; the README's chart and
+tables come from one run.
+
+- **Node.js** forked from a warm template answers in about **4 to 8 ms**,
+  against **30 to 60 ms** from a cold start; a Linux process cannot fork
+  Node.js at all. With its JIT (under write-or-execute pages), a cold start is
+  about **16 to 24% faster** than with `--jitless`.
+- **numpy** runs **about as fast as in a Linux process** in the same kind of
+  VM: a fork after `import numpy` takes 9 to 21 ms in either, and cold
+  starts are within about 15% of each other.
+- **Suspend** moves a cell's frames into its snapshot instead of copying
+  them: an 8 MiB cell suspends in about **10 µs** (90th percentile 10 to
+  13 µs), against about **880 µs** when every page was copied, and
+  resumes eagerly in about **3 µs**, against about **590 µs**. A second
+  suspend after one request holds **6.5 KB** beside its frames.
+- **Against Firecracker, through files on the host** (the same work on
+  both sides, [comparison](comparison.md)): a diff after one request
+  reaches a file in **1.1 to 1.2 ms**, 4 to 22 times faster than
+  Firecracker's diff snapshot, and is **38 to 40 KiB** against **1.0 to
+  1.3 MiB**; a whole save is 2.5 to 18 times faster (Firecracker writes
+  the VM's 512 MiB). **Loading a whole file loses**: 108 and 855 ms until
+  the answer at 16 and 128 MiB of state, 2.1 to 2.6 times slower than a
+  Firecracker restore, because its bytes cross TCP into the VM at about
+  80 to 160 MiB/s. Kept in the VM's memory with no file, a suspend takes
+  18 to 29 µs.
+- **The same agent in CPython, against Firecracker**
+  ([comparison](comparison.md#the-same-agent-in-cpython)): a cold
+  start until the answer takes **12 and 38 ms** at 16 and 128 MiB of
+  state, 34 and 23 times faster, and a copy **1.9 and 8.0 ms**, 36 and 47
+  times faster. With one to ten instances Rhizo **takes more host memory**
+  (61 against 34 MiB for one, at 16 MiB); with 100 it takes 1.6 to 2.9
+  times less.
+- **On a laptop**, 50 agents of one template with 45 suspended take
+  **6.6 MB** together, down from **60 MB** before snapshots referred to the
+  pages they share.
+- **A template saved to a file** and loaded into a fresh VM answers about
+  **10 to 24 times sooner** than a cold agent (1.3 to 2.8 ms against 20 to
+  36 ms) since the control channel moved to vsock; 2.6 to 4.1 times before.
+- **Host operations** on one cell stall the others about **5 to 7 times
+  less**: 14 to 22 µs against 80 to 143 µs when every CPU stopped (4 to 5
+  times less on Cloud Hypervisor).
+- **10,000 busy cells** on one vCPU: the 99th percentile of the wait to wake
+  stays between **53 µs and 4.7 ms** depending on the VMM and the run
+  (Firecracker the slowest), back to where it was before the cell tree once
+  cells that leave no longer cost every other cell a pass over the tree, and
+  is gated on main like every other timing.
+- For scale: a cell starts a program and runs it to its end in **6.5 to
+  8.1 µs**, 62 to 85 times faster than a Linux process in the same VM, and
+  forks while holding 50 MiB in **1 to 3 µs**.
+
+## Under the hood
+
+One Rhizo kernel runs in one VM; cells are unmodified Linux programs above
+it. The host drives the kernel with `rhizo` over the VM's virtio socket
+device (vsock), or its serial line where it has none, on QEMU, Firecracker
+and Cloud Hypervisor alike. A vsock connection is served only once it
+presents a secret that the kernel draws at each boot and prints only on its
+serial line, which the host keeps in memory and out of its logs. A request
+that starts a cell sees the cell's first output in about **0.1 to 0.17 ms**,
+now that protocol version 4 returns it with the reply that started the cell,
+against 0.2 to 0.25 ms before and 3 to 5 ms when every byte crossed the
+serial line. Cells reach the model through the VM's network
+card.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/architecture-dark.svg">
+    <img src="img/architecture.svg" alt="Architecture. On the host machine, Linux with KVM, the rhizo command-line tool talks to the rhizo server, which owns one VM (QEMU, Firecracker or Cloud Hypervisor) and reaches the kernel's control loop over the VM's vsock, authenticated with a per-boot secret (or its serial line); your model runs on the host and is reached through the VM's network card by the sockets layer. In the VM, cells (an agent, a fork, a template, tools) run above the Rhizo kernel, written in Rust: control loop (rhizo-control), Linux system calls (rhizo-abi), sockets (rhizo-net), files (rhizo-fs), memory and copy-on-write (rhizo-mm), scheduler (rhizo-sched), cells, ELF and quotas (rhizo-cell) and snapshots (rhizo-snapshot), over narrow hardware interfaces (rhizo-hal, arch for AArch64 and x86_64, virtio) so the core is tested on the host." width="800">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/hostops-dark.svg">
+    <img src="img/hostops.svg" alt="Four CPUs run cells A, B and X over time while the host suspends cell X. Before, every CPU stopped for the operation, so A and B waited too. Now only the two CPUs running X stop, and A and B keep running." width="800">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/snapshot-path-dark.svg">
+    <img src="img/snapshot-path.svg" alt="A cell travels as a file. On machine A, rhizo save sends a request with a one-time token over the control channel (vsock, or the serial line); the kernel suspends cell 7 and sends its bytes over TCP through the VM's network card to rhizo, which writes agent.snap ending in a CRC-32C checksum. On machine B, rhizo load asks the kernel to fetch the file the same way; the kernel checks the header, the checksum and every field, caps the quotas, then resumes the cell or forks copies of the template." width="800">
+  </picture>
+</p>
+
+A cell started with `rhizo run --cpu-profile baseline` sees only a fixed
+set of CPU features for its architecture, not everything its host has, and
+its snapshots record that set: it can then be loaded or resumed on another
+class of machine. A host that lacks a feature the snapshot needs refuses it
+with a clear error, never a crash. On x86_64 this needs CPUID faulting,
+which KVM gives every guest (Firecracker, Cloud Hypervisor, QEMU with KVM).
+
+The kernel is a set of library crates tested on the host, plus a thin
+platform layer for each architecture; [`AGENTS.md`](../AGENTS.md) has the code
+map and [`openspec/specs/`](../openspec/specs/) how each part behaves.
 
 ## Principles
 
