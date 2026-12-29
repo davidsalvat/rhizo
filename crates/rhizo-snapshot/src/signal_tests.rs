@@ -374,13 +374,14 @@ fn signals_forged_in_a_file_are_refused() {
 
 /// Spec `snapshots`, "A version-21 file": a version-21 file (the recorded
 /// version-20 one, as the last version-21 code upgraded it) upgrades to
-/// the same bytes with an empty signals section, and reads directly as its
-/// upgrade does: default actions, nothing blocked or pending, no timer. A
-/// damaged one is refused before conversion.
+/// the same bytes with an empty signals section: default actions, nothing
+/// blocked or pending, no timer. A damaged one is refused before
+/// conversion. Read directly it is refused, being older than the previous
+/// version (D20 of `add-cell-hierarchy`).
 #[test]
 fn version_21_file_upgrades() {
     let v21 = include_bytes!("../tests/data/version-21.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v21[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v21[8..12].try_into().unwrap()), 21);
     let read = |b: &[u8]| Snapshot::from_bytes(b.to_vec(), Machine::Aarch64, crc32c);
     let up = upgrade(v21.clone(), crc32c).unwrap();
     assert_eq!(up.len(), v21.len() + 8);
@@ -389,13 +390,35 @@ fn version_21_file_upgrades() {
     let old = &v21[..v21.len() - CHECKSUM];
     assert_eq!((&new[..8], &new[12..]), (&old[..8], &old[12..]));
     assert_eq!(upgrade_file(v21.clone(), crc32c), Ok(up.clone()));
-    let direct = read(&v21).unwrap();
-    assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
-    let cell = resumed(&direct, 0);
+    assert_eq!(read(&v21), Err(FormatError::Version(21)));
+    let via = read(&up).unwrap();
+    let cell = resumed(&via, 0);
     assert!(cell.signals.is_none());
     assert_eq!(cell.threads.alarm, u64::MAX);
-    assert_eq!(direct.tree().spec.label.as_bytes(), b"agent.v17");
+    assert_eq!(via.tree().spec.label.as_bytes(), b"agent.v17");
     let mut bad = v21;
+    bad[30] ^= 1;
+    assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
+}
+
+/// Spec `snapshots`, "A version-22 file": a version-22 file (the recorded
+/// version-21 one, as the last version-22 code upgraded it) upgrades to
+/// the same bytes and reads directly as its upgrade does, without a link.
+/// A damaged one is refused before conversion.
+#[test]
+fn version_22_file_upgrades() {
+    let v22 = include_bytes!("../tests/data/version-22.rhz").to_vec();
+    assert_eq!(u32::from_le_bytes(v22[8..12].try_into().unwrap()), PREVIOUS);
+    let read = |b: &[u8]| Snapshot::from_bytes(b.to_vec(), Machine::Aarch64, crc32c);
+    let up = upgrade(v22.clone(), crc32c).unwrap();
+    assert_eq!(u32::from_le_bytes(up[8..12].try_into().unwrap()), VERSION);
+    let end = v22.len() - CHECKSUM;
+    assert_eq!((&up[..8], &up[12..end]), (&v22[..8], &v22[12..end]));
+    assert_eq!(up.len(), v22.len());
+    let direct = read(&v22).unwrap();
+    assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
+    assert!(direct.files().marked().is_empty());
+    let mut bad = v22;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
 }

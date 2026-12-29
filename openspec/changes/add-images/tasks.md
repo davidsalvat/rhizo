@@ -8,7 +8,7 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 
 - [x] 1.1 `rhizo-fs`: a link as a kind of node, followed in the path walk as the `files` delta says, never out of a view; removing, renaming and listing act on the link; its target counts against the cell's memory. Verify: host tests for each scenario, and a property test that no path through links leaves a view, also when a link is replaced at every step of the walk.
 - [x] 1.2 The bound of 16,384. Verify: host test at the bound; the cost of the first change in a copy of a full tree, in the pull request.
-- [ ] 1.3 The format version with links, its checks and the upgrade. Verify: round trip and forged-target tests, a file of the version before loads, the decoder's fuzzer.
+- [ ] 1.3 The format version with links, its checks and the upgrade, and the mark of a directory another cell could write in (D2). Verify: round trip and forged-target tests, a file of the version before loads, the decoder's fuzzer, and a test of each road of D2's table that has code of its own.
 - [ ] 1.4 `rhizo-abi`: the calls of the `linux-abi` delta. Verify: a C cell whose output on Linux is the expectation, on both architectures.
 - [ ] 1.5 No file, fork or resume count rises in `cargo xtask bench --icount-only`. Verify: CI's counts of both architectures in the pull request.
 

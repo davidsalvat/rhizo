@@ -30,7 +30,9 @@
 //!          counters, `epoll` instances, working directory; version 7:
 //!          the pipe of the host's standard input; version 13: snapshot
 //!          views marked read-only, live mount points, an owner's volume
-//!          files; version 20: what is open on a volume on disk)
+//!          files; version 20: what is open on a volume on disk; version
+//!          23: symbolic links, and whether another cell ever could write
+//!          in an owner's volume)
 //! sockets  length u64, then one record per socket as `rhizo_net` encodes
 //!          them (version 6: a connection may be parked in the kernel,
 //!          for its cell's own resume);
@@ -53,7 +55,7 @@
 //!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 22 and reads version 21 too, through
+//! This code writes version 23 and reads version 22 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -76,7 +78,8 @@
 //! same in version 20), version 20 to 21 no peer of a connected datagram
 //! socket and no refused connection (a version-20 file does not say them),
 //! version 21 to 22 no signal state: default actions, nothing blocked or
-//! pending, no timer (a version-21 file does not say them). The kernel
+//! pending, no timer (a version-21 file does not say them), version 22 to
+//! 23 no link (a version-22 file holds none). The kernel
 //! reads only the current and the previous version; `rhizo snapshot
 //! upgrade` converts older files.
 //!
@@ -152,10 +155,10 @@ pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 21;
+pub const PREVIOUS: u32 = 22;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -1200,8 +1203,6 @@ impl Snapshot {
             if bytes.len() < records_at(bytes) + pages_of(bytes) * RECORD {
                 return None;
             }
-            // A version-21 file has no signals section.
-            let signals = bytes[8..12] == VERSION.to_le_bytes();
             let threads = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as u64;
             let ranges = u16::from_le_bytes([bytes[14], bytes[15]]) as u64;
             // A number and a place for each thread, and the ranges.
@@ -1214,10 +1215,7 @@ impl Snapshot {
                 signals::decode_room,
                 tree::decode_room,
             ];
-            for (i, of) in rooms.into_iter().enumerate() {
-                if i == 3 && !signals {
-                    continue;
-                }
+            for of in rooms {
                 let rest = bytes.get(at + 8..)?;
                 let section = rest.get(..usize::try_from(u64_at(bytes, at)).ok()?)?;
                 room += of(section);
@@ -2496,7 +2494,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
 /// [`from_17`], [`from_18`], [`from_19`], [`from_20`],
-/// [`from_21`]).
+/// [`from_21`], [`from_22`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -2532,7 +2530,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             18 => from_18(&mut bytes)?,
             19 => from_19(&bytes),
             20 => from_20(&mut bytes)?,
-            _ => from_21(&mut bytes)?,
+            21 => from_21(&mut bytes)?,
+            _ => from_22(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -2765,6 +2764,11 @@ fn from_21(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     bytes.splice(at..at, [0; 8]);
     Ok(())
 }
+
+/// Version 22 to 23 (`bytes` without their checksum): nothing to add. No
+/// version-22 cell had a link when it was saved, so none in a directory it
+/// shares is another's.
+fn from_22(_bytes: &[u8]) {}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which

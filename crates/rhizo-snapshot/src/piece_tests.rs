@@ -312,7 +312,7 @@ fn small() -> (Snapshot, &'static [Vec<u8>; 4]) {
         let (a, b) = files(&[(0, 1), (3, 2)], &[(1, 9)]);
         let members = [(None, patterned(a)), (Some(0), b.clone()), (Some(1), b)];
         let bundle = bundle::encode(Machine::Aarch64, &members, crc32c);
-        let previous = include_bytes!("../tests/data/version-21.rhz").to_vec();
+        let previous = include_bytes!("../tests/data/version-22.rhz").to_vec();
         (base, [patterned(full), of_base, previous, bundle])
     });
     let base = Snapshot::from_bytes(base.clone(), Machine::Aarch64, crc32c).unwrap();
