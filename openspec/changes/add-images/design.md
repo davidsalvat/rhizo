@@ -501,14 +501,20 @@ published, by the rules that exist.
   `bash` runs its own commands and no others. Until `add-cell-processes`, the
   host refuses an entrypoint that is a script of a shell and says to pass
   `--entrypoint`: `rhizo run --image node:22-slim --entrypoint node -- -v`.
+  A shell itself starts, with a line that says what may fail: `CMD python
+  app.py` is `/bin/sh -c`. In Debian 13, `bash` changes place with the last
+  command it runs and prints what it should; `dash`, which is its `/bin/sh`,
+  does so only for `exec python app.py`, and else ends in "Permission denied"
+  or "Cannot fork".
 - **More than 256 MiB of files, or 16,384 entries.** Refused with the numbers.
 - **More memory than the VM has.** While it loads, the kernel holds the file
   and the files decoded from it: twice the data for a moment. `python` needs
   288 MiB and the default VM has 256. `rhizo` knows the size before it sends:
   it refuses at once and names the `--memory` to start the VM with. Decoding
   while the file arrives would halve it; that is the transfer's design, not
-  this one. `resume-files-once` came after these figures: phase 2 measures
-  them again.
+  this one. Measured again after `resume-files-once`: a template of 124.4 MiB
+  loads in 288 MiB and not in 280. `rhizo` refuses under twice the file and
+  32 MiB more.
 - **What needs `/proc`.** An image has none. The host adds
   `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, as Docker does. `/dev`
   and file locks came to the kernel after this was written (`add-device-files`,
