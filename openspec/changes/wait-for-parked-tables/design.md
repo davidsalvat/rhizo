@@ -38,6 +38,11 @@ cell waits, and then only a drop frees its memory. So a later try that finds no
 room drops them if a shared page was let go since the last such drop, once a
 second at most.
 
+The second guards the programs others start again and again: at up to 10,000
+tries a second, a drop at each would take one away between any two starts, and
+every start would load it again. A rule that drops only what makes up
+for all that lacks needs no such bound. It is all in `drop_for_waiting`.
+
 A cell woken while memory is free gets its tables at once, as before.
 
 ## D3. Who pays
