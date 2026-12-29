@@ -572,6 +572,14 @@ fn every_place_given_back_is_used_again() {
     fill(&mut fs, 2);
     fs.unmount(b"/v").unwrap(); // its directory stays
     fill(&mut fs, 10);
+    // A copy goes on from its source's, and what a snapshot holds looks for
+    // the first place itself.
+    fs.unlink(None, b"/work/11", false).unwrap();
+    let mut restored = Fs::decode(&encoded(&fs)).unwrap();
+    for fs in [&mut fs.clone(), &mut restored] {
+        fs.put_file(b"/work/new", b"").unwrap();
+        assert_eq!(fs.put_file(b"/more", b""), Err(Error::NoSpace));
+    }
     let lock = |t| -> Box<dyn view::Lock> { Box::new(std::sync::Mutex::new(Tree::new(t))) };
     fs.share(b"/work", lock).unwrap();
     for i in 0..INODES_MAX - 3 {

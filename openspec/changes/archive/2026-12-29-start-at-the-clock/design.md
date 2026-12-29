@@ -55,8 +55,9 @@ its share, no longer than one slice for each cell that can run.
 
 This holds on each CPU by itself, not yet across them: each runs what its own
 queue holds, and a cell that comes goes to the shortest queue, whatever the
-shares there. On several CPUs the property test holds a cell to half of its
-part, and to a wait of two slices more for each CPU.
+shares there. On several CPUs the property test holds a cell that always has
+work to half of its part among others of the same weight, and to a wait of two
+slices more for each CPU. It says nothing of cells of different weights there.
 
 ## D3. One CPU that steps through every queue
 
