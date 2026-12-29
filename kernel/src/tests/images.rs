@@ -255,14 +255,27 @@ fn a_request_that_fits_drops_only_what_it_needs() {
 }
 
 /// A request refused while a cell maps all that is kept loaded is served once
-/// that cell has ended: what was found then is not held against it.
+/// that cell has ended: what was found then is not held against it. Both cells
+/// sleep but for what the asker is woken for.
 fn what_becomes_unused_serves_a_request_refused_before() {
-    crate::cell::drop_images();
     let mut host = Host::new();
     let id = asker(&mut host, None, &[b"refused:256", b"wake", b"given:256"]);
-    let user = spawn(&mut host, "libc_hello", &[b"libc_hello"]);
+    // It waits for input that never comes.
+    let mut files = rhizo_fs::Fs::new();
+    files.host_input().expect("standard input");
+    let wasm = crate::cell::test_image("wasm");
+    let user = host.spawn_with_files(wasm, &[b"wasm"], files, true, false);
+    let user = user.expect("spawn wasm");
+    while !host.waits(user) {
+        host.step();
+    }
+    // What stays is what they map.
+    crate::cell::drop_images();
+    let was = kept();
+    assert!(!was.0.is_empty() && was.1 == 0, "{was:?}");
     without_free_frames(|| {
         asks(&mut host, id, b"more\n");
+        assert_eq!(kept(), was, "all of it is mapped");
         let free = memory::free_for_cells();
         assert!(host.kill(user));
         // What the cell itself held is not for the request.
@@ -353,6 +366,7 @@ fn a_cell_within_its_limit_drops_nothing() {
     let mut host = Host::new();
     let pages = unused_programs(&mut host);
     let parent = spawn(&mut host, "idle", &[]);
+    until(&mut host, parent, b"idle\n");
     let quota = Quota {
         memory: 24 << 20,
         cpu_ns: u64::MAX - 1,
