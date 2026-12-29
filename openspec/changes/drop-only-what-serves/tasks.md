@@ -22,6 +22,8 @@ x86_64 only: AArch64 is frozen (#867).
 
 - [x] 3.4 A parked cell's tables are asked for whole, and drop only what serves them (D5). Verify the in-kernel `a_parked_cell_drops_only_what_its_tables_lack` on 1 and 4 CPUs
 
+- [ ] 3.5 Cells that wait look through what is kept in vain once a second at most (`wait-for-parked-tables`, D2). Verify the in-kernel `cells_that_wait_look_in_vain_once_a_second` and `what_only_a_drop_frees_reaches_a_waiting_cell` on 1 and 4 CPUs
+
 ## 4. Cost
 
 - [x] 4.1 `cargo xtask bench --icount-only`: page faults and spawns stay within 0.2 % (`child_spawn` 49 higher, accepted by the coordinator); no metric is of `mmap` alone. The pull request gives the cost of loading an executable and a file page again, and design D3 that of a refused request

@@ -39,11 +39,13 @@ fn frees(root: u64) -> Result<u64, u64> {
 /// `drop-only-what-serves`): at most `most` frames then, and one more for
 /// each reference dropped since `at` (`Refs::dropped`), until that reaches
 /// `until`, when an image cells mapped may have become [`spare`], or until
-/// something is loaded ([`look_again`]).
+/// something is loaded ([`look_again`]). A cell that waits for memory has none
+/// looked for before `due`, unless it lacks no more than `most`.
 struct Looked {
     most: u64,
     at: u64,
     until: u64,
+    due: u64,
 }
 
 /// Taken with [`IMAGES`] or [`PAGES`] held, or neither.
@@ -51,7 +53,16 @@ static LOOKED: Global<Looked> = Global::new(Looked {
     most: 0,
     at: 0,
     until: 0,
+    due: 0,
 });
+
+/// The least time between two looks in vain for cells that wait (design D5 of
+/// `drop-only-what-serves`): others may load programs all the time.
+const WAIT_NS: u64 = 1_000_000_000;
+
+/// Looks in vain for cells that wait (tests).
+#[cfg(feature = "ktest")]
+pub(super) static IN_VAIN: AtomicU64 = AtomicU64::new(0);
 
 /// Something was loaded that a drop may free.
 pub(super) fn look_again() {
@@ -61,18 +72,21 @@ pub(super) fn look_again() {
 /// Drops of what is kept loaded as much as frees `missing` frames, and
 /// nothing if all of it would not: file pages no cell maps first, each
 /// filled again by one copy, then the [`spare`] images, the least recently
-/// used first. Returns whether it dropped something.
+/// used first. Returns whether it dropped something. `waits`: for a cell that
+/// waits for memory and tries again.
 ///
 /// Measured and dropped under one hold of both locks, so two CPUs never
 /// count on the same frames; another may take those freed, and the caller
 /// looks again.
 #[cold]
 #[inline(never)]
-fn give_way(missing: u64) -> bool {
+fn give_way(missing: u64, waits: bool) -> bool {
     IMAGES.with(|images| {
         let dropped = SHARED.with(|refs| refs.dropped);
-        let refused =
-            LOOKED.with(|l| dropped < l.until && missing > l.most.saturating_add(dropped - l.at));
+        let refused = LOOKED.with(|l| {
+            dropped < l.until && missing > l.most.saturating_add(dropped - l.at)
+                || waits && missing > l.most && now_ns() < l.due
+        });
         if missing == 0 || refused {
             return false;
         }
@@ -95,8 +109,11 @@ fn give_way(missing: u64) -> bool {
                         most: all,
                         at: dropped,
                         until,
+                        due: if waits { now_ns() + WAIT_NS } else { l.due },
                     }
                 });
+                #[cfg(feature = "ktest")]
+                IN_VAIN.fetch_add(u64::from(waits), Ordering::Relaxed);
                 return false;
             }
             let given = pages.give(missing, frames);
@@ -141,15 +158,16 @@ pub fn drop_images() {
 /// (design D6 of `drop-only-what-serves`), then each time what is kept loaded
 /// gives way by what is still `missing` (D2). Tried once more when nothing
 /// gives way: another CPU may have freed frames while this one waited for the
-/// locks.
+/// locks. `waits` as for [`give_way`].
 pub(super) fn giving_way<T>(
+    waits: bool,
     missing: impl Fn() -> u64,
     mut take: impl FnMut() -> Option<T>,
 ) -> Option<T> {
     if let Some(taken) = crate::heap::trimmed_for(&mut take) {
         return Some(taken);
     }
-    while give_way(missing()) {
+    while give_way(missing(), waits) {
         if let Some(taken) = take() {
             return Some(taken);
         }
@@ -163,7 +181,7 @@ pub(super) fn or_giving_way<T>(
     missing: impl Fn() -> u64,
     take: impl Fn() -> Option<T>,
 ) -> Option<T> {
-    memory::after_report(|| giving_way(&missing, &take))
+    memory::after_report(|| giving_way(false, &missing, &take))
 }
 
 /// Whether CPU 1 gets a frame from [`KernelFrames`] when its first try
@@ -257,6 +275,14 @@ pub(crate) fn cell_may_hold(bytes: u64, holds: u64) -> bool {
         let fits = || memory::cell_may_hold(bytes, holds).then_some(());
         or_giving_way(|| memory::missing(bytes, holds), fits).is_some()
     }
+}
+
+/// [`cell_may_hold`] for a parked cell that waits and tries again: it does not
+/// wait for a report, and looks for what may go in vain once in [`WAIT_NS`],
+/// whichever cells wait.
+pub(super) fn waiting_cell_may_hold(bytes: u64, holds: u64) -> bool {
+    let fits = || memory::cell_may_hold(bytes, holds).then_some(());
+    fits().is_some() || giving_way(true, || memory::missing(bytes, holds), fits).is_some()
 }
 
 /// A space of its own holding the segments of the executable `data`, parsed

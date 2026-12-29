@@ -326,7 +326,7 @@ impl Frames for KernelFrames {
                 if size != PageSize::Small {
                     return crate::heap::trimmed_for(take); // as in `alloc_large`
                 }
-                giving_way(memory::missing_aside, take)
+                giving_way(false, memory::missing_aside, take)
             })
             .or_else(|| {
                 closing_gives_way(0);

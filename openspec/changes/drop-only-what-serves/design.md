@@ -76,10 +76,8 @@ is not promised to another, and nothing is dropped. For a cell without a limit
 D2 holds: what is kept goes only if it makes up for all the tables lack.
 Refused, what is kept stays, however often the cell tries.
 
-A later try of a cell that waits is to look through what is kept in vain once a
-second at most, whichever cells try (D3 says when it has to look again). A delay
-is harmless only for a cell that waits on whatever woke it, so that comes with
-the change that lets every such cell wait.
+A later try of a cell that waits looks through what is kept in vain once a
+second at most, whichever cells try (`wait-for-parked-tables`, D2).
 
 **The reserve fills again** when a cell gives back what the kernel took for it,
 when the heap returns idle pages (D6), and when the host or a cell without a

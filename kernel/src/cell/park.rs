@@ -3,6 +3,7 @@
 //! ([`rhizo_mm::cow::Parked`]), and built again when it runs or the host operates on it.
 
 use super::*;
+use core::fmt::Write;
 
 impl Host {
     /// Parks live cell `id` (design D4): frees its page tables, keeping the
@@ -208,6 +209,7 @@ pub(super) fn unpark_at_once(live: &mut Live, last: bool) -> Unparked {
     match built {
         Ok(pt) => {
             live.cell.root = pt.root();
+            live.tries_at.set(0);
             match signals::has_kept(live.cell.id) {
                 true => Unparked::Kept,
                 false => Unparked::Back,
@@ -217,6 +219,132 @@ pub(super) fn unpark_at_once(live: &mut Live, last: bool) -> Unparked {
             live.parked = Some(list);
             Unparked::Refused
         }
+    }
+}
+
+/// How soon a parked cell refused its tables tries for them again, at the
+/// earliest.
+const RETRY_NS: u64 = 10_000_000;
+
+/// The time between two tries, whichever cells they are of: what they take of
+/// a CPU does not grow with the cells that wait.
+const GAP_NS: u64 = 100_000;
+
+/// The last time given to a try.
+static LAST_TRY: AtomicU64 = AtomicU64::new(0);
+
+/// [`unpark`] of a cell picked to run. One refused before is refused again
+/// without building any, unless memory holds all of them: a try costs the
+/// same whatever the size of the cell. If another CPU takes it first, the cell
+/// waits for its next try. What a limit set aside is there.
+pub(super) fn unpark_to_run(live: &mut Live) -> Unparked {
+    if live.tries_at.get() == 0 || live.frames.limit() < Quota::NONE.frames() {
+        return unpark(live);
+    }
+    let (bytes, holds) = needs(live);
+    match image::waiting_cell_may_hold(bytes, holds) {
+        true => unpark_at_once(live, false),
+        false => Unparked::Refused,
+    }
+}
+
+/// When a parked cell refused its tables tries again: after those refused
+/// before it.
+fn next_try() -> u64 {
+    let soonest = now_ns() + RETRY_NS;
+    let after = |last: u64| Some(soonest.max(last + GAP_NS));
+    let last = LAST_TRY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, after);
+    soonest.max(last.unwrap_or(0) + GAP_NS)
+}
+
+/// `live`, picked to run, was refused its tables: it waits for its next try.
+#[cold]
+#[inline(never)]
+pub(super) fn refused(live: &mut Live) {
+    #[cfg(feature = "ktest")]
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+    live.tries_at.set(next_try());
+    say_waits();
+}
+
+/// When a parked cell refused its tables tries for them again
+/// ([`next_try`]); 0 for any other cell. Counted in [`WAITING`] while set,
+/// also as its cell ends.
+#[derive(Debug, Default)]
+pub(super) struct TriesAt(u64);
+
+impl TriesAt {
+    pub(super) fn get(&self) -> u64 {
+        self.0
+    }
+
+    fn set(&mut self, at: u64) {
+        match (self.0, at) {
+            (0, 1..) => _ = WAITING.fetch_add(1, Ordering::Relaxed),
+            (1.., 0) if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 => {
+                TOLD.store(0, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        self.0 = at;
+    }
+}
+
+impl Drop for TriesAt {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// Parked cells that wait for memory for their tables.
+static WAITING: AtomicU32 = AtomicU32::new(0);
+
+/// How many the console was last told of; 0 once none waits.
+static TOLD: AtomicU32 = AtomicU32::new(0);
+
+/// Tells the console how many cells wait for memory, if that changed since
+/// its last line, once a second at most. Asked at each refusal, so that a
+/// change within that second is told after it.
+fn say_waits() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let waiting = WAITING.load(Ordering::Relaxed);
+    if waiting == TOLD.load(Ordering::Relaxed) {
+        return;
+    }
+    let (now, said) = (now_ns(), SAID.load(Ordering::Relaxed));
+    if said != 0 && now < said + 1_000_000_000
+        || (SAID.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed)).is_err()
+    {
+        return;
+    }
+    TOLD.store(waiting, Ordering::Relaxed);
+    #[cfg(feature = "ktest")]
+    LINES.fetch_add(1, Ordering::Relaxed);
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+        "cells: {waiting} parked, waiting for free memory to run on; ending a cell frees its own"
+    );
+}
+
+/// Files `live`, parked and out of the scheduler, as it was. Refused its
+/// tables, or with notices kept for it, it waits for its next try, whatever
+/// its threads wait for: a change on a socket nudges it, which it sees then.
+#[cold]
+#[inline(never)]
+pub(super) fn file_parked(s: &mut Shared, mut live: Box<Live>) {
+    nudge(s, &mut live);
+    let id = live.cell.id;
+    if live.tries_at.get() <= now_ns() {
+        return match signals::has_kept(id) {
+            true => drop(s.sched.place(live)), // tries now
+            false => file(s, None, live),
+        };
+    }
+    let at = live.tries_at.get();
+    live.ready = Ready::event(at);
+    s.sched.sleep(live, at);
+    if memory::LOW.load(Ordering::Relaxed) {
+        relieve(s, id);
     }
 }
 
@@ -237,7 +365,7 @@ pub(super) fn with_room<T>(
         0 => 0,
         _ => memory::missing(bytes, holds),
     };
-    image::giving_way(missing, &mut take).or_else(|| {
+    image::giving_way(false, missing, &mut take).or_else(|| {
         closing_gives_way(0);
         memory::after_report(take)
     })
@@ -263,10 +391,46 @@ pub(super) fn release(live: &mut Live) -> bool {
     true
 }
 
+/// Times a parked cell was refused its tables as a CPU ran it (tests).
+#[cfg(feature = "ktest")]
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Lines the console had of cells that wait for memory (tests).
+#[cfg(feature = "ktest")]
+static LINES: AtomicU64 = AtomicU64::new(0);
+
 /// What the in-kernel tests do from another CPU to a cell the host is
 /// operating on.
 #[cfg(feature = "ktest")]
 impl Host {
+    /// Times parked cells were refused their tables as CPUs ran them.
+    pub fn tables_refused() -> u64 {
+        REFUSED.load(Ordering::Relaxed)
+    }
+
+    /// Times what is kept loaded was looked through in vain for cells that
+    /// wait, after the first refusal of each.
+    pub fn looks_in_vain() -> u64 {
+        image::IN_VAIN.load(Ordering::Relaxed)
+    }
+
+    /// What a program does that others start: what is kept loaded has to be
+    /// looked through again.
+    pub fn something_loaded() {
+        image::look_again();
+    }
+
+    /// Lines the console had of cells that wait for memory, and how many
+    /// cells the last one said.
+    pub fn waits_told() -> (u64, u32) {
+        (LINES.load(Ordering::Relaxed), TOLD.load(Ordering::Relaxed))
+    }
+
+    /// Wakes cell `id` as a change of a socket it waits on does.
+    pub fn socket_changed(&mut self, id: u32) {
+        self.locked(|s| NET.with(|_| sched::wake_one(s, 0, now_ns(), id)));
+    }
+
     /// Runs `f` with other CPUs able to reach the cells, as during a run,
     /// through [`look_from_here`].
     pub fn beside_others<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {

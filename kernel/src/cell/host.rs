@@ -530,7 +530,7 @@ impl Host {
             match given {
                 // Its CPU was refused its tables.
                 Some(Some(live)) if live.parked.is_some() && tables != Tables::Leave => {
-                    self.admit(|s| signals::file_parked(s, live));
+                    self.admit(|s| park::file_parked(s, live));
                     return match tables {
                         Tables::Last => None,
                         _ => self.take_with_room(id),
@@ -683,6 +683,7 @@ impl Host {
             peak: 1,
             hold: false,
             parked: None,
+            tries_at: Default::default(),
             short: None,
         })
     }
