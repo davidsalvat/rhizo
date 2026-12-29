@@ -99,22 +99,26 @@ fn give_way(missing: u64) -> bool {
                 });
                 return false;
             }
-            let mut given = pages.give(missing, frames);
-            drop_spare(images, |own| {
-                let goes = given < missing;
-                given += if goes { own } else { 0 };
-                goes
-            });
+            let given = pages.give(missing, frames);
+            drop_spare(images, missing.saturating_sub(given));
             true
         })
     })
 }
 
-/// Drops the [`spare`] images that `goes`, told the frames each would free,
-/// the least recently used first.
-fn drop_spare(images: &mut Images<KEPT_IMAGES>, mut goes: impl FnMut(u64) -> bool) {
+/// Drops [`spare`] images, the least recently used first, until that freed
+/// `missing` frames. Those after are not looked at.
+fn drop_spare(images: &mut Images<KEPT_IMAGES>, missing: u64) {
+    let mut given = 0;
     images.take_spare(
-        |root| frees(root).is_ok_and(&mut goes),
+        |root| {
+            let own = match given < missing {
+                true => frees(root).ok(),
+                false => None,
+            };
+            given += own.unwrap_or(0);
+            own.is_some()
+        },
         |root| {
             space::destroy(
                 PageTable::<Format>::from_root(root),
@@ -129,7 +133,7 @@ fn drop_spare(images: &mut Images<KEPT_IMAGES>, mut goes: impl FnMut(u64) -> boo
 /// cell maps: for tests and benchmarks.
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn drop_images() {
-    IMAGES.with(|images| drop_spare(images, |_| true));
+    IMAGES.with(|images| drop_spare(images, u64::MAX));
     PAGES.with(|pages| pages.trim(&mut ImageFrames::default()));
 }
 
@@ -305,7 +309,7 @@ fn copy_image(
         return Some(copy);
     }
     images.remove(key);
-    drop_spare(images, |_| true);
+    drop_spare(images, u64::MAX);
     Some(kept)
 }
 

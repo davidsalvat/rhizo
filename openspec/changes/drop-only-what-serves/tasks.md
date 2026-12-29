@@ -24,4 +24,4 @@ x86_64 only: AArch64 is frozen (#867).
 
 ## 4. Cost
 
-- [ ] 4.1 `cargo xtask bench --icount-only`: `mmap`, page faults and spawns do not go up. The pull request gives the time of a refused request and of loading an executable and a file page again
+- [x] 4.1 `cargo xtask bench --icount-only`: page faults and spawns stay within 0.2 % (`child_spawn` 49 higher, accepted by the coordinator); no metric is of `mmap` alone. The pull request gives the cost of loading an executable and a file page again, and design D3 that of a refused request

@@ -1393,9 +1393,6 @@ mod tests {
         assert_eq!(used.used(), 0, "all of it did");
     }
 
-    /// Finding S30: a reference to a frame the kernel keeps (a page of
-    /// its cache that the cell mapped) credits nothing when given back,
-    /// however often; the cell's own frames and shared ones do.
     /// At its limit a cell is told so, with memory left or none, and memory is
     /// not asked; below it, without memory, its limit refused nothing.
     #[test]
@@ -1422,6 +1419,9 @@ mod tests {
         }
     }
 
+    /// Finding S30: a reference to a frame the kernel keeps (a page of
+    /// its cache that the cell mapped) credits nothing when given back,
+    /// however often; the cell's own frames and shared ones do.
     #[test]
     fn references_to_kept_frames_credit_nothing() {
         let _serial = serial();
