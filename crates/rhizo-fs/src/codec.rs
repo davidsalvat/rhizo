@@ -696,7 +696,7 @@ impl Tables {
         let count = r.count()?;
         let mut inodes = Vec::with_capacity(count);
         let mut rhizo = None;
-        let mut kept_sockets = 0;
+        let (mut kept_sockets, mut targets) = (0, 0);
         // Snapshot view roots and live mount points (version 13).
         let mut views = Views::default();
         // The whole inode table as the base's (its count included): shared
@@ -709,7 +709,7 @@ impl Tables {
         });
         if let Some(b) = whole {
             inodes.extend(b.fs.inodes.iter().cloned());
-            (rhizo, kept_sockets) = (b.fs.rhizo, b.fs.kept_sockets);
+            (rhizo, kept_sockets, targets) = (b.fs.rhizo, b.fs.kept_sockets, b.fs.targets);
             r.0 = &bytes[b.slots.last().copied().unwrap_or(TABLE)..];
         }
         for i in (0..count).filter(|_| whole.is_none()) {
@@ -731,6 +731,7 @@ impl Tables {
                 {
                     kept_sockets += 1;
                 }
+                targets += shared.as_ref().map_or(0, |s| links::target_of(&s.node));
                 inodes.push(shared);
                 continue;
             }
@@ -829,6 +830,7 @@ impl Tables {
                     if !(1..=TARGET_MAX).contains(&len) || target.contains(&0) {
                         return Err(DecodeError::Corrupt);
                     }
+                    targets += len as u64;
                     Node::Link(target.into())
                 }
                 _ => return Err(DecodeError::Corrupt),
@@ -974,9 +976,6 @@ impl Tables {
                 Object::Epoll(list) => list.len() as u64,
                 _ => 0,
             })
-            .sum();
-        let targets = (inodes.iter().flatten())
-            .map(|i| links::target_of(&i.node))
             .sum();
         Ok(Tables {
             program: None,
