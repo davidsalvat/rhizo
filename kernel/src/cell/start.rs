@@ -12,6 +12,9 @@ pub struct Start {
     files: Fs,
     envp: Vec<Vec<u8>>,
     used: Meter,
+    /// The most frames it may take: its cell's limit, which holds before
+    /// there is a cell.
+    limit: u64,
 }
 
 impl Drop for Start {
@@ -35,8 +38,9 @@ impl Host {
 
 impl Start {
     /// Of the program `argv` names in `files`, which `PATH` of `envp` says
-    /// where to look for. `None` once the kernel has no number left for it.
-    pub fn new(files: Fs, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Option<Self> {
+    /// where to look for, in `memory` bytes. `None` once the kernel has no
+    /// number left for it.
+    pub fn new(files: Fs, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>, memory: u64) -> Option<Self> {
         let path = envp.iter().find_map(|var| var.strip_prefix(b"PATH="));
         Some(Self {
             id: new_id()?,
@@ -44,6 +48,7 @@ impl Start {
             files,
             envp,
             used: Meter::new(0, u64::MAX),
+            limit: memory / FRAME_SIZE,
         })
     }
 
@@ -60,6 +65,11 @@ impl Start {
                 &mut cell_frames(&self.used),
                 &mut KernelPages,
             )?;
+            // No step takes more than 2 MiB.
+            if self.used.used() > self.limit {
+                let too_large = ElfError::OutOfMemory.into();
+                return Err(NoStart::Refused(Vec::new(), too_large));
+            }
             if !left || now_ns() >= until_ns {
                 return Ok(left);
             }

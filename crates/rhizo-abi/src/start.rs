@@ -216,6 +216,7 @@ impl Starting {
 mod tests {
     use super::*;
     use crate::{PageCache, exec};
+    use proptest::prelude::*;
     use rhizo_cell::memory;
     use rhizo_cell::testing::{CountingFrames, elf_with};
     use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
@@ -374,6 +375,91 @@ mod tests {
             start.give_up::<Aarch64>(&mut mem, &mut frames);
             assert_eq!(alloc::format!("{refused}"), why);
             assert_eq!(frames.outstanding(), before);
+        }
+    }
+
+    const RX: u32 = 5;
+    const RW: u32 = 6;
+
+    /// A program with a writable part of `memory` bytes, and one it needs.
+    fn program(memory: u64, needs: Option<&[u8]>) -> Vec<u8> {
+        let parts: [(u64, u32, &[u8], u64); 2] = [
+            (0x40_0000, RX, b"code", 0x1000),
+            (0x60_0000, RW, b"data", memory),
+        ];
+        elf_with(183, 2, &parts, needs)
+    }
+
+    /// Starts `/app` of `files`; every frame is back when it is refused.
+    fn started(files: &[(&str, &[u8])]) -> Result<(), String> {
+        let mut fs = Fs::new();
+        for (path, data) in files {
+            fs.put_file(path.as_bytes(), data).unwrap();
+        }
+        let mut mem = FakePhysicalMemory::new();
+        let mut frames = CountingFrames::new(1024);
+        (frames.no_large, frames.limit) = (true, 256);
+        let mut pages = PageCache::new();
+        let mut tlb = RecordingTlb::default();
+        let machine = Machine::Aarch64;
+        let mut start = Starting::new(alloc::vec![b"/app".to_vec()], b"");
+        loop {
+            match start.step::<Aarch64, _, _>(
+                &fs,
+                machine,
+                &mut mem,
+                &mut tlb,
+                &mut frames,
+                &mut pages,
+            ) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    start.give_up::<Aarch64>(&mut mem, &mut frames);
+                    while pages.trim(&mut frames) {}
+                    assert_eq!(frames.outstanding(), 0);
+                    return Err(alloc::format!("{e}"));
+                }
+            }
+        }
+        let made = start.finish::<Aarch64>(1, machine, None, &mut mem, &mut frames, &[], [0; 16]);
+        made.map(drop).map_err(|e| alloc::format!("{e}"))
+    }
+
+    #[test]
+    fn what_cannot_start_says_why() {
+        let refuses = |files: &[(&str, &[u8])], why: &str| {
+            assert_eq!(started(files).unwrap_err(), why);
+        };
+        refuses(&[("/app", b"words")], "/app is no program");
+        let huge = program(1 << 40, None);
+        refuses(&[("/app", &huge)], "/app is too large to start");
+        let needs = program(0x1000, Some(b"/ld.so"));
+        let none = "/app needs a dynamic linker that is not there, or no good one";
+        refuses(&[("/app", &needs)], none);
+        refuses(&[("/app", &needs), ("/ld.so", b"words")], none);
+        assert_eq!(started(&[("/app", &program(0x1000, None))]), Ok(()));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// A program, or the one it needs, with some bytes of its headers
+        /// changed: a cell, or an error; never a panic.
+        #[test]
+        fn a_hostile_program_is_a_cell_or_refused(
+            changes in prop::collection::vec(
+                (any::<bool>(), 0usize..64 + 3 * 56, prop_oneof![any::<u8>(), 0u8..8, Just(255)]),
+                1..5,
+            ),
+        ) {
+            let parts: [(u64, u32, &[u8], u64); 2] =
+                [(0, RX, b"code", 0x1000), (0x2000, RW, b"d", 0x1800)];
+            let mut files = [program(0x3000, Some(b"/ld")), elf_with(183, 3, &parts, None)];
+            for (which, at, byte) in changes {
+                files[usize::from(which)][at] = byte;
+            }
+            let _ = started(&[("/app", &files[0]), ("/ld", &files[1])]);
         }
     }
 }

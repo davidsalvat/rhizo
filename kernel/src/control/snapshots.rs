@@ -551,7 +551,7 @@ impl Server {
         if let Body::Cell(id) = loaded {
             let entry = self.entry(id)?;
             entry.image = image_name(&digest).into_bytes();
-            entry.digest = Some(digest);
+            entry.digest = Some((digest, size));
         }
         Ok(loaded)
     }

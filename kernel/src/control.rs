@@ -54,8 +54,10 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rhizo_abi::ExecError;
 use rhizo_abi::start::NoStart;
 use rhizo_cap as cap;
+use rhizo_cell::elf::ElfError;
 use rhizo_cell::quota::Quota;
 use rhizo_control::part::PART_ENTRIES;
 use rhizo_control::{
@@ -141,8 +143,9 @@ struct Entry {
     watchers: Vec<u32>,
     /// What a loaded cell takes when it is resumed.
     pending: Option<Pending>,
-    /// The digest a template was loaded under as an image.
-    digest: Option<[u8; 32]>,
+    /// The digest a template was loaded under as an image, and the bytes of
+    /// its file, about what it holds of memory.
+    digest: Option<([u8; 32], u64)>,
     /// The export id of its last tracked save, 0 if none (design D2 of
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
@@ -820,7 +823,13 @@ impl Server {
     /// The cell `run` starts, not placed yet; `None` if its program is still
     /// being loaded.
     fn spawn(&mut self, run: &Run) -> Result<Option<u32>, (Error, String)> {
-        let no_start = |e: NoStart| (Error::Failed, format!("{e}"));
+        let no_start = |e: NoStart| match e {
+            NoStart::Refused(_, ExecError::Elf(ElfError::OutOfMemory)) => (
+                Error::NoMemory,
+                String::from("the program does not fit in its cell's limit or in the VM"),
+            ),
+            e => (Error::Failed, format!("{e}")),
+        };
         if let Some(started) = self.started.take() {
             let cell = started.and_then(|s| s.finish(&mut self.host));
             return cell.map(Some).map_err(no_start);
@@ -840,7 +849,8 @@ impl Server {
             let files = self.host.image_files(template).expect("a template");
             let files = with_files(files, run)?;
             let (argv, envp) = (run.argv.clone(), run.envp.clone());
-            let mut start = cell::Start::new(files, argv, envp)
+            let memory = run.placement.limits.memory;
+            let mut start = cell::Start::new(files, argv, envp, memory)
                 .ok_or_else(|| (Error::Failed, String::from("no number is left for it")))?;
             // A program of a common size is whole by then.
             if start.part(now_ns() + ASKS_NS).map_err(no_start)? {
@@ -879,7 +889,7 @@ impl Server {
     /// The template loaded as the image of `digest`.
     fn image(&self, digest: &[u8; 32]) -> Option<u32> {
         self.cells.iter().find_map(|e| match e.place {
-            Place::Template(t) if e.digest.as_ref() == Some(digest) => Some(t),
+            Place::Template(t) => (e.digest?.0 == *digest).then_some(t),
             _ => None,
         })
     }
