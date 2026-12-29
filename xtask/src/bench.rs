@@ -3024,6 +3024,38 @@ fn boots_lines(baseline: &Value, env: &str, results: &Results) -> Vec<String> {
     out
 }
 
+/// A line for each gated metric under half its baseline, or over twice where
+/// higher is better: a large loss there would pass (change
+/// `say-when-far-below`). On an unknown runner class only for counts: its
+/// timings differ by the machine alone.
+fn far_better_lines(baseline: &Value, env: &str, results: &Results) -> Vec<String> {
+    let stored = stored_values(baseline, env, results);
+    let unknown = matches!(
+        Comparison::of(baseline, env, results),
+        Comparison::Unknown(_)
+    );
+    let mut out = Vec::new();
+    for m in results.metrics.iter().filter(|m| m.guest == "rhizo") {
+        let (key, now) = (m.key(), m.gated());
+        let base = stored.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
+        let far = match HIGHER_IS_BETTER.contains(&m.name.as_str()) {
+            true => now > 2.0 * base,
+            false => 2.0 * now < base,
+        };
+        if base > 0.0
+            && far
+            && is_gated(baseline, env, &m.name)
+            && !(unknown && is_timing_key(&key))
+        {
+            out.push(format!(
+                "baseline left behind: {key} reads {now:.1} {}, baseline {base:.1}",
+                m.unit
+            ));
+        }
+    }
+    out
+}
+
 fn check_baseline(env: &str, results: &Results) -> Result {
     let baseline = load_baseline()?;
     if baseline["environments"][env]
@@ -3061,6 +3093,9 @@ fn check_baseline(env: &str, results: &Results) -> Result {
         for line in boots_lines(&baseline, env, results) {
             report::text(&line);
         }
+    }
+    for line in far_better_lines(&baseline, env, results) {
+        report::text(&line);
     }
     let against = match &comparison {
         Comparison::Class(class) => format!("environment `{env}`, runner class `{class}`"),
@@ -4289,6 +4324,48 @@ mod tests {
         assert_eq!(read.metrics[0].gated(), 310.0);
         // Without boots (another metric, or older results): the median.
         assert_eq!(metric("cell.run_us", "rhizo", None, 7.0).gated(), 7.0);
+    }
+
+    #[test]
+    fn a_metric_far_better_than_its_baseline_is_told() {
+        let baseline = json!({
+            "ungated": {"ci": ["lock."]},
+            "environments": {"ci": {
+                "cell.run_us/rhizo/a": 10.0,
+                "cell.run_us/rhizo/b": 10.0,
+                "cell.run_insns/rhizo/a-icount": 100.0,
+                "volume.write_mib_s/rhizo/a": 10.0,
+                "volume.write_mib_s/rhizo/b": 10.0,
+                "lock.heap_waits/rhizo/a": 10.0,
+                "density.busy_backed_bytes/rhizo/a": 0.0,
+            }},
+            "classes": {"ci": {"z": {"cell.run_us/rhizo/b": 6.0}}}
+        });
+        let mut run = results(vec![
+            metric("cell.run_us", "rhizo", Some("a"), 4.9),
+            metric("cell.run_us", "rhizo", Some("b"), 3.1),
+            metric("cell.run_insns", "rhizo", Some("a-icount"), 9.0),
+            metric("volume.write_mib_s", "rhizo", Some("a"), 21.0),
+            metric("volume.write_mib_s", "rhizo", Some("b"), 4.0),
+            metric("lock.heap_waits", "rhizo", Some("a"), 1.0),
+            metric("density.busy_backed_bytes", "rhizo", Some("a"), -9216.0),
+        ]);
+        let told = |r: &Results| -> Vec<String> {
+            let lines = far_better_lines(&baseline, "ci", r);
+            let key = |l: &String| l.split(' ').nth(3).unwrap().to_string();
+            lines.iter().map(key).collect()
+        };
+        // Against the class's own value where it has one; never an ungated
+        // metric, nor one whose baseline is 0 already.
+        run.runner = Some(runner("Z"));
+        let counted = "cell.run_insns/rhizo/a-icount";
+        assert_eq!(
+            told(&run),
+            ["cell.run_us/rhizo/a", counted, "volume.write_mib_s/rhizo/a"]
+        );
+        // An unknown class may just be fast: counts only.
+        run.runner = Some(runner("Y"));
+        assert_eq!(told(&run), [counted]);
     }
 
     #[test]

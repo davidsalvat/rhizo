@@ -829,6 +829,11 @@ change, needs the project owner's approval in its pull request: give the
 runs it comes from, and their spread against the class's other runs. The
 gate never adds or raises a baseline by itself.
 
+`--check` prints `baseline left behind: ...` for each gated metric that reads
+under half its baseline, or over twice where higher is better: a large loss
+there would pass. Lower it, unless the metric changes between two levels from
+run to run. On an unknown runner class only counts are looked at.
+
 ## README chart
 
 ```bash
