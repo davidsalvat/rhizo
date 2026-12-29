@@ -171,6 +171,7 @@ impl Tree {
     /// reserved). Returns the first of those.
     pub(super) fn move_counted(&mut self, p: u32, count: u32, domain: u32) -> u32 {
         let old = self.node(p).domain;
+        self.left = old;
         let family = self.family_of(old);
         self.family_joined(family);
         self.open(domain, 1, count, family);

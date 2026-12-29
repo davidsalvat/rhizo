@@ -361,13 +361,18 @@ impl Host {
     /// Changes the tree: under the sockets' lock while other CPUs run
     /// cells, whose system calls read it then. Once a network budget or a
     /// deadline was set, the sockets' buckets and the next deadline follow
-    /// (module `budgets`).
+    /// (module `budgets`). If cells left a domain for another, its templates
+    /// are marked before anything else ends ([`cells_left`](Self::cells_left)).
     pub(super) fn tree_mut<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
         self.tree.get_mut().set_room(super::tree::table_room());
-        if budgets::any() {
-            return self.tree_followed(f);
+        let r = match budgets::any() {
+            true => self.tree_followed(f),
+            false => self.tree_room(f),
+        };
+        if let Some(domain) = self.tree.get_mut().take_left() {
+            self.cells_left(domain);
         }
-        self.tree_room(f)
+        r
     }
 
     /// [`tree_mut`](Self::tree_mut) once a budget or a deadline was set.
