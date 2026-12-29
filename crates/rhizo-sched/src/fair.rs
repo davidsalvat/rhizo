@@ -754,12 +754,6 @@ pub trait Share {
         false
     }
 
-    /// Whether two domains or more have work: [`spreads`](Self::spreads), for
-    /// an entry that runs.
-    fn many(&self) -> bool {
-        false
-    }
-
     /// The CPU of `allowed` to queue the entry known by `key` on, which
     /// comes back from `cpu`, and whether `cpu` has too much, so that a
     /// waiting entry of it is to go too ([`hand_over`](Self::hand_over)).
@@ -773,6 +767,12 @@ pub trait Share {
     /// or it is time to look for a better CPU ([`after`](Self::after)), the
     /// caller does each apart.
     fn put_back(&mut self, _cpu: usize, _key: u32, _ns: u64, _allowed: u64, _arrival: u64) -> bool {
+        false
+    }
+
+    /// [`put_back`](Self::put_back) that never looks: while the cells of one
+    /// domain alone go by the length of the queues, and `cpu`'s is the one.
+    fn stay(&mut self, _cpu: usize, _key: u32, _ns: u64, _arrival: u64) -> bool {
         false
     }
 
@@ -871,14 +871,9 @@ impl Share for Option<Fair> {
         self.as_ref().map_or(0, |f| f.lightest(allowed))
     }
 
-    #[inline]
+    #[inline(always)]
     fn spreads(&self, cpu: usize, key: u32) -> bool {
         self.as_ref().is_some_and(|f| f.spreads(cpu, key))
-    }
-
-    #[inline]
-    fn many(&self) -> bool {
-        self.as_ref().is_some_and(Fair::many)
     }
 
     #[inline]
@@ -891,6 +886,11 @@ impl Share for Option<Fair> {
     fn put_back(&mut self, cpu: usize, key: u32, ns: u64, allowed: u64, arrival: u64) -> bool {
         self.as_mut()
             .is_some_and(|f| f.put_back(cpu, key, ns, allowed, arrival))
+    }
+
+    #[inline(always)]
+    fn stay(&mut self, cpu: usize, key: u32, ns: u64, arrival: u64) -> bool {
+        self.as_mut().is_some_and(|f| f.stay(cpu, key, ns, arrival))
     }
 
     fn hand_over(&mut self, cpu: usize, allowed: u64, arrival: u64) -> Option<(u64, usize)> {
@@ -936,6 +936,9 @@ pub struct Fair {
     longest: u64,
     /// How many domains have a cell with work.
     working: usize,
+    /// After how much time that a CPU ran a cell that goes back does not
+    /// simply stay: [`LOOK_NS`], and always while one domain alone has work.
+    look_ns: u64,
     /// Set by every change of the tables: the queues are learnt again.
     dirty: bool,
     /// The lanes of domains to come ([`Fair::room`]).
@@ -966,6 +969,7 @@ impl Share for Fair {
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
             longest: 0,
             working: 0,
+            look_ns: 0,
             dirty: true,
             spare: Vec::new(),
             spent: Vec::new(),
@@ -1042,6 +1046,7 @@ impl Share for Fair {
                 self.part_out(d);
             }
         }
+        self.look_ns = if self.working > 1 { LOOK_NS } else { 0 };
         // Also where a domain left and no other's part changed.
         for clock in &mut self.clocks {
             clock.set_load(clock.load);
@@ -1143,7 +1148,7 @@ impl Share for Fair {
         allowed.min_by_key(|(_, k)| k.load).map_or(0, |(c, _)| c)
     }
 
-    #[inline]
+    #[inline(always)]
     fn spreads(&self, cpu: usize, key: u32) -> bool {
         let Some(i) = self.cell_of(cpu, key) else {
             return false;
@@ -1152,30 +1157,19 @@ impl Share for Fair {
         self.working > usize::from(own.busy != 0)
     }
 
-    #[inline]
-    fn many(&self) -> bool {
-        self.working > 1
-    }
-
     fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {
         self.goes(cpu, self.cell_of(cpu, key), key, allowed)
     }
 
     #[inline]
     fn put_back(&mut self, cpu: usize, key: u32, ns: u64, allowed: u64, arrival: u64) -> bool {
-        let Some(i) = self.cell_of(cpu, key) else {
-            return false;
-        };
-        let m = &mut self.cells[i];
-        let here = m.on == cpu as u32 && m.home == cpu as u32;
-        let looks = self.clocks[cpu].ran + ns >= LOOK_NS || allowed & 1 << cpu == 0;
-        if !here || looks || !m.capped.is_empty() {
-            return false;
-        }
-        m.runs = NOWHERE;
-        self.charge_at(i, cpu, ns);
-        self.queue_at(i, cpu, key, arrival);
-        true
+        let looks = self.clocks[cpu].ran + ns >= self.look_ns || allowed & 1 << cpu == 0;
+        !looks && self.put(cpu, key, ns, arrival)
+    }
+
+    #[inline(always)]
+    fn stay(&mut self, cpu: usize, key: u32, ns: u64, arrival: u64) -> bool {
+        self.put(cpu, key, ns, arrival)
     }
 
     #[cold]
@@ -1951,6 +1945,7 @@ impl Fair {
             dom.add(to, share);
         }
         self.working = self.working + usize::from(dom.busy != 0) - usize::from(had);
+        self.look_ns = if self.working > 1 { LOOK_NS } else { 0 };
         self.part_out(d);
     }
 
@@ -2043,6 +2038,34 @@ impl Fair {
                 self.pass_over(i, cpu, jumped);
             }
         }
+        self.charge_on(i, cpu, ns);
+    }
+
+    /// Charges `ns` to the cell known by `key`, which ran on `cpu`, and queues
+    /// it there with number `arrival`. Or neither, and `false`: if a cap
+    /// counts it, it was queued elsewhere last, or the clock jumped meanwhile.
+    #[inline(always)]
+    fn put(&mut self, cpu: usize, key: u32, ns: u64, arrival: u64) -> bool {
+        let Some(i) = self.cell_of(cpu, key) else {
+            return false;
+        };
+        let m = &mut self.cells[i];
+        // Where it was last queued, it counts as long as it runs.
+        let here = m.home == cpu as u32;
+        debug_assert!(!here || m.on == m.home);
+        let clock = &self.clocks[cpu];
+        if !here || !m.capped.is_empty() || clock.jumped != clock.seen {
+            return false;
+        }
+        m.runs = NOWHERE;
+        self.charge_on(i, cpu, ns);
+        self.queue_at(i, cpu, key, arrival);
+        true
+    }
+
+    /// [`charge_at`](Self::charge_at) where the clock did not jump meanwhile.
+    #[inline(always)]
+    fn charge_on(&mut self, i: usize, cpu: usize, ns: u64) {
         let clock = &mut self.clocks[cpu];
         clock.ran += ns;
         if self.joint {
@@ -2124,12 +2147,11 @@ impl Fair {
             cell: i as u32,
         };
         let d = m.dom;
-        let dom = &mut self.domains[d as usize];
-        if !dom.lanes[cpu].listed {
-            dom.lanes[cpu].listed = true;
+        let lane = &mut self.domains[d as usize].lanes[cpu];
+        if !lane.listed {
+            lane.listed = true;
             self.clocks[cpu].present.push(d);
         }
-        let lane = &mut dom.lanes[cpu];
         lane.queued = match lane.heap.is_empty() {
             true => share,
             false => lane.queued + share,
@@ -2159,7 +2181,8 @@ impl Fair {
     #[inline]
     fn cell_of(&self, cpu: usize, key: u32) -> Option<usize> {
         match self.clocks[cpu].last {
-            Some((k, i)) if k == key => Some(i as usize),
+            // The bound holds always: with it here, the callers need no other.
+            Some((k, i)) if k == key && (i as usize) < self.cells.len() => Some(i as usize),
             _ => self.cell_at(key),
         }
     }

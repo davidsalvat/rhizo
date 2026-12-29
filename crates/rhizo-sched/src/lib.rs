@@ -733,8 +733,20 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
         self.refresh();
         let (allowed, arrival) = (self.allowed(key), self.arrivals);
-        let stays = self.share.many() || self.back_to(cpu, key) == cpu;
-        if stays && self.share.put_back(cpu, key, ns, allowed, arrival) {
+        if self.share.put_back(cpu, key, ns, allowed, arrival) {
+            self.queue(cpu, key, entry);
+            return cpu;
+        }
+        self.look_by_weight(cpu, key, entry, (ns, now))
+    }
+
+    /// [`requeue_by_weight`](Self::requeue_by_weight) of an entry that may go
+    /// to another CPU, that a cap counts or whose domain has work alone.
+    #[cold]
+    #[inline(never)]
+    fn look_by_weight(&mut self, cpu: usize, key: u32, entry: T, (ns, now): (u64, u64)) -> usize {
+        let stays = !self.share.spreads(cpu, key) && self.back_to(cpu, key) == cpu;
+        if stays && self.share.stay(cpu, key, ns, self.arrivals) {
             self.queue(cpu, key, entry);
             return cpu;
         }
