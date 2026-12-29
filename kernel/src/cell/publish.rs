@@ -324,22 +324,32 @@ impl Host {
         public_frames(Some(self.published_frames()))
     }
 
-    /// [`public_frames`](Self::public_frames) for `child`, a copy of template
-    /// `template` that has not run: of a published one it maps nothing else,
-    /// unless some of it was wiped, so none is looked up.
+    /// Whether `child`, a copy of template `template` that has not run, maps
+    /// public pages only (design D6 of `count-inherited-memory`, which lists
+    /// what could change that): the template is published now, and nothing
+    /// was wiped in the copy.
+    fn maps_public_only(&self, child: &Live, template: u32) -> bool {
+        let only = self.is_published(template) && child.demand.wx.wiped().is_empty();
+        #[cfg(feature = "ktest")]
+        assert!(
+            !only
+                || needs(child.cell.root, true, &mut |_| true)
+                    == needs(child.cell.root, true, &mut self.public_frames()),
+            "a page of a published template's copy is not public"
+        );
+        only
+    }
+
+    /// [`public_frames`](Self::public_frames) for private copies of what
+    /// `child` maps, a copy of template `template` that has not run: none is
+    /// looked up if it [maps public pages only](Self::maps_public_only).
     pub(super) fn public_frames_for(
         &self,
         child: &Live,
         template: u32,
     ) -> impl FnMut(u64) -> bool + use<> {
-        let all = self.is_published(template) && child.demand.wx.wiped().is_empty();
-        #[cfg(feature = "ktest")]
-        assert!(
-            !all || needs(child.cell.root, true, &mut |_| true)
-                == needs(child.cell.root, true, &mut self.public_frames()),
-            "a page of a published template's copy is not public"
-        );
-        public_frames((!all).then(|| self.published_frames()))
+        let named = !self.maps_public_only(child, template);
+        public_frames(named.then(|| self.published_frames()))
     }
 
     /// The pages of every template published now.
