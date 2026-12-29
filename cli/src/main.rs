@@ -18,10 +18,6 @@ mod client;
 mod confine;
 mod floor;
 mod hostcheck;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by task 2.2 of `add-images`")
-)]
 mod image;
 mod keys;
 mod module;
@@ -747,21 +743,28 @@ fn cmd_down(dir: &Dir) -> Result<(), String> {
     Ok(())
 }
 
+/// A path in a cell, and what is there.
+type Put = (Vec<u8>, Vec<u8>);
+
+/// What `run`'s `--file`s put.
+fn files(run: &args::Run) -> Result<Vec<Put>, String> {
+    let read = |(path, value): &(String, FileValue)| {
+        let data = match value {
+            FileValue::Text(text) => text.clone().into_bytes(),
+            FileValue::Host(host) => std::fs::read(host)
+                .map_err(|e| format!("--file {path}: cannot read {}: {e}", host.display()))?,
+        };
+        Ok((path.clone().into_bytes(), data))
+    };
+    run.files.iter().map(read).collect()
+}
+
 /// The request that starts `run`'s template.
 fn template(run: &args::Run) -> Result<Run, String> {
     let (image, files_from, argv0) = match run.template.as_str() {
         "python" => ("cpython", "cpython-files", "/usr/bin/python3"),
         name => (name, "", name),
     };
-    let mut files = Vec::new();
-    for (path, value) in &run.files {
-        let data = match value {
-            FileValue::Text(text) => text.clone().into_bytes(),
-            FileValue::Host(host) => std::fs::read(host)
-                .map_err(|e| format!("--file {path}: cannot read {}: {e}", host.display()))?,
-        };
-        files.push((path.clone().into_bytes(), data));
-    }
     Ok(Run {
         image: image.as_bytes().to_vec(),
         files_from: files_from.as_bytes().to_vec(),
@@ -770,7 +773,7 @@ fn template(run: &args::Run) -> Result<Run, String> {
             .map(|a| a.as_bytes().to_vec())
             .collect(),
         envp: run.env.iter().map(|e| e.clone().into_bytes()).collect(),
-        files,
+        files: files(run)?,
         modules: match &run.modules {
             None => None,
             Some(path) => {
@@ -863,21 +866,26 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         false => placement(&mut client, &place)?.unwrap_or_else(Placement::root),
     };
     let (placement, asked) = held(placement, &place);
-    let request = Run {
-        placement,
-        watch,
-        accel: accel.collect(),
-        volumes: run.volumes.clone(),
-        builder: run.builder,
-        cpu_profile: run.cpu_profile,
-        ..template(run)?
-    };
     run.publish.take(&mut client)?;
     let log = audit::dir(&dir.0);
     let before = audit::end(&log);
-    let reply = client.call(&Request::Run(request))?;
-    let &Body::Cell(id) = &reply.body else {
-        return Err(format!("unexpected reply {:?}", reply.body));
+    let (id, reply) = match &run.image {
+        Some(image) => image::run::start(&mut client, image, run, &files(run)?, placement, watch)?,
+        None => {
+            let reply = client.call(&Request::Run(Run {
+                placement,
+                watch,
+                accel: accel.collect(),
+                volumes: run.volumes.clone(),
+                builder: run.builder,
+                cpu_profile: run.cpu_profile,
+                ..template(run)?
+            }))?;
+            match reply.body {
+                Body::Cell(id) => (id, reply),
+                other => return Err(format!("unexpected reply {other:?}")),
+            }
+        }
     };
     let published = run.publish.name(&mut client, id)?;
     give_budgets(&mut client, id, &place, asked)?;

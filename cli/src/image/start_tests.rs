@@ -272,22 +272,34 @@ fn program(memory: u64, needs: Option<&[u8]>) -> Vec<u8> {
     elf_with(EM_X86_64, 2, &parts, needs)
 }
 
-/// The snapshot file of `layer`'s `/app`, as the kernel reads it.
-fn snapshot(layer: &[Vec<u8>]) -> Result<Snapshot, String> {
+/// The snapshot of `layer`'s `app`, as the kernel reads it, and what is told.
+fn started(layer: &[Vec<u8>], app: &str) -> Result<(Snapshot, Option<String>), String> {
     let env = words(&["A=1"]);
     let asked = Asked {
         env: &env,
         ..Asked::default()
     };
-    let tree = tree(layer);
-    let bytes = template(
-        &tree,
-        &image(&["/app", "x"]),
-        &asked,
-        Machine::X86_64,
-        [7; 16],
-    )?;
-    Ok(Snapshot::from_bytes(bytes, Machine::X86_64, crc32c).expect("one the kernel takes"))
+    let start = image(&[app, "x"]);
+    let (bytes, note) = template(&tree(layer), &start, &asked, Machine::X86_64, [7; 16])?;
+    let read = Snapshot::from_bytes(bytes, Machine::X86_64, crc32c);
+    Ok((read.expect("one the kernel takes"), note))
+}
+
+fn snapshot(layer: &[Vec<u8>]) -> Result<Snapshot, String> {
+    started(layer, "/app").map(|(snapshot, _)| snapshot)
+}
+
+/// The usual `CMD python app.py`, which Docker makes `/bin/sh -c`.
+#[test]
+fn a_shell_starts_with_a_word_of_warning() {
+    let sh = raw(b'0', b"usr/bin/dash", b"", &program(0x1000, None));
+    let layer = [sh, link("bin/sh", "/usr/bin/dash")];
+    let note = started(&layer, "/bin/sh").unwrap().1;
+    let said = "the command is /bin/sh, a shell: a cell runs one program, so what it starts may \
+                fail: `--entrypoint` names the program itself";
+    assert_eq!(note.as_deref(), Some(said));
+    let app = raw(b'0', b"app", b"", &program(0x1000, None));
+    assert_eq!(started(&[app], "/app").unwrap().1, None);
 }
 
 #[test]
