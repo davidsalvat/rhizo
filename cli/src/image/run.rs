@@ -41,7 +41,6 @@ pub fn start(
             screen::warn(&format!("--dns {server}: the cell cannot reach it: {why}"));
         }
     }
-    // Ended when this returns, however it does: the cell keeps its share.
     let cells = Unfinished::new(&client.dir);
     let (template, ()) = cells
         .start(|| {
@@ -57,7 +56,13 @@ pub fn start(
         n: 1,
         placement,
         watch,
-    })?;
+    });
+    // Whatever came of it: the cell keeps its share. The first ends it, the
+    // second takes it out of the list.
+    if cells.end(client, template).is_ok() {
+        let _ = client.call(&Request::Kill(template));
+    }
+    let reply = reply?;
     match &reply.body {
         Body::Cells(made) if made.len() == 1 => Ok((made[0], reply)),
         other => Err(format!("unexpected reply {other:?}")),
