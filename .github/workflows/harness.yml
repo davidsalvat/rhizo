@@ -8,11 +8,11 @@ permissions:
 jobs:
   time:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3, 4]
     env:
       RHIZO_NODE: "1"
     steps:
@@ -26,13 +26,14 @@ jobs:
           sources: "true"
       - run: |
           sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
-          git worktree add -f ../A d7d6c1d; git worktree add -f ../B d7d6c1d
-          (cd ../B && git apply "$GITHUB_WORKSPACE/probe/low.patch")
+          git fetch -q origin main keep-ignoring-cells-waiting
+          git worktree add -f ../A 4eefbc1; git worktree add -f ../B 5de3327
+          echo "A $(git -C ../A rev-parse HEAD) B $(git -C ../B rev-parse HEAD)" >> host.txt
           for k in A B; do mkdir -p ../$k/target; cp -r target/cpython target/tools ../$k/target/ 2>/dev/null || true; done
-          for i in $(seq 4); do
+          for i in $(seq 3); do
             case $(( (i + ${{ matrix.n }}) % 2 )) in 1) o="A B";; 0) o="B A";; esac
             for k in $o; do
-              [ $SECONDS -gt 5000 ] && continue
+              [ $SECONDS -gt 6500 ] && continue
               echo "RUN $i $k $SECONDS" | tee -a out.txt
               (cd ../$k && cargo xtask --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
               mv ../$k/r.json r-$k-$i.json || tail -30 one.log | tee -a out.txt
