@@ -11,3 +11,6 @@
   weight runs (`every_cell_of_every_domain_runs`)
 - [x] 1.4 The gated instruction counts, those of a sleep and wake by weight with
   1, 4 and 8 CPUs, and the times on real machines
+- [x] 1.5 A CPU's clock runs at the rate of the weights that count there, also
+  after one leaves (`a_clock_goes_by_the_weights_left`), checked after each
+  operation too (`lanes_follow_the_queues`)
