@@ -351,6 +351,14 @@ fn benchmarks(console: &mut impl Console) {
             "rhizo-dynamic run_ns={run} template_ns={template}"
         );
     }
+    // The same program as a command of a loaded image (task 3.2 of
+    // `add-images`).
+    if let Some([own, published]) = image_runs() {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-image run_ns={own} published_ns={published}"
+        );
+    }
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).
