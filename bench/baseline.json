@@ -465,6 +465,7 @@
       "cell.idle_bytes": 22478.0,
       "cell.large_write_bytes": 36864.0,
       "cell.loopback_rtt_insns/rhizo/qemu-microvm-icount": 7509.0,
+      "cell.make_file_insns/rhizo/qemu-microvm-icount": 4090.0,
       "cell.own_read_insns/rhizo/qemu-microvm-icount": 278205.0,
       "cell.pipe_rtt_insns/rhizo/qemu-microvm-icount": 1705.0,
       "cell.pt_frames": 7.0,
