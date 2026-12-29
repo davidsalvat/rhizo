@@ -121,7 +121,7 @@ fn wx_page_in(
         return true;
     }
     let (mem, frames) = (&mut DirectMap, &mut cell_frames(meter));
-    may_take(meter, FRAME_SIZE) && space::back_wx(pt, mem, tlb, frames, wx, addr)
+    may_take_page(meter) && space::back_wx(pt, mem, tlb, frames, wx, addr)
 }
 
 /// The instruction at `pc` in the cell with tables `pt`, if it is mapped
@@ -143,10 +143,9 @@ pub(super) fn grow_stack(
     addr: u64,
 ) -> bool {
     let _p = cost::scope(Part::Fault);
-    let room = frames
-        .metered()
-        .is_some_and(|(used, limit)| limit < Quota::NONE.frames() && used < limit);
-    (room || cells_may_take(FRAME_SIZE)) && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
+    let limited = (frames.metered()).is_some_and(|(_, limit)| limit < Quota::NONE.frames());
+    (limited || cells_may_take(FRAME_SIZE))
+        && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
 }
 
 /// [`grow_stack`] of `live`, run alone or by a CPU of its gang, unless the
@@ -419,7 +418,7 @@ pub(super) fn back_wx(
     let wx = &live.demand.wx;
     wx.contains(addr)
         && live.demand.owed(addr).is_none()
-        && may_take(&live.frames, FRAME_SIZE)
+        && may_take_page(&live.frames)
         && sharing(live.shares, || {
             space::back_wx(pt, mem, tlb, frames, wx, addr)
         })
