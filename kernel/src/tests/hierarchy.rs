@@ -8,6 +8,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(identifiers_are_per_domain),
     ktest_case!(identifiers_are_never_used_twice),
+    ktest_case!(a_number_no_cell_has_finds_no_cell),
     ktest_case!(a_cell_leaves_the_host_identifiers),
     ktest_case!(a_domain_leaves_identifiers_to_the_others),
     ktest_case!(a_domain_out_of_numbers_keeps_its_cells),
@@ -118,6 +119,21 @@ fn identifiers_are_never_used_twice() {
     }
     drop(host);
     crate::cell::set_next_id(next);
+}
+
+/// A host operation on a number that no cell has finds no cell: 0, which is
+/// never one's, and one not given out yet.
+fn a_number_no_cell_has_finds_no_cell() {
+    let mut host = Host::new();
+    let id = idle(&mut host);
+    for none in [0, id + 1] {
+        assert_eq!(host.cpus_on(none), 0, "no CPU runs cell {none}");
+        assert_eq!(host.charged_frames(none), None);
+        assert!(host.suspend(none).is_none());
+        assert!(!host.kill(none));
+        host.charge_moved(none, 1);
+    }
+    assert!(host.kill(id), "the cell there is");
 }
 
 /// Hostile, spec `cells`, "A cell leaves the host identifiers": a cell gets

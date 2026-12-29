@@ -252,6 +252,9 @@ pub(super) fn left_to_boot(s: &Shared, now: u64) -> bool {
 
 /// The CPUs that run cell `id` (bit `n` for CPU `n`).
 pub(super) fn running_on(s: &Shared, id: u32) -> u32 {
+    if id == 0 {
+        return 0; // no cell's number
+    }
     (0..MAX_CPUS)
         .filter(|&cpu| s.on_cpu[cpu] == id)
         .fold(0, |mask, cpu| mask | 1 << cpu)
