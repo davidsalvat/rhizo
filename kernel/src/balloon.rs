@@ -345,9 +345,9 @@ fn frames(n: usize) -> u64 {
 
 /// Holds the free blocks a report would take out of the allocator, as it
 /// does, then tells `held` how many frames; gives them back in `rounds`
-/// rounds `hold_ns` apart, the others still out, as a report's rounds.
+/// rounds, each after `hold`, the others still out, as a report's rounds.
 #[cfg(feature = "ktest")]
-pub fn hold_as_reported(rounds: usize, hold_ns: u64, held: impl FnOnce(u64)) {
+pub fn hold_as_reported(rounds: usize, hold: impl Fn(), held: impl FnOnce(u64)) {
     let mut out = alloc::vec::Vec::with_capacity(16 * REPORT_MAX);
     let mut blocks = [0u64; REPORT_MAX];
     loop {
@@ -359,11 +359,17 @@ pub fn hold_as_reported(rounds: usize, hold_ns: u64, held: impl FnOnce(u64)) {
     }
     held(frames(out.len()));
     for round in out.chunks(out.len().div_ceil(rounds).max(1)) {
-        let t0 = crate::cell::now_ns();
-        while crate::cell::now_ns() - t0 < hold_ns {
-            core::hint::spin_loop();
-        }
+        hold();
         give_back(round, false);
+    }
+}
+
+/// How long a round of [`hold_as_reported`] is out: 50 ms.
+#[cfg(feature = "ktest")]
+pub fn hold_a_while() {
+    let start = crate::cell::now_ns();
+    while crate::cell::now_ns() - start < 50_000_000 {
+        core::hint::spin_loop();
     }
 }
 
