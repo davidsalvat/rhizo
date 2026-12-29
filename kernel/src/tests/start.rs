@@ -24,11 +24,11 @@ fn image(host: &mut Host) -> u32 {
     id
 }
 
-fn start(host: &mut Host, image: u32) -> Start {
+fn start(host: &mut Host, image: u32, memory: u64) -> Start {
     let argv = ["scoped", "write", "1", "/data"].map(|w| w.as_bytes().to_vec());
     let env = Vec::from([b"PATH=/no:/bin".to_vec()]);
     let files = host.image_files(image).expect("a template");
-    Start::new(files, argv.to_vec(), env).expect("a number")
+    Start::new(files, argv.to_vec(), env, memory).expect("a number")
 }
 
 /// Two commands of one image, which nobody published, run in domains of their
@@ -39,7 +39,7 @@ fn two_commands_of_an_image_share_no_frame() {
     let mut host = Host::new();
     let image = image(&mut host);
     let [a, b] = [0; 2].map(|_| {
-        let mut start = start(&mut host, image);
+        let mut start = start(&mut host, image, u64::MAX);
         assert_eq!(start.part(u64::MAX).ok(), Some(false));
         start.finish(&mut host).expect("a cell")
     });
@@ -66,14 +66,19 @@ fn two_commands_of_an_image_share_no_frame() {
 }
 
 /// A command given up after any step, as when the host that asked is gone,
-/// leaves nothing behind.
+/// leaves nothing behind; nor does one that takes more than its cell may,
+/// which is refused before there is a cell.
 fn a_start_given_up_gives_all_back() {
     let mut host = Host::new();
     let image = image(&mut host);
-    drop(start(&mut host, image)); // what the kernel keeps from then on
+    drop(start(&mut host, image, u64::MAX)); // what the kernel keeps from then on
     let before = memory_balance();
+    let mut large = start(&mut host, image, 2 * FRAME_SIZE);
+    assert!(large.part(u64::MAX).is_err());
+    drop(large);
+    assert_eq!(memory_balance(), before, "refused for its limit");
     for steps in 1.. {
-        let mut start = start(&mut host, image);
+        let mut start = start(&mut host, image, u64::MAX);
         let left = (0..steps).all(|_| start.part(0).expect("it starts"));
         drop(start);
         assert_eq!(memory_balance(), before, "after {steps} steps");
