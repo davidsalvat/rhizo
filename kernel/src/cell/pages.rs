@@ -130,6 +130,12 @@ pub(super) fn public_frames(mut frames: Vec<u64>) -> impl FnMut(u64) -> bool + u
     move |phys| frames.binary_search(&phys).is_ok() || PAGES.with(|p| p.holds(phys))
 }
 
+/// [`PageCache::settle`] on the kernel's.
+#[cfg(feature = "ktest")]
+pub fn settle_pages() -> usize {
+    PAGES.with(PageCache::settle)
+}
+
 /// File pages kept now.
 #[cfg_attr(
     not(feature = "ktest"),
