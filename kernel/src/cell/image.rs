@@ -240,14 +240,18 @@ pub(super) fn image_frames() -> Vec<u64> {
 /// Sets memory aside for a copy a cell is about to make, dropping what is
 /// kept loaded if that serves it ([`memory::set_aside`]).
 pub(super) fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
-    memory::set_aside(bytes, counted, holds) || {
-        let missing = || match bytes {
-            0 => memory::missing_counted(counted),
-            _ => memory::missing(bytes, holds),
-        };
-        let take = || memory::set_aside(bytes, counted, holds).then_some(());
-        or_giving_way(missing, take).is_some()
-    }
+    memory::set_aside(bytes, counted, holds) || set_aside_giving_way(bytes, counted, holds)
+}
+
+#[cold]
+#[inline(never)]
+fn set_aside_giving_way(bytes: u64, counted: u64, holds: u64) -> bool {
+    let missing = || match bytes {
+        0 => memory::missing_counted(counted),
+        _ => memory::missing(bytes, holds),
+    };
+    let take = || memory::set_aside(bytes, counted, holds).then_some(());
+    or_giving_way(missing, take).is_some()
 }
 
 /// Sets memory aside for a root or a volume, dropping what is kept loaded if
