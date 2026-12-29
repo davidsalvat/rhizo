@@ -29,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_delegated_modules_adds_wait_for_the_operator),
     ktest_case!(exec_module),
     ktest_case!(file_only_module),
+    ktest_case!(files_of_an_unloaded_module_stay_the_hosts),
     ktest_case!(delta_module_shares_its_base),
     ktest_case!(requests_grants_no_internet),
     ktest_case!(module_refusals),
@@ -1881,6 +1882,76 @@ fn many_names() {
             assert!(host.kill(agent));
         }
     }
+}
+
+/// Spec `isolation`, "Files of a module that was unloaded": a cell
+/// that added a file-only module reads its files and counts what it counted
+/// before the module was unloaded; their memory comes back when it ends.
+fn files_of_an_unloaded_module_stay_the_hosts() {
+    // The kernel's lists of handles, channels and the cells a change wakes
+    // keep their room. Whether the last gets it in a round of this test
+    // depends on when the cell's turn ends, so it gets it before.
+    a_wait_that_a_change_ends();
+    module_files_outlive_their_module();
+    let before = memory_balance();
+    module_files_outlive_their_module();
+    assert_eq!(memory_balance(), before, "all came back with the cell");
+}
+
+/// A cell waits on a channel until its other end closes.
+fn a_wait_that_a_change_ends() {
+    let mut host = Host::new();
+    let peer = spawn(&mut host, "idle", &[]);
+    let waits = spawn(&mut host, "handles", &[b"echoes", b"peer"]);
+    let both = rhizo_cap::Rights::SEND | rhizo_cap::Rights::RECEIVE;
+    host.grant_channel(peer, waits, both, b"peer")
+        .expect("a channel");
+    host.run(|h| h.waits(waits));
+    assert!(host.kill(peer));
+    host.run(|h| h.finished(waits).is_some());
+}
+
+/// One round of [`files_of_an_unloaded_module_stay_the_hosts`].
+fn module_files_outlive_their_module() {
+    const HOLDS: u64 = 16 * MIB / FRAME_SIZE;
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    let big = alloc::vec![7; 16 << 20];
+    files.put_file(b"/big", &big).expect("put");
+    drop(big);
+    host.load_file_module(&files, b"requests", b"1", false, None)
+        .expect("a file-only module");
+    drop(files);
+    let agent = spawn(&mut host, "asker", &[b"requests"]);
+    let limits = Quota {
+        memory: 8 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 1));
+    let budget = Budget { memory: MIB, ..ONE };
+    let policy = Policy::new(budget, Approver::Host, &[entry(b"requests", b"", None)]);
+    host.set_modules(agent, policy.expect("a policy"))
+        .expect("its policy");
+    host.grant_kernel(agent, rhizo_control::cell::kernel::MODULES)
+        .expect("kernel endpoint");
+    host.run(|h| h.output(agent).is_none_or(|o| o.ends_with(b"done\n")));
+    let last = |h: &mut Host| {
+        let big = h.read_file(agent, b"/opt/modules/requests/big");
+        big.and_then(Result::ok)
+            .map(|b| (b.len(), b.last().copied()))
+    };
+    let whole = Some((16 << 20, Some(7)));
+    assert_eq!(last(&mut host), whole, "mounted");
+    let free = || crate::memory::free_bytes() / FRAME_SIZE;
+    let before = (host.charged_frames(agent).expect("live"), free());
+    assert!(before.0 < 8 * MIB / FRAME_SIZE, "mounted within its limit");
+    assert!(host.unload_module(b"requests", b"1").is_some());
+    let after = (host.charged_frames(agent).expect("live"), free());
+    assert_eq!(after.0, before.0, "nothing new counts for the cell");
+    assert!(after.1 >= before.1, "{before:?}, then {after:?}");
+    assert_eq!(last(&mut host), whole, "still there for the cell");
+    assert!(host.kill(agent));
+    assert!(free() - after.1 >= HOLDS, "back with the cell");
 }
 
 /// One round of [`file_only_module`].
