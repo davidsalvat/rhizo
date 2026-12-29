@@ -153,7 +153,33 @@ pub(super) enum Unparked {
 /// permissions and references under a new root. [`Unparked::Refused`],
 /// leaving it parked, if memory cannot hold its tables.
 pub(super) fn unpark(live: &mut Live) -> Unparked {
-    unpark_from(live, KernelFrames)
+    match unpark_at_once(live, false) {
+        Unparked::Refused => unpark_with_room(live),
+        tried => tried,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unpark_with_room(live: &mut Live) -> Unparked {
+    let needs = needs(live);
+    let again = || Some(unpark_at_once(live, true)).filter(|&tried| tried != Unparked::Refused);
+    with_room(needs, again).unwrap_or(Unparked::Refused)
+}
+
+/// What cells must be able to take for the tables of `live`, if it is parked:
+/// bytes, and the frames it then holds, if its meter says so. None where a
+/// limit has set them aside.
+pub(super) fn needs(live: &Live) -> (u64, u64) {
+    let count = match live.frames.limit() < Quota::NONE.frames() {
+        true => 0,
+        false => tables(live),
+    };
+    let holds = match live.frames.is_family() {
+        true => live.frames.used() + count,
+        false => 0,
+    };
+    (count * FRAME_SIZE, holds)
 }
 
 /// [`unpark`] under the scheduler's lock: refused at once where that would
@@ -162,13 +188,10 @@ pub(super) fn unpark(live: &mut Live) -> Unparked {
 /// parked carries none of it.
 #[inline(never)]
 pub(super) fn unpark_at_once(live: &mut Live, last: bool) -> Unparked {
-    unpark_from(live, ImageFrames::new(last))
-}
-
-fn unpark_from(live: &mut Live, mut frames: impl Frames) -> Unparked {
     let Some(list) = live.parked.take() else {
         return Unparked::Back;
     };
+    let mut frames = ImageFrames::new(last);
     let half = user::cell_kernel_half();
     let meter = &live.frames;
     let limited = meter.limit() < Quota::NONE.frames();
@@ -212,44 +235,17 @@ static LAST_TRY: AtomicU64 = AtomicU64::new(0);
 
 /// [`unpark`] of a cell picked to run. One refused before is refused again
 /// without building any, unless memory holds all of them: a try costs the
-/// same whatever the size of the cell. What a limit set aside is there.
+/// same whatever the size of the cell. If another CPU takes it first, the cell
+/// waits for its next try. What a limit set aside is there.
 pub(super) fn unpark_to_run(live: &mut Live) -> Unparked {
-    if live.tries_at.get() != 0 && live.frames.limit() >= Quota::NONE.frames() {
-        let count = tables(live);
-        let holds = match live.frames.is_family() {
-            true => live.frames.used() + count,
-            false => 0,
-        };
-        let fits = || memory::cell_may_hold(count * FRAME_SIZE, holds);
-        if !fits() && !(drop_for_waiting() && fits()) {
-            return Unparked::Refused;
-        }
+    if live.tries_at.get() == 0 || live.frames.limit() < Quota::NONE.frames() {
+        return unpark(live);
     }
-    unpark(live)
-}
-
-/// Drops the images kept loaded for the cells that wait for memory, as the
-/// first refusal of each did, if some may have become spare since the last
-/// time: a page of one was let go. Once a second at most: what the others
-/// start stays loaded in between.
-#[cold]
-#[inline(never)]
-fn drop_for_waiting() -> bool {
-    static DUE: AtomicU64 = AtomicU64::new(0);
-    static DROPPED: AtomicU64 = AtomicU64::new(0);
-    let now = now_ns();
-    let turn = |due: u64| (due <= now).then_some(now + 1_000_000_000);
-    if (DUE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, turn)).is_err() {
-        return false;
+    let (bytes, holds) = needs(live);
+    match image::waiting_cell_may_hold(bytes, holds) {
+        true => unpark_at_once(live, false),
+        false => Unparked::Refused,
     }
-    let dropped = SHARED.with(|refs| refs.dropped);
-    if DROPPED.swap(dropped, Ordering::Relaxed) == dropped {
-        return false;
-    }
-    #[cfg(feature = "ktest")]
-    DROPS.fetch_add(1, Ordering::Relaxed);
-    drop_images();
-    true
 }
 
 /// When a parked cell refused its tables tries again: after those refused
@@ -352,17 +348,27 @@ pub(super) fn file_parked(s: &mut Shared, mut live: Box<Live>) {
     }
 }
 
-/// Tries `take` again, refused memory for a parked cell's tables, once
-/// there may be more: images dropped, closing sockets given way, then as
-/// the rounds of a balloon report come back. Called with no lock held, so
-/// `take` takes the scheduler's for each try only: the cell keeps its place
-/// there, and what wakes it meanwhile finds it.
+/// Tries `take` again, refused memory for a parked cell's tables, what
+/// [`needs`] says of it from what cells may take, once there may be more: what
+/// is kept loaded gives way if that serves it (design D5 of
+/// `drop-only-what-serves`), closing sockets do, then as the rounds of a
+/// balloon report come back. Called with no lock held, so `take` takes the
+/// scheduler's for each try only: the cell keeps its place there, and what
+/// wakes it meanwhile finds it.
 #[cold]
 #[inline(never)]
-pub(super) fn with_room<T>(take: impl FnMut() -> Option<T>) -> Option<T> {
-    drop_images();
-    closing_gives_way(0);
-    memory::after_report(take)
+pub(super) fn with_room<T>(
+    (bytes, holds): (u64, u64),
+    mut take: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let missing = || match bytes {
+        0 => 0,
+        _ => memory::missing(bytes, holds),
+    };
+    image::giving_way(false, missing, &mut take).or_else(|| {
+        closing_gives_way(0);
+        memory::after_report(take)
+    })
 }
 
 /// [`unpark`] for a look at `live`'s memory under the scheduler's lock,
@@ -389,10 +395,6 @@ pub(super) fn release(live: &mut Live) -> bool {
 #[cfg(feature = "ktest")]
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Times [`drop_for_waiting`] dropped (tests).
-#[cfg(feature = "ktest")]
-static DROPS: AtomicU64 = AtomicU64::new(0);
-
 /// Lines the console had of cells that wait for memory (tests).
 #[cfg(feature = "ktest")]
 static LINES: AtomicU64 = AtomicU64::new(0);
@@ -406,10 +408,16 @@ impl Host {
         REFUSED.load(Ordering::Relaxed)
     }
 
-    /// Times images were dropped for cells that wait, after the first
-    /// refusal of each.
-    pub fn drops_for_waiting() -> u64 {
-        DROPS.load(Ordering::Relaxed)
+    /// Times what is kept loaded was looked through in vain for cells that
+    /// wait, after the first refusal of each.
+    pub fn looks_in_vain() -> u64 {
+        image::IN_VAIN.load(Ordering::Relaxed)
+    }
+
+    /// What a program does that others start: what is kept loaded has to be
+    /// looked through again.
+    pub fn something_loaded() {
+        image::look_again();
     }
 
     /// Lines the console had of cells that wait for memory, and how many

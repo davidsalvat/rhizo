@@ -110,14 +110,22 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
 
     /// Whether the kernel has `bytes` more memory for the cell's pages:
     /// what its memory limit leaves is set aside for it (design D4 of
-    /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
-    pub(super) fn can_map(&mut self, bytes: u64) -> bool {
+    /// `add-cell-hierarchy`), and past it the kernel is not asked (design D1
+    /// of `drop-only-what-serves`). Pages that may `replace` the cell's own
+    /// are refused here only past the whole limit: what is replaced makes
+    /// room as they come.
+    pub(super) fn can_map(&mut self, bytes: u64, replace: bool) -> bool {
         self.lent_back(bytes);
-        let (room, holds) = match self.limit_left() {
-            Some(room) => (room, 0),
-            None => (0, self.holds() + bytes.div_ceil(FRAME_SIZE)),
+        let Some(left) = self.limit_left() else {
+            let holds = self.holds() + bytes.div_ceil(FRAME_SIZE);
+            return self.services.can_store(bytes, holds);
         };
-        bytes <= room || self.services.can_store(bytes - room, holds)
+        let limit = self.frames.metered().map_or(0, |(_, limit)| limit);
+        let fits = bytes <= left || replace && bytes.div_ceil(FRAME_SIZE) <= limit;
+        if !fits {
+            self.frames.over_limit();
+        }
+        fits
     }
 
     /// Bytes the cell's memory limit leaves it, set aside for it; `None`
