@@ -223,7 +223,9 @@ or unmapped all of it; a published template's stays until the last one ends.
 It is at most what the template held. Forks of a copy are copies here, and a
 copy kept when its parent ends, too. The file data copies share with a
 template, and that of a file-only module that was unloaded, stays in the same
-way: a cell that mounts one counts the names.
+way: a cell that mounts one counts the names. A module's blocks are the
+host's until the last cell that mounts them ends, and `stats` does not show
+them yet.
 
 Only what the operator loaded or froze can be held so, and no cell can add to
 it; a cell that ends may end a template placed below it. A cell that lives on

@@ -1888,12 +1888,27 @@ fn many_names() {
 /// that added a file-only module reads its files and counts what it counted
 /// before the module was unloaded; their memory comes back when it ends.
 fn files_of_an_unloaded_module_stay_the_hosts() {
-    // Twice: the kernel's own lists grow to their size on the way.
-    module_files_outlive_their_module();
+    // The kernel's lists of handles, channels and the cells a change wakes
+    // keep their room. Whether the last gets it in a round of this test
+    // depends on when the cell's turn ends, so it gets it before.
+    a_wait_that_a_change_ends();
     module_files_outlive_their_module();
     let before = memory_balance();
     module_files_outlive_their_module();
     assert_eq!(memory_balance(), before, "all came back with the cell");
+}
+
+/// A cell waits on a channel until its other end closes.
+fn a_wait_that_a_change_ends() {
+    let mut host = Host::new();
+    let peer = spawn(&mut host, "idle", &[]);
+    let waits = spawn(&mut host, "handles", &[b"echoes", b"peer"]);
+    let both = rhizo_cap::Rights::SEND | rhizo_cap::Rights::RECEIVE;
+    host.grant_channel(peer, waits, both, b"peer")
+        .expect("a channel");
+    host.run(|h| h.waits(waits));
+    assert!(host.kill(peer));
+    host.run(|h| h.finished(waits).is_some());
 }
 
 /// One round of [`files_of_an_unloaded_module_stay_the_hosts`].
