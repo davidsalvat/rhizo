@@ -43,7 +43,7 @@ impl Server {
                 )
             }
             // Audited at its end, when it is asked again.
-            Ok(_) if self.opened.is_some() => {}
+            Ok(_) if self.opened.is_some() || self.starting.is_some() => {}
             Ok(body) => {
                 if let Some((kind, detail)) = admin {
                     let (cell, detail) = match body {
@@ -429,6 +429,7 @@ impl Server {
                     }
                 }
             }
+            Request::LoadImage { size, host, digest } => self.load_image(size, host, digest),
             Request::Grant {
                 to,
                 object,
@@ -486,6 +487,7 @@ pub(super) fn about(request: &Request) -> (&'static str, u32) {
     match request {
         Request::Run(run) => ("run under", run.placement.parent),
         Request::Load { placement, .. } => ("load under", placement.parent),
+        Request::LoadImage { .. } => ("load image", 0),
         Request::Fork { cell, .. } => ("fork", *cell),
         Request::Reparent { cell, .. } => ("reparent", *cell),
         Request::Policy { cell, .. } => ("policy", *cell),
@@ -558,20 +560,30 @@ pub(super) fn administered(request: &Request) -> Option<(Kind, String)> {
         ))
     };
     match request {
-        Request::Run(run) => made(
+        Request::Run(run) => {
+            let mut what = format!("run {}", String::from_utf8_lossy(&run.image));
+            if let Some(digest) = &run.digest {
+                what += &format!(" of image {}", image_name(digest));
+            }
             match &run.modules {
-                None if run.builder => {
-                    format!("run {} as a builder", String::from_utf8_lossy(&run.image))
+                None if run.builder => what += " as a builder",
+                None => {}
+                Some(m) => {
+                    what += &format!(
+                        " with a module policy of {} entries, approver {}",
+                        m.entries.len(),
+                        if m.host { "host" } else { "parent" }
+                    )
                 }
-                None => format!("run {}", String::from_utf8_lossy(&run.image)),
-                Some(m) => format!(
-                    "run {} with a module policy of {} entries, approver {}",
-                    String::from_utf8_lossy(&run.image),
-                    m.entries.len(),
-                    if m.host { "host" } else { "parent" }
-                ),
-            },
-            &run.placement,
+            }
+            if run.budgets != rhizo_control::Budgets::NONE {
+                what += &format!(", {:?}", run.budgets);
+            }
+            made(what, &run.placement)
+        }
+        Request::LoadImage { digest, .. } => made(
+            format!("load image {}", image_name(digest)),
+            &Placement::root(),
         ),
         Request::Fork {
             cell, n, placement, ..

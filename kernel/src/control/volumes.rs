@@ -237,19 +237,22 @@ impl Server {
     }
 
     /// Detaches the volumes attached for `request` that no cell holds.
-    fn release(&mut self, request: &Request) {
+    pub(super) fn release(&mut self, request: &Request) {
         let names = self.names(request);
         self.release_all(&names);
     }
 
     /// Detaches those of `names` that no cell holds, but those that the load
-    /// that moves is to give one: a request that waits attaches again what
+    /// that moves, or a run on its way, is to give one: a request that waits attaches again what
     /// it misses.
     pub(super) fn release_all(&mut self, names: &[Vec<u8>]) {
         if names.is_empty() {
             return;
         }
-        let wanted = self.moving.as_ref().map_or(Vec::new(), |m| m.names(self));
+        let mut wanted = self.moving.as_ref().map_or(Vec::new(), |m| m.names(self));
+        for s in &self.starts {
+            wanted.extend(s.run.volumes.iter().map(|v| v.name.clone()));
+        }
         for name in names.iter().filter(|n| !wanted.contains(n)) {
             self.host.release_volume(name);
         }
