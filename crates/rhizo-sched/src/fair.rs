@@ -754,6 +754,12 @@ pub trait Share {
         false
     }
 
+    /// Whether two domains or more have work: [`spreads`](Self::spreads), for
+    /// an entry that runs.
+    fn many(&self) -> bool {
+        false
+    }
+
     /// The CPU of `allowed` to queue the entry known by `key` on, which
     /// comes back from `cpu`, and whether `cpu` has too much, so that a
     /// waiting entry of it is to go too ([`hand_over`](Self::hand_over)).
@@ -868,6 +874,11 @@ impl Share for Option<Fair> {
     #[inline]
     fn spreads(&self, cpu: usize, key: u32) -> bool {
         self.as_ref().is_some_and(|f| f.spreads(cpu, key))
+    }
+
+    #[inline]
+    fn many(&self) -> bool {
+        self.as_ref().is_some_and(Fair::many)
     }
 
     #[inline]
@@ -1139,6 +1150,11 @@ impl Share for Fair {
         };
         let own = &self.domains[self.cells[i].dom as usize];
         self.working > usize::from(own.busy != 0)
+    }
+
+    #[inline]
+    fn many(&self) -> bool {
+        self.working > 1
     }
 
     fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {

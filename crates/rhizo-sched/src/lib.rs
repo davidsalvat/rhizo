@@ -733,7 +733,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
         self.refresh();
         let (allowed, arrival) = (self.allowed(key), self.arrivals);
-        let stays = self.share.spreads(cpu, key) || self.back_to(cpu, key) == cpu;
+        let stays = self.share.many() || self.back_to(cpu, key) == cpu;
         if stays && self.share.put_back(cpu, key, ns, allowed, arrival) {
             self.queue(cpu, key, entry);
             return cpu;
