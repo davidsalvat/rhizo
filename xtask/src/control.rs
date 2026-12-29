@@ -2795,10 +2795,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     operator_keeps_the_way(&state, over_vsock, &must, &ok)?;
     ok(&["down"])?;
     match std::env::var_os("RHIZO_DOCKER") {
-        Some(_) => {
+        Some(file) => {
             // More than the default VM has.
             up_with(&["--memory", "512"])?;
-            images::docker(&files, &rhizo_run)
+            images::docker(Path::new(&file), &rhizo_run)
                 .map_err(|e| fail(&e, "42 from an image that `docker save` wrote"))?;
             ok(&["down"])?;
         }
