@@ -1,4 +1,6 @@
-module.add_us and module.add_numpy_us at d7d6c1d (before), 544df4e (#1029),
-43a0514 (#1039) and 4eefbc1. Only the packages' kernel runs, in turns on one
-machine. Deciding figure: the step of module.add_numpy_us from one commit to the
-next, geometric mean over the VMMs within a round, median over a machine's rounds.
+module.add_us and module.add_numpy_us at d7d6c1d (before #1029), f057b34 (main) and
+6d483eb (its mend), and the last two with every function on a line of 64 bytes (a-).
+Only the packages' kernel runs, nine rounds in turns on one machine. Deciding
+figure: module.add_numpy_us of 6d483eb within 3 % of d7d6c1d or below, geometric mean
+over the VMMs within a round, median over a machine's rounds, and the aligned pair
+agrees with the pair as built.
