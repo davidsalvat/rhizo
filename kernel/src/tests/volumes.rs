@@ -366,7 +366,8 @@ fn volume_idle_is_not_asked_beside_a_commit() {
     run_until(&mut host, |_| !volumes_change());
     let busy = spawn(&mut host, "volume", &[b"rounds", b"200"]);
     grant(&mut host, b"small", busy, true).expect("granted");
-    run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
+    host.run_to_pause(busy, b"going", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
     hold_in_fsync(&mut host, busy);
     let asked = [b"kept".as_slice(), b"small"].map(volume_asked);
     for _ in 0..100 {
@@ -798,7 +799,8 @@ fn volume_commit_halves_the_slices_beside_it() {
     let mut host = Host::new();
     let cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
     grant(&mut host, b"small", cell, true).expect("granted");
-    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+    host.run_to_pause(cell, b"going", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
     hold_in_fsync(&mut host, cell);
     let spins = [(); 2].map(|()| spawn(&mut host, "spin", &[]));
     let half = ticks(&mut host);

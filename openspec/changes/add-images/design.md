@@ -446,8 +446,8 @@ this run gives it
   files:       /data/in from /home/me/in
   memory:      512 MiB
   ...
-it takes 124.4 MiB of the VM's memory until its cell ends, beside what --mem
-lets the cell use; another start takes as much again
+it takes 124.4 MiB of the VM's memory while it is loaded, beside what --mem
+lets each cell use
 ```
 
 At a terminal it asks; `--yes` answers, and without a terminal and without
@@ -463,10 +463,12 @@ where the answer came from: asked, kept or `--yes`.
 **The image's memory is the VM's, not the cell's.** A cell shares its files
 with the template it was made of, and they stay the host's after the template
 ends: charged to the cell, an image larger than `--mem` would be past its limit
-at once. So the question and each start say how much it takes, once per start.
+at once. So the question says how much it takes, and so does the run that loads
+it. Later runs share it.
 
-The question comes once the whole image is read and its cell made, so nothing
-is read from the file after it.
+The question comes once the whole image is read and its template made, so
+nothing is read from the file after it. With an answer kept no layer is read,
+unless the image has to be loaded again.
 
 **An image gives no rights.** Network, views, handles and limits are only
 what the options of `run` say, as for any cell. The environment reaches the
@@ -503,13 +505,147 @@ memory of its own for D1. The test double took 38 s with the 118 MiB of
 
 ## D7. A command without another load
 
-`run` names a loaded template whose files the cell starts with, where today
-it names a set of files the kernel ships, and a program in them.
-`Host::spawn_file` does it already for the kernel's tests; the probe reached it
-with 30 lines in `control.rs`, and a `python3` started in 1.1 ms of the
-kernel's time. The template's files are shared copy on write within its
-domain, as for `fork`; for another domain it is a full copy unless
-published, by the rules that exist.
+**The first `run` of an image leaves it loaded; each later one starts a cell
+from its files.** The host's `kill` or `down` ends it. Control protocol 19.
+
+```
+rhizo run --image FILE
+  host    reads the index, the manifest and the configuration: the digest
+  host    the operator's answer (D5): asked, kept or --yes
+  host -> kernel   run, files of image sha256:..., argv, env
+  kernel  has it:  starts the cell
+          has not: "no such image"
+  host    reads the layers, sends them (load, as image sha256:...)
+  host -> kernel   the same run again
+```
+
+**What the kernel keeps.** A template, as now, with two things more: the
+digest it was loaded under, and that it is an image. Its cell never runs. It
+is there because a snapshot is of a cell: a program of four zero bytes that
+the host makes, as an image can name none, or one that `--file` brings.
+`--env`, `--file`, `--dns` and the arguments go in the `run`, never in the
+template.
+
+**How `run` finds it.** By the digest, in the kernel, each time. The host keeps
+no note of what is loaded, so a template of an earlier VM or one that was
+killed is never taken for it. The digest is of the manifest, which names one
+architecture; the kernel has only one.
+
+- The host computed that digest from the bytes it read (D1), and checked each
+  layer against it before it sent any.
+- Only the operator loads an image or starts a cell of one. Through a scoped
+  socket both are refused, whether the image is there or not, so that the
+  answer does not tell which images others run.
+- A second `load` of a digest that is there is refused, and the host goes on
+  with the one there. So two first runs never leave two. The host also holds
+  a lock on `<state>/images/` from the first "no such image" to the end of the
+  load, so that the second waits instead of sending 124 MiB for nothing.
+
+**The operator's answer comes first**, also for an image that is loaded. The
+question needs the count and size of the files, so the layers are read for it;
+with an answer kept, a later run reads no layer.
+
+**Which program starts** is looked up in the files (`PATH`, links, `#!`), so
+where they are: in the kernel. The code is the one of D1's start, moved from
+`cli/src/image/start.rs` to `rhizo-abi`, where the host's tests and its fuzz
+test go on running it. The kernel's refusal has the same words.
+
+The image is hostile input, also there:
+
+- Each step looks up one name of `PATH` and the kernel serves others between
+  steps, so a long `PATH` holds nobody up. A name of 4,096 bytes or more is
+  passed over, as Linux does. One name follows at most 40 links and 16 KiB of
+  their targets, the bounds of `rhizo-fs`.
+- `#!` is read once. An interpreter that is a script itself is refused.
+- What the program takes is held to the cell's memory limit from its first
+  piece on, before there is a cell.
+- `exec` checks again what was found, in the cell's own files: a regular file
+  there, and a program for this architecture, as for each `execve`. A cell's
+  files have no permission bits, so a file the image did not mark executable
+  starts.
+
+**While the image is being loaded** a `run` is answered "no such image": it is
+there only when it is whole. The host that asked waits for the lock above; one
+that does not hold it sends its own load, which is refused at its end if the
+first was faster, and uses the image that is there.
+
+**What one run leaves for the next: nothing.** The cell is made by `exec`, as
+one of a program the kernel ships: its own address space, `AT_RANDOM`,
+arguments and environment, and its own copy of the tables of files, in which
+`--file` and `/etc/resolv.conf` are written. The template is only read. The
+control test runs a command with a secret in an argument, in `--env` and in
+`--file`, which also writes one over a file of the image; the next run looks
+for all four in its memory and its files.
+
+**What domains share.** Each run is a root, so a domain. The image is not
+published, so by the rules that exist a cell maps no frame of another domain,
+nor of the image:
+
+| | Shared between runs | A cell's write |
+|---|---|---|
+| blocks of the files | yes, and never mapped into a cell | copies the block, always |
+| frames of its programs and libraries | no: each run gets its own when it maps the file | in place, its own |
+| the tables of files | no: copied whole at the start, for `/etc/resolv.conf` | in place, its own |
+
+"Always" holds also when the image was killed and one cell is left: the run
+marks the image as one with a copy in another domain, and its files stay as
+`keep-template-files` says. Whether an image is loaded shows in how long a
+start takes, and a start is the operator's to see.
+
+This needs no new kind of file. A file that is not published is private
+today, and mapping it gives the cell its own frames.
+
+**What it costs** (`python:3.13-slim`, a release build, x86_64):
+
+| | Not published (this design) | Published |
+|---|---|---|
+| Loaded | 126 MiB of the VM | 213 MiB |
+| Each run beside it | 13.0 MiB | 5.6 MiB |
+| Instructions of `python3 -c 1` | 80.8 M | 77.8 M |
+| First output of `print(1)`, Xeon 6975P-C | 14.0 ms | 13.3 ms |
+| The same, EPYC 7763 | 17.6 and 17.8 ms | 16.6 and 16.2 ms |
+| First output after `import json, ssl`, Xeon | 81 ms | 81 ms |
+| The same, EPYC | 107 ms | 105 ms |
+
+The times are from the start of `rhizo run`, under KVM on GitHub's runners,
+the median of 30 runs in each of two VMs. Up to 11 runs at the same time take
+less memory this way. Before this change each run took 126 MiB.
+
+A mapping is filled whole and at once, not page by page as it is touched.
+Filling on touch would save part of the 7.4 MiB; that is a change of its own,
+for all private files, once somebody needs it.
+
+**Choices not taken.** *One image loaded per domain:* about 3 s and 126 MiB for
+each run, which is what this section is to end. *Published:* faster by the
+table above, but runs of different domains would map the same frames of code.
+
+**It is seen.**
+
+- `rhizo ps` shows `image` as its state, with `sha256:` and 12 digits, and
+  `rhizo stats` the memory it holds, 126 MiB here.
+- The first run says: `the image stays loaded as 3 (126 MiB) and later runs
+  start from it: rhizo kill 3 ends it`.
+- A `run` or a `load` refused for want of memory names the images that are
+  loaded, their sizes and `rhizo kill`.
+- After `kill`, cells that run go on, and what they share comes back with the
+  last of them (D3 of `count-inherited-memory`). The next run loads it again.
+
+**Whose memory:** the host's, as `count-inherited-memory` says: `--mem` counts
+what a cell writes, never the image. It is no longer once per start, so the
+question and the help change: "126 MiB of the VM's memory while it is loaded".
+
+**What ends with it.** The template of each start, the only one that could be
+left by a `SIGKILL`; the `AT_RANDOM` that the cells of one image shared; and
+the refusal of `--volume`, `--accel`, `--modules` and `--cpu-profile`, which
+`run` takes. `--builder` stays refused: builder cells are `module build`'s.
+
+**An older kernel** (protocol 18) has none of this: `run --image` says that
+this VM's kernel is older than `rhizo`, and to end it with `rhizo down` and
+start a new one with `rhizo up`. Two ways to start an image would be two to
+keep right.
+
+In three pull requests: the lookup of the program moved to `rhizo-abi`,
+nothing else changed; protocol 19 and the kernel; `rhizo` on top of it.
 
 ## D8. What does not run
 

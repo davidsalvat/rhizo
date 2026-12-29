@@ -68,6 +68,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `workload.agent_fork_us/rhizo/<vmm>` | timing | In the same runs, the agent frozen at its decision point as a template and three cells started from it, each told its branch in `/branch`, until every branch has printed its first line |
 | `workload.dynamic_run_us/rhizo/<vmm>` | timing | The dynamically linked `hello` (`cells/c/dynamic/hello.c`, glibc) started from the cell's files and run to its exit: the kernel maps it and `ld.so`, `ld.so` maps `libc.so.6` with `mmap` of files, relocates and runs `main`; file pages come from frames kept by content after a first run (change `add-dynamic-linking`). Robust figure over 25 runs; compare with `cell.run_us` (a static `hello`). Its count (`workload.dynamic_run_insns`) is what a start pays to find its file pages in the page cache |
 | `workload.dynamic_template_us/rhizo/<vmm>` | timing | The same program forked from a template frozen once it printed `ready` (`hello wait`), its libraries mapped and relocated: what a dynamically linked program costs once a template absorbs the dynamic linking |
+| `workload.image_run_us/rhizo/<vmm>` | timing | The same `hello` as a command of an image that stays loaded, as `rhizo run --image` starts it: looked up on `PATH` in the image's files, built a step at a time and run to its exit. The image is not published, so the cell copies the pages it maps (design D7 of `add-images`). Robust figure over 25 runs. Its count is `workload.image_run_insns` |
+| `workload.image_run_published_us/rhizo/<vmm>` | timing | The same with the image published, so that cells of any domain map the same pages: what not publishing it costs a start |
 | `workload.numpy_cold_us/rhizo/<vmm>` | timing | numpy from its manylinux wheel in a dynamically linked CPython (pinned 3.13.18, change `add-pip-packages`): the interpreter started from the cell's files, `import numpy` (its extension modules and OpenBLAS opened with `dlopen`), array operations, a linear solve, a ufunc and a 64x64 matrix product (`cells/python/numpy_demo.py`), exit. Measured by a `bench-cell` kernel of its own, the only one embedding the packages (feature `packages`), in a 1 GiB VM; robust figure over 10 runs after a first that fills the page cache. Measured only where CPython is built (`RHIZO_CPYTHON_SRC`, set in CI) |
 | `workload.numpy_warm_us/rhizo/<vmm>` | timing | The same computation from a cell forked off a template frozen once numpy was imported (`numpy_demo.py wait`): import once, fork many |
 | `module.add_us/rhizo/<vmm>` | timing | Modules (task 5.1 of `add-cell-modules`, design D8), measured by the numpy kernel after numpy: an agent of the packages' CPython (`cells/python/module_agent.py time 6`) adds module `python` (the `repl:python` server of `rhizo_module.py` frozen at `warm`, importing nothing) six times, each from its `add` request on the agent's kernel endpoint to the module's reply to a first, empty request, timed by the agent; robust figure. Against `workload.cpython_warm_us`: a copy of a warm template, entered in the tree with its channel to the agent |
@@ -852,6 +854,44 @@ gate never adds or raises a baseline by itself.
 under half its baseline, or over twice where higher is better: a large loss
 there would pass. Lower it, unless the metric changes between two levels from
 run to run. On an unknown runner class only counts are looked at.
+
+## Two commits in pairs
+
+```bash
+gh workflow run pairs.yml -f base=<commit> -f head=<commit>
+```
+
+runs the whole benchmark of two commits in turns, three rounds on each of
+four machines, then the cells' figures of both on `microvm` with every
+function on a line of 64 bytes: about two hours. Compare within a round, then
+across the machines: the artifacts are `pairs-N`.
+
+Where the linker puts the functions moves `cell.run_us`, `cell.run_kpti_us`,
+`cell.switch_untagged_ns` and `cell.syscall_ns`. The same code in six orders
+read 26 % apart in `cell.run_us` (EPYC 9V74, run 52532570684); three orders with
+aligned functions read 0.4 % apart there and 0.8 % on a 7763 (run
+52527775817). So, for these four:
+
+- A step in both pairs is the code.
+- A step as built only is place. The pull request says so, with the run.
+- A step with aligned functions only is looked at.
+- The limit: alignment can hide a loss that comes from which functions lie
+  side by side, so the pair as built is never left out. Seen on two classes,
+  both EPYC; on a Xeon 6973P-C `cell.switch_untagged_ns` still read 4 % apart
+  with aligned functions, and 2.5 % the other way as built (run 52553454344).
+
+"Place" excuses no loss without the aligned pair of that very change. When the
+gate on main is red on one of the four, the aligned pair of the merges in its
+range comes before anyone searches the code.
+
+Alignment does not steady `cell.resume_us` (three orders, aligned: 19 % apart
+on both classes), `cell.resume_eager_us` (3.0 and 7.5 %) or `cell.suspend_us`
+(5.1 and 4.0 %), nor `cell.fork_us` (rounds of one pair on one machine: from 1 %
+less to 48 % more). Why is open.
+
+By hand, for any commit: put
+`CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="-C relocation-model=static -C llvm-args=--align-all-functions=6"`
+before `cargo xtask bench`, in a worktree with a `target` of its own.
 
 ## README chart
 

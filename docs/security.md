@@ -993,7 +993,7 @@ isolates, and two agents that must not collude belong in two domains.
 | 6 | Free memory | `sysinfo`, `ENOMEM` | Allocation time | **Eliminated** for reserved roots: `sysinfo` shows the cell's limit, a reserved root never fails because of others (D4). Unlimited roots share what is left: accepted | `sysinfo_shows_a_cell_only_itself`, `a_reserved_root_keeps_its_memory`, `differential_colluders` |
 | 7, 8 | Kernel heap, file data | `ENOSPC`, `ENOMEM` | Fragmentation | **Eliminated** (storage): file data, names, thread and socket records and queues charged to the cell's limit | `files_count_in_the_memory_limit`, `differential_colluders` |
 | 9 | Page cache | — | Hit or miss, flush | **Partitioned** per domain, bounded and charged per domain; public pages loaded at publication, never evicted (D21) | `file_pages_kept_per_domain`, `same_file_in_two_domains`, `public_library_always_hits` |
-| 10 | File blocks shared by reference | — | Sole-owner writes | No channel across domains (only the host's file sets are shared, and the kernel holds them) | — |
+| 10 | File blocks shared by reference | — | Sole-owner writes | The kernel holds the host's file sets, and a template's files stay as its pages do, until its last copy ends | `template_dropped_under_two_domains` |
 | 11 | Image cache | — | Spawn time | Only the host spawns from images: no cell-driven state | — |
 | 12 | Template and snapshot frames | — | Sole-owner writes | **Eliminated**: only published templates have copies in several domains, and they keep their frames until their last copy ends | `template_dropped_under_two_domains` |
 | 13 | Frames of host forks | — | Same | Within a domain: accepted | — |

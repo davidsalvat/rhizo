@@ -237,6 +237,18 @@ impl Client {
     /// Sends `request` and waits for its reply; other messages wait in
     /// line for [`next`](Self::next). A refusal is an error.
     pub fn call(&mut self, request: &Request) -> Result<Reply, String> {
+        self.attempt(request)?.map_err(|(error, why)| match error {
+            // Which is found out with a list.
+            rhizo_control::Error::NoMemory if !lists(request) => why + &crate::image::loaded(self),
+            _ => why,
+        })
+    }
+
+    /// [`call`](Self::call) whose refusal is no error: which, and in words.
+    pub fn attempt(
+        &mut self,
+        request: &Request,
+    ) -> Result<Result<Reply, (rhizo_control::Error, String)>, String> {
         let t0 = Instant::now();
         let id = self.send(request)?;
         self.answer(id, t0)
@@ -247,11 +259,15 @@ impl Client {
     pub fn ask(&mut self, encode: impl FnOnce(u32) -> Vec<u8>) -> Result<Reply, String> {
         let t0 = Instant::now();
         let id = self.send_frame(encode)?;
-        self.answer(id, t0)
+        self.answer(id, t0)?.map_err(|(_, why)| why)
     }
 
     /// The reply to request `id`, sent at `t0`.
-    fn answer(&mut self, id: u32, t0: Instant) -> Result<Reply, String> {
+    fn answer(
+        &mut self,
+        id: u32,
+        t0: Instant,
+    ) -> Result<Result<Reply, (rhizo_control::Error, String)>, String> {
         let mut other = VecDeque::new();
         let reply = loop {
             match self.next()? {
@@ -263,17 +279,26 @@ impl Client {
         other.append(&mut self.pending);
         self.pending = other;
         match reply {
-            Message::Done { ns, body } => Ok(Reply {
+            Message::Done { ns, body } => Ok(Ok(Reply {
                 id,
                 body,
                 ns,
                 round_trip,
                 left_out: 0,
-            }),
-            Message::Failed { error, message, .. } => Err(crate::refusal(error, &message)),
+            })),
+            Message::Failed { error, message, .. } => {
+                Ok(Err((error, crate::refusal(error, &message))))
+            }
             other => Err(format!("unexpected reply {other:?}")),
         }
     }
+}
+
+fn lists(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::List | Request::Usage { .. } | Request::From { .. }
+    )
 }
 
 /// Whether `request` gives a root an exclusive CPU set.

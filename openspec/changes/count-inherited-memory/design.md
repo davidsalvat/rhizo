@@ -218,8 +218,10 @@ starts with count 1.
 
 **After such a template ended** what its copies share with it is still the
 host's. They count what they counted before, in one domain or in several.
-The memory comes back when the last of them ends, or sooner where they wrote
-or unmapped all of it; a published template's stays until the last one ends.
+The memory comes back when the last of them ends. Pages come back sooner where
+they wrote or unmapped all of them, and files where they wrote all of them; a
+published template's stay until the last one ends, and so do the files of one
+that has had a copy in another domain (`keep-template-files`).
 It is at most what the template held. Forks of a copy are copies here, and a
 copy kept when its parent ends, too. The file data copies share with a
 template, and that of a file-only module that was unloaded, stays in the same
@@ -427,7 +429,27 @@ A child made of a template of another domain that is not published goes the
 same way: checked, charged, then copied. It is copied at once, not page by page
 at its first writes as a fork is, because until then both domains would map the
 same frames, and the time a read or a write takes would tell each of the other.
-Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`).
+Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`);
+a page two page tables share is marked copy-on-write in both.
+
+A copy of a published template that has not run maps public pages only, so its
+two passes copy page tables alone and look no page up. Every module a cell adds
+is such a copy. One function answers it, `Host::maps_public_only`, and test
+builds compare it with the look at every page each time. The pages a published
+template maps are public by definition, and the copy maps the same ones, made
+in the same request with nothing else of the host in between. What could make
+one of them private, or another page:
+
+| What | Why it does not |
+|---|---|
+| The template writes | it never runs, and the host writes no memory of a template |
+| The copy writes | it has not run: the question is asked before it is filed with the scheduler |
+| The copy is wiped (`MADV_WIPEONFORK`) | it can: zeroed frames take the place of the template's. A copy with a wipe range is looked at page by page |
+| The template gets tables or pages of its own (published as a member of a family, or moved) | those it maps now are the public ones: the list is always read from its tables |
+| A page of a file is replaced | the file has another frame then; the template goes on mapping the old one, which stays public with it |
+| The kernel drops programs or file pages it keeps, short of memory | only its own reference goes; what the template maps is public as the template's |
+| The template is withdrawn | the answer is no from then on, and its copies are private in full |
+| The template is dropped | no copy of it is made any more |
 
 ## D7. File data
 

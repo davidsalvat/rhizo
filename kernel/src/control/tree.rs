@@ -640,7 +640,8 @@ impl Server {
             Request::Save { host, .. }
             | Request::SaveTree { host, .. }
             | Request::SaveViews { host, .. }
-            | Request::Load { host, .. } => {
+            | Request::Load { host, .. }
+            | Request::LoadImage { host, .. } => {
                 let [a, b, c, d] = host.ip;
                 format!(", to {a}.{b}.{c}.{d}:{}", host.port)
             }
@@ -773,6 +774,13 @@ impl Server {
                 return Err((
                     Error::Denied,
                     String::from("volumes are the host's to give"),
+                ));
+            }
+            // Else it would tell which images others run.
+            Request::Run(run) if run.digest.is_some() => {
+                return Err((
+                    Error::Denied,
+                    String::from("cells of an image are the host's to start"),
                 ));
             }
             Request::Run(run) if !placed(self, &run.placement) => {
@@ -938,6 +946,7 @@ impl Server {
             | Request::Answer { .. }
             | Request::Accel { .. }
             | Request::Accels
+            | Request::LoadImage { .. }
             | Request::LoadModule { .. }
             | Request::Modules
             | Request::UnloadModule { .. }

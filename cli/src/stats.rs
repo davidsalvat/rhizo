@@ -103,7 +103,7 @@ fn row(u: &UsageInfo, c: Option<&CellInfo>) -> String {
     let name = c.map_or_else(dash, |c| {
         let label = c.tree.as_ref().map_or(&[][..], |t| &t.label);
         match label {
-            [] => shown(&c.image),
+            [] => crate::image::listed(c).unwrap_or_else(|| shown(&c.image)),
             label => format!("{} ({})", shown(label), shown(&c.image)),
         }
     });

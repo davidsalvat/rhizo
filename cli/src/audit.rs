@@ -332,8 +332,9 @@ impl Log {
     }
 }
 
-/// The log's lock, held until the file returned is dropped.
-fn locked(dir: &Path) -> Result<File, String> {
+/// The lock of `dir`, the log's among others, held until the file returned is
+/// dropped.
+pub fn locked(dir: &Path) -> Result<File, String> {
     let lock = dir.join("lock");
     OpenOptions::new()
         .create(true)

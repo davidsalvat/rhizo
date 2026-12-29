@@ -1,15 +1,15 @@
-//! `rhizo run --image FILE` (design D1 of `add-images`): a cell of a saved
-//! image, made of a template that goes as soon as the cell is there.
+//! `rhizo run --image FILE` (designs D1 and D7 of `add-images`): a cell of a
+//! saved image, from the files of a template that stays loaded.
 
 use super::ask;
+use super::layers::Tree;
 use super::saved::Saved;
-use super::start::{self, Asked};
-use crate::client::{Client, Reply};
+use super::start::{self, Asked, Command, Files};
+use crate::client::{Client, Reply, upgrade};
 use crate::state::{Dir, Info};
-use crate::unfinished::Unfinished;
-use crate::{args, floor, keys, screen, send_load, size};
+use crate::{args, audit, floor, screen, size};
 use rhizo_cell::elf::Machine;
-use rhizo_control::{Body, Placement, Request};
+use rhizo_control::{Body, Error, Request, Run, VERSION};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
@@ -26,104 +26,175 @@ pub struct Image {
 /// Memory a VM needs beside what a template of `bytes` takes while it loads.
 const BESIDE: u64 = 32 << 20;
 
-/// Starts a cell of `image` at `placement` as `run` says: its number, and the
-/// reply to the request that made it, which watches it if `watch`. `whole` is
-/// the placement with what its budgets hold back.
+/// Starts a cell of `image` by `request`, which has what else `run` says: its
+/// number, and the reply to it. The image is loaded unless it is there.
 pub fn start(
     client: &mut Client,
     image: &Image,
     run: &args::Run,
-    files: &[(Vec<u8>, Vec<u8>)],
-    placement: Placement,
-    whole: &Placement,
-    watch: bool,
+    request: Run,
 ) -> Result<(u32, Reply), String> {
+    if client.protocol != VERSION {
+        return Err(upgrade(client.protocol));
+    }
     let at = |e: String| format!("{}: {e}", image.file.display());
     let ask = ask::at_terminal;
-    let bytes = allowed(&client.dir, &client.info, image, run, files, whole, ask).map_err(at)?;
-    let cells = Unfinished::new(&client.dir);
-    let (template, ()) = cells
-        .start(|| {
-            let sent = send_load(client, bytes, true, Placement::root(), Vec::new())?;
-            match sent.body {
-                Body::Cell(template) => Ok((template, ())),
-                other => Err(format!("unexpected reply {other:?}")),
-            }
-        })
-        .map_err(at)?;
-    let reply = client.call(&Request::Fork {
-        cell: template,
-        n: 1,
-        placement,
-        watch,
+    let allowed = Allowed::new(&client.dir, &client.info, image, run, &request, ask);
+    let allowed = allowed.map_err(at)?;
+    let Command { argv, env, files } = allowed.command.clone();
+    let name = image.file.file_name().unwrap_or_default();
+    let request = Request::Run(Run {
+        image: name.to_string_lossy().into_owned().into_bytes(),
+        digest: Some(allowed.saved.digest.0),
+        argv,
+        envp: env,
+        files,
+        ..request
     });
-    // Whatever came of it: the cell keeps its share. The first ends it, the
-    // second takes it out of the list.
-    if cells.end(client, template).is_ok() {
-        let _ = client.call(&Request::Kill(template));
+    let mut reply = client.attempt(&request)?;
+    let missing = |r: &Result<_, (Error, String)>| matches!(r, Err((Error::NoImage, _)));
+    if missing(&reply) {
+        // Whoever else runs it first loads it, and this one waits.
+        let _held = audit::locked(&ask::images(&client.dir)?.0)?;
+        reply = client.attempt(&request)?;
+        if missing(&reply) {
+            allowed.load(client).map_err(at)?;
+            reply = client.attempt(&request)?;
+        }
     }
-    let reply = reply?;
-    match &reply.body {
-        Body::Cells(made) if made.len() == 1 => Ok((made[0], reply)),
+    let reply = match reply {
+        Err((Error::NoMemory, why)) => return Err(why + &super::loaded(client)),
+        reply => reply.map_err(|(_, why)| at(why))?,
+    };
+    match reply.body {
+        Body::Cell(cell) => Ok((cell, reply)),
         other => Err(format!("unexpected reply {other:?}")),
     }
 }
 
-/// The snapshot file of the template, once the operator let the image run.
-/// The file at the image's path is not read again after the question.
-pub(super) fn allowed(
-    dir: &Dir,
-    vm: &Info,
-    image: &Image,
-    run: &args::Run,
-    files: &[(Vec<u8>, Vec<u8>)],
-    placement: &Placement,
-    ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
-) -> Result<Vec<u8>, String> {
-    let kernel = vm.arch.as_str();
-    if kernel != std::env::consts::ARCH {
-        return Err(format!(
-            "the VM is {kernel} and this host {}: images start on a VM of the host's architecture",
-            std::env::consts::ARCH
-        ));
+/// An image the operator let run. The file at its path is not read again for
+/// what was read before the question.
+pub(super) struct Allowed {
+    pub saved: Saved,
+    pub command: Command,
+    machine: Machine,
+    /// Of the VM, in MiB.
+    memory: u64,
+    /// The snapshot file of its template, if the question needed its size.
+    bytes: Option<Vec<u8>>,
+}
+
+impl Allowed {
+    pub fn new(
+        dir: &Dir,
+        vm: &Info,
+        image: &Image,
+        run: &args::Run,
+        request: &Run,
+        ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
+    ) -> Result<Self, String> {
+        let kernel = vm.arch.as_str();
+        if kernel != std::env::consts::ARCH {
+            return Err(format!(
+                "the VM is {kernel} and this host {}: images start on a VM of the host's \
+                 architecture",
+                std::env::consts::ARCH
+            ));
+        }
+        let (arch, machine) = match kernel {
+            "x86_64" => ("amd64", Machine::X86_64),
+            _ => ("arm64", Machine::Aarch64),
+        };
+        let saved = Saved::open(&image.file, arch)?;
+        let bytes = |words: &[String]| -> Vec<Vec<u8>> {
+            words.iter().map(|w| w.as_bytes().to_vec()).collect()
+        };
+        let command = start::command(
+            &saved.config.config,
+            &Asked {
+                entrypoint: image.entrypoint.as_deref().map(str::as_bytes),
+                args: &bytes(&run.args),
+                env: &bytes(&run.env),
+                files: &request.files,
+                dns: &image.dns,
+            },
+        )?;
+        let mut this = Self {
+            saved,
+            command,
+            machine,
+            memory: vm.memory_mib.into(),
+            bytes: None,
+        };
+        let given = ask::given(image, run, &request.placement)?;
+        let of = (&*this.saved.digest.to_string(), kernel);
+        let question = || {
+            let tree = this.saved.tree()?;
+            let bytes = this.template(&tree, Some(&this.command))?;
+            let takes = ask::takes(bytes.len());
+            this.bytes = Some(bytes);
+            Ok(ask::question(
+                image,
+                (&this.saved, &tree),
+                kernel,
+                &takes,
+                &given,
+            ))
+        };
+        ask::agreed(dir, of, question, &given, image, ask)?;
+        if let Some(note) = this.command.note() {
+            screen::warn(&note);
+        }
+        for &server in &image.dns {
+            if let Some(why) = floor::no_dns(vm.floor.as_ref(), &request.placement.egress, server) {
+                screen::warn(&format!("--dns {server}: the cell cannot reach it: {why}"));
+            }
+        }
+        Ok(this)
     }
-    let (arch, machine) = match kernel {
-        "x86_64" => ("amd64", Machine::X86_64),
-        _ => ("arm64", Machine::Aarch64),
-    };
-    let saved = Saved::open(&image.file, arch)?;
-    let tree = saved.tree()?;
-    if tree.left_out_dev() {
-        screen::warn("the image's /dev is left out: a cell has the kernel's");
+
+    /// The snapshot file of its template with the files of `tree`, where
+    /// `command`, if given, is found.
+    fn template(&self, tree: &Tree, command: Option<&Command>) -> Result<Vec<u8>, String> {
+        if tree.left_out_dev() {
+            screen::warn("the image's /dev is left out: a cell has the kernel's");
+        }
+        let files = Files::new(tree)?;
+        if let Some(command) = command {
+            files.found(&self.saved.config.config, command)?;
+        }
+        let bytes = files.template(&self.saved.config.config, self.machine)?;
+        room(bytes.len() as u64, self.memory)?;
+        Ok(bytes)
     }
-    let bytes = |words: &[String]| -> Vec<Vec<u8>> {
-        words.iter().map(|w| w.as_bytes().to_vec()).collect()
-    };
-    let asked = Asked {
-        entrypoint: image.entrypoint.as_deref().map(str::as_bytes),
-        args: &bytes(&run.args),
-        env: &bytes(&run.env),
-        files,
-        dns: &image.dns,
-    };
-    let start = &saved.config.config;
-    let (bytes, note) = start::template(&tree, start, &asked, machine, keys::random()?)?;
-    room(bytes.len() as u64, vm.memory_mib.into())?;
-    if let Some(note) = note {
-        screen::warn(&note);
-    }
-    for &server in &image.dns {
-        if let Some(why) = floor::no_dns(vm.floor.as_ref(), &placement.egress, server) {
-            screen::warn(&format!("--dns {server}: the cell cannot reach it: {why}"));
+
+    /// The snapshot file of its template, whose layers are read now if the
+    /// operator's answer was kept.
+    pub fn file(&mut self) -> Result<Vec<u8>, String> {
+        match self.bytes.take() {
+            Some(bytes) => Ok(bytes),
+            None => self.template(&self.saved.tree()?, None),
         }
     }
-    let takes = ask::takes(bytes.len());
-    let given = ask::given(image, run, placement)?;
-    let question = ask::question(image, (&saved, &tree), kernel, &takes, &given);
-    let of = (&*saved.digest.to_string(), kernel);
-    ask::agreed(dir, of, &question, &given, image, ask)?;
-    screen::warn(&format!("the image takes {takes}"));
-    Ok(bytes)
+
+    /// Loads it, and says what that means.
+    fn load(mut self, client: &mut Client) -> Result<(), String> {
+        let bytes = self.file()?;
+        let (takes, digest) = (size(bytes.len()), self.saved.digest.0);
+        let reply = crate::sent(client, bytes, |size, host| Request::LoadImage {
+            size,
+            host,
+            digest,
+        })?;
+        let Body::Cell(cell) = reply.body else {
+            return Err(format!("unexpected reply {:?}", reply.body));
+        };
+        screen::warn(&format!(
+            "the image stays loaded as {cell} ({takes}) and later runs start from it: `rhizo \
+             kill {cell}` ends it"
+        ));
+        Ok(())
+    }
 }
 
 /// Whether a VM of `memory` MiB can take a template of `bytes` at all: the

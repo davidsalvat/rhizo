@@ -423,11 +423,11 @@ impl Told {
     }
 }
 
-/// The pages of the family's program that nobody writes. They are in use
-/// before the move and no cell counts them; the last to move has them alone,
-/// so it counts them where they are, out of what was set aside for copies of
-/// them, and as many more are free.
-const UNWRITTEN: u64 = 2;
+/// The pages of the family's program that nobody writes: its headers and two
+/// of code. They are in use before the move and no cell counts them; the last
+/// to move has them alone, so it counts them where they are, out of what was
+/// set aside for copies of them, and as many more are free.
+const UNWRITTEN: u64 = 3;
 
 /// A family moves into another domain in the room of one copy, which stays
 /// set aside from each cell to the next (spec `cell-hierarchy`, "A family that
