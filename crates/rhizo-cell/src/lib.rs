@@ -562,6 +562,8 @@ pub mod testing {
         pub kernel_limit: u64,
         /// Frames the kernel keeps for itself: [`Frames::credits`] says no.
         pub kept: Vec<u64>,
+        /// Times [`Frames::over_limit`] was told.
+        pub over_limit: u32,
     }
 
     /// Builds an ELF file of `kind` (2: executable, 3: shared object) with
@@ -630,6 +632,7 @@ pub mod testing {
                 kernel: 0,
                 kernel_limit: u64::MAX,
                 kept: Vec::new(),
+                over_limit: 0,
             }
         }
 
@@ -669,6 +672,10 @@ pub mod testing {
     }
 
     impl Frames for CountingFrames {
+        fn over_limit(&mut self) {
+            self.over_limit += 1;
+        }
+
         fn alloc(&mut self) -> Option<u64> {
             self.take(PageSize::Small)
         }

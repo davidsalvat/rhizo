@@ -1180,7 +1180,8 @@ fn copies_of_a_root_without_room_leave_nothing() {
     let mut host = Host::new();
     let cell = spawn(&mut host, "asker", &[b"secret"]);
     assert!(host.set_limits(cell, quota(8), 0));
-    host.run(|h| h.output(cell) == Some(b"ready\n"));
+    host.run_to_pause(cell, b"ready", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.set_limits(cell, quota(1), 0), "less than it holds");
     let held = |host: &Host| {
         let reserved = crate::cell::reserved();
@@ -1567,6 +1568,7 @@ fn a_copy_wipes_pages_within_its_limit() {
     crate::cell::drop_images();
     let mut copied = |cell: u32, free: u64| {
         let mut held = Vec::new();
+        crate::heap::trim();
         while memory::free_for_cells() > free {
             held.push(memory::alloc_for_cell(1).expect("free"));
         }

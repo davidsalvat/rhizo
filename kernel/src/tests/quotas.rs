@@ -41,6 +41,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_forked_often_goes_on),
     ktest_case!(giving_back_what_others_hold_gives_nothing),
     ktest_case!(copies_given_back_do_not_count),
+    ktest_case!(idle_heap_pages_serve_a_request),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
     ktest_case!(groups_stop_at_the_low_mark),
@@ -419,7 +420,8 @@ fn pages_given_up_in_the_snapshot_stop_counting() {
             ..Quota::NONE
         };
         assert!(host.set_quota(id, quota));
-        host.run(|h| h.output(id) == Some(b"mapped\n"));
+        host.run_to_pause(id, b"mapped", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
         let all = host.counted_frames(id).expect("live");
         assert!(all > size * PAGES, "{all}");
         let snapshot = host.suspend(id).expect("live");
@@ -600,6 +602,41 @@ impl Drop for LeaveFree {
 /// Bytes free for cells.
 fn free_for_cells() -> u64 {
     memory::free_for_cells() * rhizo_mm::FRAME_SIZE
+}
+
+/// Spec `cells`, "Idle pages of the kernel": no frame is free but those the
+/// kernel's heap keeps idle, and they serve cells before a request is
+/// refused, or the kernel's reserve gives it. Asked again and again in vain,
+/// the heap is looked through once at most.
+fn idle_heap_pages_serve_a_request() {
+    const IDLE: u64 = 64;
+    let trims = || crate::heap::TRIMS.load(core::sync::atomic::Ordering::Relaxed);
+    let reserved = |bytes| {
+        let given = memory::set_aside_step(bytes, false);
+        memory::release_aside();
+        given
+    };
+    crate::cell::drop_images();
+    for beside_a_limit in [false, true] {
+        // More than an eighth of what lives, which is when the heap looks.
+        let idle = IDLE.max(crate::heap::stats().live as u64 / 16);
+        let blocks: Vec<_> = (0..4 * idle)
+            .map(|_| alloc::vec![0u8; FRAME_SIZE as usize / 4])
+            .collect();
+        let full = super::shares::Full::new(true);
+        drop(blocks);
+        let bytes = idle / 2 * FRAME_SIZE;
+        let served = match beside_a_limit {
+            false => crate::cell::cells_may_take(bytes),
+            true => crate::cell::hold_past_limit(bytes).is_some() && reserved(bytes),
+        };
+        let before = trims();
+        let asked = (0..1_000).any(|_| crate::cell::cells_may_take(4 * idle * FRAME_SIZE));
+        let looked = trims() - before;
+        full.free();
+        assert!(served, "beside a limit: {beside_a_limit}");
+        assert!(!asked && looked <= 1, "looked through {looked} times");
+    }
 }
 
 /// Starts a `hog` with `args` and runs it until it is refused; it keeps

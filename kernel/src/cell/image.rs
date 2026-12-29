@@ -19,42 +19,122 @@ static IMAGES: Global<Images<KEPT_IMAGES>> = Global::new(Images::new());
 /// go on holding those pages, which would no longer be public: a cell of it
 /// that changes domain would then need a copy of them.
 fn spare(root: u64) -> bool {
-    surplus(root) == 0
+    frees(root).is_ok()
 }
 
-/// Frames of the image kept at `root` that cells map beyond those its end
-/// would free.
-fn surplus(root: u64) -> u64 {
+/// The frames the end of the image kept at `root` would free, or, if it is
+/// not [`spare`], those that cells map beyond them.
+fn frees(root: u64) -> Result<u64, u64> {
     let pt = PageTable::<Format>::from_root(root);
     // One lock for the whole walk, which counts every page.
     let (shared, own) =
         SHARED.with(|refs| pt.shared_and_own(&DirectMap, |phys, size| refs.is_shared(phys, size)));
-    shared.saturating_sub(own) / FRAME_SIZE
+    match shared > own {
+        true => Err((shared - own) / FRAME_SIZE),
+        false => Ok(own / FRAME_SIZE),
+    }
 }
 
-/// What `Refs::dropped` must reach before an image that [`drop_spare`] left
-/// can be [`spare`]: 0 once an image was added. Only used under the
-/// [`IMAGES`] lock.
-static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+/// What a drop would have freed when one was last refused (design D3 of
+/// `drop-only-what-serves`): at most `most` frames then, and one more for
+/// each reference dropped since `at` (`Refs::dropped`), until that reaches
+/// `until`, when an image cells mapped may have become [`spare`], or until
+/// something is loaded ([`look_again`]). A cell that waits for memory has none
+/// looked for before `due`, unless it lacks no more than `most`.
+struct Looked {
+    most: u64,
+    at: u64,
+    until: u64,
+    due: u64,
+}
 
-/// Drops the [`spare`] images. A cell that lets go of a page takes it from
-/// what cells map and adds it to what the image's end would free, so an
-/// image with a surplus of `n` frames is not spare before `n / 2` were let
-/// go: until then nothing is walked, and a cell whose allocations fail in a
-/// loop costs no walk each (design D3 of `keep-mapped-images`).
-fn drop_spare(images: &mut Images<KEPT_IMAGES>) {
-    let dropped = SHARED.with(|refs| refs.dropped);
-    if dropped < NEXT_LOOK.load(Ordering::Relaxed) {
-        return;
-    }
-    let mut least = u64::MAX;
+/// Taken with [`IMAGES`] or [`PAGES`] held, or neither.
+static LOOKED: Global<Looked> = Global::new(Looked {
+    most: 0,
+    at: 0,
+    until: 0,
+    due: 0,
+});
+
+/// The least time between two looks in vain for cells that wait (design D5 of
+/// `drop-only-what-serves`): others may load programs all the time.
+const WAIT_NS: u64 = 1_000_000_000;
+
+/// Looks in vain for cells that wait (tests).
+#[cfg(feature = "ktest")]
+pub(super) static IN_VAIN: AtomicU64 = AtomicU64::new(0);
+
+/// Something was loaded that a drop may free.
+pub(super) fn look_again() {
+    LOOKED.with(|l| l.until = 0);
+}
+
+/// Drops of what is kept loaded as much as frees `missing` frames, and
+/// nothing if all of it would not: file pages no cell maps first, each
+/// filled again by one copy, then the [`spare`] images, the least recently
+/// used first. Returns whether it dropped something. `waits`: for a cell that
+/// waits for memory and tries again.
+///
+/// Measured and dropped under one hold of both locks, so two CPUs never
+/// count on the same frames; another may take those freed, and the caller
+/// looks again.
+#[cold]
+#[inline(never)]
+fn give_way(missing: u64, waits: bool) -> bool {
+    IMAGES.with(|images| {
+        let dropped = SHARED.with(|refs| refs.dropped);
+        let refused = LOOKED.with(|l| {
+            dropped < l.until && missing > l.most.saturating_add(dropped - l.at)
+                || waits && missing > l.most && now_ns() < l.due
+        });
+        if missing == 0 || refused {
+            return false;
+        }
+        PAGES.with(|pages| {
+            let frames = &mut ImageFrames::default();
+            let unused = pages.unused(missing, frames);
+            let (mut all, mut least) = (unused, u64::MAX);
+            for root in images.roots().take_while(|_| unused < missing) {
+                match frees(root) {
+                    Ok(own) => all += own,
+                    Err(surplus) => least = least.min(surplus),
+                }
+            }
+            if all < missing {
+                // An image with a surplus of `n` frames is not spare before
+                // `n / 2` references went.
+                let until = dropped.saturating_add(least.div_ceil(2));
+                LOOKED.with(|l| {
+                    *l = Looked {
+                        most: all,
+                        at: dropped,
+                        until,
+                        due: if waits { now_ns() + WAIT_NS } else { l.due },
+                    }
+                });
+                #[cfg(feature = "ktest")]
+                IN_VAIN.fetch_add(u64::from(waits), Ordering::Relaxed);
+                return false;
+            }
+            let given = pages.give(missing, frames);
+            drop_spare(images, missing.saturating_sub(given));
+            true
+        })
+    })
+}
+
+/// Drops [`spare`] images, the least recently used first, until that freed
+/// `missing` frames. Those after are not looked at.
+fn drop_spare(images: &mut Images<KEPT_IMAGES>, missing: u64) {
+    let mut given = 0;
     images.take_spare(
         |root| {
-            let surplus = surplus(root);
-            if surplus > 0 {
-                least = least.min(surplus);
-            }
-            surplus == 0
+            let own = match given < missing {
+                true => frees(root).ok(),
+                false => None,
+            };
+            given += own.unwrap_or(0);
+            own.is_some()
         },
         |root| {
             space::destroy(
@@ -64,21 +144,44 @@ fn drop_spare(images: &mut Images<KEPT_IMAGES>) {
             );
         },
     );
-    NEXT_LOOK.store(dropped.saturating_add(least.div_ceil(2)), Ordering::Relaxed);
 }
 
-/// Drops every [`spare`] image kept loaded and every file page kept whose
-/// dropping frees memory (design D3 of `close-cross-cell-leaks`). Pages
-/// that cells map stay kept. Whoever is short of memory tries again after
-/// it, whatever it dropped: another CPU may have dropped it all while this
-/// one waited for the locks.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "also used by in-kernel tests")
-)]
+/// Drops every [`spare`] image kept loaded and every file page kept that no
+/// cell maps: for tests and benchmarks.
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn drop_images() {
-    IMAGES.with(drop_spare);
+    IMAGES.with(|images| drop_spare(images, u64::MAX));
     PAGES.with(|pages| pages.trim(&mut ImageFrames::default()));
+}
+
+/// `take`, refused before, again: with the idle pages of the kernel's heap
+/// (design D6 of `drop-only-what-serves`), then each time what is kept loaded
+/// gives way by what is still `missing` (D2). Tried once more when nothing
+/// gives way: another CPU may have freed frames while this one waited for the
+/// locks. `waits` as for [`give_way`].
+pub(super) fn giving_way<T>(
+    waits: bool,
+    missing: impl Fn() -> u64,
+    mut take: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    if let Some(taken) = crate::heap::trimmed_for(&mut take) {
+        return Some(taken);
+    }
+    while give_way(missing(), waits) {
+        if let Some(taken) = take() {
+            return Some(taken);
+        }
+    }
+    take()
+}
+
+/// [`giving_way`], waiting for the blocks under a balloon report too
+/// ([`memory::after_report`]).
+pub(super) fn or_giving_way<T>(
+    missing: impl Fn() -> u64,
+    take: impl Fn() -> Option<T>,
+) -> Option<T> {
+    memory::after_report(|| giving_way(false, &missing, &take))
 }
 
 /// Whether CPU 1 gets a frame from [`KernelFrames`] when its first try
@@ -134,26 +237,34 @@ pub(super) fn image_frames() -> Vec<u64> {
     frames
 }
 
-/// Sets memory aside for a copy a cell is about to make, dropping the images
-/// kept loaded if that is what it takes ([`memory::set_aside`]).
+/// Sets memory aside for a copy a cell is about to make, dropping what is
+/// kept loaded if that serves it ([`memory::set_aside`]).
 pub(super) fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
-    memory::set_aside(bytes, counted, holds) || {
-        drop_images();
-        memory::after_report(|| memory::set_aside(bytes, counted, holds).then_some(())).is_some()
-    }
+    memory::set_aside(bytes, counted, holds) || set_aside_giving_way(bytes, counted, holds)
 }
 
-/// Sets memory aside for a root or a volume, dropping the images kept loaded if
-/// that is what it takes ([`memory::admit`]).
+#[cold]
+#[inline(never)]
+fn set_aside_giving_way(bytes: u64, counted: u64, holds: u64) -> bool {
+    let missing = || match bytes {
+        0 => memory::missing_counted(counted),
+        _ => memory::missing(bytes, holds),
+    };
+    let take = || memory::set_aside(bytes, counted, holds).then_some(());
+    or_giving_way(missing, take).is_some()
+}
+
+/// Sets memory aside for a root or a volume, dropping what is kept loaded if
+/// that serves it ([`memory::admit`]).
 pub(super) fn admit(bytes: u64) -> bool {
     memory::admit(bytes) || {
-        drop_images();
-        memory::after_report(|| memory::admit(bytes).then_some(())).is_some()
+        let take = || memory::admit(bytes).then_some(());
+        or_giving_way(|| memory::missing(bytes, 0), take).is_some()
     }
 }
 
-/// Whether cells may take `bytes` more, dropping the images kept loaded if
-/// that is what it takes (design D4 of `add-image-cache`). Not inlined:
+/// Whether cells may take `bytes` more, dropping what is kept loaded if
+/// that serves it (design D4 of `add-image-cache`). Not inlined:
 /// its callers keep the shape they had before the wait for a report.
 #[inline(never)]
 pub(crate) fn cells_may_take(bytes: u64) -> bool {
@@ -165,9 +276,17 @@ pub(crate) fn cells_may_take(bytes: u64) -> bool {
 #[inline(never)]
 pub(crate) fn cell_may_hold(bytes: u64, holds: u64) -> bool {
     memory::cell_may_hold(bytes, holds) || {
-        drop_images();
-        memory::after_report(|| memory::cell_may_hold(bytes, holds).then_some(())).is_some()
+        let fits = || memory::cell_may_hold(bytes, holds).then_some(());
+        or_giving_way(|| memory::missing(bytes, holds), fits).is_some()
     }
+}
+
+/// [`cell_may_hold`] for a parked cell that waits and tries again: it does not
+/// wait for a report, and looks for what may go in vain once in [`WAIT_NS`],
+/// whichever cells wait.
+pub(super) fn waiting_cell_may_hold(bytes: u64, holds: u64) -> bool {
+    let fits = || memory::cell_may_hold(bytes, holds).then_some(());
+    fits().is_some() || giving_way(true, || memory::missing(bytes, holds), fits).is_some()
 }
 
 /// A space of its own holding the segments of the executable `data`, parsed
@@ -197,7 +316,7 @@ pub(super) fn image_space(
                     &mut ImageFrames::default(),
                 );
             }
-            NEXT_LOOK.store(0, Ordering::Relaxed);
+            look_again();
             copy_image(images, key, image, used)
         })
         .ok_or(ElfError::OutOfMemory)
@@ -220,7 +339,7 @@ fn copy_image(
         return Some(copy);
     }
     images.remove(key);
-    drop_spare(images);
+    drop_spare(images, u64::MAX);
     Some(kept)
 }
 
