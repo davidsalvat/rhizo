@@ -5,8 +5,9 @@
 use super::layers::{Dir, Tree, What};
 use super::saved::Start;
 use crate::shown;
-use rhizo_abi::{ExecError, FilePages, exec, first_line, own_copy};
-use rhizo_cell::elf::{ElfError, Machine};
+use rhizo_abi::start::{Lookup, NoStart, is_shell};
+use rhizo_abi::{FilePages, exec, own_copy};
+use rhizo_cell::elf::Machine;
 use rhizo_cell::space::WxRanges;
 use rhizo_fs::{Error, Fs, Kept, Kind, Page, Place};
 use rhizo_hal::{PhysicalMemory, Tlb};
@@ -20,9 +21,6 @@ use std::net::Ipv4Addr;
 const PATH: &[u8] = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The name `uname` gives.
 const HOSTNAME: &str = "rhizo";
-/// Programs whose scripts start others: not until a cell can (design D8).
-const SHELLS: [&[u8]; 6] = [b"sh", b"ash", b"bash", b"dash", b"ksh", b"zsh"];
-
 /// What the command line says of the program and its files.
 #[derive(Debug, Default)]
 pub struct Asked<'a> {
@@ -67,12 +65,6 @@ pub fn template(
         Machine::Aarch64 => captured::<Aarch64>(&fs, &program, machine, random),
     }?;
     Ok((bytes, shell))
-}
-
-/// Whether a word of `text` names a shell: `/bin/sh`, `/usr/bin/env sh`.
-fn is_shell(text: &[u8]) -> bool {
-    let mut words = text.split(|b| matches!(b, b' ' | b'\t'));
-    words.any(|w| SHELLS.contains(&w.rsplit(|&b| b == b'/').next().unwrap_or_default()))
 }
 
 /// The files the cell starts with, in its working directory, and its
@@ -191,45 +183,21 @@ fn program(fs: &Fs, image: &Start, asked: &Asked<'_>) -> Result<Program, String>
     if argv.iter().chain(&env).any(|s| s.contains(&0)) {
         return Err("a zero byte in the image's command or environment".into());
     }
-    let Some(first) = argv.first() else {
+    if argv.is_empty() {
         return Err("the image names no command: give one after `--`".into());
-    };
-    let file = found(fs, first, value(&env, b"PATH").unwrap_or_default())
-        .ok_or_else(|| format!("the image has no program {}", shown(first)))?;
-    let head = fs.held_file(None, &file).map_err(|e| at(&file, e))?.page(0);
-    let Some(line) = head.bytes().strip_prefix(b"#!") else {
-        return Ok(Program { file, argv, env });
-    };
-    let bad = || format!("{} names no interpreter after `#!`", shown(&file));
-    let (interpreter, arg) = first_line(line).ok_or_else(bad)?;
-    if is_shell(&interpreter) || arg.as_ref().is_some_and(|a| is_shell(a)) {
-        return Err(format!(
-            "{} is a script of a shell, which starts other programs, and a cell runs one: name \
-             the program with `--entrypoint`",
-            shown(&file)
-        ));
     }
-    let script = [Some(interpreter.clone()), arg, Some(file)];
-    argv.splice(..1, script.into_iter().flatten());
-    Ok(Program {
-        file: interpreter,
-        argv,
-        env,
-    })
+    let mut lookup = Lookup::new(argv, value(&env, b"PATH").unwrap_or_default());
+    let found = loop {
+        if let Some(found) = lookup.step(fs) {
+            break found.map_err(refused)?;
+        }
+    };
+    let (file, argv) = (found.file, found.argv);
+    Ok(Program { file, argv, env })
 }
 
-/// The file a command `name` starts.
-fn found(fs: &Fs, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-    let is_file = |p: &Vec<u8>| fs.stat(None, p).is_ok_and(|s| s.kind == Kind::File);
-    if name.contains(&b'/') {
-        return Some(name.to_vec()).filter(is_file);
-    }
-    let dirs = path.split(|&b| b == b':');
-    let mut files = dirs.map(|dir| match dir {
-        b"" => name.to_vec(),
-        dir => [dir, b"/", name].concat(),
-    });
-    files.find(is_file)
+fn refused(why: NoStart) -> String {
+    shown(why.to_string().as_bytes())
 }
 
 /// The name of `NAME=VALUE`.
@@ -256,18 +224,6 @@ fn captured<F: EntryFormat>(
     machine: Machine,
     random: [u8; 16],
 ) -> Result<Vec<u8>, String> {
-    let refused = |e| {
-        let why = match e {
-            ExecError::Elf(ElfError::NotElf) => "is no program".into(),
-            ExecError::Elf(ElfError::BadInterpreter) => {
-                "needs a dynamic linker that is not there, or no good one".into()
-            }
-            ExecError::Elf(ElfError::OutOfMemory) => "is too large to start".into(),
-            ExecError::Elf(e) => format!("cannot start: {e:?}"),
-            ExecError::File(e) => format!("cannot be read: {e:?}"),
-        };
-        format!("{} {why}", shown(&program.file))
-    };
     let argv: Vec<&[u8]> = program.argv.iter().map(Vec::as_slice).collect();
     let env: Vec<&[u8]> = program.env.iter().map(Vec::as_slice).collect();
     let (mut mem, mut frames) = (Flat(vec![0; Bump::END as usize]), Bump(FRAME_SIZE));
@@ -285,7 +241,7 @@ fn captured<F: EntryFormat>(
         &env,
         random,
     )
-    .map_err(refused)?;
+    .map_err(|e| refused(NoStart::Refused(program.file.clone(), e)))?;
     let snapshot = Snapshot::capture::<F>(
         machine,
         &cell,
