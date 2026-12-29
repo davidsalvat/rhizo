@@ -35,12 +35,18 @@ no other. It SHALL run as user 0 and have no input.
 
 ### Requirement: The kernel's directory is the kernel's
 `/run/rhizo` of an image's cell SHALL hold what the kernel puts there for any
-new cell and nothing of the image. An image where `/run` is not a directory
-SHALL be refused before anything is sent to the kernel.
+new cell and nothing of the image. An image where `/run` is not a directory,
+or where the layers, the working directory or the files of the command line
+make a `/run/rhizo`, by any path, SHALL be refused before anything is sent to
+the kernel.
 
 #### Scenario: A link in its place
 - **WHEN** an image has `/run` as a link to `/opt`, and a file `/opt/rhizo/kernel`
 - **THEN** it is refused, saying that `/run` is no directory, and no template is made
+
+#### Scenario: Through a link
+- **WHEN** an image has `/var/run` as a link to `/run`, and the working directory `/var/run/rhizo/chan`
+- **THEN** it is refused, saying that `/run/rhizo` is the kernel's, and no template is made
 
 ### Requirement: Layers are merged in memory
 The host SHALL build the image's files from its layers in memory and SHALL

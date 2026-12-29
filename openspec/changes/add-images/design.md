@@ -91,6 +91,8 @@ refuses the image.
    the name `rhizo`, which `uname` gives too. `resolv.conf` has the addresses
    of `--dns <address>` and is empty without: a resolver is a way out in
    names, so it is asked for, and `--dns` opens nothing in the egress policy.
+   It takes addresses only. If the policy given does not let the cell reach
+   port 53 of one by UDP, `rhizo` says so in one line and goes on.
    `--file` writes come after these.
 3. **The working directory** is made if missing, as Docker does, `/` without
    one.
@@ -105,12 +107,38 @@ refuses the image.
    without this step the cell would have none, or the image's. The layers
    cannot bring one (D4). Where `/run` is a link or a file, `rhizo_dir` fails
    and the image is refused: a link would lead programs that ask
-   `/run/rhizo/kernel` to a file the image chose. It comes last, so that
-   neither the working directory nor `--file` can put anything there.
+   `/run/rhizo/kernel` to a file the image chose. The step comes last, and
+   **`/run/rhizo` must not exist when it starts**, or the image is refused:
+   `rhizo_dir` takes over a directory it finds, with the names in it. The
+   working directory and `--file` could have made one, also through a link,
+   as `/var/run/rhizo/chan` does with the usual `/var/run` to `/run`.
 6. **The program.** `rhizo_abi::exec`, as the kernel's `spawn_file`, in a flat
    memory of at most 512 MiB; past it, the program is too large. Then
    `Snapshot::capture` and `export`. No code of the image runs on the host: its
    ELF headers are read, by the reader that takes them from cells.
+
+**Hostile headers on the host.** Of the crates this runs, `rhizo-abi`,
+`rhizo-fs`, `rhizo-snapshot` and `rhizo-net` have no `unsafe`. That of
+`rhizo-cell` swaps the threads of a cell, and there is one; that of `rhizo-mm`
+is the kernel's heap and the counts of its frames, which `rhizo` does not use.
+Left are the bounded reads of `rhizo_hal::index`, sound by the check against
+the slice's length in the same function, whoever calls. The flat memory is a
+`Vec` behind checked slices, without `unsafe`: an address past its end would
+stop `rhizo`, not read or write elsewhere. A fuzz test changes bytes of a
+program: a snapshot that decodes, or an error, never a panic.
+
+**Architectures.** The part of the image for the kernel's architecture is
+taken, and an image without one is refused, naming those it has. `rhizo` on one
+architecture and its kernel on another: refused in one line.
+
+**Failures halfway.** From the load until the copy runs, the template is one of
+the command's unfinished cells, as a module's (`Unfinished`): any error, and
+`SIGINT`, `SIGTERM` or `SIGHUP`, end it before `rhizo` exits. A signal during
+the load waits for the kernel's answer, which gives the number to end. A
+transfer that breaks makes no template. `SIGKILL` leaves it, as it leaves a
+module's: `rhizo ps` lists it, and `rhizo kill` or `down` ends it. Only the
+kernel's own command of phase 3, which needs no template between two requests,
+closes that.
 
 ### What crosses, and what the kernel checks
 
@@ -132,7 +160,7 @@ file from anyone.
 
 | | |
 |---|---|
-| Environment | the image's `ENV`, then `--env` over it. `PATH` as Docker's default if neither has one, `HOME=/root` and `HOSTNAME=rhizo` likewise. Nothing of the host's environment. A name or value with a zero byte refuses the image |
+| Environment | the image's `ENV`, then `--env` over it. `PATH` as Docker's default if neither has one, `HOME=/root` and `HOSTNAME=rhizo` likewise. Nothing of the host's environment. Of a name given twice, the last value, once. An entry without `=` or without a name, or with a zero byte, refuses the image |
 | User | user 0, whatever `USER` says; shown as not kept (D5). The files are its own, as in every cell |
 | Ports | none from `EXPOSE`; shown as not kept. `--publish` opens one, as for any cell |
 | Volumes, health check, stop signal | none; shown as not kept |
@@ -144,7 +172,10 @@ file from anyone.
 the host's generator when the file is made, so the cells of one file have the
 same, as the copies of any template do. A program in one of them thereby
 knows the canary of another. `getrandom` is the kernel's and differs in each.
-Phase 3 starts every cell anew and ends this.
+Phase 3 starts every cell anew and ends this. **Phase 4, which takes anyone's
+image by name, does not open before that.** The addresses of the program, its
+stack and its mappings are the same too, and stay so: Rhizo gives every cell
+the same ones and has no address-space randomization.
 
 In task 2.3 the template goes once its copy runs; keeping it, and its file, comes
 with the operator's answer (task 2.4).
