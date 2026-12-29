@@ -5,43 +5,15 @@ on:
     paths: [probe/owner]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      RHIZO_NODE: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup
-        with:
-          sources: "true"
-      - run: |
-          set -e
-          mkdir out; git worktree add -f ../T 9f09d1d; mkdir -p ../T/target; cp -r target/cpython target/tools ../T/target/ 2>/dev/null || true
-          python3 probe/xt.py ../T x; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask out/xt
-          for k in $(cat probe/points); do
-            (cd ../T && git checkout -q -f "$k" && git clean -qfd)
-            python3 probe/order.py ../T cut; python3 probe/xt.py ../T
-            (cd ../T && cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
-            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$k"; echo "$k $(sha256sum "out/$k" | cut -c1-12) $SECONDS"
-          done
-          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 4
-      - uses: actions/upload-artifact@v4
-        with:
-          name: owner-out
-          path: out
-          retention-days: 7
   time:
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 220
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [7, 8, 9, 10, 11]
     env:
       RHIZO_NODE: "1"
     steps:
@@ -63,6 +35,8 @@ jobs:
         with:
           name: owner-out
           path: out
+          run-id: 52488365637
+          github-token: ${{ github.token }}
       - if: steps.cpu.outputs.own
         run: |
           sudo chmod 666 /dev/kvm; chmod +x out/*
