@@ -799,6 +799,26 @@ fn links_are_encoded() {
     assert!(back.charged() + TARGET_MAX as u64 <= fs.charged());
 }
 
+/// Files read back beside a template's count their links as they did: with
+/// the template's whole table, with some of its links and one of their own,
+/// and with one of its links gone.
+#[test]
+fn links_count_alike_beside_a_template() {
+    let mut template = Fs::new();
+    template.symlink(b"usr/bin", None, b"/bin").unwrap();
+    template.symlink(b"usr/lib", None, b"/lib").unwrap();
+    let base = Base::new(template.clone());
+    let mut more = template.clone();
+    more.symlink(b"/etc/mine", None, b"/mine").unwrap();
+    let mut fewer = template.clone();
+    fewer.unlink(None, b"/lib", false).unwrap();
+    for fs in [template, more, fewer] {
+        let back = Fs::decode_trusted_sharing(&encoded(&fs), &base).unwrap();
+        assert_eq!(back.charged(), fs.charged());
+        assert_eq!(encoded(&back), encoded(&fs));
+    }
+}
+
 /// Spec `snapshots`, "A forged target": refused, as is a link held open.
 #[test]
 fn forged_links_are_refused() {
