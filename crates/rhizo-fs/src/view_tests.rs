@@ -13,6 +13,7 @@ const RW: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 /// As on Linux, asking to make what a read-only view already has, the
 /// directory `dir` and its first file, is no change: `mkdir` and `O_EXCL`
@@ -63,6 +64,7 @@ const RDONLY: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 const DIR: OpenFlags = OpenFlags {
     directory: true,
@@ -83,7 +85,7 @@ impl Lock for Mutex<Tree> {
     }
 }
 
-fn lock(tree: Tables) -> Box<dyn Lock> {
+pub(super) fn lock(tree: Tables) -> Box<dyn Lock> {
     Box::new(Mutex::new(Tree::new(tree)))
 }
 
@@ -927,7 +929,7 @@ fn live_view_kept_by_its_owners() {
         let mut bytes = Vec::new();
         fs.encode(&mut bytes);
         let mut back = Fs::decode(&bytes).unwrap();
-        back.forget_detached();
+        back.forget_detached(lock);
         assert_eq!(read_all(&mut back, b"/work/mine").unwrap(), mine);
     }
     assert!(read_all(&mut receiver, b"/v/mine").is_err());
@@ -1021,7 +1023,7 @@ fn live_view_encoded_and_attached() {
     assert_eq!(read_all(&mut r2, b"/mine").unwrap(), b"M");
     // Forgotten: the decoded files stay the owner's own, apart from the
     // volume.
-    o3.forget_detached();
+    o3.forget_detached(lock);
     assert!(o3.detached().is_empty() && !o3.has_detached());
     write_file(&mut o3, b"/work/c", b"C3").unwrap();
     assert_eq!(read_all(&mut owner, b"/work/c").unwrap(), b"C");
@@ -1064,7 +1066,7 @@ fn forged_view_encodings_refused() {
     let mut o = Vec::new();
     owner.encode(&mut o);
     let end = kind_at(&o, 2) - 1; // `/work` is inode 1
-    assert_eq!(o[end - 2..end], [1, 1], "write, owner");
+    assert_eq!(o[end - 2..end], [1, 2], "write, owner");
     o[end - 1] = 0;
     assert!(Fs::decode(&o).is_err(), "another's mount point with files");
 }

@@ -56,7 +56,7 @@ impl Lock for Spin {
     }
 }
 
-fn spin(tree: Tables) -> Box<dyn Lock> {
+pub(super) fn spin(tree: Tables) -> Box<dyn Lock> {
     Box::new(Spin(Global::new(Tree::new(tree))))
 }
 
@@ -223,7 +223,7 @@ impl Host {
             .ok_or(CapError::NotFound)?
             .map_err(refused)?;
         self.with_live(receiver, |l| {
-            l.fs.mount_snapshot(at, &view)?;
+            changes::count_names(l, |l| l.fs.mount_snapshot(at, &view))?;
             l.cell.exposed = true;
             Ok(())
         })
@@ -301,7 +301,7 @@ impl Host {
         let volume = volume(view).ok_or(CapError::NotFound)?;
         let (g, owners) = self.view_grant(view, receiver, write, label)?;
         let mounted = self.with_live(receiver, |l| {
-            l.fs.mount_live(at, &volume, write)?;
+            changes::count_names(l, |l| l.fs.mount_live(at, &volume, write))?;
             l.cell.exposed = true;
             Ok(())
         });
@@ -683,6 +683,7 @@ impl Host {
             h.socket.filter(|_| volume).map(|at| at as usize)
         };
         let mut kept: Vec<usize> = handles.handles.iter().filter_map(stored).collect();
+        kept.extend(fs.marked()); // links in it may be another cell's
         kept.sort_unstable();
         fs.keep_detached(&kept);
         let volumes = all_volumes();

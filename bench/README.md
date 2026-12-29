@@ -96,7 +96,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.file_write_read_us/rhizo/<vmm>` | timing | The `filer` cell creating a file, writing 1 MiB in 64 KiB writes and reading it back, spawn to exit |
 | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
 | `cell.copy_rewrites_files_insns/rhizo/<vmm>-icount` | count | A copy of a cell, both with a memory limit, made, writing again the 4 MiB file it shares with its source, and ended (`count-inherited-memory` 3.1); no baseline yet, so not gated |
-| `cell.make_file_insns/rhizo/<vmm>-icount` | count | Making a file (`open` with `O_CREAT`) in the files of a cell that holds 3,000 in 60 directories, the mean of 16: what it takes may not grow with them; no baseline yet, so not gated |
+| `cell.make_file_insns/rhizo/<vmm>-icount` | count | Making a file (`open` with `O_CREAT`) in the files of a cell that holds 3,000 in 60 directories, the mean of 16: what it takes may not grow with them |
 | `cell.pipe_rtt_ns/rhizo/<vmm>` | timing | The `piper` cell writing one byte into a pipe and reading it back (two system calls), per round trip over 2000 |
 | `cell.loopback_rtt_us/rhizo/<vmm>` | timing | The two threads of a `loopback pair` cell exchanging a 64-byte message over TCP on 127.0.0.1, per round trip over 200, counted from the moment its server thread waits in `accept` and the host wakes its client (each side blocks in `read`, wakes, and the other runs). Cells have no shared loopback network since `add-cell-hierarchy` (design D5): before it, the figure was two cells and included a switch between them |
 | `cell.tcp_resume_us/rhizo/<vmm>` | timing | A `loopback pair PORT twice` cell suspended right after its client thread's first round trip with its server thread, both ends of the connection parked in the kernel: lazy resume until the client has made its second 64-byte round trip on the same connection and the cell exited (against `cell.resume_us` and `cell.loopback_rtt_us`; two cells before `add-cell-hierarchy`) |
@@ -628,6 +628,14 @@ offers: `cell.switch_ns`, `cell.switch_untagged_ns`, `cell.run_us` and
 `cell.spawn_us` hold the medians of three runs (51492762035, 51501434425
 and 51504793977), not the five of a learned class. Their gates stayed.
 
+`cell.save_diff_us`, `laptop.resume_us` and
+`workload.agent_suspend_resume_us` were lowered by hand, here and in the
+default, once main had long read far less: the medians of the class's first
+five runs since #979 (52294823473, 52320374758, 52368114152, 52377318518 and
+52420423508). The gate of the last went from 6 to 11 %, twice the spread of
+those runs. The class got its own p99 values on Cloud Hypervisor then
+(`density.sched_p99_us`, `density.wake_p99_us`).
+
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first
 run that recorded its runner landed on it, an `Intel(R) Xeon(R) 6975P-C`
@@ -641,8 +649,17 @@ median of the `intel-xeon-6975p-c` runs (`cell.run_us`, the agent turns,
 runs, as the default stores a median; the threshold is the default's.
 `cell.suspend_us` is there too, lower than the default: the class runs it
 faster since the suspends come before the exports (design D5 of
-`report-what-stays-free`). Everything else on that class gates against
-the default.
+`report-what-stays-free`). It also holds its own `cell.save_diff_us`,
+`cell.spawn_us`, `cell.resume_touch_us`, `laptop.resume_us`,
+`workload.agent_suspend_resume_us`, `workload.dynamic_run_us` and the p50 and
+p99 of `density.sched` and `density.wake`: medians of five runs (52300219422,
+52335616465, 52393730756, 52395062130 and 52420779955), but for the two p99
+on Cloud Hypervisor, set higher so that twice the spread of the five fits.
+Everything else on that class gates against the default.
+
+The default's p99 of `density.sched` and `density.wake` judge unknown classes
+only: they are the highest that main read on any class from run 52294823473
+to 52447837665.
 
 ### Figures with two levels (change `gate-lowest-boot`)
 
@@ -782,6 +799,10 @@ and commit the result before trusting the numbers. To try once before
 pinning: `RHIZO_ALLOW_UNPINNED=1 cargo xtask bench`.
 
 ## Updating a baseline
+
+A change that is taken back needs the same whole paired bench as one that
+goes in: both kernels in turns on the same machines, every metric looked at.
+What it gave since may not be what it was made for.
 
 A baseline changes only on purpose, in a pull request that explains why:
 

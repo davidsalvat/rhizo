@@ -313,6 +313,10 @@ impl Volume {
         self.0.written.load(Ordering::Relaxed)
     }
 
+    fn set_written(&self) {
+        self.0.written.store(true, Ordering::Relaxed);
+    }
+
     /// Sets the bytes the volume may hold, data blocks and names (what the
     /// owner's budget leaves it, which the kernel follows): past it, writes
     /// and new names fail with `ENOSPC`. What it holds already stays.
@@ -469,6 +473,18 @@ impl Volume {
 /// side changes them.
 #[derive(Debug, Clone)]
 pub struct Subtree(Vec<Arc<Inode>>);
+
+impl Subtree {
+    /// What a mount of it adds to the [`names`](Tables::names) of the files
+    /// it is mounted in, but its mount point's.
+    pub fn names(&self) -> u64 {
+        let names = |i: &Arc<Inode>| match &i.node {
+            Node::Dir { entries, .. } => names_of(entries),
+            node => links::target_of(node),
+        };
+        self.0.iter().map(names).sum()
+    }
+}
 
 /// Where a view is mounted, and what it is.
 #[derive(Debug, Clone)]
@@ -632,6 +648,18 @@ impl Drop for ViewFd {
     }
 }
 
+/// A live mount point of decoded files that no volume is attached to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Detached {
+    pub(crate) at: Ino,
+    /// Whether it was writable.
+    pub(crate) write: bool,
+    /// Whether the cell owned the volume.
+    pub(crate) owner: bool,
+    /// Whether it did and another cell ever could write there.
+    pub(crate) written: bool,
+}
+
 /// A cell's views: its mounts and what is open through its live ones.
 /// Boxed in [`Tables`], absent until the first mount.
 #[derive(Debug, Default)]
@@ -646,7 +674,7 @@ pub(crate) struct Views {
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
     /// volume to it or forgets them ([`Tables::detached`]).
-    pub(crate) detached: Vec<(Ino, bool, bool)>,
+    pub(crate) detached: Vec<Detached>,
     /// What to open again on the volumes attached to those.
     pub(crate) reopen: Vec<Reopen>,
     /// In the tree of a volume on disk, which mounts nothing: its disk.
@@ -825,7 +853,7 @@ impl Fs {
         let mounts = self.views().map_or(&[][..], |v| &v.mounts);
         let live = mounts.iter().flatten().filter_map(|m| m.live.as_ref());
         for live in live.filter(|l| l.owner && !l.alone) {
-            live.volume.0.written.store(true, Ordering::Relaxed);
+            live.volume.set_written();
         }
     }
 
@@ -991,7 +1019,7 @@ impl Tables {
     }
 
     /// Runs `f`, which reads, on the volume of live mount `m`.
-    fn read_volume<R>(&self, m: u32, f: impl FnOnce(&Tables) -> Result<R>) -> Result<R> {
+    pub(super) fn read_volume<R>(&self, m: u32, f: impl FnOnce(&Tables) -> Result<R>) -> Result<R> {
         self.live(m).volume.read(|t| {
             t.disk_works()?;
             f(t)
@@ -1109,8 +1137,14 @@ impl Tables {
             .inspect_err(|_| self.free_desc(desc))
     }
 
-    pub(crate) fn stat_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<Stat> {
-        let mut stat = self.read_volume(m, |t| t.stat(base, rest))?;
+    pub(crate) fn stat_view(
+        &self,
+        m: u32,
+        base: Option<Fd>,
+        rest: &[u8],
+        follow: bool,
+    ) -> Result<Stat> {
+        let mut stat = self.read_volume(m, |t| t.stat_with(base, rest, follow))?;
         stat.ino = view_ino(m, stat.ino);
         Ok(stat)
     }
@@ -1289,14 +1323,14 @@ impl Tables {
     /// numbered in their order, as in the next encoding.
     pub fn keep_detached(&mut self, kept: &[usize]) {
         let Some(views) = self.views.as_mut().filter(|_| !kept.is_empty()) else {
-            return self.forget_detached();
+            return self.clear_detached();
         };
         let mut n = 0..;
         views
             .detached
             .retain(|_| n.next().is_some_and(|i| kept.contains(&i)));
         let (detached, reopen) = (&views.detached, &mut views.reopen);
-        reopen.retain(|r| detached.binary_search_by_key(&r.at, |d| d.0).is_ok());
+        reopen.retain(|r| detached.binary_search_by_key(&r.at, |d| d.at).is_ok());
     }
 
     /// Whether a volume on disk is mounted.
@@ -1448,7 +1482,7 @@ impl Tables {
 
     fn add_mount(&mut self, mount: Mount) -> u32 {
         if let Some(live) = mount.live.as_ref().filter(|l| l.write && !l.owner) {
-            live.volume.0.written.store(true, Ordering::Relaxed);
+            live.volume.set_written();
         }
         let views = self.views.get_or_insert_default();
         self.shares |= mount.live.as_ref().is_some_and(|l| l.owner);
@@ -1553,6 +1587,16 @@ impl Tables {
             }
             Route::Own => self.lookup(None, path)?,
         };
+        Ok(self.share_at(root, lock)?.1)
+    }
+
+    /// [`share`](Self::share) of directory `root` of these tables, not shared
+    /// yet: its mount and its volume.
+    fn share_at(
+        &mut self,
+        root: Ino,
+        lock: impl FnOnce(Tables) -> Box<dyn Lock>,
+    ) -> Result<(u32, Volume)> {
         if !matches!(self.inode(root).node, Node::Dir { .. }) {
             return Err(Error::NotDir);
         }
@@ -1700,7 +1744,7 @@ impl Tables {
                 }
             }
         }
-        Ok(volume)
+        Ok((m, volume))
     }
 
     /// [`Fs::keep_own`] of these tables.
@@ -1832,17 +1876,16 @@ impl Tables {
             .position(|m| m.live.as_ref().is_some_and(|l| l.volume.same(volume)))
     }
 
-    /// Whether detached point `at` was writable and whether the cell owned
-    /// its volume.
-    pub(crate) fn detached_at(&self, at: Ino) -> Option<(bool, bool)> {
+    /// The detached point `at`, if it is one.
+    pub(crate) fn detached_at(&self, at: Ino) -> Option<Detached> {
         let points = &self.views()?.detached; // in the order of inodes
-        let i = points.binary_search_by_key(&at, |d| d.0).ok()?;
-        Some((points[i].1, points[i].2))
+        let i = points.binary_search_by_key(&at, |d| d.at).ok()?;
+        Some(points[i])
     }
 
     /// Whether `at` is the detached point of a view the cell received.
     pub fn is_received(&self, at: u32) -> bool {
-        self.detached_at(at).is_some_and(|(_, owner)| !owner)
+        self.detached_at(at).is_some_and(|d| !d.owner)
     }
 
     /// The live mount points of files decoded from a snapshot (format
@@ -1856,7 +1899,7 @@ impl Tables {
         self.views().map_or(Vec::new(), |v| {
             v.detached
                 .iter()
-                .map(|&(ino, write, owner)| (self.path_of(ino).unwrap_or_default(), write, owner))
+                .map(|d| (self.path_of(d.at).unwrap_or_default(), d.write, d.owner))
                 .collect()
         })
     }
@@ -1869,7 +1912,12 @@ impl Tables {
     /// another's mount point holding files.
     pub fn attach(&mut self, index: usize, volume: &Volume, write: bool) -> Result<()> {
         let views = self.views().ok_or(Error::Invalid)?;
-        let &(at, wrote, owner) = views.detached.get(index).ok_or(Error::Invalid)?;
+        let &Detached {
+            at,
+            write: wrote,
+            owner,
+            written,
+        } = views.detached.get(index).ok_or(Error::Invalid)?;
         if owner && volume.stored().is_some() {
             return Err(Error::Invalid);
         }
@@ -1879,6 +1927,9 @@ impl Tables {
         match &self.inode(at).node {
             Node::Dir { entries, .. } if !owner && !entries.is_empty() => return Err(Error::Busy),
             _ => {}
+        }
+        if written {
+            volume.set_written();
         }
         let cwd_here = self.cwd == at;
         if owner {
@@ -1948,9 +1999,58 @@ impl Tables {
         self.new_fd(desc, 0, false).ok()
     }
 
+    /// The detached points, by number, that hold links and are the cell's
+    /// own where another cell ever could write: the links may be that
+    /// cell's, so the points stay marked in every form of these files.
+    pub fn marked(&self) -> Vec<usize> {
+        let points = self.views().map_or(&[][..], |v| &v.detached);
+        let marked = (points.iter().enumerate()).filter(|(_, d)| d.written && self.links_in(d.at));
+        marked.map(|(i, _)| i).collect()
+    }
+
+    /// Whether a link is below directory `at` of these tables.
+    fn links_in(&self, at: Ino) -> bool {
+        let mut dirs = match self.targets {
+            0 => return false,
+            _ => vec![at],
+        };
+        while let Some(dir) = dirs.pop() {
+            let Node::Dir { entries, .. } = &self.inode(dir).node else {
+                continue;
+            };
+            for &child in entries.values() {
+                match &self.inode(child).node {
+                    Node::Link(_) => return true,
+                    Node::Dir { .. } => dirs.push(child),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     /// Forgets the detached points left (a cell loaded from bytes, or
-    /// whose views went meanwhile): each stays a plain directory.
-    pub fn forget_detached(&mut self) {
+    /// whose views went meanwhile): each stays a plain directory, or, if
+    /// [`marked`](Self::marked), a volume of the cell alone behind the lock
+    /// `lock` makes, where links do not lead out.
+    pub fn forget_detached(&mut self, lock: impl Fn(Tables) -> Box<dyn Lock>) {
+        let marked = self.marked();
+        let views = self.views().map_or(&[][..], |v| &v.detached);
+        let marked: Vec<Ino> = marked.into_iter().map(|i| views[i].at).collect();
+        for at in marked {
+            // Refused only for a socket's name or a lock in it, which no
+            // saved cell has in a directory it shares: such a file was made
+            // by hand, and gets a plain directory, as if it did not say so.
+            if let Ok((mount, volume)) = self.share_at(at, &lock) {
+                volume.set_written();
+                self.live_mut(mount).alone = true;
+            }
+        }
+        self.clear_detached();
+    }
+
+    /// Forgets the detached points left: each stays a plain directory.
+    fn clear_detached(&mut self) {
         if let Some(views) = self.views.as_mut() {
             views.detached.clear();
             views.reopen.clear();

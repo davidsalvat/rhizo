@@ -204,7 +204,8 @@ impl Tables {
             Node::Kept(Kept::Generation) if flags.write || flags.truncate => {
                 return Err(Error::ReadOnly);
             }
-            Node::Link(_) => return Err(Error::Loop),
+            Node::Link(_) if flags.directory => return Err(Error::NotDir),
+            Node::Link(_) if access & O_PATH_FLAG == 0 => return Err(Error::Loop),
             Node::Socket(_) | Node::Kept(_) => return Err(Error::NoDevice),
             _ => {}
         }
@@ -324,9 +325,18 @@ impl Tables {
 
     /// `newfstatat` / `stat` by path.
     pub fn stat(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Stat> {
-        let path = &*self.plain(dirfd, path, true)?;
+        self.stat_with(dirfd, path, true)
+    }
+
+    /// `lstat`: as [`stat`](Self::stat), of the link itself if `path` is one.
+    pub fn lstat(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Stat> {
+        self.stat_with(dirfd, path, path.ends_with(b"/"))
+    }
+
+    pub(super) fn stat_with(&self, dirfd: Option<Fd>, path: &[u8], follow: bool) -> Result<Stat> {
+        let path = &*self.plain(dirfd, path, follow)?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
-            return self.stat_view(mount, base, rest);
+            return self.stat_view(mount, base, rest, follow);
         }
         Ok(self.stat_of(self.lookup(dirfd, path)?))
     }

@@ -12,7 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_hog_is_refused_and_others_run),
     ktest_case!(fresh_memory_never_holds_another_cells_data, 32),
     ktest_case!(names_cannot_fill_kernel_memory, 91),
-    ktest_case!(long_working_paths_are_refused),
+    ktest_case!(long_working_paths_are_refused, 40),
     ktest_case!(output_cannot_fill_kernel_memory),
     ktest_case!(output_not_kept_is_counted),
     ktest_case!(growths_at_once_share_what_is_spare),

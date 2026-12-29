@@ -29,7 +29,7 @@ pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
 /// side): asked of [`Services::can_store`] before one is made, so names
 /// count against memory like file data (spec `isolation`).
-const NAME_BYTES: u64 = 512;
+pub(crate) const NAME_BYTES: u64 = 512;
 /// A file block: the most data a write piece adds.
 pub(crate) const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
 /// Largest `getdents64` answer built at once (a caller asking for more gets
@@ -68,6 +68,13 @@ impl Arch {
         match self {
             Arch::Aarch64 => 0x4000,
             Arch::X86_64 => 0x1_0000,
+        }
+    }
+
+    const fn o_nofollow(self) -> u64 {
+        match self {
+            Arch::Aarch64 => 0x8000,
+            Arch::X86_64 => 0x2_0000,
         }
     }
 }
@@ -460,9 +467,11 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     let len = len.min(MAX_COUNT);
     let mut off = u64::from(core::mem::take(&mut thread.done));
     let mut look = off + SMALL_LOOK;
+    cx.services.expect_output(len.saturating_sub(off));
     while off < len {
         if off >= look {
             if cx.services.wanted(cell) {
+                cx.services.less_output();
                 thread.done = off as u32; // at most `MAX_COUNT`
                 return PIECE;
             }
@@ -471,6 +480,7 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         let n = (len - off).min(CHUNK as u64) as usize;
         let mut buf = [0u8; CHUNK];
         if cx.read(base.wrapping_add(off), &mut buf[..n]).is_err() {
+            cx.services.less_output();
             return if off == 0 { -EFAULT } else { off as i64 };
         }
         cx.services.write_bytes(&buf[..n]);
@@ -491,7 +501,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
     // As on Linux, `O_PATH` leaves out every flag but these.
     let flags = match flags & O_PATH {
         0 => flags,
-        _ => flags & (O_PATH | arch.o_directory() | O_CLOEXEC),
+        _ => flags & (O_PATH | arch.o_directory() | arch.o_nofollow() | O_CLOEXEC),
     };
     let mut run = || -> Result<i64, i64> {
         if flags & O_CREAT != 0 && flags & arch.o_directory() != 0 {
@@ -520,6 +530,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
             truncate: flags & O_TRUNC != 0,
             append: flags & O_APPEND != 0,
             directory: flags & arch.o_directory() != 0,
+            nofollow: flags & arch.o_nofollow() != 0,
         };
         let most = if how.create { NAME_BYTES } else { 0 };
         let before = cx.held();
@@ -934,8 +945,7 @@ pub(crate) fn fstat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
     }
 }
 
-/// `newfstatat`, and `stat`/`lstat` (with `AT_FDCWD`): no links exist, so
-/// `AT_SYMLINK_NOFOLLOW` changes nothing.
+/// `newfstatat`, and `stat`/`lstat` (with `AT_FDCWD`).
 pub(crate) fn newfstatat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -953,7 +963,7 @@ pub(crate) fn newfstatat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M
 }
 
 /// What `dir` and the path at `addr` name (`AT_EMPTY_PATH` in `flags`:
-/// `dir` itself).
+/// `dir` itself; `AT_SYMLINK_NOFOLLOW`: a link itself).
 fn stat_at<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     dir: u64,
@@ -968,7 +978,11 @@ fn stat_at<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
             None => Ok(Some(cx.fs.stat(None, b".").map_err(err)?)),
         };
     }
-    Ok(Some(cx.fs.stat(dir, &name).map_err(err)?))
+    let stat = match flags & AT_SYMLINK_NOFOLLOW {
+        0 => cx.fs.stat(dir, &name),
+        _ => cx.fs.lstat(dir, &name),
+    };
+    Ok(Some(stat.map_err(err)?))
 }
 
 /// `statx`: the fields of `newfstatat` (`STATX_BASIC_STATS`); times are
@@ -998,24 +1012,23 @@ pub(crate) fn statx<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
     run().unwrap_or_else(|e| e)
 }
 
-/// `faccessat`/`access`: cells run as root, so only execute permission on a
+/// `faccessat`/`faccessat2`/`access`: cells run as root, so only execute permission on a
 /// file (whose mode has no execute bit) is refused.
 pub(crate) fn faccessat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     dir: u64,
     addr: u64,
     mode: u64,
+    flags: u64,
 ) -> i64 {
     const X_OK: u64 = 1;
     let mut run = || -> Result<i64, i64> {
-        let dir = dirfd(dir)?;
-        let name = path(cx, addr)?;
         if mode & !7 != 0 {
             return Err(-EINVAL);
         }
-        let stat = cx.fs.stat(dir, &name).map_err(err)?;
+        let kind = stat_at(cx, dir, addr, flags & AT_SYMLINK_NOFOLLOW)?.map(|s| s.kind);
         Ok(
-            if mode & X_OK != 0 && matches!(stat.kind, Kind::File | Kind::Device(_)) {
+            if mode & X_OK != 0 && matches!(kind, Some(Kind::File | Kind::Device(_))) {
                 -EACCES
             } else {
                 0
@@ -1048,7 +1061,6 @@ pub(crate) fn utimensat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M,
     cx: &mut Context<'_, F, M, T, A, S>,
     [dir, addr, times, flags, ..]: [u64; 6],
 ) -> i64 {
-    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const UTIME_NOW: u64 = (1 << 30) - 1;
     const UTIME_OMIT: u64 = (1 << 30) - 2;
     let mut run = || -> Result<i64, i64> {

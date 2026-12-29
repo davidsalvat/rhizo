@@ -28,6 +28,11 @@ rhizo-snapshot = { path = "../crates/rhizo-snapshot" }
 # workspace, already beneath `rhizo-snapshot`).
 rhizo-fs = { path = "../crates/rhizo-fs" }
 rhizo-cell = { path = "../crates/rhizo-cell" }
+# `rhizo run --image` (design D1 of `add-images`): a program of an image
+# loaded on the host by the code that starts the kernel's (both MIT, this
+# workspace, already beneath `rhizo-snapshot` and `rhizo-cell`).
+rhizo-abi = { path = "../crates/rhizo-abi" }
+rhizo-mm = { path = "../crates/rhizo-mm" }
 # `rhizo accel serve`, the accelerator broker (change `add-accelerators`):
 # the frames the kernel sends, and `rhizo-hal`'s deterministic fake engine,
 # whose `testing` feature is std-only test doubles (both MIT, this
@@ -70,6 +75,10 @@ ureq = { version = "~3.6", default-features = false, features = ["rustls-no-prov
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 sha2 = "0.11"
+# Layers of container images (design D6 of `add-images`): gzip, which the
+# standard library does not read. MIT OR Apache-2.0, with `miniz_oxide` (MIT
+# OR Zlib OR Apache-2.0), a decoder in safe Rust.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The index's pages, read into the fields the proxy uses instead of a tree
 # of every value a hostile page holds (change `bound-package-proxy`); MIT OR
 # Apache-2.0, in the tree already beneath `serde_json`.
@@ -77,6 +86,7 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1"
+rhizo-cell = { path = "../crates/rhizo-cell", features = ["testing"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
