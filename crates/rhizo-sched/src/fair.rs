@@ -1854,9 +1854,10 @@ impl Fair {
             if load == was {
                 continue;
             }
-            self.fresh |= u64::from(clock.load == 0) << q;
-            clock.set_load(clock.load - was + load);
+            clock.load = clock.load - was + load;
+            clock.inv = reciprocal(clock.load);
             if load == 0 {
+                clock.set_load(clock.load);
                 dom.on &= !(1 << q);
                 dom.leave(q, clock.vtime);
                 continue;
@@ -1864,7 +1865,11 @@ impl Fair {
             if load != lane.account.weight {
                 lane.account.reweigh(load, clock.vtime, self.longest);
             }
-            comes |= u64::from(was == 0) << q;
+            if was == 0 {
+                comes |= 1 << q;
+                // The only part there: the CPU had no load.
+                self.fresh |= u64::from(clock.load == load) << q;
+            }
         }
         while comes != 0 {
             dom.come(comes.trailing_zeros() as usize, &self.clocks);
