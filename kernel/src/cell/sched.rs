@@ -676,7 +676,7 @@ fn back_parked(s: &mut Shared, cpu: usize, live: Box<Live>) {
     charge_if_shared(s, cpu, live.cell.id);
     match claimed(live.cell.id) {
         true => s.claimed = Some(live),
-        false => signals::file_parked(s, live),
+        false => park::file_parked(s, live),
     }
 }
 

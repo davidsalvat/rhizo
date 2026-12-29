@@ -203,9 +203,19 @@ pub(super) fn run_slice(
 ) {
     barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
-        match park::unpark(&mut live) {
+        match park::unpark_to_run(&mut live) {
             park::Unparked::Refused => {
-                let back = signals::refused(&mut live, now);
+                let mut back = match signals::kept_end(&live) {
+                    Some(ending) => Back::End(ending),
+                    None => {
+                        park::refused(&mut live);
+                        Back::Parked
+                    }
+                };
+                // Its try is its own time.
+                if live.cell.quota.cpu_ns != u64::MAX {
+                    back = check_cpu_quota(&mut live, cpu, back);
+                }
                 give_back(shared, cpu, live, back);
                 return;
             }
