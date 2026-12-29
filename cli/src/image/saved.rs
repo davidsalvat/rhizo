@@ -144,6 +144,10 @@ pub struct Saved {
     file: File,
     /// The digest of its manifest, or of its configuration in a file without
     /// one, which covers the layers as well.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "shown by task 2.4 of `add-images`")
+    )]
     pub digest: Sum,
     pub config: Config,
     layers: Vec<Layer>,
@@ -174,6 +178,10 @@ impl Saved {
     }
 
     /// Bytes its layers take in the file, one number for each.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "shown by task 2.4 of `add-images`")
+    )]
     pub fn layers(&self) -> impl ExactSizeIterator<Item = u64> {
         self.layers.iter().map(|l| l.at.len)
     }

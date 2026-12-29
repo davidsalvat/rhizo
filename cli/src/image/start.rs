@@ -44,19 +44,35 @@ pub(super) struct Program {
 }
 
 /// The snapshot file of a cell of `tree` about to start what `image` and
-/// `asked` say.
+/// `asked` say, and what to tell of it first.
 pub fn template(
     tree: &Tree,
     image: &Start,
     asked: &Asked<'_>,
     machine: Machine,
     random: [u8; 16],
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Option<String>), String> {
     let (fs, program) = prepared(tree, image, asked)?;
-    match machine {
+    // It may only change place with the last of what it runs, which is all
+    // that many images ask of it.
+    let shell = is_shell(&program.file).then(|| {
+        format!(
+            "the command is {}, a shell: a cell runs one program, so what it starts may fail: \
+             `--entrypoint` names the program itself",
+            shown(&program.file)
+        )
+    });
+    let bytes = match machine {
         Machine::X86_64 => captured::<X86_64>(&fs, &program, machine, random),
         Machine::Aarch64 => captured::<Aarch64>(&fs, &program, machine, random),
-    }
+    }?;
+    Ok((bytes, shell))
+}
+
+/// Whether a word of `text` names a shell: `/bin/sh`, `/usr/bin/env sh`.
+fn is_shell(text: &[u8]) -> bool {
+    let mut words = text.split(|b| matches!(b, b' ' | b'\t'));
+    words.any(|w| SHELLS.contains(&w.rsplit(|&b| b == b'/').next().unwrap_or_default()))
 }
 
 /// The files the cell starts with, in its working directory, and its
@@ -186,12 +202,7 @@ fn program(fs: &Fs, image: &Start, asked: &Asked<'_>) -> Result<Program, String>
     };
     let bad = || format!("{} names no interpreter after `#!`", shown(&file));
     let (interpreter, arg) = first_line(line).ok_or_else(bad)?;
-    // `/bin/sh`, `/usr/bin/env sh`: the last part of any word.
-    let is_shell = |of: &Vec<u8>| {
-        let mut words = of.split(|b| matches!(b, b' ' | b'\t'));
-        words.any(|w| SHELLS.contains(&w.rsplit(|&b| b == b'/').next().unwrap_or_default()))
-    };
-    if is_shell(&interpreter) || arg.as_ref().is_some_and(is_shell) {
+    if is_shell(&interpreter) || arg.as_ref().is_some_and(|a| is_shell(a)) {
         return Err(format!(
             "{} is a script of a shell, which starts other programs, and a cell runs one: name \
              the program with `--entrypoint`",
