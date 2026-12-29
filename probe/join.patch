@@ -1,15 +1,3 @@
-diff --git a/cli/src/image/start.rs b/cli/src/image/start.rs
-index 33fa49d..cd06fd4 100644
---- a/cli/src/image/start.rs
-+++ b/cli/src/image/start.rs
-@@ -271,6 +271,7 @@ fn captured<F: EntryFormat>(fs: &Fs, machine: Machine) -> Vec<u8> {
-         &mut frames,
-         |_, _, _| {},
-         false,
-+        0,
-     );
-     snapshot.export(&mem, crc32c)
- }
 diff --git a/crates/rhizo-snapshot/src/accel_tests.rs b/crates/rhizo-snapshot/src/accel_tests.rs
 index e04e643..05f3405 100644
 --- a/crates/rhizo-snapshot/src/accel_tests.rs
@@ -95,10 +83,30 @@ index b3cf2f7..fb3e2e1 100644
      space::destroy(pt, mem, frames);
      (snap, run[0])
 diff --git a/crates/rhizo-snapshot/src/lib.rs b/crates/rhizo-snapshot/src/lib.rs
-index 4b19338..1537411 100644
+index 4b19338..45165b5 100644
 --- a/crates/rhizo-snapshot/src/lib.rs
 +++ b/crates/rhizo-snapshot/src/lib.rs
-@@ -644,6 +644,7 @@ impl Snapshot {
+@@ -176,6 +176,9 @@ const RECORD: usize = 24;
+ /// label, in lists that grow, then in the snapshot
+ /// ([`Snapshot::capture_room`]).
+ const HELD_ROOM: usize = 2048;
++/// The most bytes after the pages that a capture makes room for before it
++/// knows whether it copies any.
++const REST_AT_ONCE: usize = 16 << 10;
+ /// Threads restored without asking: their table (under 60 KiB) fits in what
+ /// the kernel keeps free for itself.
+ pub const FEW_THREADS: usize = 64;
+@@ -630,6 +633,9 @@ impl Snapshot {
+     /// dropped. Short of frames for the tables, or with a frame's count
+     /// full, it copies instead. The cell's memory is left mapped; the
+     /// caller frees it.
++    ///
++    /// `most` is how many pages the cell has, as the caller counted them:
++    /// room for their records, which grows if there are more.
+     #[allow(clippy::too_many_arguments)]
+     pub fn capture<F: EntryFormat>(
+         machine: Machine,
+@@ -644,6 +650,7 @@ impl Snapshot {
          frames: &mut impl Frames,
          release: Release,
          ending: bool,
@@ -106,7 +114,7 @@ index 4b19338..1537411 100644
      ) -> Self {
          let pt = PageTable::<F>::from_root(cell.root);
          let own = pt.unshare_tables(mem, frames).is_ok();
-@@ -654,34 +655,9 @@ impl Snapshot {
+@@ -654,34 +661,9 @@ impl Snapshot {
              let end = virt + size.bytes();
              wx.wiped().iter().any(|&(s, e)| virt < e && s < end)
          };
@@ -143,7 +151,7 @@ index 4b19338..1537411 100644
          // Encoded in place below: a vector of its own would grow to twice
          // the files, then be copied (a cell's files reach 256 MiB). Their
          // length makes room for them; the section's length is what was
-@@ -720,24 +696,66 @@ impl Snapshot {
+@@ -720,24 +702,69 @@ impl Snapshot {
              },
              &mut tree,
          );
@@ -167,7 +175,10 @@ index 4b19338..1537411 100644
 +        // snapshot cost a scenario of 45 cells 400 KiB
 +        // (`laptop.memory_bytes`). The room is capacity only, never zeroed.
 +        let rest = 16 + files_len + records.len() + held.len() + tree.len().max(tree::ROOM);
-+        let after = if ending { rest } else { 0 };
++        // What follows the pages is there twice while the snapshot grows:
++        // in the first allocation only if it is small, as it is but for
++        // files and many handles.
++        let after = if rest <= REST_AT_ONCE { rest } else { 0 };
 +        let mut b = Vec::with_capacity(records_start + most * RECORD + after);
 +        b.resize(records_start, 0u8);
 +        // The record of every page, in one walk. That of a page to copy has
@@ -225,7 +236,7 @@ index 4b19338..1537411 100644
          };
          put(MAGIC);
          put(&VERSION.to_le_bytes());
-@@ -771,37 +789,28 @@ impl Snapshot {
+@@ -771,37 +798,28 @@ impl Snapshot {
          for v in state.into_iter().chain(words).chain(ranges) {
              put(&v.to_le_bytes());
          }
@@ -265,15 +276,15 @@ index 4b19338..1537411 100644
 +                    read_unwiped(mem, phys, virt, wx.wiped(), to);
                  }
 -                offset += size.bytes();
--            }
++                offset += to.len();
+             }
 -            b[rec + 16] = (size == PageSize::Large) as u8;
 -            b[rec + 17] = encode_flags(flags);
 -            // A page of the wipe ranges is zeros here, whatever the last
 -            // tracked save holds: never "the same as the base".
 -            if flags.contains(PageFlags::CLEAN) && !wiped(virt, size) {
 -                b[rec + CLEAN_AT] = 1;
-+                offset += to.len();
-             }
+-            }
 -            rec += RECORD;
 -            i += 1;
 -        });
@@ -281,7 +292,7 @@ index 4b19338..1537411 100644
          // The rest is appended within the capacity, unless a volume grew.
          files.encode(&mut b);
          let written = (b.len() - data_end - 8) as u64;
-@@ -814,10 +823,10 @@ impl Snapshot {
+@@ -814,10 +832,10 @@ impl Snapshot {
          b.extend_from_slice(&tree); // with its length
          Self {
              bytes: b,
@@ -294,17 +305,26 @@ index 4b19338..1537411 100644
              origin: cell.id,
              domain: cell.domain,
              files: data_end,
-@@ -1185,8 +1194,8 @@ impl Snapshot {
+@@ -1185,9 +1203,10 @@ impl Snapshot {
      /// records, `files` with their sockets, and `handles` handles besides
      /// those.
      pub fn capture_room(cell: &Cell, pages: usize, files: &Fs, handles: usize) -> u64 {
 -        // A record, and what is noted of the page, in a list that grows.
 -        let pages = pages * (RECORD + 3);
-+        // Its record, copied once if a page is.
-+        let pages = pages * 2 * RECORD;
-         let fixed = HEADER + STATE + 2 * tree::ROOM + cell.threads.len() * THREAD;
+-        let fixed = HEADER + STATE + 2 * tree::ROOM + cell.threads.len() * THREAD;
++        // Twice what the capture allocates before it knows whether it copies
++        // a page: that then grows into the snapshot.
++        let pages = pages * 2 * RECORD + REST_AT_ONCE;
++        let fixed = 2 * (HEADER + STATE + tree::ROOM + cell.threads.len() * THREAD);
          let held = (files.sockets_held() as usize + handles) * HELD_ROOM;
          // Written into a list that grows, then into the snapshot.
+         let signals = cell.signals.as_ref().map_or(0, |s| 4 * s.bytes());
+@@ -2862,3 +2881,5 @@ mod tests;
+ mod view_tests;
+ #[cfg(test)]
+ mod volume_tests;
++#[cfg(test)]
++mod walk_tests;
 diff --git a/crates/rhizo-snapshot/src/module_tests.rs b/crates/rhizo-snapshot/src/module_tests.rs
 index 100fba7..682a7eb 100644
 --- a/crates/rhizo-snapshot/src/module_tests.rs
@@ -591,15 +611,208 @@ index ac1e943..9b1f812 100644
      );
      snap.export(&mem, crc32c)
  }
+diff --git a/crates/rhizo-snapshot/src/walk_tests.rs b/crates/rhizo-snapshot/src/walk_tests.rs
+new file mode 100644
+index 0000000..7095ab9
+--- /dev/null
++++ b/crates/rhizo-snapshot/src/walk_tests.rs
+@@ -0,0 +1,187 @@
++//! The records and the pages of a capture, written in one walk over the
++//! cell's pages, against the two walks they were written in before (change
++//! `join-capture-walks`).
++
++use super::*;
++use proptest::prelude::*;
++use rhizo_cell::space;
++use rhizo_cell::testing::CountingFrames;
++use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
++use rhizo_mm::paging::{Aarch64, X86_64};
++
++const RW: PageFlags = PageFlags::USER
++    .union(PageFlags::WRITABLE)
++    .union(PageFlags::NO_EXECUTE);
++const RX: PageFlags = PageFlags::USER;
++const SMALL: u64 = 0x60_0000;
++const LARGE: u64 = 0x4000_0000_0000;
++
++/// What a cell is made of: small pages as (gap before it, writable, clean),
++/// large pages (writable), whether it was forked, and what it wrote since.
++#[derive(Debug, Clone)]
++struct Made {
++    small: Vec<(u64, bool, bool)>,
++    large: Vec<bool>,
++    forked: bool,
++    written: Vec<prop::sample::Index>,
++    tracked: bool,
++    wiped: Vec<(prop::sample::Index, u64)>,
++    ending: bool,
++    max_refs: u32,
++}
++
++fn made() -> impl Strategy<Value = Made> {
++    (
++        prop::collection::vec((0u64..3, any::<bool>(), any::<bool>()), 0..12),
++        prop::collection::vec(any::<bool>(), 0..3),
++        any::<bool>(),
++        prop::collection::vec(any::<prop::sample::Index>(), 0..4),
++        any::<bool>(),
++        prop::collection::vec((any::<prop::sample::Index>(), 1u64..600), 0..3),
++        any::<bool>(),
++        prop_oneof![Just(1u32), Just(2), Just(u32::MAX)],
++    )
++        .prop_map(
++            |(small, large, forked, written, tracked, wiped, ending, max_refs)| Made {
++                small,
++                large,
++                forked,
++                written,
++                tracked,
++                wiped,
++                ending,
++                max_refs,
++            },
++        )
++}
++
++/// The cell `m` describes, the same each time, and its wipe ranges.
++fn build<F: EntryFormat>(m: &Made) -> (FakePhysicalMemory, CountingFrames, Cell, WxRanges) {
++    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(8192));
++    let mut tlb = RecordingTlb::default();
++    let pt = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
++    let (mut at, mut pages) = (SMALL, Vec::new());
++    for &(gap, writable, clean) in &m.small {
++        at += gap * 0x1000;
++        let mut flags = if writable { RW } else { RX };
++        if m.tracked && clean {
++            flags = flags.union(PageFlags::CLEAN);
++        }
++        let frame = frames.alloc().unwrap();
++        mem.zero_frame(frame);
++        let alloc = &mut || frames.alloc();
++        pt.map(&mut mem, alloc, at, frame, PageSize::Small, flags)
++            .unwrap();
++        pages.push((at, writable));
++        at += 0x1000;
++    }
++    for (i, &writable) in m.large.iter().enumerate() {
++        let (at, flags) = (LARGE + ((i as u64) << 21), if writable { RW } else { RX });
++        space::map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, at, 2 << 20, flags).unwrap();
++        pages.push((at, writable));
++    }
++    for (i, &(at, _)) in pages.iter().enumerate() {
++        let phys = pt.translate(&mem, at).unwrap().phys;
++        mem.write_u64(phys + 8 * i as u64, at ^ 0x5a5a);
++    }
++    if m.forked {
++        pt.fork_lower_half(&mut mem, &mut frames).unwrap();
++        for i in m.written.iter().filter(|_| !pages.is_empty()) {
++            let (at, writable) = pages[i.index(pages.len())];
++            if writable {
++                pt.resolve_write(&mut mem, &mut frames, &mut tlb, at)
++                    .unwrap();
++            }
++        }
++    }
++    let mut wx = WxRanges::default();
++    for (i, len) in m.wiped.iter().filter(|_| !pages.is_empty()) {
++        let start = pages[i.index(pages.len())].0;
++        wx.wipe(start, start + len * 0x1000).unwrap();
++    }
++    // At least what the fork's pages have once its tables are its own.
++    frames.max_refs = m.max_refs.max(1 + m.forked as u32);
++    let mut cell = Cell::new(9, pt.root(), 0x40_0123, 0x7fff_0000, 0x61_0000);
++    cell.tracked = m.tracked;
++    (mem, frames, cell, wx)
++}
++
++/// The records and the data as two walks wrote them: the first decides, the
++/// second writes.
++fn in_two_walks<F: EntryFormat>(m: &Made) -> (Vec<u8>, u32) {
++    let (mut mem, mut frames, cell, wx) = build::<F>(m);
++    let pt = PageTable::<F>::from_root(cell.root);
++    let own = pt.unshare_tables(&mut mem, &mut frames).is_ok();
++    let wiped = |virt: u64, size: PageSize| {
++        let end = virt + size.bytes();
++        wx.wiped().iter().any(|&(s, e)| virt < e && s < end)
++    };
++    let mut refers = Vec::new();
++    pt.for_each_lower_leaf_marked(&mem, cell.tracked, &mut |virt, phys, size, flags| {
++        refers.push(
++            own && !wiped(virt, size)
++                && match flags.is_writable() {
++                    true => m.ending && !frames.is_shared(phys, size),
++                    false => m.ending || frames.is_shared(phys, size),
++                }
++                && frames.try_share(phys, size),
++        );
++    });
++    let (mut records, mut data, mut i) = (Vec::new(), Vec::new(), 0);
++    pt.for_each_lower_leaf_marked(&mem, cell.tracked, &mut |virt, phys, size, flags| {
++        let mut r = [0; RECORD];
++        r[..8].copy_from_slice(&virt.to_le_bytes());
++        if refers[i] {
++            r[8..16].copy_from_slice(&phys.to_le_bytes());
++            r[REFERS] = 1;
++        } else {
++            let at = data.len();
++            r[8..16].copy_from_slice(&(at as u64).to_le_bytes());
++            data.resize(at + size.bytes() as usize, 0);
++            if !wiped(virt, size) {
++                mem.read_pages(phys, &mut data[at..]);
++            } else if size != PageSize::Small {
++                read_unwiped(&mem, phys, virt, wx.wiped(), &mut data[at..]);
++            }
++        }
++        r[16] = (size == PageSize::Large) as u8;
++        r[17] = encode_flags(flags);
++        r[CLEAN_AT] = (flags.contains(PageFlags::CLEAN) && !wiped(virt, size)) as u8;
++        records.extend_from_slice(&r);
++        i += 1;
++    });
++    records.append(&mut data);
++    (records, refers.iter().map(|&r| u32::from(r)).sum())
++}
++
++fn in_one_walk<F: EntryFormat>(m: &Made, most: usize) -> (Vec<u8>, u32) {
++    let (mut mem, mut frames, cell, wx) = build::<F>(m);
++    let snap = Snapshot::capture::<F>(
++        Machine::Aarch64,
++        &cell,
++        &[],
++        &wx,
++        &Fs::new(),
++        &[],
++        &Handles::default(),
++        0,
++        &mut mem,
++        &mut frames,
++        |_, _, _| {},
++        m.ending,
++        most,
++    );
++    (snap.bytes[snap.records..snap.files].to_vec(), snap.frames)
++}
++
++proptest! {
++    #![proptest_config(ProptestConfig::with_cases(32))]
++
++    /// Byte for byte the same, and as many frames referred to, whatever the
++    /// cell's pages are and however many the caller said there are.
++    #[test]
++    fn one_walk_writes_what_two_wrote(m in made(), most in 0usize..40) {
++        prop_assert_eq!(in_one_walk::<Aarch64>(&m, most), in_two_walks::<Aarch64>(&m));
++        prop_assert_eq!(in_one_walk::<X86_64>(&m, most), in_two_walks::<X86_64>(&m));
++    }
++}
 diff --git a/crates/rhizo-snapshot/tests/decode_room.rs b/crates/rhizo-snapshot/tests/decode_room.rs
-index f231e80..8f3d8e0 100644
+index f231e80..aafa6b9 100644
 --- a/crates/rhizo-snapshot/tests/decode_room.rs
 +++ b/crates/rhizo-snapshot/tests/decode_room.rs
 @@ -118,6 +118,7 @@ fn snapshot_of(
          &mut frames,
          |_, _, _| unreachable!("nothing shared"),
          false,
-+        0,
++        1,
      );
      (snapshot, mem)
  }
