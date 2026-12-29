@@ -218,6 +218,25 @@ impl Watched {
     }
 }
 
+/// What [`Host::try_take`] found: the cell, with its wake time if it slept,
+/// or the CPUs that run it.
+type Tried = Result<(Box<Live>, Option<u64>), u32>;
+
+/// In place of the CPUs that run a cell: memory cannot hold its tables. No
+/// set of [`MAX_CPUS`] CPUs is this one.
+const REFUSED: u32 = u32::MAX;
+
+/// What a host operation needs of a parked cell's tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tables {
+    /// Nothing: it stays parked.
+    Leave,
+    /// To have them back.
+    Back,
+    /// The same, after a refusal ([`park::unpark_at_once`]'s `last`).
+    Last,
+}
+
 impl Host {
     /// An empty host for every CPU online.
     pub fn new() -> Self {
@@ -403,25 +422,30 @@ impl Host {
     /// live: if it ended, even meanwhile on another CPU, its record is then
     /// in [`finished`](Self::finished).
     pub(super) fn take_cell(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
-        self.take(id, true)
+        self.take(id, Tables::Back)
     }
 
     /// [`take_cell`](Self::take_cell) for a cell about to end or only moved
     /// to a run queue: parked, it stays so, as neither needs its tables
     /// (`park::release`).
     pub(super) fn take_to_end(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
-        self.take(id, false)
+        self.take(id, Tables::Leave)
     }
 
-    fn take(&mut self, id: u32, tables: bool) -> Option<(Box<Live>, Option<u64>)> {
-        let mut kept = false;
-        let (running, idle) = self.working_with(|s, tree| {
-            // A parked cell gets its tables back first; short of memory it
-            // stays parked and the operation finds no live cell.
-            if tables && let Some(l) = s.find_mut(Some(tree), id).filter(|l| l.parked.is_some()) {
-                match park::unpark(l) {
-                    park::Unparked::Refused => return (Err(0), 0),
-                    park::Unparked::Kept => kept = true,
+    /// Takes cell `id` if it is filed, and the idle CPUs to wake; `Err`
+    /// with the CPUs that run it, 0 if it is not live. Unless `tables` are
+    /// left, a parked cell gets its tables back first: `Err(REFUSED)`,
+    /// short of memory for them, leaves it parked in its place. `kept`:
+    /// notices were kept for it.
+    #[inline(always)]
+    fn try_take(&mut self, id: u32, tables: Tables, kept: &mut bool) -> (Tried, u32) {
+        self.working_with(|s, tree| {
+            if tables != Tables::Leave
+                && let Some(l) = s.find_mut(Some(tree), id).filter(|l| l.parked.is_some())
+            {
+                match park::unpark_at_once(l, tables == Tables::Last) {
+                    park::Unparked::Refused => return (Err(REFUSED), 0),
+                    park::Unparked::Kept => *kept = true,
                     park::Unparked::Back => {}
                 }
             }
@@ -440,7 +464,38 @@ impl Host {
                 CLAIM.store(id, Ordering::Relaxed);
             }
             (Err(cpus), idle)
+        })
+    }
+
+    fn take(&mut self, id: u32, tables: Tables) -> Option<(Box<Live>, Option<u64>)> {
+        let mut kept = false;
+        let (tried, idle) = self.try_take(id, tables, &mut kept);
+        self.taken(id, tried, idle, kept)
+    }
+
+    /// [`take`](Self::take) of a cell refused its tables, as there is room
+    /// for them; still without, the operation finds no live cell.
+    #[cold]
+    #[inline(never)]
+    fn take_with_room(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
+        let mut kept = false;
+        let tried = park::with_room(|| match self.try_take(id, Tables::Last, &mut kept) {
+            (Err(REFUSED), _) => None,
+            tried => Some(tried),
         });
+        let (tried, idle) = tried.unwrap_or((Err(0), 0));
+        self.taken(id, tried, idle, kept)
+    }
+
+    /// The end of [`take`](Self::take): waits for the CPUs that run the cell.
+    #[inline(always)]
+    fn taken(
+        &mut self,
+        id: u32,
+        running: Tried,
+        idle: u32,
+        kept: bool,
+    ) -> Option<(Box<Live>, Option<u64>)> {
         wake_cpus(idle);
         match running {
             // Notices kept for it while parked come first; a thread they
@@ -454,6 +509,7 @@ impl Host {
                 self.gather(); // it may have just ended
                 return None;
             }
+            Err(REFUSED) => return self.take_with_room(id),
             Err(cpus) => wake_cpus(cpus),
         }
         loop {

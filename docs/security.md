@@ -46,6 +46,13 @@ in [`audit-scope.md`](audit-scope.md).
 this document says of it was true then and is no longer tested. Run nothing
 you do not trust on it.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/security-dark.svg">
+    <img src="img/security.svg" alt="Everything that reaches the Rhizo kernel from cells, snapshot files and the network is untrusted: hostile cells, hostile snapshot files and hostile network frames. The host's control requests are trusted but decoded defensively; the VMM and hardware are trusted. The kernel defends with privilege levels and own address spaces, quotas, KPTI, E0PD, eager FP/SIMD switching, SMEP, SMAP and PAN, write-or-execute pages, and zeroed memory. Three internal reviews and the fixes since then dealt with 31 findings and fuzzers keep them fixed; an external audit is scoped but not done yet." width="800">
+  </picture>
+</p>
+
 ## Threat model
 
 **Attacker.** Arbitrary code running in a cell: any instruction the CPU

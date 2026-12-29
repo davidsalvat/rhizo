@@ -14,6 +14,7 @@
 
 mod busy;
 mod chat;
+mod images;
 mod link;
 mod loads;
 mod modules;
@@ -540,6 +541,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a warning if and only if the kernel's console has the report",
         )?;
         reports("after `rhizo up`")?;
+        images::check(&files, &rhizo_run)
+            .map_err(|e| fail(&e, "a cell of a saved image, and no template left"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");
@@ -2791,6 +2794,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let over_vsock = console.contains("[rhizo] control frames over vsock");
     operator_keeps_the_way(&state, over_vsock, &must, &ok)?;
     ok(&["down"])?;
+    match std::env::var_os("RHIZO_DOCKER") {
+        Some(file) => {
+            // More than the default VM has.
+            up_with(&["--memory", "512"])?;
+            images::docker(Path::new(&file), &rhizo_run)
+                .map_err(|e| fail(&e, "42 from an image that `docker save` wrote"))?;
+            ok(&["down"])?;
+        }
+        None => report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped"),
+    }
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");
     let ended = vmm_ends_with_its_server(&state)?;
@@ -2836,17 +2849,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .collect();
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
-    // and so do the lockfiles `module request` took (design D5), and the
+    // and so do the answers to `run --image` (design D5 of `add-images`),
+    // the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built.
     let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &["audit", "console.log", "proxy", "requests"][..],
-        false => &["audit", "console.log", "requests"][..],
+        true => &["audit", "console.log", "images", "proxy", "requests"][..],
+        false => &["audit", "console.log", "images", "requests"][..],
     };
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the lockfiles taken and the proxy's cache, \
+            "`rhizo down` leaves only the logs, the answers, the lockfiles taken and the proxy's cache, \
              not {left:?}"
         ),
         &format!("{kept:?}"),

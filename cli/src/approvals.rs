@@ -109,7 +109,7 @@ fn hex(bytes: &[u8]) -> String {
 fn block(n: u32, a: &Approval) -> String {
     let mut out = format!("add {n}, of cell {}\n", a.cell);
     let mut field = |name: &str, text: &str| {
-        out += &format!("  {:w$}{text}\n", format!("{name}:"), w = INDENT - 2);
+        out += &row(name, text);
     };
     field("code", &code(n, a));
     field("module", &foreign(&a.module));
@@ -118,6 +118,11 @@ fn block(n: u32, a: &Approval) -> String {
     field("egress", &tree::show_egress(&a.egress));
     grants(&a.grants, &mut field);
     out
+}
+
+/// A field and its text, [`foreign`] if a cell, a module or an image chose it.
+pub(crate) fn row(name: &str, text: &str) -> String {
+    format!("  {:w$}{text}\n", format!("{name}:"), w = INDENT - 2)
 }
 
 fn grants(g: &Grants, field: &mut dyn FnMut(&str, &str)) {
@@ -184,13 +189,13 @@ fn policy(m: &Modules, field: &mut dyn FnMut(&str, &str)) {
 
 /// Text a cell or a module chose, in rows of [`ROW`] characters under
 /// one another. A tab is a character that moves the cursor here.
-fn foreign(text: &[u8]) -> String {
+pub(crate) fn foreign(text: &[u8]) -> String {
     let text: Vec<char> = shown(text).replace('\t', "\\u{9}").chars().collect();
     let rows: Vec<String> = text.chunks(ROW).map(|r| r.iter().collect()).collect();
     rows.join(&format!("\n{:INDENT$}", ""))
 }
 
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     match n {
         u64::MAX => "unlimited".into(),
         n if n.is_multiple_of(1 << 20) => format!("{} MiB", n >> 20),
@@ -198,7 +203,7 @@ fn bytes(n: u64) -> String {
     }
 }
 
-fn time(ns: u64) -> String {
+pub(crate) fn time(ns: u64) -> String {
     match ns {
         u64::MAX => "unlimited".into(),
         ns if ns.is_multiple_of(1_000_000_000) => format!("{} s", ns / 1_000_000_000),
@@ -206,7 +211,7 @@ fn time(ns: u64) -> String {
     }
 }
 
-fn count(n: u32) -> String {
+pub(crate) fn count(n: u32) -> String {
     match n {
         u32::MAX => "unlimited".into(),
         n => n.to_string(),

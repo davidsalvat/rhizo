@@ -79,6 +79,13 @@ host
 - **When a parent ends**, its children end with it (`cascade`, the
   default) or become roots (`promote`), as their creator chose.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/hierarchy-dark.svg">
+    <img src="img/hierarchy.svg" alt="Built: the cell hierarchy; the tree, its domains, budgets, egress policies, CPU shares by weight, the audit log, handles, channels, shared views and cells creating cells. The host is the root; each of its children roots a domain. In domain 1, agent A (egress to the model only, 1 GiB and 8 cells) has two children with no egress, tools and a python module, each reached over a channel. In domain 2, agent B (allowlist egress, 512 MiB and 4 cells) has a worker child. A wall separates the domains. Authority flows down; budgets are carved from the parent; there is no shared loopback, files or counters between domains; egress is checked on every socket and only narrowed, by default none; handles carry rights that only shrink. Timing channels on shared CPUs remain, listed and measured." width="800">
+  </picture>
+</p>
+
 ## Budgets: no fork bombs
 
 A child's memory, CPU time, sockets and number of descendants are carved
@@ -528,6 +535,13 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
   the model without CPython, and adds the `python` module only when the
   model asks it to run a snippet (`--agent python` keeps the CPython
   agent).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/modules-dark.svg">
+    <img src="img/modules.svg" alt="Built, with Python and numpy in the catalogue so far; the other abilities shown are next. A small static chat agent starts with egress to its model only. Each task that needs an ability adds a child cell, forked from a signed, warm template and reached only over a channel: “Analyse this sheet and chart it” adds data analysis (Python, pandas, plotting), egress: none; “Fix the failing test in my repo” adds coding tools (git, Node.js, a test runner), egress: proxy only; “Check this on a website” adds web browser (headless Chromium), egress: allowlist; “Read these invoices” adds documents (PDF reader, OCR), egress: none; “Update the customer record” adds your own tools (your MCP servers: CRM, database), egress: you set it, within the agent's. The web browser is the sensitive one: the parent or the operator approves it first, and it may reach only allowed sites. Children fork in milliseconds from templates that share their base runtime (measured for CPython and Node.js). Templates are built by a builder cell through rhizo proxy from a lockfile and signed by the operator. Every child talks only to its agent, over a channel, with a budget carved from the agent's and never more egress; what the browser reads stays in that agent's tree." width="800">
+  </picture>
+</p>
 
 ## Phases
 

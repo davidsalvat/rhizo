@@ -289,9 +289,9 @@ impl Server {
     }
 
     /// Charges kernel cell `cell` the time since `from`, if `n` bytes of its
-    /// went to the host in it.
+    /// went to the host in it; 0 is no cell's number.
     pub(super) fn charge_sent(&mut self, cell: u32, n: usize, from: u64) {
-        if n > 0 {
+        if n > 0 && cell != 0 {
             self.host.charge_moved(cell, now_ns() - from);
         }
     }
