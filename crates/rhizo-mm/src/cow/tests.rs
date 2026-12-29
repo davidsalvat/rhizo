@@ -1685,6 +1685,45 @@ fn full_copy_shares_only_kept_pages<F: EntryFormat>() {
     }
     assert_eq!(w.frames.live(), 0);
 
+    // A page two page tables share is marked copy-on-write in both.
+    for size in [PageSize::Small, PageSize::Large] {
+        let source = w.table();
+        w.map(&source, 0x4000_0000_0000, size, RW);
+        w.write(&source, 0x4000_0000_0000, 1);
+        let fork = source.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        let copy = source
+            .copy_lower_half(&mut w.mem, &mut w.frames, &mut |_| true)
+            .unwrap();
+        source.destroy_lower_half(&mut w.mem, &mut w.frames);
+        assert!(w.write(&fork, 0x4000_0000_0000, 2));
+        assert_eq!(w.read(&copy, 0x4000_0000_0000), 1, "{size:?}");
+        for pt in [copy, fork] {
+            pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+        }
+        assert_eq!(w.frames.live(), 0);
+
+        // And one page lent.
+        let source = w.table();
+        w.map(&source, 0x4000_0000_0000, size, RW);
+        w.write(&source, 0x4000_0000_0000, 1);
+        let fork = source.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        let (mem, frames) = (&mut w.mem, &mut w.frames);
+        let page = source
+            .share_page(mem, frames, 0x4000_0000_0000, size)
+            .unwrap();
+        assert_eq!(
+            source.share_page(mem, frames, 0x1000, size),
+            None,
+            "no page"
+        );
+        source.destroy_lower_half(mem, frames);
+        assert!(w.write(&fork, 0x4000_0000_0000, 2));
+        assert_eq!(w.mem.read_u64(page), 1, "{size:?} lent");
+        w.frames.free(page, size);
+        fork.destroy_lower_half(&mut w.mem, &mut w.frames);
+        assert_eq!(w.frames.live(), 0);
+    }
+
     // No 2 MiB block: the large page comes as 4 KiB pages.
     let source = w.table();
     w.map(&source, 0x4000_0000_0000, PageSize::Large, RW);
@@ -2173,8 +2212,20 @@ fn op(large: bool) -> BoxedStrategy<Op> {
     }
 }
 
+/// A page with more than one holder is writable in no entry, whatever the
+/// tables above it say.
+fn assert_shared_pages_marked<F: EntryFormat>(w: &World<F>, pt: &PageTable<F>, op: &Op) {
+    for (virt, page, size, flags) in w.leaves(pt) {
+        assert!(
+            !flags.is_writable() || !w.frames.is_shared(page, size),
+            "{virt:#x} is shared and writable after {op:?}"
+        );
+    }
+}
+
 /// Random sequences on up to four cells against a model of each cell's
-/// memory: every read matches the model, a page held never changes, no
+/// memory: every read matches the model, a page held never changes, a page
+/// with two holders is writable in no entry, no
 /// page is ever writable and executable, a write-or-execute page always
 /// runs and an ordinary one never does, a page is told to be of a file
 /// exactly where it was mapped as one (spec `virtual-memory`), and all
@@ -2329,6 +2380,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         }
         for (pt, model) in &cells {
             assert_never_wx(&w, pt);
+            assert_shared_pages_marked(&w, pt, op);
             for &a in &ADDRS {
                 match model.get(&a) {
                     Some(&v) => {

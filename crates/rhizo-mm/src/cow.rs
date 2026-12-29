@@ -433,8 +433,13 @@ impl<F: EntryFormat> PageTable<F> {
     /// and mark (a copy-on-write mark left on it is resolved by the next
     /// write without a copy); a 2 MiB page with no 2 MiB block free is
     /// copied as 4 KiB pages. The tables are the copy's own, and the upper
-    /// half's entries are copied as [`fork_lower_half`] copies them. This
-    /// hierarchy is only read. On failure every frame taken is returned.
+    /// half's entries are copied as [`fork_lower_half`] copies them. In this
+    /// hierarchy a page the copy shares is marked copy-on-write too, and
+    /// nothing else changes: the caller keeps others from walking or
+    /// changing its tables where they are shared, and flushes nothing (a
+    /// table above such a page forbade writes already). On failure every
+    /// frame taken is returned; marks may stay, which the next write to
+    /// their page resolves in place.
     ///
     /// [`fork_lower_half`]: Self::fork_lower_half
     pub fn copy_lower_half(
@@ -486,12 +491,9 @@ impl<F: EntryFormat> PageTable<F> {
                 // copied, whatever `keep` says.
                 let own = writable && F::flags(entry).is_writable();
                 if !own && keep(page) {
-                    // Shared, so never writable in place (invariant).
+                    // Shared, so writable in place in neither (invariant).
                     frames.share(page, leaf_size(level));
-                    let shared = match F::flags(entry).is_writable() {
-                        true => F::with_cow(F::with_leaf_writable(entry, false), true),
-                        false => entry,
-                    };
+                    let shared = lend::<F>(mem, from + i * 8, entry);
                     mem.write_u64(to + i * 8, shared);
                     continue;
                 }
@@ -523,6 +525,27 @@ impl<F: EntryFormat> PageTable<F> {
             return Err(e);
         }
         Ok(copy)
+    }
+
+    /// The page of `size` mapped at `virt` with one more reference, for a
+    /// holder that maps it copy-on-write, as this hierarchy does from now on;
+    /// `None` if there is no such page or its count can take no more. For a
+    /// hierarchy that runs no more, whose tables the caller keeps others off:
+    /// nothing is flushed.
+    pub fn share_page(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+        virt: u64,
+        size: PageSize,
+    ) -> Option<u64> {
+        let (slot, entry, level) = self.leaf_slot(mem, virt)?;
+        let page = F::address(entry) & !(size.bytes() - 1);
+        if leaf_size(level) != size || !frames.try_share(page, size) {
+            return None;
+        }
+        lend::<F>(mem, slot, entry);
+        Some(page)
     }
 
     /// What [`copy_lower_half`](Self::copy_lower_half) with the same `keep`
@@ -1187,12 +1210,7 @@ fn private_table<F: EntryFormat>(
             };
             frames.share(F::address(e) & !(size.bytes() - 1), size);
             let shared = if leaf {
-                let f = F::flags(e);
-                if f.is_writable() {
-                    F::with_cow(F::with_leaf_writable(e, false), true)
-                } else {
-                    e
-                }
+                copy_on_write::<F>(e)
             } else {
                 F::with_table_writable(e, false)
             };
@@ -1206,6 +1224,29 @@ fn private_table<F: EntryFormat>(
     );
     frames.free_copied(next, PageSize::Small);
     Ok(copy)
+}
+
+/// The leaf `entry` of a page that has another holder: copy-on-write if it
+/// was writable.
+#[inline(always)]
+fn copy_on_write<F: EntryFormat>(entry: u64) -> u64 {
+    match F::flags(entry).is_writable() {
+        true => F::with_cow(F::with_leaf_writable(entry, false), true),
+        false => entry,
+    }
+}
+
+/// Marks the leaf `entry` in `slot` [`copy_on_write`], as its page has another
+/// holder now, and returns it. For an entry no CPU has a writable translation
+/// of, a table above it forbidding writes or its hierarchy not running: none
+/// is flushed. The next write resolves the mark, in place if the page has one
+/// holder again.
+fn lend<F: EntryFormat>(mem: &mut impl PhysicalMemory, slot: u64, entry: u64) -> u64 {
+    let shared = copy_on_write::<F>(entry);
+    if shared != entry {
+        mem.write_u64(slot, shared);
+    }
+    shared
 }
 
 /// The size of the page a leaf at `level` maps.
