@@ -5,7 +5,7 @@
 use super::*;
 use crate::cell::{COPIED, COPIES_LEFT, Refused, kept_pages, test_image};
 use core::sync::atomic::Ordering;
-use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Spec};
+use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Spec};
 use rhizo_cell::MMAP_BASE;
 use rhizo_cell::quota::Quota;
 use rhizo_snapshot::Snapshot;
@@ -17,6 +17,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(published_pages_come_back_after_a_shortage),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
+    ktest_case!(a_template_a_cell_copied_ends),
+    ktest_case!(a_template_whose_copies_were_promoted_ends),
+    ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
     ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
@@ -34,7 +37,7 @@ pub(super) const ALL: &[TestCase] = &[
 const MIB: u64 = 1 << 20;
 /// Pages a cell may copy, or the kernel take, without that being the
 /// copies of a write over one MiB (256 pages).
-const NOISE: u64 = 64 * FRAME_SIZE;
+pub(super) const NOISE: u64 = 64 * FRAME_SIZE;
 
 /// A `scoped` cell mapping the first `pages` pages of `path` in `files`, a
 /// root of its own domain.
@@ -75,7 +78,7 @@ fn map_again(host: &mut Host, id: u32, round: usize) -> u64 {
 }
 
 /// Runs until cell `id` has printed exactly `out` and sleeps.
-fn until_asleep_with(host: &mut Host, id: u32, out: &[u8]) {
+pub(super) fn until_asleep_with(host: &mut Host, id: u32, out: &[u8]) {
     while host.output(id) != Some(out) || !host.asleep(id) {
         assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
         host.step();
@@ -274,29 +277,267 @@ fn publication_decides_what_copies_share() {
 /// domains share it keeps its memory until its last copy ends, so a copy
 /// never becomes the sole owner of a frame another domain shared: every
 /// write of the last copy still copies. Then every frame comes back.
+/// Its files stay as its pages do (spec `isolation`, "Copies of a template
+/// that ended").
 fn template_dropped_under_two_domains() {
+    a_template_ends_before_its_copies(Shared::Published); // what the kernel keeps from then on
     let before = memory_balance();
+    for how in [
+        Shared::Published,
+        Shared::Withdrawn,
+        Shared::Not,
+        Shared::InOneDomain,
+    ] {
+        a_template_ends_before_its_copies(how);
+        assert_eq!(memory_balance(), before, "{how:?}: gone with its last copy");
+    }
+}
+
+/// What a template and its copies are to each other: only `InOneDomain` are
+/// they not in two domains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shared {
+    Published,
+    Withdrawn,
+    Not,
+    InOneDomain,
+}
+
+/// One round of [`template_dropped_under_two_domains`].
+fn a_template_ends_before_its_copies(how: Shared) {
     let mut host = Host::new();
-    let template = writer_template(&mut host, b"1");
-    assert_eq!(host.publish(template, false), Ok(()));
+    let template = spawn(&mut host, "scoped", &[b"write", b"1", b"/data"]);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
+    assert!(host.freeze(template));
+    if matches!(how, Shared::Published | Shared::Withdrawn) {
+        assert_eq!(host.publish(template, false), Ok(()));
+    }
     let [a, b] = [0; 2].map(|_| {
         let id = host
             .spawn_from_template(template, true, true)
             .expect("copy");
-        elsewhere(&mut host, id)
+        match how {
+            Shared::InOneDomain => id,
+            _ => elsewhere(&mut host, id),
+        }
     });
-    assert_ne!(host.domain(a), host.domain(b));
+    let one = host.domain(a) == host.domain(b);
+    assert_eq!(one, how == Shared::InOneDomain);
+    assert!(how != Shared::Withdrawn || host.withdraw(template));
     assert!(host.drop_template(template));
     assert!(host.kill(b), "b ends before a writes");
     let free = memory::free_bytes();
     until_asleep_with(&mut host, a, b"written\n");
     let copied = free.saturating_sub(memory::free_bytes());
-    assert!(copied >= MIB, "every write copied: {copied} bytes");
+    // Of its memory and its file.
+    let least = match how {
+        Shared::Published | Shared::Withdrawn => 2 * MIB,
+        Shared::Not => MIB, // its memory is a copy already
+        Shared::InOneDomain => 0,
+    };
+    assert!(
+        (least..least + NOISE).contains(&copied),
+        "{how:?}: writes copied {copied} bytes"
+    );
     assert!(host.wake(a));
     host.run(|h| h.finished(a).is_some());
     assert_eq!(ended(&host, a), (Ending::Exit(0), "written\n".into()));
-    drop(host);
-    assert_eq!(memory_balance(), before, "gone with its last copy");
+}
+
+/// A copy a cell of another domain asked for is one more of them: it writes
+/// to its file as the copies the host placed do.
+fn a_template_a_cell_copied_ends() {
+    let mut host = Host::new();
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let template = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
+    assert!(host.freeze(template));
+    let asker = spawn(&mut host, "asker", &[b"kinds"]);
+    let quota = Quota {
+        memory: 48 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, quota, 4));
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    host.run(|h| {
+        let said = h.output(asker).unwrap_or(b"");
+        said.windows(11).any(|w| w == b"template 0 ")
+    });
+    let copy = host.tree().iter().find(|n| n.label().as_bytes() == b"t");
+    let copy = copy.expect("a copy").id();
+    assert_ne!(host.domain(copy), host.domain(template));
+    assert!(host.drop_template(template));
+    let free = memory::free_bytes();
+    assert!(host.write_file(copy, b"/go", b""));
+    host.run(|h| h.output(copy) == Some(b"written\n"));
+    let copied = free.saturating_sub(memory::free_bytes());
+    assert!(copied >= MIB, "every write copied: {copied} bytes");
+}
+
+/// How copies of a template go from their parent to domains of their own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Promoted {
+    /// The host moves them, then their parent ends.
+    Moved,
+    AtTheEnd,
+    /// At an end that goes over its cells in parts.
+    ByParts,
+}
+
+/// Copies promoted to domains of their own are more of them, however they
+/// went, and whether the template ended with their parent or later.
+fn a_template_whose_copies_were_promoted_ends() {
+    promoted_copies_write(Promoted::ByParts, true); // what the kernel keeps from then on
+    let before = memory_balance();
+    for how in [Promoted::Moved, Promoted::AtTheEnd, Promoted::ByParts] {
+        for with_parent in [false, true] {
+            let copied = promoted_copies_write(how, with_parent);
+            assert!(
+                (MIB..MIB + NOISE).contains(&copied),
+                "{how:?}, with its parent {with_parent}: writes copied {copied} bytes"
+            );
+            assert_eq!(memory_balance(), before, "gone with its last copy");
+        }
+    }
+}
+
+/// What a cell's writes to a file of 1 MiB copied: one of two copies of a
+/// template both promoted, the other ended since.
+fn promoted_copies_write(how: Promoted, with_parent: bool) -> u64 {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    if how == Promoted::ByParts {
+        host.end_by_parts();
+    }
+    let place = |host: &mut Host, id, parent, mib, on_parent_end| {
+        let limits = Limits {
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: mib as u32,
+            cells: mib as u32 - 1,
+        };
+        let spec = Spec {
+            limits,
+            on_parent_end,
+            ..Spec::default()
+        };
+        host.place(id, parent, spec, 0).expect("placed");
+    };
+    let (cascade, promote) = (OnParentEnd::Cascade, OnParentEnd::Promote);
+    let [top, parent] = [0; 2].map(|_| spawn(&mut host, "idle", &[]));
+    place(&mut host, top, HOST, 64, cascade);
+    place(&mut host, parent, top, 40, cascade);
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let template = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
+    let above = if with_parent { parent } else { top };
+    place(&mut host, template, above, 4, cascade);
+    assert!(host.freeze(template));
+    let [a, b] = [0; 2].map(|_| {
+        let id = host
+            .spawn_from_template(template, true, true)
+            .expect("copy");
+        place(&mut host, id, parent, 4, promote);
+        id
+    });
+    if how == Promoted::ByParts {
+        walks::place_many(&mut host, parent);
+    }
+    if how == Promoted::Moved {
+        for id in [a, b] {
+            host.reparent(id, HOST, Actor::Host).expect("moved");
+        }
+    }
+    assert!(host.kill(parent));
+    while host.go_on_walks().is_some() {
+        host.step();
+    }
+    assert!(host.domain(a) != host.domain(b) && host.domain(a) != host.domain(top));
+    assert_eq!(host.drop_template(template), !with_parent);
+    assert!(host.kill(b), "b ends before a writes");
+    let free = memory::free_bytes();
+    assert!(host.write_file(a, b"/go", b""));
+    host.run(|h| h.output(a) == Some(b"written\n"));
+    free.saturating_sub(memory::free_bytes())
+}
+
+/// Spec `isolation`, "A template with a limit ends": what is set aside and
+/// what is free when it is dropped are what they are for one no copy of which
+/// ever went to another domain, however much of its file the copies that live
+/// wrote.
+fn a_template_with_a_limit_ends_with_its_files_held() {
+    ends_with_a_limit(true, 2, 1); // what the kernel keeps from then on
+    let before = (memory::RESERVE.frames(), memory_balance());
+    for (wrote, idle) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)] {
+        let [held, not] = [true, false].map(|out| ends_with_a_limit(out, wrote, idle));
+        // The list of what is held takes a frame or two.
+        let list = not[1] - held[1];
+        assert!(
+            held[0] == not[0] && (0..=2).contains(&list),
+            "{wrote} copies wrote half, {idle} nothing: {held:?}, not {not:?}"
+        );
+        let after = (memory::RESERVE.frames(), memory_balance());
+        assert_eq!(after, before, "all came back");
+    }
+}
+
+/// The frames more set aside, and free, when a template of 8 MiB with a file
+/// of 2 MiB is dropped, `wrote` copies of which wrote half of the file and
+/// `idle` nothing. One more ended before, in another domain if `out`.
+fn ends_with_a_limit(out: bool, wrote: usize, idle: usize) -> [i64; 2] {
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 48 * MIB,
+        sockets: 128,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8));
+    let template = spawn(&mut host, "scoped", &[b"write", b"1", b"/data"]);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 2 << 20]));
+    let limits = Limits {
+        memory: 8 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 16,
+        cells: 0,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    let placed = host.adopt(template, parent, spec, Actor::Host);
+    placed.expect("placed");
+    assert!(host.freeze(template));
+    let copy = |host: &mut Host| {
+        host.spawn_from_template(template, true, true)
+            .expect("copy")
+    };
+    let gone = copy(&mut host);
+    if out {
+        elsewhere(&mut host, gone);
+    }
+    assert!(host.kill(gone));
+    for _ in 0..wrote {
+        let id = copy(&mut host);
+        until_asleep_with(&mut host, id, b"written\n");
+    }
+    for _ in 0..idle {
+        copy(&mut host); // it runs no more
+    }
+    let now = || [memory::RESERVE.frames(), memory::free_bytes() / FRAME_SIZE];
+    let was = now();
+    assert!(host.drop_template(template));
+    let is = now();
+    [0, 1].map(|i| is[i] as i64 - was[i] as i64)
 }
 
 /// Spec `fork`: a page two page tables share is marked copy-on-write in both.

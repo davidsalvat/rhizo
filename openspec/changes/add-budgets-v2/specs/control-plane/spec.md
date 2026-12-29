@@ -24,11 +24,10 @@ deadline or a removed one.
 ### Requirement: Budget flags
 `rhizo run`, `rhizo load` and `rhizo policy` SHALL take `--net-rate`,
 `--net-conns`, `--deadline` and `--on-deadline` (`suspend` by default).
-For `run` and `load` with a network budget, the cell SHALL be made with
-egress `none`, given its budget, and only then given the egress asked
-for; if either step is refused, `rhizo` SHALL kill the cell it made and
-print the refusal. If that cell ended before, there is nothing to hold, and
-`rhizo` SHALL show its output and its end as without a budget.
+Where the request itself cannot carry a network budget, the cell SHALL be
+made with egress `none`, given its budget, and only then given the egress
+asked for; if either is refused, `rhizo` SHALL kill the cell and print the
+refusal, unless it ended before: its output and end SHALL be shown.
 
 #### Scenario: Run with a budget
 - **WHEN** `rhizo run --egress model --net-rate 1M --deadline 10m agent` runs

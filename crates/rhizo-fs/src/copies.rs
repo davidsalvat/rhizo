@@ -375,6 +375,32 @@ impl Fs {
         }
     }
 
+    /// [`leave`](Self::leave), but what others share stays, held. Those they
+    /// give up at once may be counted.
+    pub fn leave_shared(self) -> (HeldFiles, u64) {
+        let shared = self.blocks_shared();
+        let inodes = match Arc::try_unwrap(self.tables) {
+            Ok(tables) => tables.inodes,
+            Err(tables) => tables.inodes.clone(),
+        };
+        let held = |mut record: Arc<Inode>| {
+            if !matches!(record.node, Node::File(_)) {
+                return None;
+            }
+            if Arc::strong_count(&record) == 1
+                && let Node::File(f) = &mut Arc::make_mut(&mut record).node
+            {
+                for block in &mut f.blocks {
+                    *block = block.take().filter(held_elsewhere);
+                }
+                f.blocks.iter().flatten().next()?;
+            }
+            Some(record)
+        };
+        let files = inodes.into_iter().flatten().filter_map(held).collect();
+        (HeldFiles(files), shared)
+    }
+
     /// The [`blocks`](Tables::blocks) that others hold too, for one that
     /// keeps its files: those others give up at once may be among them.
     pub fn blocks_shared(&self) -> u64 {

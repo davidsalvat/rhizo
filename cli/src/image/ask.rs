@@ -39,6 +39,22 @@ pub fn given(image: &Image, run: &args::Run, placement: &Placement) -> Result<Gi
     list("files", files.collect());
     let name = |var: &String| var.split('=').next().unwrap_or_default().to_string();
     list("env", run.env.iter().map(name).collect());
+    let volumes = run.volumes.iter().map(|v| {
+        let how = if v.write { "" } else { ", to read" };
+        let text = String::from_utf8_lossy;
+        format!("{} at {}{how}", text(&v.name), text(&v.at))
+    });
+    list("volumes", volumes.collect());
+    let accel = |a: &args::RunAccel| {
+        let may = rhizo_control::rights::text(a.rights);
+        format!("{} [{may}] as {}", a.name, a.label)
+    };
+    list("accelerators", run.accel.iter().map(accel).collect());
+    let modules = run.modules.iter().map(|path| path.display().to_string());
+    list("modules", modules.collect());
+    if run.cpu_profile != rhizo_control::CpuProfile::Host {
+        list("CPU", vec!["the baseline profile".into()]);
+    }
     let limits = &placement.limits;
     given.extend([
         ("memory", bytes(limits.memory)),
@@ -113,14 +129,20 @@ pub fn question(
     out + "the answer is kept for the image alone: later runs of it do not ask, whatever they give"
 }
 
-/// What a start whose template is of `bytes` takes of the VM: the files a cell
-/// shares with its template stay the host's.
+/// What an image whose template is of `bytes` takes of the VM: the files a
+/// cell shares with its template stay the host's.
 pub fn takes(bytes: usize) -> String {
     format!(
-        "{} of the VM's memory until its cell ends, beside what --mem lets the cell use; another \
-         start takes as much again",
+        "{} of the VM's memory while it is loaded, beside what --mem lets each cell use",
         size(bytes)
     )
+}
+
+/// The directory of the images that ran, made if it is not there.
+pub fn images(dir: &Dir) -> Result<Dir, String> {
+    let kept = Dir(dir.0.join("images"));
+    kept.create()?;
+    Ok(kept)
 }
 
 /// `word`, its ends to be seen when it holds a space.
@@ -152,25 +174,32 @@ fn not_kept(image: &Start) -> String {
 }
 
 /// Lets image `digest` for `arch` start, or says why not: by the answer
-/// kept in `dir`, by `--yes` (`yes`) or by what `ask` says to `question`,
-/// `None` where nobody can answer. The audit log has which, before it starts.
+/// kept in `dir`, or else to `question`, by `--yes` (`yes`) or by what `ask`
+/// says, `None` where nobody can answer. The audit log has which, before it starts.
 pub fn agreed(
     dir: &Dir,
     (digest, arch): (&str, &str),
-    question: &str,
+    question: impl FnOnce() -> Result<String, String>,
     given: &Given,
     image: &Image,
     ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
 ) -> Result<(), String> {
     let kept = Dir(dir.0.join("images"));
     let at: PathBuf = (kept.0).join(format!("{arch}-{}", digest.replace(':', "-")));
+    let mut shown = String::new();
     let by = if at.is_file() {
         "kept"
-    } else if image.yes {
-        eprintln!("{question}");
-        "--yes"
     } else {
-        match ask(question)? {
+        shown = question()?;
+        let answer = match image.yes {
+            true => {
+                eprintln!("{shown}");
+                None
+            }
+            false => ask(&shown)?,
+        };
+        match answer {
+            _ if image.yes => "--yes",
             Some(true) => "asked",
             Some(false) => return Err("not approved: nothing started".into()),
             None => {
@@ -196,8 +225,8 @@ pub fn agreed(
         }),
     )?;
     if by != "kept" {
-        kept.create()?;
-        private::write(&at, question.as_bytes())?;
+        images(dir)?;
+        private::write(&at, shown.as_bytes())?;
     }
     Ok(())
 }

@@ -171,6 +171,9 @@ impl Host {
             if !copied {
                 return Err(ENOMEM);
             }
+            if let Some(t) = template {
+                self.copied_out(t);
+            }
         }
         let gone = change(child, |l| l.fs.rhizo_clear()).map_err(fs_errno)?;
         with_net(|net| {
