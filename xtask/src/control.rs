@@ -14,6 +14,7 @@
 
 mod busy;
 mod chat;
+mod images;
 mod link;
 mod loads;
 mod modules;
@@ -540,6 +541,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a warning if and only if the kernel's console has the report",
         )?;
         reports("after `rhizo up`")?;
+        images::check(&files, &rhizo_run)
+            .map_err(|e| fail(&e, "a cell of a saved image, and no template left"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");

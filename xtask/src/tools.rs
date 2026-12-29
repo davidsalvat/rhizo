@@ -451,7 +451,7 @@ fn make_executable(path: &Path) -> Result {
         .map_err(|e| format!("cannot chmod {}: {e}", path.display()))
 }
 
-fn run(cmd: &mut Command) -> Result {
+pub(crate) fn run(cmd: &mut Command) -> Result {
     let status = cmd
         .status()
         .map_err(|e| format!("cannot run {:?}: {e}", cmd.get_program()))?;

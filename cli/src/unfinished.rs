@@ -107,6 +107,8 @@ fn end<'a>(dir: &Dir, cells: &'a Mutex<Vec<u32>>) -> MutexGuard<'a, Vec<u32>> {
         && let Ok(mut client) = Client::connect(dir)
     {
         for id in cells.drain(..) {
+            // The first ends it, the second forgets that it was there.
+            let _ = client.call(&Request::Kill(id));
             let _ = client.call(&Request::Kill(id));
         }
     }
