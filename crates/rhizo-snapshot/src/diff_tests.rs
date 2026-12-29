@@ -60,6 +60,7 @@ fn capture_with<F: EntryFormat>(
         frames,
         |_, _, _| {},
         false,
+        0,
     )
 }
 
