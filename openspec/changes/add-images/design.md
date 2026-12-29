@@ -446,8 +446,8 @@ this run gives it
   files:       /data/in from /home/me/in
   memory:      512 MiB
   ...
-it takes 124.4 MiB of the VM's memory until its cell ends, beside what --mem
-lets the cell use; another start takes as much again
+it takes 124.4 MiB of the VM's memory while it is loaded, beside what --mem
+lets each cell use
 ```
 
 At a terminal it asks; `--yes` answers, and without a terminal and without
@@ -463,10 +463,12 @@ where the answer came from: asked, kept or `--yes`.
 **The image's memory is the VM's, not the cell's.** A cell shares its files
 with the template it was made of, and they stay the host's after the template
 ends: charged to the cell, an image larger than `--mem` would be past its limit
-at once. So the question and each start say how much it takes, once per start.
+at once. So the question says how much it takes, and so does the run that loads
+it. Later runs share it.
 
-The question comes once the whole image is read and its cell made, so nothing
-is read from the file after it.
+The question comes once the whole image is read and its template made, so
+nothing is read from the file after it. With an answer kept no layer is read,
+unless the image has to be loaded again.
 
 **An image gives no rights.** Network, views, handles and limits are only
 what the options of `run` say, as for any cell. The environment reaches the
