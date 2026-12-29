@@ -2211,7 +2211,8 @@ impl Host {
                 Err(e) => {
                     // All or none: what it was given goes.
                     for (b, g) in granted {
-                        let _ = live.fs.rhizo_take(rhizo_fs::Place::Accel(&b.label));
+                        let place = rhizo_fs::Place::Accel(&b.label);
+                        let _ = change(live, |l| l.fs.rhizo_take(place));
                         let _ = self.revoke(Actor::Host, g);
                     }
                     return Some(e);

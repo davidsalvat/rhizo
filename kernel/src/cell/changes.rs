@@ -3,7 +3,7 @@
 //! do, so the memory is asked for first and a change without it is refused.
 
 use super::*;
-use rhizo_fs::{Copies, Error, Result};
+use rhizo_fs::{Copies, Error, Kept, Place, Result};
 
 /// Times a change is tried while other cells take the memory it was given.
 const TRIES: usize = 4;
@@ -46,7 +46,8 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Op
 /// with room if it would copy what other cells share. `NoMemory` without the
 /// memory `aside` was asked for, and nothing changed. `adds` says what `op`
 /// adds at most, the memory and what of it is counted, for a change that
-/// counts against the cell's memory as its own calls do.
+/// counts against the cell's memory as its own calls do; for another, what
+/// it adds of names counts whatever the limit.
 pub(super) fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64) -> bool,
@@ -79,7 +80,10 @@ pub(super) fn change_with<R>(
             live.fs.grant();
             live.fs.lend(lent);
         }
-        let done = op(live);
+        let done = match more {
+            Some(_) => op(live),
+            None => count_names(live, &mut op),
+        };
         if copies.is_some() {
             live.fs.end_grant();
             live.frames.credit(live.fs.end_lend());
@@ -101,6 +105,21 @@ pub(super) fn change_with<R>(
             done => return done,
         }
     }
+}
+
+/// Runs `op`, a change to the files of `live` nobody asked it for, and
+/// counts the names it adds or takes: past the limit the cell keeps them and
+/// takes nothing more.
+pub(super) fn count_names<R>(live: &mut Live, op: impl FnOnce(&mut Live) -> R) -> R {
+    let had = live.fs.names();
+    let done = op(live);
+    let has = live.fs.names();
+    if has > had {
+        live.frames.bring(has - had);
+    } else if has < had {
+        live.frames.credit(had - has);
+    }
+    done
 }
 
 /// Whether `live` has a memory limit.
@@ -126,6 +145,22 @@ fn kept(live: &Live) -> u64 {
 /// scheduler: kept images are dropped if that is what it takes.
 pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>) -> Result<R> {
     memory::beside(|| change_with(live, image::set_aside, |_| None, op))
+}
+
+/// Puts `kept` at `place` of the `/run/rhizo` of `child`, which no other CPU
+/// knows yet, as [`Host::put_entry`] does.
+pub(super) fn put_entry(child: &mut Live, place: Place<'_>, kept: Kept) -> Result<()> {
+    match has_room(child, child.fs.rhizo_put_cost(place)) {
+        true => change(child, |l| l.fs.rhizo_put(place, kept)),
+        false => Err(Error::NoMemory),
+    }
+}
+
+/// Whether the limit of `live` has room for `bytes` more of names.
+pub(super) fn has_room(live: &Live, bytes: u64) -> bool {
+    let (heap, used) = (live.frames.heap(), live.frames.used());
+    let more = (heap + bytes).div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
+    used + more <= live.frames.limit()
 }
 
 /// Sets memory aside for what `n` copies of `fs` take of their own as they
@@ -247,6 +282,21 @@ impl Host {
         op: impl FnMut(&mut Live) -> Result<R>,
     ) -> Option<Result<R>> {
         self.change_counted(id, |_| None, op)
+    }
+
+    /// Puts `kept` at `place` of live cell `id`'s `/run/rhizo` at a cell's
+    /// request: `NoMemory`, with nothing changed, if `id` has no room for it.
+    pub(super) fn put_entry(
+        &mut self,
+        id: u32,
+        place: Place<'_>,
+        kept: Kept,
+    ) -> Option<Result<()>> {
+        let fits = |l: &mut Live| has_room(l, l.fs.rhizo_put_cost(place));
+        match self.with_live(id, fits)? {
+            true => self.change_files(id, |l| l.fs.rhizo_put(place, kept)),
+            false => Some(Err(Error::NoMemory)),
+        }
     }
 
     /// [`change_files`](Self::change_files) for a change that counts against

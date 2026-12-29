@@ -174,7 +174,8 @@
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken. Refused, it fails, or with `goes-on` prints
-//!   `refused E` and goes on.
+//!   `refused E` and goes on; with `lets-go` it drops its handle on each
+//!   child (`cell/<label>`) at once.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -187,12 +188,14 @@ mod more {
     pub const RECVFROM: usize = 207;
     pub const SENDMSG: usize = 211;
     pub const RECVMSG: usize = 212;
+    pub const UNLINKAT: usize = 35;
 }
 #[cfg(target_arch = "x86_64")]
 mod more {
     pub const RECVFROM: usize = 45;
     pub const SENDMSG: usize = 46;
     pub const RECVMSG: usize = 47;
+    pub const UNLINKAT: usize = 263;
 }
 use more::*;
 
@@ -1795,6 +1798,12 @@ fn child_each_wake() -> i32 {
             continue;
         }
         check(e == 0, "a child");
+        if rhizo_cells::arg(2) == Some(b"lets-go") {
+            let mut path = *b"/run/rhizo/cell/c000\0";
+            path[16..20].copy_from_slice(&label);
+            let gone = syscall(UNLINKAT, [AT_FDCWD, path.as_ptr() as usize, 0, 0, 0, 0]);
+            check(gone == 0, "its handle dropped");
+        }
         round += 1;
     }
 }
