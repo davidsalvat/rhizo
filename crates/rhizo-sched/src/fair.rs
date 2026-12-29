@@ -731,19 +731,13 @@ pub trait Share {
         (cpu, false)
     }
 
-    /// [`charge`](Self::charge), [`after`](Self::after) and then
-    /// [`queued`](Self::queued) there with number `arrival`, for an entry put
-    /// back after its slice on `cpu`. `None`, and none of them, if a cap
-    /// counts the entry or it is not known: the caller does each apart.
-    fn put_back(
-        &mut self,
-        _cpu: usize,
-        _key: u32,
-        _ns: u64,
-        _allowed: u64,
-        _arrival: u64,
-    ) -> Option<(usize, bool)> {
-        None
+    /// [`charge`](Self::charge) and then [`queued`](Self::queued) with number
+    /// `arrival`, both on `cpu`, for an entry put back after its slice there.
+    /// Or `false`, and neither: where a cap counts the entry, it is not known,
+    /// or it is time to look for a better CPU ([`after`](Self::after)), the
+    /// caller does each apart.
+    fn put_back(&mut self, _cpu: usize, _key: u32, _ns: u64, _allowed: u64, _arrival: u64) -> bool {
+        false
     }
 
     /// Moves one entry that waits on `cpu`, of the domain of the one known
@@ -852,15 +846,9 @@ impl Share for Option<Fair> {
     }
 
     #[inline]
-    fn put_back(
-        &mut self,
-        cpu: usize,
-        key: u32,
-        ns: u64,
-        allowed: u64,
-        arrival: u64,
-    ) -> Option<(usize, bool)> {
-        self.as_mut()?.put_back(cpu, key, ns, allowed, arrival)
+    fn put_back(&mut self, cpu: usize, key: u32, ns: u64, allowed: u64, arrival: u64) -> bool {
+        self.as_mut()
+            .is_some_and(|f| f.put_back(cpu, key, ns, allowed, arrival))
     }
 
     fn hand_over(
@@ -1123,26 +1111,20 @@ impl Share for Fair {
     }
 
     #[inline]
-    fn put_back(
-        &mut self,
-        cpu: usize,
-        key: u32,
-        ns: u64,
-        allowed: u64,
-        arrival: u64,
-    ) -> Option<(usize, bool)> {
-        let i = self.cell_of(cpu, key)?;
-        if !self.cells[i].capped.is_empty() {
-            return None;
+    fn put_back(&mut self, cpu: usize, key: u32, ns: u64, allowed: u64, arrival: u64) -> bool {
+        let Some(i) = self.cell_of(cpu, key) else {
+            return false;
+        };
+        let m = &mut self.cells[i];
+        let here = m.on == cpu as u32 && m.home == cpu as u32;
+        let looks = self.clocks[cpu].ran + ns >= LOOK_NS || allowed & 1 << cpu == 0;
+        if !here || looks || !m.capped.is_empty() {
+            return false;
         }
+        m.runs = NOWHERE;
         self.charge_at(i, cpu, ns);
-        let (to, crowded) = self.goes(cpu, Some(i), key, allowed);
-        self.count(i, to);
-        if self.cells[i].home != to as u32 {
-            self.move_to(i, to);
-        }
-        self.queue_at(i, to, key, arrival);
-        Some((to, crowded))
+        self.queue_at(i, cpu, key, arrival);
+        true
     }
 
     #[cold]
@@ -1183,6 +1165,7 @@ impl Share for Fair {
         let Some(i) = self.cell_of(cpu, key) else {
             return false;
         };
+        self.clocks[cpu].ran %= LOOK_NS;
         self.charge_at(i, cpu, ns);
         let m = &self.cells[i];
         if m.capped.is_empty() {
@@ -1241,7 +1224,8 @@ const LONGEST_LAG: u64 = 16;
 /// How long a CPU runs cells before those that go to its queue look for a
 /// better one again: cells that yield, sleep or wake more often than this do
 /// not pay for a look each time, nor change CPU each time.
-const LOOK_NS: u64 = crate::SLICE_NS / 16;
+/// A power of two, some 0.5 ms.
+const LOOK_NS: u64 = 1 << 19;
 
 impl Fair {
     /// How many cells it knows.
@@ -1929,8 +1913,7 @@ impl Fair {
     #[inline(always)]
     fn charge_at(&mut self, i: usize, cpu: usize, ns: u64) {
         let clock = &mut self.clocks[cpu];
-        let ran = if clock.ran < LOOK_NS { clock.ran } else { 0 };
-        clock.ran = ran + ns;
+        clock.ran += ns;
         if self.joint {
             // It alone runs what is in the queues: their clocks go on as one.
             let on = paced(ns, self.all);
