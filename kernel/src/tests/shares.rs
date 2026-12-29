@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(root_weights_share_a_cpu, 25),
     ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
     ktest_case!(cells_that_come_and_go_get_no_more, 25),
+    ktest_case!(every_cell_of_every_domain_runs, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
@@ -263,6 +264,61 @@ fn cells_that_come_and_go_get_no_more() {
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
+}
+
+/// Three roots of one weight with two, five and five spinning children, which
+/// come in several orders: every child runs again before all of them used 200
+/// of the longest slice charged together, whichever queues they are in
+/// (`scheduling`: an account on each CPU). It ends by the CPU time they got,
+/// not by the clock: a slow host makes it longer.
+fn every_cell_of_every_domain_runs() {
+    for order in [
+        [2, 2, 0, 1, 2, 0, 0, 2, 0, 0, 2, 1],
+        [1, 2, 0, 0, 0, 1, 1, 1, 1, 2, 0, 0],
+        [2, 0, 2, 1, 1, 2, 1, 2, 1, 0, 2, 1],
+    ] {
+        let mut host = Host::new();
+        let roots = [0; 3].map(|_| {
+            let root = spawn(&mut host, "idle", &[]);
+            parent(&mut host, root, 5);
+            root
+        });
+        // Asleep, they take no queue's place.
+        for root in roots {
+            host.run_to_pause(root, b"idle", Pause::Waits)
+                .expect("asleep");
+        }
+        let cells = order.map(|root: usize| {
+            let spec = child(1, 1 << 40, 0, u32::MAX);
+            spinner_under(&mut host, roots[root], spec)
+        });
+        for round in 0..5 {
+            let before = cells.map(|c| host.cpu_ns(c).expect("live"));
+            let used = cpu_of(&mut host, &cells);
+            let enough = |h: &mut Host| {
+                let longest = h.longest_slice_ns().expect("shared by weight");
+                cpu_of(h, &cells) - used > 200 * longest.max(SLICE_NS)
+            };
+            let all = |h: &mut Host| {
+                cells
+                    .iter()
+                    .zip(before)
+                    .all(|(&c, b)| h.cpu_ns(c) > Some(b))
+            };
+            host.run(|h| all(h) || enough(h));
+            // A sign of life for each round: a busy host takes seconds for one.
+            arch::console::BootConsole.write_bytes(b".");
+            let after = cells.map(|c| host.cpu_ns(c).expect("live"));
+            assert!(
+                after.iter().zip(before).all(|(&a, b)| a > b),
+                "{order:?}, round {round}: {before:?} to {after:?}"
+            );
+        }
+        for id in cells.into_iter().chain(roots) {
+            assert!(host.kill(id));
+        }
+        assert!(host.tree().is_empty());
+    }
 }
 
 /// While cells share by weight, a cell the host runs slice after slice to
