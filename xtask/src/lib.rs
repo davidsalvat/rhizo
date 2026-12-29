@@ -1306,9 +1306,9 @@ fn cmd_check() -> Result {
         "-D",
         "warnings",
     ])?;
-    // The three between them hold nearly all of its code, and what one alone
-    // leaves unused.
-    for features in ["ktest", "control", "bench-cell"] {
+    // These between them hold nearly all of its code, and what one alone
+    // leaves unused. Only `profile` holds the breakdowns.
+    for features in ["ktest", "control", "bench-cell", "bench-cell,profile"] {
         step(&format!("clippy (kernel, {}, `{features}`)", arch.id()));
         cargo(&[
             "clippy",

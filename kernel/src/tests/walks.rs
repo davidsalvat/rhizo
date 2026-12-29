@@ -377,7 +377,7 @@ fn a_closing_gang_stops_within_a_slice() {
 }
 
 /// Limits of `mib` MiB and `cells` descendants.
-fn limits(mib: u64, cells: u32) -> Limits {
+pub(super) fn limits(mib: u64, cells: u32) -> Limits {
     Limits {
         memory: mib << 20,
         cpu_ns: u64::MAX,
@@ -387,7 +387,7 @@ fn limits(mib: u64, cells: u32) -> Limits {
 }
 
 /// Enters root `id` below `parent` with `limits`, promoted at its end.
-fn place_kept(host: &mut Host, id: u32, parent: u32, limits: Limits) {
+pub(super) fn place_kept(host: &mut Host, id: u32, parent: u32, limits: Limits) {
     let spec = Spec {
         limits,
         on_parent_end: OnParentEnd::Promote,
@@ -397,7 +397,7 @@ fn place_kept(host: &mut Host, id: u32, parent: u32, limits: Limits) {
 }
 
 /// Sleeping cells below `parent` that end with it, more than a part ends.
-fn place_many(host: &mut Host, parent: u32) -> Vec<u32> {
+pub(super) fn place_many(host: &mut Host, parent: u32) -> Vec<u32> {
     let cells: Vec<u32> = (0..PART_CELLS).map(|_| spawn(host, "idle", &[])).collect();
     for &id in &cells {
         place(host, id, parent, 1);
@@ -407,7 +407,7 @@ fn place_many(host: &mut Host, parent: u32) -> Vec<u32> {
 }
 
 /// A sleeping root for `place`, that ends by parts.
-fn root_for_many(host: &mut Host) -> u32 {
+pub(super) fn root_for_many(host: &mut Host) -> u32 {
     host.end_by_parts();
     let id = spawn(host, "idle", &[]);
     let quota = Quota {
@@ -424,7 +424,7 @@ fn is_root(host: &Host, id: u32) -> bool {
 
 /// Goes on with the open walks, no cell running meanwhile, until `done` or
 /// the last ends.
-fn go_on(host: &mut Host, mut done: impl FnMut(&Host) -> bool) {
+pub(super) fn go_on(host: &mut Host, mut done: impl FnMut(&Host) -> bool) {
     while !done(host) && host.go_on_walks().is_some() {}
     host.tree().check().expect("consistent");
 }

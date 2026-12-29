@@ -654,6 +654,11 @@ impl Notices {
         self.0.iter().any(|n| n.target == target)
     }
 
+    /// The notices waiting for `target`, oldest first.
+    pub fn of(&self, target: u32) -> impl Iterator<Item = &Notice> {
+        self.0.iter().filter(move |n| n.target == target)
+    }
+
     /// The oldest notice waiting for `target`, taken out.
     pub fn take_first(&mut self, target: u32) -> Option<Notice> {
         let at = self.0.iter().position(|n| n.target == target)?;

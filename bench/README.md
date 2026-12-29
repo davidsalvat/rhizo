@@ -358,7 +358,9 @@ transition of the kernel and charges each CPU's time to one part at a time
 (`crates/rhizo-prof`). The parts are exclusive: a part nested in another (a
 copy inside a copy-on-write fault) is not counted in it, and the parts add
 up to `total`. `cargo xtask bench` boots it three times per VMM and
-publishes the medians as `breakdown.<workload>.<part>_us`:
+publishes the medians as `breakdown.<workload>.<part>_us`. Before
+each, the kernel reads every page of its own image, or the host's first
+mapping of one would count in the part that touches it:
 
 | Workload | What |
 |---|---|
