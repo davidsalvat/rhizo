@@ -215,17 +215,41 @@ static LAST_TRY: AtomicU64 = AtomicU64::new(0);
 /// same whatever the size of the cell. What a limit set aside is there.
 pub(super) fn unpark_to_run(live: &mut Live) -> Unparked {
     if live.tries_at.get() != 0 && live.frames.limit() >= Quota::NONE.frames() {
-        drop_images();
         let count = tables(live);
         let holds = match live.frames.is_family() {
             true => live.frames.used() + count,
             false => 0,
         };
-        if !memory::cell_may_hold(count * FRAME_SIZE, holds) {
+        let fits = || memory::cell_may_hold(count * FRAME_SIZE, holds);
+        if !fits() && !(drop_for_waiting() && fits()) {
             return Unparked::Refused;
         }
     }
     unpark(live)
+}
+
+/// Drops the images kept loaded for the cells that wait for memory, as the
+/// first refusal of each did, if some may have become spare since the last
+/// time: a page of one was let go. Once a second at most: what the others
+/// start stays loaded in between.
+#[cold]
+#[inline(never)]
+fn drop_for_waiting() -> bool {
+    static DUE: AtomicU64 = AtomicU64::new(0);
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    let now = now_ns();
+    let turn = |due: u64| (due <= now).then_some(now + 1_000_000_000);
+    if (DUE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, turn)).is_err() {
+        return false;
+    }
+    let dropped = SHARED.with(|refs| refs.dropped);
+    if DROPPED.swap(dropped, Ordering::Relaxed) == dropped {
+        return false;
+    }
+    #[cfg(feature = "ktest")]
+    DROPS.fetch_add(1, Ordering::Relaxed);
+    drop_images();
+    true
 }
 
 /// When a parked cell refused its tables tries again: after those refused
@@ -365,6 +389,10 @@ pub(super) fn release(live: &mut Live) -> bool {
 #[cfg(feature = "ktest")]
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// Times [`drop_for_waiting`] dropped (tests).
+#[cfg(feature = "ktest")]
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
 /// Lines the console had of cells that wait for memory (tests).
 #[cfg(feature = "ktest")]
 static LINES: AtomicU64 = AtomicU64::new(0);
@@ -376,6 +404,12 @@ impl Host {
     /// Times parked cells were refused their tables as CPUs ran them.
     pub fn tables_refused() -> u64 {
         REFUSED.load(Ordering::Relaxed)
+    }
+
+    /// Times images were dropped for cells that wait, after the first
+    /// refusal of each.
+    pub fn drops_for_waiting() -> u64 {
+        DROPS.load(Ordering::Relaxed)
     }
 
     /// Lines the console had of cells that wait for memory, and how many

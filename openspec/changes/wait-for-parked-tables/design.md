@@ -31,6 +31,13 @@ cell's size, where building some took 12,000 for a small one. Ten thousand
 tries a second are 15 million instructions a second, about 0.5 % of a 3 GHz CPU
 at one instruction a cycle (reckoned, not timed).
 
+The first refusal drops the programs kept loaded that nobody uses, as any
+allocation for cells does. A later try drops none, or every start beside cells
+that wait would load its program again. But a program can become unused while a
+cell waits, and then only a drop frees its memory. So a later try that finds no
+room drops them if a shared page was let go since the last such drop, once a
+second at most.
+
 A cell woken while memory is free gets its tables at once, as before.
 
 ## D3. Who pays

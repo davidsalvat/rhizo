@@ -18,6 +18,10 @@ a cell.
 - **WHEN** a parked cell whose memory limit is what it holds is woken with memory full
 - **THEN** it has its tables back and runs on
 
+#### Scenario: Only a drop frees it
+- **WHEN** a parked cell waits and the only memory that comes free is a program kept loaded that nobody uses any more
+- **THEN** the program is dropped and the cell runs on
+
 #### Scenario: Nothing but the host frees memory
 - **WHEN** every cell without a memory limit is parked and refused its tables
 - **THEN** a cell with a limit still wakes and serves, the host still lists and ends cells, and once it ends one that held enough the others go on by themselves
@@ -25,7 +29,9 @@ a cell.
 ### Requirement: Tries for memory take turns
 A cell refused its tables SHALL be given a time to try again, 10 ms later or
 more and 100 us or more after the last time given to any cell. It SHALL NOT try
-before that time. A try SHALL count as CPU time of the cell that tries.
+before that time. A try SHALL count as CPU time of the cell that tries. Tries
+after the first SHALL drop the unused programs kept loaded once a second at
+most.
 
 #### Scenario: Many cells short of memory
 - **WHEN** 400 parked cells are woken with memory full, and memory is given back later
