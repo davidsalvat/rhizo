@@ -27,11 +27,16 @@ deadline or a removed one.
 For `run` and `load` with a network budget, the cell SHALL be made with
 egress `none`, given its budget, and only then given the egress asked
 for; if either step is refused, `rhizo` SHALL kill the cell it made and
-print the refusal.
+print the refusal. If that cell ended before, there is nothing to hold, and
+`rhizo` SHALL show its output and its end as without a budget.
 
 #### Scenario: Run with a budget
 - **WHEN** `rhizo run --egress model --net-rate 1M --deadline 10m agent` runs
 - **THEN** the agent reaches its model within 1 MiB/s and is suspended after ten minutes of live time
+
+#### Scenario: Over before its budget
+- **WHEN** `rhizo run --net-rate 1M hello` runs a program that prints a line and exits at once
+- **THEN** `rhizo` shows the line and `exited 0`
 
 ### Requirement: Expired deadlines in the control kernel
 The control kernel SHALL act on an expired deadline as `suspend --tree`
