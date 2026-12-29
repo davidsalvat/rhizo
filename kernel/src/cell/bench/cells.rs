@@ -1547,3 +1547,72 @@ pub(super) fn crowd() -> [u64; 6] {
         s[s.len() / 2]
     })
 }
+
+/// What a promoted cell holds that a fork of it, promoted with it, shares.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shares {
+    Nothing,
+    Pages,
+    Files,
+}
+
+/// The end of a parent whose two children, a cell with `mib` MiB of
+/// `shares` and its fork, are promoted: the first takes copies of them.
+pub(super) fn promote(shares: Shares, mib: u64) -> u64 {
+    let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
+    let mut samples: Vec<u64> = (0..ROUNDS)
+        .map(|_| {
+            let mut host = Host::new();
+            let text = alloc::format!("{mib}");
+            let args: &[&[u8]] = match shares {
+                Shares::Pages => &[b"ballast", b"write", text.as_bytes()],
+                _ => &[b"ballast"],
+            };
+            let quota = |mib, cells| rhizo_cap::Limits {
+                memory: mib << 20,
+                cells,
+                sockets: 2,
+                cpu_ns: 1 << 56,
+            };
+            let parent = host
+                .spawn(test_image("idle"), &[b"idle"], true, false)
+                .expect("spawn");
+            let above = rhizo_cap::Spec {
+                limits: quota(2 * mib + 24, 2),
+                ..child_spec()
+            };
+            host.place(parent, rhizo_cap::HOST, above, 0)
+                .expect("placed");
+            let image = test_image("ballast");
+            let id = host.spawn(image, args, true, false).expect("spawn");
+            let below = rhizo_cap::Spec {
+                limits: rhizo_cap::Limits {
+                    sockets: 0,
+                    cpu_ns: 1 << 54,
+                    ..quota(mib + 8, 0)
+                },
+                on_parent_end: rhizo_cap::OnParentEnd::Promote,
+                ..child_spec()
+            };
+            host.adopt(id, parent, below, rhizo_cap::Actor::Host)
+                .expect("placed");
+            if shares == Shares::Pages {
+                host.run(|h| h.output(id) == Some(b"filled\n"));
+            }
+            if shares == Shares::Files {
+                for n in 0..mib {
+                    let path = alloc::format!("/f{n}");
+                    assert!(host.write_file(id, path.as_bytes(), &alloc::vec![7; 1 << 20]));
+                }
+            }
+            let fork = host.fork(id, 1).expect("fork")[0];
+            let t0 = bench_clock();
+            assert!(host.kill(parent));
+            let t1 = bench_clock();
+            assert!(host.kill(id) && host.kill(fork), "both kept");
+            ns(t0, t1)
+        })
+        .collect();
+    samples.sort_unstable();
+    samples[ROUNDS / 2]
+}

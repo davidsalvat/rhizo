@@ -1210,6 +1210,14 @@ fn measure_cells(
                         snapshot_bytes = Some(snap.bytes);
                     }
                     pt_frames = Some(c.pt_frames);
+                    let moved: Vec<&str> = (out.output.lines())
+                        .filter(|l| l.starts_with("rhizo-promote-"))
+                        .collect();
+                    eprintln!(
+                        "\n::notice title=promote-{}::{}",
+                        vmm.id(),
+                        moved.join("; ")
+                    );
                 }
                 _ => {
                     skipped.push((

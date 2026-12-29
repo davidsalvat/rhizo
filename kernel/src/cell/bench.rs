@@ -309,6 +309,23 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume} \
          end_ns={end} move_ns={moved}"
     );
+    let started = bench_clock();
+    for (name, shares) in [
+        ("none", Shares::Nothing),
+        ("pages", Shares::Pages),
+        ("files", Shares::Files),
+    ] {
+        let [small, middle, large] = [1, 8, 24].map(|mib| promote(shares, mib));
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-promote-{name} m1_ns={small} m8_ns={middle} m24_ns={large}"
+        );
+    }
+    let took = bench_ns(bench_clock() - started).unwrap_or(0);
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-promote-took all_ns={took}"
+    );
     // The work of one report of a set number of blocks, without the
     // device (task 3.2 of `park-idle-cells`): with the instruction counts,
     // before the runtimes.
