@@ -72,9 +72,9 @@ pub const SOCKETS_DEFAULT: usize = 256;
 /// call frees it whole: raising this makes the longest call longer (design D5
 /// of `bound-long-calls`).
 pub const DATA_MAX: u64 = 256 << 20;
-/// Most files and directories a cell may have (the root included): bounds
-/// the kernel memory its names take, and so how deep a path can nest.
-pub const INODES_MAX: usize = 4096;
+/// Most files, directories and links a cell may have (the root included):
+/// bounds the kernel memory its names take, and so how deep a path can nest.
+pub const INODES_MAX: usize = 16_384;
 /// Kernel memory a name takes besides its bytes, counted against the
 /// cell's memory ([`Tables::charged`]): its directory entry, and the inode
 /// it most often is the only name of (an estimate, on the high side).
