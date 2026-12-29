@@ -13,6 +13,7 @@ const RW: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 /// As on Linux, asking to make what a read-only view already has, the
 /// directory `dir` and its first file, is no change: `mkdir` and `O_EXCL`
@@ -63,6 +64,7 @@ const RDONLY: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 const DIR: OpenFlags = OpenFlags {
     directory: true,

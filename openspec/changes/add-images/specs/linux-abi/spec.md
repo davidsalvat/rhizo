@@ -2,16 +2,26 @@
 
 ## ADDED Requirements
 
+### Requirement: Making and reading symbolic links
+`symlink` and `symlinkat` SHALL make a link, whose name and target count
+against the cell's memory (`ENOSPC` past its limit; `EPERM` on a volume on
+disk). `readlink` and `readlinkat` SHALL give a link's target, cut at the
+buffer's size, and `EINVAL` for what is no link. `getdents64` SHALL give its
+type as `DT_LNK`.
+
+#### Scenario: Links until refused
+- **WHEN** a cell with a memory limit makes links with long targets until a call fails
+- **THEN** it fails with `ENOSPC`, and removing one link makes room for one more
+
 ### Requirement: Calls on symbolic links
-`readlink` and `readlinkat` SHALL give a link's target, cut at the buffer's
-size, and `EINVAL` for what is no link. `lstat`, `newfstatat` and `statx`
-with `AT_SYMLINK_NOFOLLOW` SHALL describe the link itself, `openat` with
-`O_NOFOLLOW` SHALL fail with `ELOOP` on one (with `O_PATH` it opens it), and
-`getdents64` SHALL give its type as `DT_LNK`. `O_CREAT | O_EXCL`, `mkdir`
-and `rename` SHALL NOT follow a link in the last name.
+`lstat`, and `newfstatat`, `statx`, `faccessat2` and `utimensat` with
+`AT_SYMLINK_NOFOLLOW`, SHALL act on the link itself. `openat` with
+`O_NOFOLLOW` SHALL fail with `ELOOP` on one (with `O_PATH` too, open it), as
+`execveat` with `AT_SYMLINK_NOFOLLOW` does. `O_CREAT | O_EXCL`, `mkdir` and
+`rename` SHALL NOT follow a link in the last name.
 
 #### Scenario: Same behavior as Linux
-- **WHEN** a C program that reads, follows, stats, lists, renames and removes links runs as a cell and on Linux on the same files
+- **WHEN** a C program that makes, reads, follows, stats, lists, renames and removes links runs as a cell and on Linux on the same files
 - **THEN** both print the same output
 
 ## MODIFIED Requirements

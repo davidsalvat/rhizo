@@ -1019,7 +1019,7 @@ impl Tables {
     }
 
     /// Runs `f`, which reads, on the volume of live mount `m`.
-    fn read_volume<R>(&self, m: u32, f: impl FnOnce(&Tables) -> Result<R>) -> Result<R> {
+    pub(super) fn read_volume<R>(&self, m: u32, f: impl FnOnce(&Tables) -> Result<R>) -> Result<R> {
         self.live(m).volume.read(|t| {
             t.disk_works()?;
             f(t)
@@ -1137,8 +1137,14 @@ impl Tables {
             .inspect_err(|_| self.free_desc(desc))
     }
 
-    pub(crate) fn stat_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<Stat> {
-        let mut stat = self.read_volume(m, |t| t.stat(base, rest))?;
+    pub(crate) fn stat_view(
+        &self,
+        m: u32,
+        base: Option<Fd>,
+        rest: &[u8],
+        follow: bool,
+    ) -> Result<Stat> {
+        let mut stat = self.read_volume(m, |t| t.stat_with(base, rest, follow))?;
         stat.ino = view_ino(m, stat.ino);
         Ok(stat)
     }

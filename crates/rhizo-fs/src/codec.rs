@@ -1087,9 +1087,12 @@ impl Tables {
             match desc.target {
                 Target::Inode(ino) if dev::inode(ino).is_some() => {}
                 Target::Inode(ino) => match self.inodes.get(ino as usize) {
-                    Some(Some(i))
-                        if !matches!(i.node, Node::Socket(_) | Node::Kept(_) | Node::Link(_)) =>
-                    {
+                    Some(Some(i)) => {
+                        match i.node {
+                            Node::Socket(_) | Node::Kept(_) => return false,
+                            Node::Link(_) if desc.flags & O_PATH_FLAG == 0 => return false,
+                            _ => {}
+                        }
                         open[ino as usize] = true;
                     }
                     _ => return false,
