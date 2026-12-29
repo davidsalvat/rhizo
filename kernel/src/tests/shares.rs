@@ -267,9 +267,10 @@ fn cells_that_come_and_go_get_no_more() {
 }
 
 /// Three roots of one weight with two, five and five spinning children, which
-/// come in several orders: every child runs again before all of them used 400
-/// slices together, whichever queues they are in (`scheduling`: an account
-/// on each CPU).
+/// come in several orders: every child runs again before all of them used 200
+/// of the longest slice charged together, whichever queues they are in
+/// (`scheduling`: an account on each CPU). It ends by the CPU time they got,
+/// not by the clock: a slow host makes it longer.
 fn every_cell_of_every_domain_runs() {
     for order in [
         [2, 2, 0, 1, 2, 0, 0, 2, 0, 0, 2, 1],
@@ -293,16 +294,20 @@ fn every_cell_of_every_domain_runs() {
         });
         for round in 0..5 {
             let before = cells.map(|c| host.cpu_ns(c).expect("live"));
-            let most = cpu_of(&mut host, &cells) + 400 * SLICE_NS;
+            let used = cpu_of(&mut host, &cells);
+            let enough = |h: &mut Host| {
+                let longest = h.longest_slice_ns().expect("shared by weight");
+                cpu_of(h, &cells) - used > 200 * longest.max(SLICE_NS)
+            };
             let all = |h: &mut Host| {
                 cells
                     .iter()
                     .zip(before)
                     .all(|(&c, b)| h.cpu_ns(c) > Some(b))
             };
-            host.run_until(now_ns() + 60_000_000_000, |h| {
-                all(h) || cpu_of(h, &cells) > most
-            });
+            host.run(|h| all(h) || enough(h));
+            // A sign of life for each round: a busy host takes seconds for one.
+            arch::console::BootConsole.write_bytes(b".");
             let after = cells.map(|c| host.cpu_ns(c).expect("live"));
             assert!(
                 after.iter().zip(before).all(|(&a, b)| a > b),
