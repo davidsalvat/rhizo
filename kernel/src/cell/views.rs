@@ -56,7 +56,7 @@ impl Lock for Spin {
     }
 }
 
-fn spin(tree: Tables) -> Box<dyn Lock> {
+pub(super) fn spin(tree: Tables) -> Box<dyn Lock> {
     Box::new(Spin(Global::new(Tree::new(tree))))
 }
 
@@ -683,6 +683,7 @@ impl Host {
             h.socket.filter(|_| volume).map(|at| at as usize)
         };
         let mut kept: Vec<usize> = handles.handles.iter().filter_map(stored).collect();
+        kept.extend(fs.marked()); // links in it may be another cell's
         kept.sort_unstable();
         fs.keep_detached(&kept);
         let volumes = all_volumes();

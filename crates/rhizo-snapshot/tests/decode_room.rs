@@ -133,18 +133,12 @@ fn forged(version: u32, which: usize, section: &[u8]) -> Vec<u8> {
     let at = bytes.windows(files.len()).position(|w| w == files).unwrap();
     let mut at = at + files.len();
     let len = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-    let signals = (0..2).fold(at, |at, _| at + 8 + len(at));
-    let after = bytes.len() - 4 - signals;
     for _ in 0..which {
         at += 8 + len(at);
     }
     let rest = &bytes[at + 8 + len(at)..bytes.len() - 4];
     let size = (section.len() as u64).to_le_bytes();
     let mut forged = [&bytes[..at], &size, section, rest].concat();
-    if version == PREVIOUS {
-        let at = forged.len() - after;
-        forged.drain(at..at + 8);
-    }
     forged[8..12].copy_from_slice(&version.to_le_bytes());
     let sum = crc32c(&forged);
     forged.extend_from_slice(&sum.to_le_bytes());

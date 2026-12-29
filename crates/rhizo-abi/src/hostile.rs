@@ -829,8 +829,8 @@ fn unknown_calls_are_reported_once_whatever_their_number() {
 /// A file system holding something of every kind the encoding knows:
 /// directories, a file with a hole and a partial last block, a second name
 /// for it, a pipe holding bytes, an event counter, an `epoll` instance
-/// watching them, a Unix socket name, and a working directory below the
-/// root.
+/// watching them, a Unix socket name, a link, a directory another cell made
+/// one in, and a working directory below the root.
 fn rich_fs() -> rhizo_fs::Fs {
     use rhizo_fs::{EpollOp, OpenFlags};
     let mut fs = rhizo_fs::Fs::new();
@@ -852,8 +852,33 @@ fn rich_fs() -> rhizo_fs::Fs {
     fs.epoll_ctl(ep, EpollOp::Add, ev, 1, 10).unwrap();
     fs.bind_name(None, b"/d/sock", 77).unwrap();
     fs.dup(f, 20, true, true).unwrap();
+    fs.symlink(b"../d/f", None, b"/d/l").unwrap();
+    fs.mkdir(None, b"/w").unwrap();
+    let volume = fs.share(b"/w", locked).unwrap();
+    let mut other = rhizo_fs::Fs::new();
+    other.mount_live(b"/v", &volume, true).unwrap();
+    other.symlink(b"/d/f", None, b"/v/l").unwrap();
     fs.chdir(b"/d/e").unwrap();
     fs
+}
+
+struct Locked(std::sync::Mutex<rhizo_fs::Tables>);
+
+impl rhizo_fs::Lock for Locked {
+    fn with(&self, f: &mut dyn FnMut(&mut rhizo_fs::Tables)) {
+        f(&mut self.0.try_lock().expect("never locked twice"));
+    }
+}
+
+fn locked(tree: rhizo_fs::Tables) -> Box<dyn rhizo_fs::Lock> {
+    Box::new(Locked(tree.into()))
+}
+
+/// The files of a cell resumed from `bytes`, unless they are refused.
+fn resumed(bytes: &[u8]) -> Option<rhizo_fs::Fs> {
+    let mut fs = rhizo_fs::Fs::decode(bytes).ok()?;
+    fs.forget_detached(locked);
+    Some(fs)
 }
 
 /// Calls on descriptors and paths: any of them, with descriptors and
@@ -925,7 +950,7 @@ proptest! {
         let mut bytes = Vec::new();
         rich_fs().encode(&mut bytes);
         let bytes = mutated(bytes, &edits, keep);
-        if let Ok(fs) = rhizo_fs::Fs::decode(&bytes) {
+        if let Some(fs) = resumed(&bytes) {
             let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
             m.fs = fs;
             m.fill(&[]);
@@ -949,7 +974,7 @@ proptest! {
             *b = n;
         }
         for bytes in [alone, bytes] {
-            if let Ok(fs) = rhizo_fs::Fs::decode(&bytes) {
+            if let Some(fs) = resumed(&bytes) {
                 let mut m = Machine::<Aarch64>::new(Arch::Aarch64, false);
                 m.fs = fs;
                 m.fill(&[]);
