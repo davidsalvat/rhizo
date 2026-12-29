@@ -16,6 +16,11 @@ pub(super) struct Published {
     /// The tables of templates that were published and are dropped, held
     /// until no other cell shares their memory (item 12 of design D12).
     held: Vec<u64>,
+    /// Templates with a copy in another domain, published or not.
+    copied: Vec<u32>,
+    /// What cells share of the files of both kinds, once dropped, held as
+    /// long as they do.
+    pub(super) files: Vec<rhizo_fs::HeldFiles>,
 }
 
 /// Why [`Host::publish`] refused.
@@ -128,15 +133,24 @@ impl Host {
     /// copy in one domain is ever the sole owner of a frame another domain
     /// shared, so no copy's write cost tells another copy's end).
     /// `meter` counts it, of a template that has something set aside.
-    pub(super) fn end_template_memory(&mut self, id: u32, root: u64, meter: Option<&Meter>) {
+    /// Returns whether its files stay as those pages do: also if a copy of it
+    /// went to another domain, whose pages are its own.
+    pub(super) fn end_template_memory(
+        &mut self,
+        id: u32,
+        root: u64,
+        meter: Option<&Meter>,
+    ) -> bool {
         self.withdraw(id);
         let pt = PageTable::<Format>::from_root(root);
+        let copied = self.published.copied.iter().position(|&t| t == id);
+        copied.map(|at| self.published.copied.swap_remove(at));
         let published = self.published.templates.iter().position(|(t, _)| *t == id);
         if let Some(at) = published {
             self.published.templates.swap_remove(at);
             if sharing(true, || still_shared(&pt)) {
                 self.published.held.push(root);
-                return;
+                return true;
             }
         }
         match meter {
@@ -145,11 +159,20 @@ impl Host {
             }),
             None => destroy_shared(pt),
         }
+        copied.or(published).is_some()
     }
 
-    /// Frees the memory of the dropped templates held that no cell shares
-    /// any more: called whenever cells end.
+    /// A copy of template `id` is in another domain.
+    pub(super) fn copied_out(&mut self, id: u32) {
+        if !self.published.copied.contains(&id) {
+            self.published.copied.push(id);
+        }
+    }
+
+    /// Frees the memory and the files of the dropped templates held that no
+    /// cell shares any more: called whenever cells end.
     pub(super) fn release_held(&mut self) {
+        self.published.files.retain_mut(|f| f.are_shared());
         if self.published.held.is_empty() {
             return;
         }
@@ -193,7 +216,16 @@ impl Host {
         ready: impl FnOnce(&mut Self) -> Result<(), CapError>,
     ) -> Result<(), CapError> {
         let mut cells = self.tree.get().subtree(id)?;
-        self.at_cost_of(by, |h| h.unshare_all(&mut cells, ready))
+        self.at_cost_of(by, |h| h.unshare_all(&mut cells, ready))?;
+        // What leaves may be a copy of any template there.
+        let domain = |h: &Self, c| h.tree.get().domain(c);
+        for i in 0..self.templates.len() {
+            let template = self.templates[i].0.id;
+            if domain(self, template) == domain(self, id) {
+                self.copied_out(template);
+            }
+        }
+        Ok(())
     }
 
     /// [`unshare_subtree`](Self::unshare_subtree) of `cells`, whose list it
