@@ -46,17 +46,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
-      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"; grep -q 6975P-C /proc/cpuinfo && echo go=1 >> "$GITHUB_ENV" || true
       - uses: actions/checkout@v4
+        if: env.go
         with:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
+        if: env.go
         with:
           name: span-out
           path: out
-      - run: |
+      - if: env.go
+        run: |
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
           sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T 6f2de8f
           grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
@@ -69,7 +72,7 @@ jobs:
               grep -a '^PROBE' one.log >> out.txt || tail -30 one.log | tee -a out.txt
           done; done
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.go
         with:
           name: span-${{ matrix.n }}
           path: |
