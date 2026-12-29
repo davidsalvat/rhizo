@@ -528,9 +528,10 @@ fn take_all() -> u64 {
     take_more(u64::MAX)
 }
 
-/// Adds every frame cells may take without dropping anything to those of
-/// [`take_all`].
+/// Adds every frame cells may take to those of [`take_all`], the heap's idle
+/// pages among them, without dropping an executable.
 fn take_more(mut held: u64) -> u64 {
+    crate::heap::trim();
     while memory::cell_may_hold(FRAME_SIZE, 0) {
         let frame = memory::alloc_for_cell(1).expect("a frame");
         DirectMap.write_u64(frame, held);

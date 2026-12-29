@@ -258,6 +258,7 @@ fn a_fork_short_of_frames_loses_no_page() {
     crate::cell::drop_images();
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
+    crate::heap::trim();
     while let Some(frame) = memory::alloc_for_cell(1) {
         DirectMap.write_u64(frame, taken);
         taken = frame;
@@ -304,6 +305,7 @@ fn a_page_short_of_frames_is_restored_later() {
     until(&mut host, b"ok\n");
     // The frames taken are listed in themselves; 1 MiB is given back.
     let mut taken = u64::MAX;
+    crate::heap::trim();
     while let Some(frame) = memory::alloc_for_cell(1) {
         DirectMap.write_u64(frame, taken);
         taken = frame;
@@ -661,6 +663,7 @@ fn a_tracked_cell_short_of_frames_suspends() {
     // The frames taken are listed in themselves; 1 MiB is given back,
     // room for its read-only pages, not for its 8 MiB.
     let mut taken = u64::MAX;
+    crate::heap::trim();
     while let Some(frame) = memory::alloc_for_cell(1) {
         DirectMap.write_u64(frame, taken);
         taken = frame;

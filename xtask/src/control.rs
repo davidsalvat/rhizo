@@ -1935,6 +1935,27 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run` sets the budget before it opens the egress",
             &format!("a `limits` line with the budget before the cell's `policy` line:\n{trail}"),
         )?;
+        // One that ends before its budget comes has nothing to hold: its
+        // output and its end are shown.
+        let out = ok(&["run", "hello", "--net-rate", "1M", "--deadline", "10m"])?;
+        must(
+            out.contains("hello") && out.contains(" exited 0"),
+            "a program that ends at once runs with a budget",
+            "`hello` and `exited 0`",
+        )?;
+        // One that lives and cannot have its budget is killed.
+        let line = "run idle --detach --mem 16M --cells 1 --sockets 8 --net-rate 1M";
+        let above = id_of(&ok(&line.split(' ').collect::<Vec<_>>())?)?;
+        let line = format!(
+            "run idle --detach --parent {above} --mem 8M --cells 0 --sockets 4 --net-rate 2M"
+        );
+        let (made, out) = rhizo_run(&line.split(' ').collect::<Vec<_>>())?;
+        must(
+            !made && out.contains("does not fit its owner's") && out.contains("the cell is killed"),
+            "a cell whose budget is refused is killed",
+            "why it is refused, and `the cell is killed`",
+        )?;
+        ok(&["kill", &above])?;
         // Killed at its deadline, with an `expired` record.
         let out = ok(&[
             "run",
@@ -2794,6 +2815,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let over_vsock = console.contains("[rhizo] control frames over vsock");
     operator_keeps_the_way(&state, over_vsock, &must, &ok)?;
     ok(&["down"])?;
+    match std::env::var_os("RHIZO_DOCKER") {
+        Some(file) => {
+            // More than the default VM has.
+            up_with(&["--memory", "512"])?;
+            images::docker(Path::new(&file), &rhizo_run)
+                .map_err(|e| fail(&e, "42 from an image that `docker save` wrote"))?;
+            ok(&["down"])?;
+        }
+        None => report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped"),
+    }
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");
     let ended = vmm_ends_with_its_server(&state)?;
@@ -2839,17 +2870,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .collect();
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
-    // and so do the lockfiles `module request` took (design D5), and the
+    // and so do the answers to `run --image` (design D5 of `add-images`),
+    // the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built.
     let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &["audit", "console.log", "proxy", "requests"][..],
-        false => &["audit", "console.log", "requests"][..],
+        true => &["audit", "console.log", "images", "proxy", "requests"][..],
+        false => &["audit", "console.log", "images", "requests"][..],
     };
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the lockfiles taken and the proxy's cache, \
+            "`rhizo down` leaves only the logs, the answers, the lockfiles taken and the proxy's cache, \
              not {left:?}"
         ),
         &format!("{kept:?}"),

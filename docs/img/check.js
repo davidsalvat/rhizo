@@ -3,6 +3,8 @@
 //
 //     node docs/img/check.js [--shots DIR] [file.svg ...]
 //
+// Animated images are checked as a reader who asks for less motion sees them.
+//
 // Without files it checks every SVG in docs/img/ and bench/. It renders each
 // one in headless Chromium (Playwright), measures every element with the
 // browser (getBBox, getBoundingClientRect, getPointAtLength) and fails on:
@@ -283,7 +285,9 @@ function inPage(pageBack) {
   try { browser = await playwright.chromium.launch(launch); } catch (e) {
     browser = await playwright.chromium.launch({ executablePath: '/usr/bin/google-chrome' });
   }
-  const page = await browser.newPage({ deviceScaleFactor: 2 });
+  // Moving pictures are checked as they stand still: the whole story drawn,
+  // what a reader who asks for less motion sees.
+  const page = await browser.newPage({ deviceScaleFactor: 2, reducedMotion: 'reduce' });
   let failed = 0;
   for (const f of files) {
     const svg = fs.readFileSync(f, 'utf8');

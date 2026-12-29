@@ -22,6 +22,7 @@ reason the proposal gives; the pull request shows both results.
 - [x] 2.5 A cell's first limit from the host (D2): the walk that makes what it shares the host's and counts the rest; for a suspended cell what its snapshot tells, and the page tables it is resumed with. Verify the in-kernel `a_first_limit_while_running`, `a_first_limit_while_parked` and `a_first_limit_while_suspended`; they fail before (done on x86_64; AArch64 is frozen, #867)
 
 - [x] 2.6 A move that copies checks that it all fits first, and is charged to who asked (D6). Verify the host tests `full_copy_shares_only_kept_pages`, `a_large_page_needs_room_for_its_table`, `a_full_cell_may_have_its_own_large_pages` and `what_a_move_sets_aside_is_enough`, and the in-kernel `a_family_moves_with_room_for_one_copy`, `a_move_keeps_its_room_while_others_take_the_rest`, `a_move_refused_copies_nothing`, `a_move_the_scheduler_has_no_room_for_copies_nothing`, `a_small_end_says_which_cell_it_does_not_keep`, `a_move_asked_again_copies_the_rest`, `a_template_without_room_refuses_after_the_others_copied` and `who_asks_for_a_move_pays_for_it` (done on x86_64; AArch64 is frozen, #867)
+- [x] 2.7 What copies share with a root's template is the host's also after it ended, and so are the files of a file-only module that was unloaded (D3). Verify the in-kernel `what_copies_share_of_a_template_stays_the_hosts` and `files_of_an_unloaded_module_stay_the_hosts`, on 1 and on 4 CPUs (done on x86_64; AArch64 is frozen, #867)
 
 ## 3. File data
 

@@ -86,5 +86,5 @@ none. Two more gaps come from it or sit beside it:
   nobody paid for, from one inherited from a cell. This change keeps shared
   file data from being promised twice (D7), but a subtree can still hold
   more file data than its limit.
-- **A template's pages after it is dropped** stay the host's while copies
-  map them, at most the template's size.
+- **A figure for what the host still holds** of templates and file-only
+  modules that ended while copies live (D3): at most what they held.

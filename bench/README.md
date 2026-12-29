@@ -356,7 +356,9 @@ transition of the kernel and charges each CPU's time to one part at a time
 (`crates/rhizo-prof`). The parts are exclusive: a part nested in another (a
 copy inside a copy-on-write fault) is not counted in it, and the parts add
 up to `total`. `cargo xtask bench` boots it three times per VMM and
-publishes the medians as `breakdown.<workload>.<part>_us`:
+publishes the medians as `breakdown.<workload>.<part>_us`. Before
+each, the kernel reads every page of its own image, or the host's first
+mapping of one would count in the part that touches it:
 
 | Workload | What |
 |---|---|
@@ -861,10 +863,10 @@ regenerates the chart in the README from a fresh measurement (or from stored
 results with `--from`). Prefer numbers from the `dedicated` environment.
 A second `--from` with the AArch64 job's results adds a table of
 instructions per operation on both architectures (a metric in both files
-is an error); `python3 docs/img/gen.py bench-results.json
-bench-results-aarch64.json` draws the same as `docs/img/arches.svg`, with
-the README's other charts. The README's hand-drawn diagrams, which hold no
-measurements, come from `python3 docs/img/diagrams.py`. `node
-docs/img/check.js` renders every image in light and dark and fails on text
-without 12 units of padding, clipped or overlapping elements, misplaced
+is an error). `python3 docs/img/gen.py bench-results.json` draws the README's
+charts. The hand-drawn diagrams, which hold no measurements, come from
+`python3 docs/img/diagrams.py`; those that move are SVGs with a CSS animation,
+drawn so that they tell the whole story standing still. `node
+docs/img/check.js` renders every image, still, in light and dark and fails on
+text without 12 units of padding, clipped or overlapping elements, misplaced
 arrows and contrast under WCAG AA.
