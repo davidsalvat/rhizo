@@ -656,21 +656,24 @@ impl Host {
     /// as they are now, read-only where they were mounted, and no record
     /// of one (`rhizo save --with-views`, design D11). The files
     /// of a volume it owns are in its files either way; a volume on disk
-    /// stays recorded, its contents out (design D8 of `add-volumes`). `None` if memory
-    /// cannot hold it.
+    /// stays recorded, its contents out (design D8 of `add-volumes`). `NoMemory` if
+    /// memory cannot hold it, `NameTooLong` if the path of a directory it
+    /// receives is.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Option<Vec<u8>> {
+    pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Result<Vec<u8>, rhizo_fs::Error> {
+        use rhizo_fs::Error::{NameTooLong, NoMemory};
         // A first export, and what is decoded from it: checked, then read.
         let held = snapshot.held_bytes();
-        let bytes = exported(snapshot)?;
+        let bytes = exported(snapshot).ok_or(NoMemory)?;
         let mut out = {
-            let _aside = hold(Snapshot::decode_room(&bytes))?;
-            Snapshot::from_bytes(bytes, user::MACHINE, crate::arch::mem::crc32c).ok()?
+            let _aside = hold(Snapshot::decode_room(&bytes)).ok_or(NoMemory)?;
+            Snapshot::from_bytes(bytes, user::MACHINE, crate::arch::mem::crc32c)
+                .map_err(|_| NoMemory)?
         };
-        let aside = hold(out.restore_room())?;
+        let aside = hold(out.restore_room()).ok_or(NoMemory)?;
         let mut handles = out.handles();
         let mut fs = out.files();
         drop(aside);
@@ -705,13 +708,16 @@ impl Host {
         });
         // Then the export grows by the volumes, and is exported again.
         let volumes: u64 = named.iter().map(|(_, v)| v.charged()).sum();
-        let aside = hold(held + 2 * volumes)?;
+        let aside = hold(held + 2 * volumes).ok_or(NoMemory)?;
         for (at, volume) in named {
             let Some((path, _, false)) = points.get(at) else {
                 continue; // its own volume: its files are there already
             };
-            let view = volume.snapshot().ok()?;
-            fs.mount_snapshot(path, &view).ok()?;
+            if path.is_empty() {
+                return Err(NameTooLong);
+            }
+            let view = volume.snapshot().map_err(|_| NoMemory)?;
+            fs.mount_snapshot(path, &view).map_err(|_| NoMemory)?;
         }
         handles.handles.retain(|h| h.kind != HandleKind::View);
         for h in &mut handles.handles {
@@ -722,6 +728,6 @@ impl Host {
         }
         let set = out.set_files(&fs) && out.set_handles(&handles);
         drop(aside);
-        set.then(|| exported(&out))?
+        set.then(|| exported(&out)).flatten().ok_or(NoMemory)
     }
 }

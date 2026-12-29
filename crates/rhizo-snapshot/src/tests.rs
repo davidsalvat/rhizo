@@ -332,7 +332,7 @@ fn files_travel_with_the_snapshot() {
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     let back = snap.files();
-    assert_eq!(back.getcwd(), b"/in");
+    assert_eq!(back.getcwd().unwrap(), b"/in");
     assert_eq!(back.stat(None, b"data.txt").unwrap().size, 5);
     // A files section that does not decode is refused (its last byte is
     // just before the sockets section: a length and an empty list, then
