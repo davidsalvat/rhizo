@@ -273,6 +273,15 @@ impl Host {
         let mut at = b"/opt/modules/".to_vec();
         at.extend_from_slice(name.as_bytes());
         for cell in into {
+            // Its names count for the cell, past the limit of a child that
+            // did not ask for them.
+            let fits = |l: &mut Live| {
+                let names = l.fs.write_file_cost(&at, 0).1 + files.view.names();
+                changes::has_room(l, names)
+            };
+            if cell == by && self.with_live(by, fits) == Some(false) {
+                return Err(ENOMEM);
+            }
             for dir in [&b"/opt"[..], b"/opt/modules"] {
                 match self.change_files(cell, |l| l.fs.mkdir(None, dir)) {
                     Some(Ok(()) | Err(rhizo_fs::Error::Exists)) => {}
@@ -589,7 +598,7 @@ impl Host {
                 return Err(e.into());
             }
         };
-        let put = self.change_files(by, |l| l.fs.rhizo_put(chan, Kept::Socket(mine)));
+        let put = self.put_entry(by, chan, Kept::Socket(mine));
         if put != Some(Ok(())) {
             with_net(|net| net.release(mine));
             let _ = self.change_files(by, |l| l.fs.rhizo_take(cell));
@@ -716,7 +725,7 @@ impl Host {
             made
         })?;
         let (g, s, k) = made;
-        let put = self.change_files(by, |l| l.fs.rhizo_put(Place::Approvals, Kept::Socket(s)));
+        let put = self.put_entry(by, Place::Approvals, Kept::Socket(s));
         if put != Some(Ok(())) {
             self.with_handles(|net, tree, grants| {
                 net.release(k);
