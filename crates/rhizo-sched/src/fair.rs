@@ -1879,7 +1879,10 @@ impl Fair {
         let lane = &self.domains[*dom as usize].lanes[*on as usize];
         match lane.count == account.share {
             true => lane.load,
-            false => lane.load * account.share / lane.count,
+            false => {
+                let own = u128::from(lane.load) * u128::from(account.share);
+                (own / u128::from(lane.count)) as u64
+            }
         }
     }
 
@@ -3704,6 +3707,16 @@ mod fair_shares {
         for (cpus, domains, cells, seed) in mixes {
             let seen = all_busy(cpus, &domains, &cells, 1500, seed);
             assert!(seen.wait <= 5.0 && seen.least >= 0.75, "{seen:?}");
+        }
+    }
+
+    /// The loads of the heaviest domains do not overflow.
+    #[test]
+    fn any_weight_can_be_parted() {
+        let cells = [(0, 742), (0, 716), (0, 1_000_000), (0, 556)];
+        for weight in [97765, 1 << 31, u32::MAX] {
+            let seen = all_busy(2, &[weight], &cells, 1500, 1);
+            assert!(seen.wait <= 5.0 && seen.least >= 0.75, "{weight}: {seen:?}");
         }
     }
 
