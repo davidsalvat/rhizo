@@ -379,7 +379,8 @@ impl Host {
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
-    /// no trace (no [`Finished`]). What its limit set aside stays so.
+    /// no trace (no [`Finished`]). What its limit set aside stays so: the
+    /// caller gives it back, for a copy of a cell before this.
     pub(in crate::cell) fn discard(live: &Live) {
         // Its file blocks are all its source's.
         let blocks = if live.frames.shares_files() {
@@ -398,7 +399,9 @@ impl Host {
             )
         });
         if live.frames.is_family() {
-            live.frames.end(); // what it counted below tables others share
+            // What it counted below tables others share.
+            let aside = live.frames.end();
+            debug_assert_eq!(aside, 0, "its limit goes back first");
         }
     }
 
