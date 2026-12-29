@@ -1610,6 +1610,7 @@ impl Full {
     /// With `reserve`, the kernel keeps its reserve; without, all but
     /// [`FEW`] frames are taken, as other tables of the kernel would.
     fn new(reserve: bool) -> Self {
+        crate::heap::trim();
         // The frames are listed in themselves: the heap stays as it is.
         let mut taken = u64::MAX;
         while let Some(frame) = memory::alloc_for_cell(1) {

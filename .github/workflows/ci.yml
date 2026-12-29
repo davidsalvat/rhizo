@@ -233,6 +233,24 @@ jobs:
           sources: "true"
       - name: Check KVM
         run: ls -l /dev/kvm
+      # One `control` job also runs `python:3.13-slim`, pinned by its digest,
+      # from a file the runner's `docker save` wrote (change `add-images`).
+      # The file is kept, so that Docker Hub is asked only once: the step
+      # pulls and saves the image when it is not there.
+      - name: Name the image from Docker
+        id: docker
+        if: matrix.step == 'control' && matrix.vmm == 'cloud-hypervisor'
+        run: |
+          digest=$(grep -o 'sha256:[0-9a-f]\{64\}' xtask/src/control/images.rs | head -1)
+          store=$(docker info --format '{{.Driver}}')
+          echo "key=docker-save-$store-${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          echo "RHIZO_DOCKER=$RUNNER_TEMP/docker-save/python.tar" >> "$GITHUB_ENV"
+      - name: Keep the image from Docker
+        if: steps.docker.outputs.key != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/docker-save
+          key: ${{ steps.docker.outputs.key }}
       # `control` over vsock, strangers included (change
       # `authenticate-control-channel`): the step fails if it fell back to
       # the serial line.

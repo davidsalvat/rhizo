@@ -585,6 +585,7 @@ pub(super) fn short_of_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
 
 /// [`short_of_frames`], reports paused.
 fn short_of_all_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
+    crate::heap::trim();
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
     while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {

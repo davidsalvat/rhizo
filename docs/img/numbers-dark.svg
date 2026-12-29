@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 540" width="800" height="540" role="img" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title>How long it takes, against Linux</title>
+<desc>Bar chart, shorter is better, bars to scale within each pair. Start a small program: Rhizo 9.26 µs, Linux process 657 µs. Copy a program that holds 50 MiB: Rhizo 1.74 µs, Linux process 301 µs. Python answers a request, from a warm copy: Rhizo 4.09 ms, Linux process 7.36 ms. Node.js answers a request, from a warm copy: Rhizo 6.15 ms, Linux, cold 59.00 ms. Boot the whole system: Rhizo 6.15 ms, Linux kernel 202.51 ms.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8b98a5"/></marker><marker id="g" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#63d4a0"/></marker><marker id="b" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#79b8ff"/></marker><marker id="o" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#f2c14e"/></marker><marker id="r" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#ff8a80"/></marker><marker id="c" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#63d4a0"/></marker></defs>
+<rect class="bg" x="0.5" y="0.5" width="799" height="539" rx="12" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="40" font-size="20" fill="#e6edf3" font-weight="700">How long it takes</text>
+<text x="24" y="64" font-size="14" fill="#9ba7b3">Shorter is better. Same machine, same kind of virtual machine.</text>
+<text x="24" y="110" font-size="16" fill="#e6edf3" font-weight="700">Start a small program</text>
+<text x="776" y="110" font-size="16" fill="#63d4a0" font-weight="700" text-anchor="end">≈ 71× faster</text>
+<rect x="24" y="122" width="7.9" height="16" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="41.9" y="135" font-size="14" fill="#e6edf3" font-weight="700">Rhizo 9.26 µs</text>
+<rect x="24" y="146" width="560.0" height="16" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
+<text x="594.0" y="159" font-size="14" fill="#e6edf3">Linux process 657 µs</text>
+<text x="24" y="194" font-size="16" fill="#e6edf3" font-weight="700">Copy a program that holds 50 MiB</text>
+<text x="776" y="194" font-size="16" fill="#63d4a0" font-weight="700" text-anchor="end">≈ 170× faster</text>
+<rect x="24" y="206" width="4" height="16" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="38" y="219" font-size="14" fill="#e6edf3" font-weight="700">Rhizo 1.74 µs</text>
+<rect x="24" y="230" width="560.0" height="16" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
+<text x="594.0" y="243" font-size="14" fill="#e6edf3">Linux process 301 µs</text>
+<text x="24" y="278" font-size="16" fill="#e6edf3" font-weight="700">Python answers a request, from a warm copy</text>
+<text x="776" y="278" font-size="16" fill="#63d4a0" font-weight="700" text-anchor="end">≈ 1.8× faster</text>
+<rect x="24" y="290" width="311.3" height="16" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="345.3" y="303" font-size="14" fill="#e6edf3" font-weight="700">Rhizo 4.09 ms</text>
+<rect x="24" y="314" width="560.0" height="16" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
+<text x="594.0" y="327" font-size="14" fill="#e6edf3">Linux process 7.36 ms</text>
+<text x="24" y="362" font-size="16" fill="#e6edf3" font-weight="700">Node.js answers a request, from a warm copy</text>
+<text x="776" y="362" font-size="16" fill="#63d4a0" font-weight="700" text-anchor="end">≈ 9.6× faster</text>
+<rect x="24" y="374" width="58.4" height="16" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="92.4" y="387" font-size="14" fill="#e6edf3" font-weight="700">Rhizo 6.15 ms</text>
+<rect x="24" y="398" width="560.0" height="16" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
+<text x="594.0" y="411" font-size="14" fill="#e6edf3">Linux, cold 59.00 ms</text>
+<text x="24" y="446" font-size="16" fill="#e6edf3" font-weight="700">Boot the whole system</text>
+<text x="776" y="446" font-size="16" fill="#63d4a0" font-weight="700" text-anchor="end">≈ 33× faster</text>
+<rect x="24" y="458" width="17.0" height="16" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="51.0" y="471" font-size="14" fill="#e6edf3" font-weight="700">Rhizo 6.15 ms</text>
+<rect x="24" y="482" width="560.0" height="16" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
+<text x="594.0" y="495" font-size="14" fill="#e6edf3">Linux kernel 202.51 ms</text>
+</svg>
