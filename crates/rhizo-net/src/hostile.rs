@@ -110,13 +110,20 @@ const LOOPBACK_SECRET: &[u8] = b"LOOPBACK-SECRET";
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
 
-fn eth(dst: [u8; 6], ty: u16, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn eth(dst: [u8; 6], ty: u16, payload: &[u8]) -> Vec<u8> {
     [&dst[..], &EVIL_MAC, &ty.to_be_bytes(), payload].concat()
 }
 
 /// An IPv4 packet: `frag` holds the flags and fragment offset, `opts` a
 /// multiple of 4 bytes.
-fn ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, frag: u16, opts: &[u8], data: &[u8]) -> Vec<u8> {
+pub(crate) fn ipv4(
+    src: [u8; 4],
+    dst: [u8; 4],
+    proto: u8,
+    frag: u16,
+    opts: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
     let len = 20 + opts.len();
     let mut p = vec![0u8; len];
     p[0] = 0x40 | (len / 4) as u8;
@@ -131,7 +138,7 @@ fn ipv4(src: [u8; 4], dst: [u8; 4], proto: u8, frag: u16, opts: &[u8], data: &[u
     p
 }
 
-fn tcp_segment(
+pub(crate) fn tcp_segment(
     ports: (u16, u16),
     seq: u32,
     ack: u32,
@@ -247,7 +254,7 @@ fn claims_the_peer(f: &[u8]) -> bool {
 
 /// Source port, destination port, sequence number and flags of a TCP
 /// segment in an IPv4 frame.
-fn tcp_of(f: &[u8]) -> Option<(u16, u16, u32, u8)> {
+pub(crate) fn tcp_of(f: &[u8]) -> Option<(u16, u16, u32, u8)> {
     if f.len() < 34 || f[12..14] != [8, 0] || f[23] != 6 {
         return None;
     }
@@ -312,6 +319,8 @@ enum Seed {
     SegmentToOtherCellsPort,
     SynAckOnCrafted,
     DataOnCrafted,
+    /// An acknowledgement of nothing the card sent.
+    OldAckOnCrafted,
     UdpToOwnSocket,
     UdpToOtherCellsSocket,
     UdpToClosedPort,
@@ -328,7 +337,7 @@ enum Seed {
     OtherEthertype,
 }
 
-const SEEDS: [Seed; 22] = [
+const SEEDS: [Seed; 23] = [
     Seed::SynToListener,
     Seed::SynToClosedPort,
     Seed::SynToLoopback,
@@ -337,6 +346,7 @@ const SEEDS: [Seed; 22] = [
     Seed::SegmentToOtherCellsPort,
     Seed::SynAckOnCrafted,
     Seed::DataOnCrafted,
+    Seed::OldAckOnCrafted,
     Seed::UdpToOwnSocket,
     Seed::UdpToOtherCellsSocket,
     Seed::UdpToClosedPort,
@@ -444,6 +454,8 @@ struct World {
     captured: Vec<Vec<u8>>,
     /// The card's port and initial sequence number on [`CRAFTED`].
     crafted: Option<(u16, u32)>,
+    /// The ports SYNs to it came from since the sockets opened.
+    tried: Vec<u16>,
     /// Bytes cell A sent to the peer and got back.
     sent: Vec<u8>,
     got: Vec<u8>,
@@ -474,6 +486,7 @@ impl World {
             now: 0,
             captured: Vec::new(),
             crafted: None,
+            tried: Vec::new(),
             sent: Vec::new(),
             got: Vec::new(),
             echoes: 0,
@@ -482,6 +495,7 @@ impl World {
     }
 
     fn open(&mut self) -> Sockets {
+        self.tried.clear();
         let net = &mut self.net;
         let stream = |net: &mut Net| net.socket(Family::Inet, Type::Stream).unwrap();
         let (a, b, c) = (stream(net), stream(net), stream(net));
@@ -559,6 +573,10 @@ impl World {
             match tcp_of(&f) {
                 Some((port, CRAFTED, seq, flags)) if flags & SYN != 0 => {
                     self.crafted = Some((port, seq));
+                    if !self.tried.contains(&port) {
+                        self.tried.push(port);
+                    }
+                    assert!(self.tried.len() <= 3, "{:?}", self.tried);
                 }
                 Some((_, CRAFTED, ..)) => {}
                 _ if dst == ALL || dst == EVIL_MAC => self.evil.link.inbox.push_back(f),
@@ -709,6 +727,11 @@ impl World {
                 let seq = CRAFTED_ISN.wrapping_add(1 + (n >> 20));
                 let flags = ACK | (n >> 24) as u8;
                 let seg = tcp_segment(ports, seq, their_seq.wrapping_add(1), flags, &[], &data);
+                ip(ME, 6, &seg)
+            }
+            Seed::OldAckOnCrafted => {
+                let flags = ACK | if n & 1 == 0 { SYN } else { 0 };
+                let seg = tcp_segment((CRAFTED, crafted_port), n, !n, flags, opts, &[]);
                 ip(ME, 6, &seg)
             }
             Seed::UdpToOwnSocket => ip(

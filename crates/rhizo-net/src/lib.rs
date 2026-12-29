@@ -323,6 +323,8 @@ enum State {
         /// the card on, and whether it was.
         until: Option<Instant>,
         timed_out: bool,
+        /// Card ports it tried ([`Net::another_port`]).
+        ports: u8,
         report: bool,
         /// The domain of the cell that connected.
         domain: u32,

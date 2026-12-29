@@ -1,7 +1,7 @@
 //! Host tests of the network card path: a [`Net`] on a [`QueueLink`]
 //! talks to a `smoltcp` peer (10.0.0.1) over an in-memory wire.
 
-use super::hostile::{dhcp, fix_checksums, without_memory};
+use super::hostile::{dhcp, eth, fix_checksums, ipv4, tcp_of, tcp_segment, without_memory};
 use super::tests::woken;
 use super::wire::{CLOSING_SHORT, ORPHANS_MAX, Phy};
 use super::*;
@@ -358,6 +358,155 @@ fn ports_in_turn(n: usize, hangs_up: bool) -> Vec<u16> {
         port.unwrap().port
     };
     (0..n).map(one).collect()
+}
+
+/// What stands for a server that still holds the ports of a boot before:
+/// the first `holds` card ports it sees a SYN from get `answer`, made from
+/// the port and the SYN's sequence number, in place of a connection.
+struct Holder {
+    holds: usize,
+    answer: fn(u16, u32) -> Vec<u8>,
+    /// The ports SYNs came from, each once, in order.
+    seen: Vec<u16>,
+}
+
+impl Holder {
+    fn new(holds: usize, answer: fn(u16, u32) -> Vec<u8>) -> Self {
+        let seen = Vec::new();
+        Self {
+            holds,
+            answer,
+            seen,
+        }
+    }
+
+    /// As [`World::run`], with the server's old connections in between.
+    fn run(&mut self, w: &mut World, ms: u64) {
+        for _ in 0..ms {
+            w.now += MS;
+            w.net.poll_wire(&mut w.link, w.now);
+            for f in core::mem::take(&mut w.link.sent) {
+                let (port, to, seq, flags) = tcp_of(&f).unwrap_or_default();
+                if (to, flags & 0x12) == (80, 0x02) && !self.seen.contains(&port) {
+                    self.seen.push(port);
+                }
+                let held = self.seen.iter().take(self.holds).any(|&p| p == port);
+                if to != 80 || !held {
+                    w.peer.link.inbox.push_back(f);
+                } else if flags & 0x02 != 0 {
+                    let mut f = eth(w.link.mac, 0x0800, &(self.answer)(port, seq));
+                    fix_checksums(&mut f);
+                    w.link.inbox.push_back(f);
+                }
+            }
+            w.peer.step(w.now);
+            w.link.inbox.extend(w.peer.link.sent.drain(..));
+        }
+    }
+}
+
+/// The acknowledgement of a connection the server has still, and we do not.
+fn old_ack(port: u16, seq: u32) -> Vec<u8> {
+    let ack = tcp_segment((80, port), 77, seq.wrapping_sub(9999), 0x10, &[], &[]);
+    ipv4(PEER, ME, 6, 0, &[], &ack)
+}
+
+/// Starts connecting to the peer's port 80, its address known before.
+fn starts(w: &mut World) -> (Handle, Addr) {
+    let first = w.connect(80);
+    w.net.release(first);
+    w.run(20);
+    let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    let to = Addr::Inet { ip: PEER, port: 80 };
+    assert_eq!(w.net.connect(s, &to), Err(Error::InProgress));
+    (s, to)
+}
+
+/// Spec `networking`, "A port the peer still holds": another is taken at
+/// once, and the cell sees one connection from one port of its own.
+#[test]
+fn a_port_the_peer_holds_is_changed_for_another() {
+    for holds in [1, 2] {
+        let mut w = World::new();
+        let (s, to) = starts(&mut w);
+        let (name, count) = (w.net.local_addr(s), w.net.sockets.iter().flatten().count());
+        let mut server = Holder::new(holds, old_ack);
+        server.run(&mut w, 2 + 2 * holds as u64);
+        assert_eq!(w.net.connect(s, &to), Ok(()), "{holds} held");
+        assert_eq!(server.seen.len(), holds + 1);
+        assert_eq!(w.net.card_of(s), server.seen[holds]);
+        assert_eq!(w.net.local_addr(s), name);
+        assert_eq!(w.net.sockets.iter().flatten().count(), count);
+        assert_eq!(w.net.wire_connected(), 1);
+        assert_eq!(w.net.send(s, b"hello", None), Ok(5));
+        server.run(&mut w, 5);
+        assert_eq!(drain(&mut w.net, s), Ok(b"hello".to_vec()));
+    }
+}
+
+/// The ports left are kept from new connections as those of ended ones are.
+#[test]
+fn a_port_the_peer_held_is_not_taken_soon() {
+    let mut w = World::new();
+    let (s, _) = starts(&mut w);
+    let mut server = Holder::new(1, old_ack);
+    server.run(&mut w, 5);
+    w.net.release(s);
+    w.run(20);
+    for i in 0..1000 {
+        let s = w.connect(80);
+        assert_ne!(w.net.card_of(s), server.seen[0], "{i}");
+        w.net.release(s);
+        w.run(20);
+    }
+}
+
+/// Three ports at most, and the deadline of the first.
+#[test]
+fn a_peer_that_holds_every_port_ends_in_one_timeout() {
+    let mut w = World::new();
+    let (s, to) = starts(&mut w);
+    let mut server = Holder::new(usize::MAX, old_ack);
+    server.run(&mut w, 19_990);
+    assert_eq!(server.seen.len(), 3);
+    assert_eq!(w.net.connect(s, &to), Err(Error::Again));
+    server.run(&mut w, 20);
+    assert_eq!(server.seen.len(), 3);
+    assert_eq!(w.net.take_error(s), Ok(Some(Error::TimedOut)));
+}
+
+/// Only our own reset of a wrong acknowledgement takes another port: a
+/// reset or an ICMP error from outside ends the connection, or does not, as
+/// it did.
+#[test]
+fn nothing_from_outside_asks_for_another_port() {
+    fn reset(port: u16, seq: u32) -> Vec<u8> {
+        let rst = tcp_segment((80, port), 0, seq.wrapping_add(1), 0x14, &[], &[]);
+        ipv4(PEER, ME, 6, 0, &[], &rst)
+    }
+    fn wrong_reset(port: u16, seq: u32) -> Vec<u8> {
+        let rst = tcp_segment((80, port), 0, seq.wrapping_add(9), 0x14, &[], &[]);
+        ipv4(PEER, ME, 6, 0, &[], &rst)
+    }
+    fn unreachable(port: u16, seq: u32) -> Vec<u8> {
+        let syn = tcp_segment((port, 80), seq, 0, 0x02, &[], &[]);
+        let sent = ipv4(ME, PEER, 6, 0, &[], &syn);
+        let icmp = [&[3, 3, 0, 0, 0, 0, 0, 0][..], &sent[..28]].concat();
+        ipv4(PEER, ME, 1, 0, &[], &icmp)
+    }
+    let refused = Some(Error::ConnRefused);
+    for (answer, error) in [
+        (reset as fn(u16, u32) -> Vec<u8>, refused),
+        (wrong_reset, None),
+        (unreachable, None),
+    ] {
+        let mut w = World::new();
+        let (s, _) = starts(&mut w);
+        let mut server = Holder::new(usize::MAX, answer);
+        server.run(&mut w, 3000);
+        assert_eq!(server.seen.len(), 1);
+        assert_eq!(w.net.take_error(s), Ok(error));
+    }
 }
 
 /// Spec `networking`, "Connections one after the other": the peer of one
