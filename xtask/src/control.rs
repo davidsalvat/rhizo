@@ -2839,17 +2839,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .collect();
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
-    // and so do the lockfiles `module request` took (design D5), and the
+    // and so do the answers to `run --image` (design D5 of `add-images`),
+    // the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built.
     let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &["audit", "console.log", "proxy", "requests"][..],
-        false => &["audit", "console.log", "requests"][..],
+        true => &["audit", "console.log", "images", "proxy", "requests"][..],
+        false => &["audit", "console.log", "images", "requests"][..],
     };
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the lockfiles taken and the proxy's cache, \
+            "`rhizo down` leaves only the logs, the answers, the lockfiles taken and the proxy's cache, \
              not {left:?}"
         ),
         &format!("{kept:?}"),

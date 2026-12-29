@@ -264,7 +264,7 @@ fn the_working_directory_is_made() {
 }
 
 /// A program with a writable part of `memory` bytes, and one it needs.
-fn program(memory: u64, needs: Option<&[u8]>) -> Vec<u8> {
+pub(super) fn program(memory: u64, needs: Option<&[u8]>) -> Vec<u8> {
     let parts: [(u64, u32, &[u8], u64); 2] = [
         (0x40_0000, RX, b"code", 0x1000),
         (0x60_0000, RW, b"data", memory),
