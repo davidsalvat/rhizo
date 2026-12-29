@@ -18,6 +18,11 @@ mod client;
 mod confine;
 mod floor;
 mod hostcheck;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by task 2.2 of `add-images`")
+)]
+mod image;
 mod keys;
 mod module;
 mod module_cmd;

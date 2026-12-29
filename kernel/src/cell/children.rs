@@ -426,8 +426,9 @@ impl Host {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
         shut_channels(&[id]);
-        Self::discard(child);
+        // Its limit goes back while its meter still has it.
         self.leave_child(child);
+        Self::discard(child);
     }
 }
 
