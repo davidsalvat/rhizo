@@ -479,9 +479,12 @@ impl Host {
     #[inline(never)]
     fn take_with_room(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
         let mut kept = false;
-        let tried = park::with_room(|| match self.try_take(id, Tables::Last, &mut kept) {
-            (Err(REFUSED), _) => None,
-            tried => Some(tried),
+        let needs = self.working_with(|s, tree| s.find_mut(Some(tree), id).map(|l| park::needs(l)));
+        let tried = park::with_room(needs.unwrap_or_default(), || {
+            match self.try_take(id, Tables::Last, &mut kept) {
+                (Err(REFUSED), _) => None,
+                tried => Some(tried),
+            }
         });
         let (tried, idle) = tried.unwrap_or((Err(0), 0));
         self.taken(id, tried, idle, kept, Tables::Last)

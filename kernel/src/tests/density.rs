@@ -28,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_parked_cell_whose_wait_ends_waits_for_its_memory),
     ktest_case!(parked_cells_take_turns_for_their_memory),
     ktest_case!(what_only_a_drop_frees_reaches_a_waiting_cell),
+    ktest_case!(cells_that_wait_look_in_vain_once_a_second),
     ktest_case!(a_parked_cell_at_its_limit_has_its_tables_back),
     ktest_case!(a_standstill_ends_with_what_the_host_frees),
     ktest_case!(notices_kept_for_a_parked_cell_stay_bounded),
@@ -793,12 +794,12 @@ fn parked_cells_take_turns_for_their_memory() {
     // Each has tried once.
     host.run_until(crate::cell::now_ns() + 100_000_000, |_| false);
     let (before, start) = (Host::tables_refused(), crate::cell::now_ns());
-    let drops = Host::drops_for_waiting();
+    let looks = Host::looks_in_vain();
     host.run_until(start + 1_500_000_000, |_| false);
     let tries = Host::tables_refused() - before;
     let took = crate::cell::now_ns() - start;
     let still = Host::waits_told();
-    let drops = Host::drops_for_waiting() - drops;
+    let looks = Host::looks_in_vain() - looks;
     let parked = ids.iter().filter(|&&id| host.is_parked(id)).count();
     give_back(held);
     assert_eq!(parked, CELLS, "all wait on, parked");
@@ -811,7 +812,7 @@ fn parked_cells_take_turns_for_their_memory() {
         (CELLS as u32, told),
         "told once, all of them"
     );
-    assert!(drops <= 1, "{drops} drops with nothing let go");
+    assert!(looks <= 1, "{looks} looks with nothing let go");
     let all_ended = |h: &mut Host| ids.iter().all(|&id| h.finished(id).is_some());
     host.run_until(crate::cell::now_ns() + 10_000_000_000, all_ended);
     for &id in &ids {
@@ -847,6 +848,96 @@ fn what_only_a_drop_frees_reaches_a_waiting_cell() {
     give_back(held);
     assert_eq!((waits, killed, ran), (true, true, true));
     assert!(left < kept, "{left} of {kept} programs are still loaded");
+}
+
+/// A file of `n` pages, none alike, to publish.
+fn file_of(n: u64) -> rhizo_fs::Fs {
+    let mut data: Vec<u8> = (0..n * 512).flat_map(u64::to_le_bytes).collect();
+    data[..4].copy_from_slice(b"\x7fELF");
+    let mut files = rhizo_fs::Fs::new();
+    files.put_file(b"/pages", &data).expect("file");
+    files
+}
+
+/// Spec `snapshots`, "Others load programs meanwhile": with memory full and
+/// something loaded before each try of two cells that wait, what is kept is
+/// looked through in vain once a second. A cell with a limit runs on beside
+/// them. Once what is kept makes up for what each lacks, one is served and the
+/// other at its next try, not a second later.
+fn cells_that_wait_look_in_vain_once_a_second() {
+    const SECOND: u64 = 1_000_000_000;
+    let mut host = Host::new();
+    host.park_under_pressure(false);
+    let limited = spawn(&mut host, "asks", &[b"given:1"]);
+    host.run(|h| h.output(limited) == Some(b"ready\n"));
+    let quota = rhizo_cell::quota::Quota {
+        memory: 4 << 20,
+        ..rhizo_cell::quota::Quota::NONE
+    };
+    assert!(host.set_quota(limited, quota));
+    park_when_waiting(&mut host, limited);
+    let waiting = [(); 2].map(|()| spawn(&mut host, "asks", &[b"wake"]));
+    let mut tables = 0;
+    for id in waiting {
+        let (live, parked) = park_when_waiting(&mut host, id);
+        tables = (parked - live) / FRAME_SIZE;
+    }
+    crate::cell::drop_images();
+    let mut few = file_of(1);
+    let mut enough = file_of(2 * tables);
+    let mut pages = crate::cell::publish_files(&mut few);
+    let mut held = take_more(u64::MAX);
+    assert!(waiting.iter().all(|&id| host.wake(id)));
+    host.run_until(crate::cell::now_ns() + SECOND / 10, |_| false);
+    let (looks, start) = (Host::looks_in_vain(), crate::cell::now_ns());
+    let loaded = |_: &mut Host| {
+        Host::something_loaded();
+        false
+    };
+    host.run_until(start + 3 * SECOND / 2, loaded);
+    let looks = Host::looks_in_vain() - looks;
+    let took = crate::cell::now_ns() - start;
+    let wait = waiting.map(|id| host.is_parked(id));
+    // The second runs since the last look: one with a limit does not wait.
+    assert!(host.wake(limited));
+    let served = |h: &mut Host| h.output(limited) == Some(b"ready\ndone\n");
+    host.run_until(crate::cell::now_ns() + 5 * SECOND, |h| {
+        loaded(h) || served(h)
+    });
+    let served = served(&mut host);
+    let still = waiting.map(|id| host.is_parked(id));
+    let kept = crate::cell::kept_pages();
+
+    // Two for the kernel's heap, which lists them.
+    for _ in 0..2 * tables + 2 {
+        let next = DirectMap.read_u64(held);
+        memory::with_frames(|f| f.free_contiguous(held, 1));
+        held = next;
+    }
+    pages.extend(crate::cell::publish_files(&mut enough));
+    held = take_more(held);
+    let more = crate::cell::kept_pages();
+    // Seen by what is kept: a host that looks at a cell gives it its tables.
+    let served_with = |left| move |_: &mut Host| crate::cell::kept_pages() as u64 <= left;
+    let until = crate::cell::now_ns() + 5 * SECOND;
+    host.run_until(until, served_with(1 + tables));
+    let refused = Host::tables_refused();
+    host.run_until(until, served_with(1));
+    let refused = Host::tables_refused() - refused;
+    host.run_until(crate::cell::now_ns() + SECOND / 10, |_| false);
+    let ran = waiting.map(|id| host.output(id) == Some(b"ready\nmore\n"));
+    give_back(held);
+    crate::cell::withdraw_pages(&pages);
+    for id in waiting.into_iter().chain([limited]) {
+        assert!(host.kill(id));
+    }
+    assert_eq!((wait, still), ([true; 2], [true; 2]), "they wait on");
+    assert!(looks >= 1, "looked for at all");
+    assert!(looks <= took / SECOND + 1, "{looks} looks in {took} ns");
+    assert!(served, "one with a limit runs on");
+    assert_eq!((kept, more as u64), (1, 1 + 2 * tables));
+    assert_eq!(ran, [true; 2], "both run on");
+    assert!(refused <= 2, "refused {refused} times after the first drop");
 }
 
 /// Spec `snapshots`, "At its own limit": a parked cell whose memory limit is

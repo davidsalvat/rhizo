@@ -168,14 +168,27 @@ pub(super) fn has_room(live: &Live, bytes: u64) -> bool {
 /// asked for locks in a volume, which no copy has, or with `handles`
 /// ([`Host::holds_handles`]): their tables and `/run/rhizo`,
 /// and their records, which the heap takes meanwhile. Let go of when
-/// dropped; `None` without the memory.
+/// dropped; `None` without the memory. `within`: a cell with a memory limit
+/// asks ([`hold_past_limit`]).
 #[cold]
 #[inline(never)]
-pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside> {
+pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize, within: bool) -> Option<Aside> {
+    let bytes = n as u64 * (fs.rhizo_cost() + size_of::<Live>() as u64);
     match handles || fs.has_sockets() || fs.locks_volumes() {
         false => Some(Aside::NONE),
-        true => hold(n as u64 * (fs.rhizo_cost() + size_of::<Live>() as u64)),
+        true if within => hold_past_limit(bytes),
+        true => hold(bytes),
     }
+}
+
+/// [`hold`] of what the kernel needs beside the memory limit of the cell
+/// that asks: of what is free or else of the kernel's reserve, down to a
+/// quarter of it, and refused past that. Nothing kept loaded is dropped for
+/// it (design D5 of `drop-only-what-serves`).
+pub(crate) fn hold_past_limit(bytes: u64) -> Option<Aside> {
+    let held = |spare| memory::set_aside_step(bytes, spare).then_some(Aside(true));
+    let free = || held(false).or_else(|| crate::heap::trimmed_for(|| held(false)));
+    memory::after_report(|| free().or_else(|| held(true)))
 }
 
 /// Sets `bytes` aside for what the kernel is about to make, until what this
