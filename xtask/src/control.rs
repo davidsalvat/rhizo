@@ -2794,6 +2794,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let over_vsock = console.contains("[rhizo] control frames over vsock");
     operator_keeps_the_way(&state, over_vsock, &must, &ok)?;
     ok(&["down"])?;
+    match std::env::var_os("RHIZO_DOCKER") {
+        Some(file) => {
+            // More than the default VM has.
+            up_with(&["--memory", "512"])?;
+            images::docker(Path::new(&file), &rhizo_run)
+                .map_err(|e| fail(&e, "42 from an image that `docker save` wrote"))?;
+            ok(&["down"])?;
+        }
+        None => report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped"),
+    }
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");
     let ended = vmm_ends_with_its_server(&state)?;

@@ -34,6 +34,7 @@ fn an_image_spawned_again_starts_fresh() {
 
 /// What `f` returns with every free frame cells may take taken meanwhile.
 fn without_free_frames<T>(f: impl FnOnce() -> T) -> T {
+    crate::heap::trim();
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
     while let Some(frame) = memory::alloc_for_cell(1) {
