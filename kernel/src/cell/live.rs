@@ -33,6 +33,9 @@ pub(super) struct Live {
     /// `park-idle-cells`, module [`park`]).
     pub(super) parked: Option<rhizo_mm::cow::Parked>,
     pub(super) abi: Abi,
+    /// Parked and refused its tables: when it tries for them again
+    /// ([`park::next_try`]); 0 once it has them.
+    pub(super) tries_at: super::park::TriesAt,
     /// It ends for want of memory.
     pub(super) short: Option<Short>,
     /// CPUs whose TLB holds nothing stale for this cell (bit `n` for CPU
@@ -302,7 +305,10 @@ impl Host {
         let mut own = count_held(live.cell.root, live.parked.as_ref(), true);
         own.pages += park::tables(&live);
         live.frames.count_own(&own);
-        self.requeue(live, wake);
+        match live.parked.is_some() {
+            true => self.admit(|s| park::file_parked(s, live)),
+            false => self.requeue(live, wake),
+        }
     }
 }
 
