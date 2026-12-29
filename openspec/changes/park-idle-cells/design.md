@@ -127,7 +127,7 @@ does not change (decided by the coordinator, in task 2.1).
 - Short of memory for the tables, the cell stays parked and the
   operation finds no live cell.
 - A parked cell whose tables do not fit when it is picked ends as a
-  fault on memory does. A parked cell that ends with its host gives
+  fault on memory does (it waits since `wait-for-parked-tables`). A parked cell that ends with its host gives
   back its list's references without being unparked
   (`Parked::release`).
 - The check on the pick costs 4 instructions per switch on x86_64
@@ -158,7 +158,7 @@ does not change (decided by the coordinator, in task 2.1).
 - Ending a parked cell (kill, the end of a subtree) no longer unparks it
   first: it gives back its list, so it ends with memory full too.
 - A parked cell whose tables do not fit when it is picked still ends as
-  a fault, as in task 2.1: with memory exhausted, a cell woken from
+  a fault, as in task 2.1 (it waits since `wait-for-parked-tables`): with memory exhausted, a cell woken from
   parking may be refused, as a live cell's next write would be. Taking
   its tables from the kernel's reserve was tried and dropped: woken
   cells then faulted on the first page they wrote instead.
