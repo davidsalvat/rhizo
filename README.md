@@ -66,7 +66,7 @@ Copies share memory until they change it, so they cost almost nothing:
 
 ```bash
 rhizo suspend 7 && rhizo save 7 agent.snap    # on your laptop
-rhizo load agent.snap                         # on the server: prints its new number
+rhizo load agent.snap                         # on the server
 rhizo resume 1                                # it goes on where it was
 ```
 
