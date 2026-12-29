@@ -9,7 +9,8 @@ use std::cell::Cell;
 use rhizo_fs::store::Growth;
 use rhizo_fs::store::format::{CACHE_MIN, Entry, Shape, TABLE};
 use rhizo_fs::{
-    BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Lock, OpenFlags, Result, Tables, Tree,
+    BLOCK, DATA_MAX, EpollOp, Error, FD_MAX, Fs, INODES_MAX, Kept, Lock, OpenFlags, Place, Result,
+    Tables, Tree,
 };
 
 /// Counts the bytes this thread holds, and the most it held.
@@ -673,5 +674,32 @@ fn a_growth_without_memory_takes_none() {
         assert_eq!(HELD.get().0 - start, if enough { left } else { 0 });
         drop(growth);
         assert_eq!(HELD.get().0, start);
+    }
+}
+
+/// Files with as many entries of `/run/rhizo` as they can have.
+#[test]
+fn as_many_entries_as_there_can_be_fit() {
+    let subs: [fn(&[u8]) -> Place<'_>; 3] =
+        [|l| Place::Cell(l), |l| Place::Chan(l), |l| Place::Accel(l)];
+    for sub in subs {
+        let mut fs = Fs::new();
+        let mut entries = 0u32;
+        let full = loop {
+            let label = entries.to_string();
+            let place = sub(label.as_bytes());
+            let (had, cost) = (fs.names(), fs.rhizo_put_cost(place));
+            match fs.unasked(|t| t.rhizo_put(place, Kept::Grant(entries))) {
+                Ok(()) if entries > 0 => assert_eq!(fs.names() - had, cost, "what it said"),
+                Ok(()) => {} // with it `/run/rhizo`
+                Err(e) => break e,
+            }
+            entries += 1;
+        };
+        assert_eq!(full, Error::NoSpace);
+        assert!(entries as usize > INODES_MAX - 16, "{entries} entries");
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        assert!(fits("entries", &bytes), "accepted");
     }
 }
