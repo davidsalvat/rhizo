@@ -149,6 +149,14 @@ pub(crate) fn hold(bytes: u64) -> Option<Aside> {
     image::set_aside(bytes, 0, 0).then_some(Aside(true))
 }
 
+/// [`hold`] of `bytes` for the next thing a step makes, in place of what it
+/// held for the last one and did not take; whether there is the memory. A
+/// step that asks so keeps an [`Aside::of_steps`].
+pub(super) fn hold_next(bytes: u64) -> bool {
+    memory::release_aside();
+    image::set_aside(bytes, 0, 0)
+}
+
 /// What a cell with a memory limit is suspended or restored with beyond what
 /// the limit leaves it, out of the kernel's reserve: at its limit it still
 /// is, beside a cell that took all it could (design D1 of
@@ -204,6 +212,11 @@ pub(crate) struct Aside(bool);
 impl Aside {
     /// None held.
     pub(super) const NONE: Self = Self(false);
+
+    /// What this CPU [holds next](hold_next) goes back when this is dropped.
+    pub(super) fn of_steps() -> Self {
+        Self(true)
+    }
 }
 
 impl Drop for Aside {

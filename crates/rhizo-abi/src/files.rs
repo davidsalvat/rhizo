@@ -23,7 +23,7 @@ const O_NONBLOCK: u64 = 0x800;
 pub(crate) const O_DSYNC: u64 = 0x1000;
 /// `O_SYNC`: a bit of its own and `O_DSYNC`.
 const O_SYNC: u64 = 0x10_1000;
-pub(crate) const PATH_MAX: usize = 4096;
+pub(crate) use rhizo_fs::PATH_MAX;
 const ERANGE: i64 = 34;
 pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
@@ -161,7 +161,7 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
-        Ok(Kind::Handle) => -EBADF,
+        Ok(Kind::Handle | Kind::Link) => -EBADF,
         Ok(_) if offset.is_some() => -ESPIPE,
         Ok(Kind::Console) => 0, // standard input is empty
         Ok(Kind::Pipe) => poll::read_pipe(cx, fd, addr, len),
@@ -264,7 +264,7 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
-        Ok(Kind::Handle) => -EBADF,
+        Ok(Kind::Handle | Kind::Link) => -EBADF,
         // What it is given is not looked at.
         Ok(Kind::Device(d)) => match cx.fs.status_flags(fd) {
             Ok(f) if u64::from(f) & O_ACCMODE == 0 => -EBADF,
@@ -862,6 +862,7 @@ fn stat_fields(stat: Option<Stat>) -> (u64, u64, u32, u64) {
     const S_IFCHR: u64 = 0o020_000;
     const S_IFDIR: u64 = 0o040_000;
     const S_IFREG: u64 = 0o100_000;
+    const S_IFLNK: u64 = 0o120_000;
     const S_IFSOCK: u64 = 0o140_000;
     match stat {
         None => (1, S_IFCHR | 0o620, 1, 0),
@@ -870,6 +871,7 @@ fn stat_fields(stat: Option<Stat>) -> (u64, u64, u32, u64) {
             Kind::Pipe => (s.ino, S_IFIFO | 0o600, s.links, s.size),
             Kind::Socket => (s.ino, S_IFSOCK | 0o777, s.links, s.size),
             Kind::Device(_) => (s.ino, S_IFCHR | 0o666, s.links, s.size),
+            Kind::Link => (s.ino, S_IFLNK | 0o777, s.links, s.size),
             Kind::Event | Kind::Epoll => (s.ino, 0o600, s.links, s.size),
             _ => (s.ino, S_IFREG | 0o644, s.links, s.size),
         },
@@ -1085,6 +1087,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     const DT_DIR: u8 = 4;
     const DT_REG: u8 = 8;
     const DT_SOCK: u8 = 12;
+    const DT_LNK: u8 = 10;
     let count = count.min(DIRENTS_MAX);
     let mut out = Vec::new();
     let mut full = false;
@@ -1103,6 +1106,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
             Kind::File => DT_REG,
             Kind::Console | Kind::Device(_) => DT_CHR,
             Kind::Socket => DT_SOCK,
+            Kind::Link => DT_LNK,
             Kind::Pipe => DT_FIFO,
             Kind::Event | Kind::Epoll | Kind::Handle => 0,
         });
@@ -1218,7 +1222,10 @@ pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>
     addr: u64,
     size: u64,
 ) -> i64 {
-    let mut cwd = cx.fs.getcwd();
+    let mut cwd = match cx.fs.getcwd() {
+        Ok(cwd) => cwd,
+        Err(e) => return err(e),
+    };
     cwd.push(0);
     if (cwd.len() as u64) > size {
         return -ERANGE;

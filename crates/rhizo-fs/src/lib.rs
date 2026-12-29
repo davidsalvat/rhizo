@@ -23,6 +23,7 @@ mod copies;
 mod descriptors;
 mod dev;
 mod io;
+mod links;
 mod locks;
 mod names;
 mod program;
@@ -44,6 +45,7 @@ pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
+pub use links::TARGET_MAX;
 pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
@@ -57,6 +59,8 @@ pub type Fd = u32;
 
 /// Size of a file block.
 pub const BLOCK: usize = 4096;
+/// Longest path, the zero byte at its end counted.
+pub const PATH_MAX: usize = 4096;
 /// Longest file name.
 pub const NAME_MAX: usize = 255;
 /// Most descriptors a cell may have open.
@@ -137,6 +141,8 @@ pub enum Error {
     ReadOnly,
     /// The file of the running program, opened to write (`ETXTBSY`).
     TextBusy,
+    /// Too many links on a path (`ELOOP`).
+    Loop,
     /// Opened through a view since revoked (`EIO`).
     Io,
     /// Across a view's boundary (`EXDEV`).
@@ -175,6 +181,7 @@ impl Error {
             Error::NoSpace => 28,
             Error::NameTooLong => 36,
             Error::NotEmpty => 39,
+            Error::Loop => 40,
         }
     }
 }
@@ -205,10 +212,10 @@ fn leave(block: Shared) -> bool {
 /// Lets go of the blocks of `record`, if it is a file; how many of them
 /// others still hold.
 fn leave_record(record: Arc<Inode>) -> u64 {
-    let held = match &record.node {
-        Node::File(f) => f.held().0,
-        _ => 0,
+    let Node::File(f) = &record.node else {
+        return 0;
     };
+    let held = f.held().0;
     match Arc::into_inner(record).map(|i| i.node) {
         None => held,
         Some(Node::File(f)) => (f.blocks.into_iter().flatten())
@@ -413,6 +420,8 @@ enum Node {
     /// A Unix socket's name: the number the kernel's sockets know it by
     /// (0: no socket any more).
     Socket(u64),
+    /// A symbolic link to this path (module `links`).
+    Link(Arc<[u8]>),
     /// An entry of `/run/rhizo`, kept by the kernel (module `rhizo`).
     Kept(Kept),
     /// A file of `/dev`, in no table (module `dev`).
@@ -446,6 +455,8 @@ pub enum Kind {
     Handle,
     /// A socket, or a Unix socket's name.
     Socket,
+    /// A symbolic link.
+    Link,
     /// A file of `/dev`.
     Device(Device),
 }
@@ -570,6 +581,10 @@ pub struct Tables {
     copied: u64,
     /// Bytes the directory entries take: [`NAME_COST`] and the name each.
     names: u64,
+    /// Bytes the targets of its links take: 0 without links.
+    targets: u64,
+    /// Whether the cell shares, or shared, a directory of its own.
+    shares: bool,
     /// Open socket descriptions.
     socket_descs: u32,
     /// Pipes, each counted at its capacity against the cell's memory.
@@ -663,6 +678,8 @@ impl Tables {
             place_bytes: 0,
             locks: Vec::new(),
             names: 0,
+            targets: 0,
+            shares: false,
             socket_descs: 0,
             pipes: 0,
             interests: 0,
@@ -693,6 +710,7 @@ fn kind_of(inode: &Inode) -> Kind {
         Node::Dir { .. } => Kind::Dir,
         Node::File(_) | Node::Stored(_) => Kind::File,
         Node::Socket(_) => Kind::Socket,
+        Node::Link(_) => Kind::Link,
         Node::Kept(k) => k.kind(),
         Node::Device(d) => Kind::Device(d),
     }
@@ -704,6 +722,8 @@ mod copies_tests;
 mod dev_tests;
 #[cfg(test)]
 mod io_tests;
+#[cfg(test)]
+mod links_tests;
 #[cfg(test)]
 mod locks_tests;
 #[cfg(test)]

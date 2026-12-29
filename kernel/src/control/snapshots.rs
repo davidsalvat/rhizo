@@ -314,6 +314,13 @@ impl Server {
     /// `add-cell-hierarchy`).
     pub(super) fn save(&mut self, target: u32, to: rhizo_control::Host, views: bool) -> Outcome {
         let full = || (Error::NoMemory, String::from("the file does not fit"));
+        let unsaved = |e| match e {
+            rhizo_fs::Error::NameTooLong => (
+                Error::Failed,
+                format!("the path of a directory shared with cell {target} is too long"),
+            ),
+            _ => full(),
+        };
         let at = self
             .cells
             .iter()
@@ -327,7 +334,7 @@ impl Server {
                     return Err(full());
                 }
                 match views {
-                    true => Err(self.host.export_with_views(snapshot).ok_or_else(full)?),
+                    true => Err(self.host.export_with_views(snapshot).map_err(unsaved)?),
                     false => Ok(Saved::of_cell(snapshot, |s| s.outgoing()).ok_or_else(full)?),
                 }
             }
@@ -337,7 +344,7 @@ impl Server {
                     return Err(full());
                 }
                 match views {
-                    true => Err(self.host.export_with_views(&snapshot).ok_or_else(full)?),
+                    true => Err(self.host.export_with_views(&snapshot).map_err(unsaved)?),
                     false => Ok(Saved::of_template(snapshot).ok_or_else(full)?),
                 }
             }
@@ -479,7 +486,8 @@ impl Server {
 
     /// Opens the transfer of the `size` bytes of a load from the host, once
     /// its placement and bindings are checked (design D2 of
-    /// `snapshots-on-disk`); its bytes once they came, checked again.
+    /// `snapshots-on-disk`), as they are again once the file was read;
+    /// returns whether it was.
     pub(super) fn fetch(
         &mut self,
         size: u64,
@@ -487,7 +495,7 @@ impl Server {
         from: rhizo_control::Host,
         placement: &Placement,
         bind: &[rhizo_control::Bind],
-    ) -> Result<Option<Vec<u8>>, (Error, String)> {
+    ) -> Result<bool, (Error, String)> {
         // A placement is checked before any byte moves; its parent again
         // when it applies. So are the cells labels are bound to.
         if !placement.is_root() {
@@ -510,29 +518,28 @@ impl Server {
         if placement.parent != 0 && !template {
             self.may_wait(placement.parent, size, cap::HOST)?;
         }
-        if let Some(bytes) = self.arrived.take() {
-            self.fetched = bytes
-                .last_chunk()
-                .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
-            return Ok(Some(bytes));
+        if let Some((_, size, crc)) = &self.arrived {
+            self.fetched = Some((*size, *crc));
+            return Ok(true);
         }
-        let size = usize::try_from(size).unwrap_or(usize::MAX);
-        let mut bytes = Vec::new();
-        if !cell::cells_may_take(size as u64) || bytes.try_reserve_exact(size).is_err() {
-            return Err((Error::NoMemory, format!("{size} bytes do not fit")));
-        }
-        let stream = cell::Stream::fetching(from.ip, from.port, from.token, size, bytes)
-            .map_err(transfer)?;
+        let load = cell::Load::new(size)
+            .ok_or_else(|| (Error::NoMemory, format!("{size} bytes do not fit")))?;
+        let stream =
+            cell::Stream::fetching(from.ip, from.port, from.token, load).map_err(transfer)?;
         self.opened = Some(Work::Load(stream, None));
-        Ok(None)
+        Ok(false)
     }
 
-    /// Validates the snapshot `bytes` and makes it a suspended cell or a
-    /// template under the next identifier (design D2 to D4 of
-    /// `snapshots-on-disk`).
+    /// Leaves `loaded`, which the load at hand refused, to go back in parts.
+    fn refused(&mut self, loaded: cell::Loaded) {
+        let (size, crc) = self.fetched.unwrap_or_default();
+        self.arrived = Some((loaded, size, crc));
+    }
+
+    /// Makes the snapshot that arrived a suspended cell or a template under
+    /// the next identifier (design D2 to D4 of `snapshots-on-disk`).
     pub(super) fn load(
         &mut self,
-        bytes: Vec<u8>,
         template: bool,
         placement: Placement,
         (bind, bind_accel, bind_volume): (
@@ -541,12 +548,29 @@ impl Server {
             Vec<rhizo_control::VolumeBind>,
         ),
     ) -> Outcome {
-        // A delta file loads against its base module (design D4 of
-        // `add-cell-modules`).
-        let mut snapshot = self.host.read_snapshot(bytes).map_err(refused)?;
-        // A CPU profile this CPU cannot keep, said before anything is made
-        // (design D5 of `add-cpu-profile`).
-        Host::cpu_kept(&snapshot).map_err(|why| (Error::BadSnapshot, why))?;
+        let Some((cell::Loaded::File(mut snapshot), ..)) = self.arrived.take() else {
+            return refuse(Error::BadSnapshot); // not reached: asked before
+        };
+        let binds = !bind.is_empty() || !bind_accel.is_empty() || !bind_volume.is_empty();
+        // Said before anything is made: a CPU profile this CPU cannot keep
+        // (design D5 of `add-cpu-profile`), a label it does not record.
+        let made = Host::cpu_kept(&snapshot)
+            .map_err(|why| (Error::BadSnapshot, why))
+            .and_then(|()| {
+                if binds {
+                    let why = "no memory for the handles it records";
+                    let handles = cell::recorded_handles(&snapshot)
+                        .ok_or_else(|| (Error::NoMemory, String::from(why)))?;
+                    grants::recorded(&handles, &bind)?;
+                    accel::recorded(&handles, &bind_accel)?;
+                    volumes::recorded(&handles, &bind_volume)?;
+                }
+                Ok(())
+            });
+        if let Err(why) = made {
+            self.refused(cell::Loaded::File(snapshot));
+            return Err(why);
+        }
         // It gets no more than a cell the host starts (design D4); asking
         // for more is audited (design D18 of `add-cell-hierarchy`).
         let asked = snapshot.state().quota;
@@ -557,19 +581,14 @@ impl Server {
             cell::to_place(&mut snapshot);
         }
         let source = snapshot.tree().pid;
-        let binds = !bind.is_empty() || !bind_accel.is_empty() || !bind_volume.is_empty();
-        if binds {
-            let handles = cell::recorded_handles(&snapshot)
-                .ok_or_else(|| refused(rhizo_snapshot::FormatError::NoMemory))?;
-            grants::recorded(&handles, &bind)?;
-            accel::recorded(&handles, &bind_accel)?;
-            volumes::recorded(&handles, &bind_volume)?;
-        }
         let (place, cell, pending) = if template {
-            let t = self
-                .host
-                .load_template(snapshot)
-                .map_err(|_| (Error::NoMemory, String::from("the template does not fit")))?;
+            let t = match self.host.load_template(snapshot) {
+                Ok(t) => t,
+                Err(snapshot) => {
+                    self.refused(cell::Loaded::File(snapshot));
+                    return Err((Error::NoMemory, String::from("the template does not fit")));
+                }
+            };
             if !placement.is_root() {
                 let skip = self.host.tree().pid(t).unwrap_or(0);
                 let placed = self.target(&placement).and_then(|(parent, spec)| {
@@ -676,13 +695,12 @@ impl Server {
         Ok(Body::None)
     }
 
-    /// Loads `bytes`, a bundle, whole or not at all: its members run under
+    /// Loads the bundle that arrived whole or not at all: its members run under
     /// the next identifiers, its root a root (design D13 of
     /// `add-cell-hierarchy`). Refused if the load asked for more (`more`:
     /// a template, a placement or bindings).
     pub(super) fn load_tree(
         &mut self,
-        bytes: &[u8],
         more: bool,
         bind_volume: &[rhizo_control::VolumeBind],
     ) -> Outcome {
@@ -700,28 +718,18 @@ impl Server {
             volumes: &volumes,
             ..cell::Binds::default()
         };
-        let loaded = self.host.load_bundle(bytes, &mut bound);
+        let Some((cell::Loaded::Bundle(mut members), ..)) = self.arrived.take() else {
+            return refuse(Error::BadSnapshot); // not reached: asked before
+        };
+        let loaded = self.host.load_members(&mut members, &mut bound);
+        if loaded.is_err() {
+            self.refused(cell::Loaded::Bundle(members));
+        }
         if let Some(refused) = volumes::refused_volume(&bound) {
             return Err(refused);
         }
         let newer = bound.newer;
-        let cells = loaded.map_err(|e| {
-            let why = match e {
-                BundleError::Bundle(FormatError::NoMemory) => {
-                    return refused(FormatError::NoMemory);
-                }
-                BundleError::Bundle(FormatError::BadTree) => {
-                    String::from("its tree is malformed, or a member does not fit under its parent")
-                }
-                BundleError::Bundle(FormatError::Version(v)) => format!(
-                    "bundle format version {v}; this kernel reads version {}",
-                    rhizo_snapshot::bundle::VERSION
-                ),
-                BundleError::Bundle(e) => describe(e),
-                BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
-            };
-            (Error::BadSnapshot, why)
-        })?;
+        let cells = loaded.map_err(no_bundle)?;
         if !volumes.is_empty() {
             self.audit_volumes(&cells, " (bound at load)");
         }
@@ -788,6 +796,24 @@ pub(super) fn state_of(place: &Place) -> State {
     }
 }
 
+/// Why bytes are not a bundle this kernel loads, for people.
+fn no_bundle(e: BundleError) -> (Error, String) {
+    let why = match e {
+        BundleError::Bundle(FormatError::NoMemory)
+        | BundleError::Member(_, FormatError::NoMemory) => return refused(FormatError::NoMemory),
+        BundleError::Bundle(FormatError::BadTree) => {
+            String::from("its tree is malformed, or a member does not fit under its parent")
+        }
+        BundleError::Bundle(FormatError::Version(v)) => format!(
+            "bundle format version {v}; this kernel reads version {}",
+            rhizo_snapshot::bundle::VERSION
+        ),
+        BundleError::Bundle(e) => describe(e),
+        BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
+    };
+    (Error::BadSnapshot, why)
+}
+
 /// A failed transfer of snapshot bytes, for people.
 pub(super) fn transfer(e: cell::Transfer) -> (Error, String) {
     let why = match e {
@@ -800,6 +826,9 @@ pub(super) fn transfer(e: cell::Transfer) -> (Error, String) {
             String::from("the pages changed while they were read: the file is not whole")
         }
         cell::Transfer::Stalled => String::from("the transfer stalled: under 1 MiB in 10 s"),
+        cell::Transfer::Cut => String::from("the transfer was cut"),
+        cell::Transfer::File(e) => return refused(e),
+        cell::Transfer::Bundle(e) => return no_bundle(e),
     };
     (Error::Failed, why)
 }

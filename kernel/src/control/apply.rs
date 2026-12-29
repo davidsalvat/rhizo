@@ -412,12 +412,11 @@ impl Server {
                         ),
                     ));
                 }
-                let Some(bytes) = self.fetch(size, template, host, &placement, &bind)? else {
+                if !self.fetch(size, template, host, &placement, &bind)? {
                     return Ok(Body::Bytes(0)); // replied to at the end
-                };
-                match bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
+                }
+                match matches!(self.arrived, Some((cell::Loaded::Bundle(_), ..))) {
                     true => self.load_tree(
-                        &bytes,
                         template
                             || !placement.is_root()
                             || !bind.is_empty()
@@ -426,7 +425,7 @@ impl Server {
                     ),
                     false => {
                         let binds = (bind, bind_accel, bind_volume);
-                        self.load(bytes, template, placement, binds)
+                        self.load(template, placement, binds)
                     }
                 }
             }

@@ -1347,11 +1347,22 @@ mod tests {
     use super::*;
     use crate::testing::CountingFrames;
 
-    /// Held by the tests that make meters with a limit: they share the
-    /// [`RESERVE`], which one of them checks.
-    pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    /// Held by the tests that make meters with a limit, before any of them:
+    /// they share the [`RESERVE`], where each leaves nothing.
+    pub(super) struct Serial(#[expect(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    pub(super) fn serial() -> Serial {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        RESERVE.0.store(0, Ordering::Relaxed); // whatever a failed test left
+        Serial(serial)
+    }
+
+    impl Drop for Serial {
+        fn drop(&mut self) {
+            let left = RESERVE.0.load(Ordering::Relaxed) as i64;
+            assert!(left == 0 || std::thread::panicking(), "{left} set aside");
+        }
     }
 
     /// Without a limit, giving back a page others hold credits nothing, one

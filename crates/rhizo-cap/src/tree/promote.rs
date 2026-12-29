@@ -4,10 +4,10 @@
 //! step promotes them out of it, all decided together, before any other
 //! cell of the subtree ends.
 
-use super::budgets::NetBudget;
+use super::budgets::{Extra, NetBudget};
 use super::lag::Lag;
-use super::{CLOSING, Ended, Fresh, HOST, LAG, OnParentEnd, Policy, SEALED, Tree, WHOLE};
-use super::{reserve, unreserved};
+use super::{CLOSING, Domain, Ended, Fresh, HOST, LAG, OnParentEnd, Policy, SEALED, Tree, WHOLE};
+use super::{Room, ask, reserve, unreserved};
 use crate::Error;
 use crate::limits::{CHILDREN_MAX, DEPTH_MAX, WEIGHT_MAX};
 use alloc::sync::Arc;
@@ -83,6 +83,15 @@ struct Fit {
     net: NetBudget,
 }
 
+/// What each cell a walk promotes may take: its policies with their new
+/// weight, its record, its domain, its budget or lender, and its places in
+/// the lists of the promoted.
+const PROMOTED: usize = 512;
+const _: () = assert!(
+    size_of::<Policy>() + size_of::<Lag>() + size_of::<Domain>() + size_of::<Extra>() + 64
+        <= PROMOTED
+);
+
 impl Kept {
     /// Notes nothing yet.
     pub fn new() -> Self {
@@ -94,12 +103,12 @@ impl Kept {
     /// notes are of no use any more.
     pub fn pass(&mut self, tree: &Tree, top: u32, id: u32) -> Result<(), Error> {
         let n = tree.get(id).ok_or(Error::NotFound)?;
-        let depth = usize::from(n.depth);
+        let depth = usize::from(n.level());
         let below = core::mem::take(&mut self.sums[depth + 1]);
         let count = below.nodes + 1;
         let net = (tree.net(id).or(below.net)).unwrap_or(NetBudget::ZERO);
         (self.passed, self.last) = (self.passed + 1, id);
-        let (kept, what) = if id != top && n.on_parent_end == OnParentEnd::Promote {
+        let (kept, what) = if id != top && n.on_parent_end() == OnParentEnd::Promote {
             // Those below it stay below it.
             let before = self.passed - count;
             while self.notes.last().is_some_and(|n| n.order > before) {
@@ -118,9 +127,9 @@ impl Kept {
             self.notes.push(Note {
                 id,
                 order: self.passed,
-                depth: n.depth,
+                depth: n.level(),
                 weight: n.weight(),
-                cap: n.policy.cpu_max,
+                cap: n.cpu_max,
                 what,
             });
         }
@@ -174,7 +183,8 @@ impl Tree {
     /// Returns them, with [`Ended::unfit`] in the walk's order,
     /// [`Ended::owed`] of those promoted alone, and no cell gone. It grows
     /// with the cells noted and their siblings, not with their subtrees.
-    /// Nothing changes on an error: `NoMemory`, or [`Error::Closing`] while
+    /// Nothing changes on an error: `NoMemory`, if `hold` does not give the
+    /// room for all of them among others, or [`Error::Closing`] while
     /// a walk below is open or one above has not applied its record.
     pub fn promote_below(
         &mut self,
@@ -182,6 +192,7 @@ impl Tree {
         now: u64,
         fresh: Fresh,
         kept: &mut Kept,
+        hold: Room,
     ) -> Result<Ended, Error> {
         let mut ended = Ended::default();
         let n = self.get(id).ok_or(Error::NotFound)?;
@@ -252,7 +263,7 @@ impl Tree {
         }
         if fit != 0 {
             kept.owed(&ended.unfit, &mut ended.owed)?;
-            self.promote(id, to, root, now, fresh, &fits, &mut ended)?;
+            self.promote(id, to, root, now, fresh, &fits, hold, &mut ended)?;
         }
         Ok(ended)
     }
@@ -312,21 +323,18 @@ impl Tree {
         now: u64,
         fresh: Fresh,
         fits: &[Option<Fit>],
+        hold: Room,
         ended: &mut Ended,
     ) -> Result<(), Error> {
         let each = || fits.iter().flatten();
         let fit = fits.len();
+        ask(hold, fit * PROMOTED)?;
         let mut policies = Vec::new();
         reserve(&mut policies, fit)?;
         for f in each() {
-            // The record on it narrows the cells below.
             let p = &self.node(f.id).policy;
-            policies.push(match p.cpu_max > f.cap || p.weight != f.weight {
-                true => self.shared(Policy {
-                    cpu_max: f.cap.min(p.cpu_max),
-                    weight: f.weight,
-                    ..Policy::clone(p)
-                })?,
+            policies.push(match p.weight != f.weight {
+                true => self.weighing(f.id, f.weight)?,
                 false => p.clone(),
             });
         }
@@ -361,6 +369,8 @@ impl Tree {
         for (f, policy) in each().zip(policies) {
             let n = self.node_mut(f.id);
             n.policy = policy;
+            // The record on it lowers the caps of the cells below.
+            n.cpu_max = n.cpu_max.min(f.cap);
             n.set(SEALED | CLOSING, true);
             let charge = n.limits.charge();
             self.release(f.parent, to, charge);
@@ -373,10 +383,11 @@ impl Tree {
         for f in each().filter(|f| core::mem::replace(&mut last, f.parent) != f.parent) {
             self.unlink_sealed(f.parent);
         }
-        let depth = self.get(to).map_or(0, |n| n.depth) + 1;
+        let depth = self.get(to).map_or(0, |n| n.level()) + 1;
         for (k, f) in each().enumerate() {
             let n = self.node_mut(f.id);
-            let shift = core::mem::replace(&mut n.depth, depth) - depth;
+            let shift = n.level() - depth;
+            n.set_level(depth);
             let joins = domains.get(k).map(|&domain| {
                 let next = self.move_counted(f.id, f.count, domain);
                 self.family_born(domain);

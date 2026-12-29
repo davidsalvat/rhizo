@@ -27,7 +27,7 @@ fn every_cell_has_its_device_files() {
         fs.close(fd).unwrap();
     }
     fs.chdir(b"/dev").unwrap();
-    assert_eq!(fs.getcwd(), b"/dev");
+    assert_eq!(fs.getcwd().unwrap(), b"/dev");
     assert_eq!(fs.stat(None, b"zero").unwrap().kind, zero);
     assert_eq!(fs.stat(None, b"../a").unwrap().kind, Kind::Dir);
     assert_eq!(
@@ -142,7 +142,7 @@ fn a_snapshot_keeps_what_is_open() {
     fs.encode(&mut bytes);
     let back = Fs::decode(&bytes).unwrap();
     assert_eq!(back.kind(null), Ok(Kind::Device(Device::Null)));
-    assert_eq!(back.getcwd(), b"/dev");
+    assert_eq!(back.getcwd().unwrap(), b"/dev");
     let mut past = bytes.clone();
     past[..4].copy_from_slice(&(dev::DEV + 1).to_le_bytes());
     assert!(Fs::decode(&past).is_err(), "a file as working directory");
@@ -179,7 +179,7 @@ fn fchdir_goes_where_the_descriptor_is() {
     let d = fs.open(None, b"/d", DIR, 0).unwrap();
     let f = fs.open(None, b"/f", RDONLY, 0).unwrap();
     fs.fchdir(d).unwrap();
-    assert_eq!(fs.getcwd(), b"/d");
+    assert_eq!(fs.getcwd().unwrap(), b"/d");
     assert_eq!(fs.fchdir(f), Err(Error::NotDir));
     assert_eq!(fs.fchdir(99), Err(Error::BadFd));
     fs.chdir(b"/").unwrap();

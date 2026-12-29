@@ -69,6 +69,7 @@ fn push(metrics: &mut Vec<Metric>, vmm: Vmm, name: &str, unit: &str, values: &mu
         median,
         p90,
         runs: values.len(),
+        boots: Vec::new(),
     });
 }
 

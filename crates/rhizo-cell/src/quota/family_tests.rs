@@ -1004,7 +1004,6 @@ impl<F: EntryFormat> Machine<F> {
 
 fn run<F: EntryFormat>(ops: &[(usize, Op)], no_split: bool) {
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed); // whatever a failed case left
     let mut m = Machine::<F>::new();
     m.ram.no_split = no_split;
     m.step(0, &Op::Root(1200));
@@ -1040,7 +1039,6 @@ fn a_page_copied_in_small_pages_comes_out_of_the_pot() {
 #[test]
 fn a_templates_large_page_counts_for_nobody() {
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed);
     let mut m = Machine::<Aarch64>::new();
     let large = SMALL.len();
     let mut steps = |ops: &[(usize, Op)]| {
@@ -1081,7 +1079,6 @@ fn a_templates_large_page_counts_for_nobody() {
 #[test]
 fn a_first_limit_counts_what_no_other_cell_shares() {
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed);
     let mut m = Machine::<X86_64>::new();
     let ops = [
         (0, Op::Free),
@@ -1116,7 +1113,6 @@ fn a_first_limit_counts_what_no_other_cell_shares() {
 #[test]
 fn a_first_limit_counts_a_page_below_a_table_of_the_hosts() {
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed);
     let mut m = Machine::<X86_64>::new();
     for (c, op) in &[
         (0, Op::Free),
@@ -1147,7 +1143,6 @@ fn the_parts_of_a_large_page_count_alike() {
         (Op::UnmapPart(0, 1, 1), true),
         (Op::UnmapPart(0, 1, 1), false),
     ] {
-        RESERVE.0.store(0, Ordering::Relaxed);
         let mut m = Machine::<X86_64>::new();
         for (c, op) in [(0, Op::Free), (0, Op::MapLarge(0)), (0, Op::Fork(0))] {
             m.step(c, &op);
@@ -1179,6 +1174,8 @@ fn the_parts_of_a_large_page_count_alike() {
             m.step(0, &op);
             m.check();
         }
+        m.end(m.cells[0].id);
+        m.check();
     }
 }
 
@@ -1279,7 +1276,6 @@ impl<F: EntryFormat> Machine<F> {
 fn a_large_page_needs_room_for_its_table() {
     let _serial = serial();
     for (free, fits) in [(LARGE_FRAMES, false), (LARGE_FRAMES + 1, true)] {
-        RESERVE.0.store(0, Ordering::Relaxed);
         let mut ram = Ram {
             neighbour: FRAMES - free,
             ..Ram::default()
@@ -1289,11 +1285,18 @@ fn a_large_page_needs_room_for_its_table() {
             frames: &mut ram,
             meter: &cell,
         };
-        assert_eq!(cells.alloc_large().is_some(), fits, "{free} frames free");
+        let page = cells.alloc_large();
+        assert_eq!(page.is_some(), fits, "{free} frames free");
         let count = if fits { LARGE_COUNT } else { 0 };
         assert_eq!(cell.used(), count);
         assert_eq!(RESERVE.frames(), u64::from(fits), "its table's");
-        assert!(RESERVE.frames() <= ram.free_frames(), "and it is there");
+        assert!(
+            RESERVE.frames() <= cells.frames.free_frames(),
+            "and it is there"
+        );
+        if let Some(page) = page {
+            cells.free(page, PageSize::Large);
+        }
     }
 }
 
@@ -1308,7 +1311,6 @@ fn a_full_cell_may_have_its_own_large_pages() {
     let _serial = serial();
     const HAS: u64 = 3 + LARGE_FRAMES;
     for took in [HAS, HAS + 1] {
-        RESERVE.0.store(0, Ordering::Relaxed);
         let mut cell = Meter::new(HAS, HAS);
         assert_eq!(cell.room_for(HAS + 1, 0), None, "past its limit");
         assert_eq!(cell.room_for(HAS + 1, 1), Some(0), "but for the table");
@@ -1356,19 +1358,18 @@ fn a_full_cell_may_have_its_own_large_pages() {
 #[test]
 fn a_copy_for_nothing_goes_back_to_the_pot() {
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed);
     let mut ram = Ram::default();
     let cell = Meter::family(4);
     let mut cells = Metered::<_> {
         frames: &mut ram,
         meter: &cell,
     };
-    let (_root, page) = (cells.alloc().unwrap(), cells.alloc().unwrap());
+    let (root, page) = (cells.alloc().unwrap(), cells.alloc().unwrap());
     let (snapshot, more) = cell.fork().unwrap(); // counts the page
     RESERVE.add(more + snapshot.move_limit(4));
     cells.share(page, PageSize::Small);
     let promised = RESERVE.frames();
-    let _copy = cells.alloc_copy(page, PageSize::Small).unwrap();
+    let copy = cells.alloc_copy(page, PageSize::Small).unwrap();
     let mut theirs = Metered::<_> {
         frames: &mut *cells.frames,
         meter: &snapshot,
@@ -1379,11 +1380,14 @@ fn a_copy_for_nothing_goes_back_to_the_pot() {
         meter: &cell,
     };
     cells.free_copied(page, PageSize::Small);
-    assert!(!ram.refs.contains_key(&page));
+    assert!(!cells.frames.refs.contains_key(&page));
     assert_eq!((cell.used(), snapshot.used()), (2, 0));
     let pot = cell.pot.as_ref().unwrap().0.load(Ordering::Relaxed);
     assert_eq!(pot, 0, "one page, one cell");
     assert_eq!(RESERVE.frames(), promised, "2 and 4 left of the limits");
+    for frame in [root, copy] {
+        cells.free(frame, PageSize::Small);
+    }
 }
 
 proptest! {
@@ -1417,7 +1421,6 @@ proptest! {
         after in proptest::collection::vec((any::<usize>(), op()), 0..20),
     ) {
         let _serial = serial();
-        RESERVE.0.store(0, Ordering::Relaxed);
         let mut m = Machine::<X86_64>::new();
         for (c, op) in [(0, Op::Free), (0, Op::Map(0)), (0, Op::MapLarge(0)), (0, Op::Fork(0))]
             .iter()

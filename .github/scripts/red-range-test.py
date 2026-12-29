@@ -109,6 +109,19 @@ class RedRange(unittest.TestCase):
         out = text([("ccc", "failure", None, 0, False), ("aaa", "success", "x", 10.0, False)])
         self.assertIn("results of this run are missing", out)
 
+    def test_most_boots_slow_is_told_only_twice_in_a_row(self):
+        rows = [("ccc", "failure", "x", 5.0, False), ("yyy", "success", "y", 5.0, False)]
+        rows += [("bbb", "success", "x", 5.0, False)]
+        runs, results, _ = world(rows)
+        out = red_range.slow_boots(runs, [METRIC], results, {2: {METRIC}}.get)
+        self.assertIn(f"`{METRIC}`: most boots over the limit on `bbb` and on `ccc`", out)
+        self.assertEqual("", red_range.slow_boots(runs, [METRIC], results, {1: {METRIC}, 2: set()}.get))
+        self.assertEqual("", red_range.slow_boots(runs[:2], [METRIC], results, {}.get))
+
+    def test_a_figure_with_two_levels_shows_its_lowest_boot(self):
+        metric = {"name": METRIC, "guest": "rhizo", "vmm": "firecracker", "median": 9, "boots": [9, 4, 9.5]}
+        self.assertAlmostEqual(4, red_range.value({"metrics": [metric]}, METRIC))
+
 
 if __name__ == "__main__":
     unittest.main()

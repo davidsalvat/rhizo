@@ -1851,7 +1851,7 @@ fn files_open_on_a_volume_come_back_with_it() {
     assert_eq!(m.read(gone), b"still");
     m.write(gone, 5, b" here").unwrap();
     assert_eq!(m.read(gone), b"still here");
-    assert_eq!(m.fs.getcwd(), b"/v/d");
+    assert_eq!(m.fs.getcwd().unwrap(), b"/v/d");
     let by_name = m.call(|fs| fs.open(None, b"f", READ, 0)).unwrap();
     assert_eq!(m.read(by_name), b"halfrest");
     // Nothing else holds the removed file now.
@@ -1922,7 +1922,7 @@ fn files_open_on_a_volume_come_back_from_the_disk() {
     m.fs.attach(0, &m.volume, true).unwrap();
     assert_eq!(rest(&mut m, f).unwrap(), b"rest");
     assert_eq!(rest(&mut m, gone), Err(Error::Io));
-    assert_eq!(m.fs.getcwd(), b"/v/d");
+    assert_eq!(m.fs.getcwd().unwrap(), b"/v/d");
 
     without.forget_detached();
     assert_eq!(without.kind(f), Err(Error::Io));
@@ -2006,7 +2006,7 @@ fn forged_open_files_are_refused_or_closed() {
         b[cwd + 4..cwd + 8].copy_from_slice(&ino.to_le_bytes());
         let mut fs = Fs::decode(&b).unwrap();
         fs.attach(0, &m.volume, true).unwrap();
-        assert_eq!(fs.getcwd(), b"/v", "no directory there");
+        assert_eq!(fs.getcwd().unwrap(), b"/v", "no directory there");
     }
 }
 

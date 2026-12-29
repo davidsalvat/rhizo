@@ -136,8 +136,8 @@ impl Host {
             Ok(give) => {
                 let pid = child.cell.pid;
                 // A copy's calls start again: what it waited on is gone.
+                self.sync_networks(id); // before it runs
                 self.admit(|s| file(s, None, child));
-                self.sync_networks(id);
                 Ok((pid, give))
             }
             Err(e) => {
