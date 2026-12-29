@@ -428,6 +428,10 @@ at its first writes as a fork is, because until then both domains would map the
 same frames, and the time a read or a write takes would tell each of the other.
 Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`).
 
+A copy of a published template that has not run maps public pages only, unless
+some of it was wiped. Its two passes copy page tables alone and look no page
+up, as every module a cell adds is such a copy. Test builds check it for each.
+
 ## D7. File data
 
 A fork shares its source's file blocks. A source that deletes a file is

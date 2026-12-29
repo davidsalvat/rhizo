@@ -163,8 +163,8 @@ impl Host {
             return Err(ENOMEM);
         }
         let domain = |h: &Self, c: u32| h.tree.get().domain(c);
-        if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
-            let mut public = self.public_frames();
+        if let Some(t) = template.filter(|&t| domain(self, t) != domain(self, by)) {
+            let mut public = self.public_frames_for(child, t);
             let copied = self.at_cost_of(Actor::Cell(by), |_| {
                 unshare_live(child, &mut CopyRoom::default(), &mut public)
             });
