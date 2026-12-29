@@ -24,20 +24,57 @@ pub struct Captured {
     pub lost: u64,
 }
 
+/// How long a print waits for what other cells were promised for theirs
+/// and have not taken yet: the time of one copy of a capture's half (some
+/// 80 us), and room for a slow one. Past it the host stopped the other CPU.
+const PROMISES_NS: u64 = 200_000;
+/// In-kernel tests: that time, and how many waits there were.
+#[cfg(feature = "ktest")]
+pub static PROMISES: [AtomicU64; 2] = [AtomicU64::new(PROMISES_NS), AtomicU64::new(0)];
+
 /// Makes room for `n` more bytes in `capture`, if the kernel has memory to
-/// spare for it. Blocks under a balloon report are waited for, as for a
-/// cell's frames: that shortage passes.
+/// spare for it. With `wait`, shortages that pass are waited for: blocks
+/// under a balloon report, as for a cell's frames, and memory promised to
+/// other captures (change `wait-for-promised-room`). `wait` only outside the
+/// sockets' lock and the scheduler's.
 #[cold]
-fn grow(capture: &mut Vec<u8>, n: usize) -> bool {
+fn grow(capture: &mut Vec<u8>, n: usize, wait: bool) -> bool {
     let size = (capture.len() + n).max(2 * capture.capacity());
     let parts = if size <= CAPTURE_SMALL { 4 } else { 2 };
     let spare = || memory::spare(size as u64, parts).then_some(());
-    if spare().or_else(|| memory::after_report(spare)).is_none() {
+    let after = || {
+        #[cfg(feature = "ktest")]
+        let limit = {
+            assert!(!NET.is_held_here(), "a wait with the sockets held");
+            assert!(!sched::is_held_here(), "a wait with the scheduler held");
+            PROMISES[1].fetch_add(1, Ordering::Relaxed);
+            PROMISES[0].load(Ordering::Relaxed)
+        };
+        #[cfg(not(feature = "ktest"))]
+        let limit = PROMISES_NS;
+        memory::after_report(spare).or_else(|| memory::after_promises(size as u64, parts, limit))
+    };
+    if spare().or_else(|| wait.then(after)?).is_none() {
         return false;
     }
     let grown = capture.try_reserve(n).is_ok();
     memory::spared(size as u64);
     grown
+}
+
+/// Room in `capture` for `bytes` more, as much of it as is kept of one cell,
+/// or for a half, a quarter... of that: the call waits once, whatever it
+/// prints, before it can hold the sockets.
+#[cold]
+#[inline(never)]
+fn grow_ahead(capture: &mut Vec<u8>, bytes: u64) {
+    let most = CAPTURE_MAX.saturating_sub(capture.len());
+    let mut n = usize::try_from(bytes).unwrap_or(most).min(most);
+    let mut wait = true;
+    while n > capture.capacity() - capture.len() && !grow(capture, n, wait) {
+        wait = false;
+        n /= 2;
+    }
 }
 
 /// What is captured of `bytes` that a cell prints now, for the in-kernel
@@ -50,9 +87,30 @@ pub fn captured(bytes: &[u8]) -> Vec<u8> {
         echo: false,
         random: &mut None,
         fp_in_cpu: false,
+        waited: false,
     }
     .write_bytes(bytes);
     capture.bytes
+}
+
+/// The room a capture has after a call that said it prints `expected` bytes
+/// and printed `bytes`, for the in-kernel tests.
+#[cfg(feature = "ktest")]
+pub fn room_left(expected: u64, bytes: &[u8]) -> (usize, usize) {
+    let mut capture = Captured::default();
+    let mut services = KernelServices {
+        capture: Some(&mut capture),
+        echo: false,
+        random: &mut None,
+        fp_in_cpu: false,
+        waited: false,
+    };
+    services.expect_output(expected);
+    let made = services.capture.as_ref().map_or(0, |c| c.bytes.capacity());
+    services.write_bytes(bytes);
+    services.less_output();
+    assert_eq!(capture.bytes, bytes);
+    (made, capture.bytes.capacity())
 }
 
 /// Console output of a cell: echoed to the console and/or copied into
@@ -64,6 +122,9 @@ pub(super) struct KernelServices<'a> {
     pub(super) random: &'a mut Option<Generator>,
     /// The calling thread's FP/SIMD state is in the CPU's registers.
     pub(super) fp_in_cpu: bool,
+    /// The call made room for what it prints, and waited if it had to: it
+    /// waits no more, and may hold the sockets now.
+    pub(super) waited: bool,
 }
 
 impl Console for KernelServices<'_> {
@@ -80,7 +141,9 @@ impl Console for KernelServices<'_> {
         }) = self.capture.as_deref_mut()
         {
             let mut n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
-            if n <= capture.capacity() - capture.len() || grow(capture, n) {
+            if n <= capture.capacity() - capture.len()
+                || grow(capture, n, !core::mem::replace(&mut self.waited, true))
+            {
                 capture.extend_from_slice(&bytes[..n]);
             } else {
                 n = 0;
@@ -119,6 +182,32 @@ impl Services for KernelServices<'_> {
 
     fn make_room(&mut self) {
         closing_gives_way(0);
+    }
+
+    #[inline(always)]
+    fn expect_output(&mut self, bytes: u64) {
+        if let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut()
+            && bytes > (capture.capacity() - capture.len()) as u64
+            && !core::mem::replace(&mut self.waited, true)
+        {
+            grow_ahead(capture, bytes);
+        }
+    }
+
+    /// Room past what growing piece by piece could have left goes back, by a
+    /// copy that nothing depends on.
+    #[cold]
+    fn less_output(&mut self) {
+        let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut() else {
+            return;
+        };
+        if capture.capacity() > CAPTURE_SMALL.max(2 * capture.len()) {
+            let mut less = Vec::new();
+            if less.try_reserve_exact(capture.len()).is_ok() {
+                less.extend_from_slice(capture);
+                *capture = less;
+            }
+        }
     }
 
     /// The frames cells may have, fixed at boot: nothing another cell does

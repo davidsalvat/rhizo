@@ -152,7 +152,7 @@ use sched::*;
 pub use services::Captured;
 use services::*;
 #[cfg(feature = "ktest")]
-pub use services::{CALL_TURN_NS, captured};
+pub use services::{CALL_TURN_NS, PROMISES, captured, room_left};
 #[cfg(any(feature = "control", feature = "ktest"))]
 pub use signals::Posted;
 use slice::*;

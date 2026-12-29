@@ -31,6 +31,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(blocks_freed_before_quiet_are_reported),
     ktest_case!(allocations_wait_for_a_report),
     ktest_case!(captured_output_waits_for_a_report),
+    ktest_case!(captured_output_waits_for_a_promise),
+    ktest_case!(a_promise_nobody_takes_is_waited_for_once),
+    ktest_case!(room_not_printed_to_goes_back),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
     ktest_case!(memory_a_cell_filled_comes_back_whole),
 ];
@@ -913,6 +916,85 @@ fn captured_output_waits_for_a_report() {
     let still_out = short_under_report(|| captured = crate::cell::captured(b"one line\n"));
     assert_eq!(captured, b"one line\n");
     assert!(still_out > 0, "captured before the report's last round");
+}
+
+/// With `short` frames left for a capture past its first 4 KiB, and those
+/// promised to another by CPU `by`, runs `ask`.
+fn promised(ask: impl FnOnce(u64)) {
+    const LEFT: u64 = 64;
+    // Half the kernel's reserve stays free for such a capture.
+    let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
+    let mut hold = free.saturating_sub(memory::RESERVE.frames());
+    memory::RESERVE.hold(hold);
+    while !memory::spare(LEFT << 12, 2) {
+        memory::RESERVE.release(1);
+        hold -= 1;
+    }
+    ask(LEFT << 12);
+    memory::RESERVE.release(hold);
+}
+
+/// Change `wait-for-promised-room`: what a cell prints while another CPU has
+/// the promise of the memory, and has not taken it yet, is captured when
+/// that CPU has: it gives back once it sees the print wait, long before the
+/// limit, here minutes.
+fn captured_output_waits_for_a_promise() {
+    use crate::cell::{PROMISES, captured};
+    use core::sync::atomic::Ordering::Relaxed;
+    fn give_back(bytes: u64) -> u64 {
+        let waits = PROMISES[1].load(Relaxed);
+        HOLDS.store(true, Relaxed);
+        while PROMISES[1].load(Relaxed) == waits {
+            core::hint::spin_loop();
+        }
+        memory::spared(bytes);
+        0
+    }
+    static HOLDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if crate::smp::count() == 1 {
+        return;
+    }
+    HOLDS.store(false, Relaxed);
+    let usual = PROMISES[0].swap(600_000_000_000, Relaxed);
+    let (start, mut out) = (crate::cell::now_ns(), Vec::new());
+    promised(|bytes| {
+        crate::smp::post(1, give_back, bytes);
+        while !HOLDS.load(Relaxed) {
+            core::hint::spin_loop();
+        }
+        out = captured(&[b'x'; 32 << 10]);
+        crate::smp::join(1);
+    });
+    PROMISES[0].store(usual, Relaxed);
+    assert_eq!(out.len(), 32 << 10);
+    assert!(crate::cell::now_ns() - start < 300_000_000_000, "the limit");
+}
+
+/// The same when nobody gives back: refused at the limit, after one wait,
+/// however many pieces it prints.
+fn a_promise_nobody_takes_is_waited_for_once() {
+    use crate::cell::{PROMISES, captured};
+    use core::sync::atomic::Ordering::Relaxed;
+    promised(|bytes| {
+        let (waits, start) = (PROMISES[1].load(Relaxed), crate::cell::now_ns());
+        let out = captured(&[b'x'; 32 << 10]);
+        let took = crate::cell::now_ns() - start;
+        memory::spared(bytes);
+        assert!(out.is_empty(), "{} bytes of a promised room", out.len());
+        assert_eq!(PROMISES[1].load(Relaxed) - waits, 1);
+        assert!(took >= PROMISES[0].load(Relaxed), "gave up after {took} ns");
+        assert!(took < 10_000_000_000, "waited {took} ns");
+    });
+}
+
+/// Room a call asked for and did not print to goes back.
+fn room_not_printed_to_goes_back() {
+    let (made, left) = crate::cell::room_left(1 << 20, b"ten bytes\n");
+    assert!(made >= 1 << 20, "{made}");
+    assert!(left <= 4 << 10, "{left} of {made} kept");
+    // And nobody asks for more than is kept of one cell.
+    let (made, _) = crate::cell::room_left(u64::MAX, b"x");
+    assert_eq!(made, 1 << 20);
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down

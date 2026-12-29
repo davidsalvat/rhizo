@@ -826,10 +826,45 @@ pub fn spare(bytes: u64, parts: usize) -> bool {
     .unwrap_or(false)
 }
 
+/// [`spare`], once more where only what others were promised and have not
+/// taken yet is in the way: they take it, or not, in the time of one copy,
+/// so that is waited for, `limit` ns at most in all. `None`: refused, with
+/// nothing to wait for or past the limit.
+///
+/// The wait ends: who was promised the bytes calls [`spared`] after taking
+/// the heap's lock and the frames', which no waiter holds.
+#[cfg(feature = "cells")]
+#[cold]
+#[inline(never)]
+pub fn after_promises(bytes: u64, parts: usize, limit: u64) -> Option<()> {
+    let start = crate::cell::now_ns();
+    let mut looks = 0u32;
+    loop {
+        let promised = SPARED.load(Ordering::Acquire);
+        if spare(bytes, parts) {
+            return Some(());
+        }
+        let alone = with_frames(|f| {
+            let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames();
+            f.free_frames() as u64 >= kept + bytes.div_ceil(FRAME_SIZE)
+        });
+        if alone != Some(true) {
+            return None;
+        }
+        while SPARED.load(Ordering::Acquire) == promised {
+            looks += 1;
+            if crate::cell::now_ns().saturating_sub(start) >= limit || looks >= 1 << 28 {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// The `bytes` [`spare`] found are taken from the free frames now, or not
 /// needed. (Whoever sees them gone from [`SPARED`] under the frames lock
 /// sees the frames gone too: they were taken under that lock before.)
 #[cfg(feature = "cells")]
 pub fn spared(bytes: u64) {
-    SPARED.fetch_sub(bytes.next_multiple_of(FRAME_SIZE), Ordering::Relaxed);
+    SPARED.fetch_sub(bytes.next_multiple_of(FRAME_SIZE), Ordering::Release);
 }
