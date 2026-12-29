@@ -708,7 +708,8 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// were refused (images dropped, closing sockets given way): tries
 /// `again`, and while it is refused with frames out with the balloon
 /// device, waits for a round of the report to end and tries again, within
-/// `balloon::WAIT_NS` in all, then a last time. A report gives blocks back
+/// `balloon::WAIT_NS` in all however many rounds end meanwhile, then a
+/// last time, which waits for nothing. A report gives blocks back
 /// in rounds, and may take the next round's at once: a waiter is served
 /// by the first round that gives it room, not when the whole report is
 /// over. Only refusals come here: an allocation that fits reads nothing
@@ -721,9 +722,10 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// frames lock, which no waiter holds (it waits outside it), and `say` if
 /// the device does not answer, on the boot console, which no allocation
 /// holds. Waiters take frames for cells and their tables (`KernelFrames`,
-/// under `SHARING`, a cell's lock or the scheduler's, a parked cell's
-/// tables built again in `Host::take`), fill the page cache (`KeptFrames`,
-/// under its lock), check room for the host (`cell::cells_may_take`, in
+/// under `SHARING` or a cell's lock), build a parked cell's tables again
+/// (`Host::take`, which takes the scheduler's lock for each try and holds
+/// none as it waits), fill the page cache (`KeptFrames`, under its lock),
+/// check room for the host (`cell::cells_may_take`, in
 /// the host's requests) or grow a cell's captured output ([`spare`], under
 /// the cell's lock): the reporting CPU takes none of these locks, between
 /// taking the blocks out and giving them back; the kernel heap takes its
@@ -733,7 +735,7 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "cells")]
 #[cold]
 #[inline(never)]
-pub fn after_report<T>(again: impl Fn() -> Option<T>) -> Option<T> {
+pub fn after_report<T>(mut again: impl FnMut() -> Option<T>) -> Option<T> {
     let start = crate::cell::now_ns();
     let mut looks = 0u32;
     loop {
@@ -746,12 +748,16 @@ pub fn after_report<T>(again: impl Fn() -> Option<T>) -> Option<T> {
         if out == 0 {
             return None;
         }
-        while ROUNDS.load(Ordering::Acquire) == rounds {
+        // Bounded in every case: the time is looked at on every turn.
+        loop {
             looks += 1;
             if crate::cell::now_ns().saturating_sub(start) >= crate::balloon::WAIT_NS
                 || looks >= 1 << 28
             {
                 return again();
+            }
+            if ROUNDS.load(Ordering::Acquire) != rounds {
+                break;
             }
             core::hint::spin_loop();
         }

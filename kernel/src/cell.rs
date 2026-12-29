@@ -144,6 +144,8 @@ pub use load::{Load, Members};
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use pace::{frame_waits, read_frames};
 pub use pages::*;
+#[cfg(feature = "ktest")]
+pub use park::look_from_here;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
 pub use publish::*;
