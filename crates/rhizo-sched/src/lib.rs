@@ -749,17 +749,13 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     }
 
     /// `cpu` has too much: one entry that waits there goes to the least
-    /// loaded of the CPUs `allowed` to it, of the domain of the one that has
-    /// waited longest.
+    /// loaded of the CPUs `allowed` to it ([`Share::hand_over`]).
     #[cold]
     #[inline(never)]
     fn hand_over(&mut self, cpu: usize, allowed: u64) {
         self.refresh();
-        let Some(&(_, first, _)) = self.queues[cpu].front() else {
-            return;
-        };
         let arrival = self.arrivals;
-        let Some((was, to)) = self.share.hand_over(cpu, first, allowed, arrival) else {
+        let Some((was, to)) = self.share.hand_over(cpu, allowed, arrival) else {
             return;
         };
         let at = self.queues[cpu].partition_point(|e| e.0 < was);
