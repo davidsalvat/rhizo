@@ -742,8 +742,8 @@ pub trait Share {
 
     /// Moves one entry that waits on `cpu`, of the domain of the one known
     /// by `first`, to the least loaded CPU of `allowed` with number
-    /// `arrival`, if that leaves it less loaded than `cpu` was: returns the
-    /// number it had and its new CPU.
+    /// `arrival`, if with it that has less than half of what `cpu` has:
+    /// returns the number it had and its new CPU.
     fn hand_over(
         &mut self,
         _cpu: usize,
@@ -1138,9 +1138,6 @@ impl Share for Fair {
         // The last of the heap: none waits for it, and it runs late.
         let slot = *lane.heap.last()?;
         let i = slot.cell as usize;
-        if Some(slot.key) == self.clocks[cpu].came {
-            return None;
-        }
         let (there, here) = (self.clocks[to].load + self.weighs(i), self.clocks[cpu].load);
         if !much_less(there, here) {
             return None;
@@ -1666,12 +1663,16 @@ impl Fair {
     /// Where the cell at `i`, known by `key`, goes from `cpu`, and whether
     /// `cpu` has so much that others should go too ([`Share::after`]):
     ///
-    /// - To the least loaded CPU, if that has less than `cpu` has without
-    ///   the entry.
+    /// - To the least loaded CPU, if with the cell that has less than half of
+    ///   what `cpu` has ([`much_less`]).
     /// - Or to the CPU whose load got the most time for its weight
-    ///   ([`Clock::pace`]), if `cpu` is more than [`LAG`] slices behind it:
-    ///   where no way to fill the queues is even, cells take turns in the
-    ///   better ones. Not one that is due a CPU by itself, nor one alone.
+    ///   ([`Clock::pace`]), if `cpu` is more than [`LAG`] slices behind it
+    ///   and has more load: where no way to fill the queues is even, cells
+    ///   take turns in the better ones. Not one alone on `cpu`, nor the one
+    ///   that came last for this.
+    ///
+    /// A cell on a CPU outside its set always goes, and nothing else does then:
+    /// no cell that waits there is of its set.
     #[inline]
     fn goes(&mut self, cpu: usize, i: Option<usize>, key: u32, allowed: u64) -> (usize, bool) {
         // Seldom: however often its cells yield, sleep or wake.
@@ -3550,8 +3551,8 @@ mod fair_shares {
         /// One to six roots, each with one to five cells that always have
         /// work, of any weights, however they come: each cell gets three
         /// quarters of its due at least, less three slices, one due a whole
-        /// CPU nearly all of it, and none waits more than five slices of its
-        /// due. Few change CPU.
+        /// CPU nearly all of it, and none waits more than seven slices of its
+        /// due, or five if all weigh the same. Few change CPU.
         #[test]
         fn every_cell_runs_whatever_the_queues_hold(
             cpus in 2usize..=8,
@@ -3571,7 +3572,8 @@ mod fair_shares {
             let seen = all_busy(cpus, &weights, &cells, 2000, seed);
             prop_assert!(seen.least >= 0.75, "{seen:?}");
             prop_assert!(seen.whole >= 0.95, "{seen:?}");
-            prop_assert!(seen.wait <= 5.0, "{seen:?}");
+            let longest = if most == 1 { 5.0 } else { 7.0 };
+            prop_assert!(seen.wait <= longest, "{seen:?}");
             prop_assert!(seen.moves <= 0.2, "{seen:?}");
         }
     }
