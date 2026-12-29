@@ -31,17 +31,19 @@ cell's size, where building some took 12,000 for a small one. Ten thousand
 tries a second are 15 million instructions a second, about 0.5 % of a 3 GHz CPU
 at one instruction a cycle (reckoned, not timed).
 
-The first refusal drops the programs kept loaded that nobody uses, as any
-allocation for cells does. A later try drops none, or every start beside cells
-that wait would load its program again. But a program can become unused while a
-cell waits, and then only a drop frees its memory. So a later try that finds no
-room drops them if a shared page was let go since the last such drop, once a
-second at most.
+A program can become unused while a cell waits, and then only a drop frees its
+memory. So each try may drop what is kept loaded, by the rule for every request:
+only if that makes up for all the cell lacks, and no more than that
+(`drop-only-what-serves`). A look through it that finds too little is repeated
+for a cell that waits after a second at the earliest, whichever cell it is.
+Others may load and end programs all the time, and at up to 10,000 tries a
+second each could look again. The second does not hold up:
 
-The second guards the programs others start again and again: at up to 10,000
-tries a second, a drop at each would take one away between any two starts, and
-every start would load it again. A rule that drops only what makes up
-for all that lacks needs no such bound. It is all in `drop_for_waiting`.
+- a cell that lacks no more than the last look found;
+- a cell after a drop that served another: only a look in vain starts it;
+- a cell with a limit, whose tables are set aside.
+
+If another CPU takes the memory that a try found, the cell waits for its next.
 
 A cell woken while memory is free gets its tables at once, as before.
 

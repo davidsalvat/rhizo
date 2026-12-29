@@ -125,6 +125,7 @@ impl Host {
                 capped,
                 plain,
                 own: h.left(parent, used),
+                within: false,
             })
         };
         // Into another domain (a root's is new), it first takes private
@@ -406,6 +407,7 @@ impl Host {
                     capped: 0,
                     plain,
                     own: h.left(whose, holds),
+                    within: by != Actor::Host && h.is_limited(whose),
                 }
             })
         };

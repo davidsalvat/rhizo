@@ -40,8 +40,9 @@ cells take meanwhile.
 ### Requirement: Copies of a refused move stay
 Copies made before a later refusal of the move SHALL stay with the cells that
 made them, which count them. Nothing SHALL stay set aside for the others. Asked
-again, such a cell SHALL copy at most once more, and only if the kernel, short
-of memory, dropped an executable it had kept loaded whose pages the cell maps.
+again, such a cell SHALL copy nothing more, but at most once if the kernel
+dropped in between, for a request that this served, an executable it had kept
+loaded whose pages the cell maps.
 
 #### Scenario: Asked again after a copy
 - **WHEN** a promotion is refused after one of two cells took its copies, and is asked again
@@ -49,7 +50,7 @@ of memory, dropped an executable it had kept loaded whose pages the cell maps.
 
 #### Scenario: Refused again and again
 - **WHEN** memory lacks room for a template that still shares its pages with a cell that stays, and a cell asks for the promotion again and again
-- **THEN** the other cells copy at most once more, further tries copy nothing and set nothing aside, and each counts for the cell that asks
+- **THEN** the other cells copied once, further tries copy nothing and set nothing aside, and each counts for the cell that asks
 
 ### Requirement: Who asks for a move pays for it
 The CPU time of the check and of the copies of a move, or of a child made of

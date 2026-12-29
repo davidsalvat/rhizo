@@ -412,12 +412,13 @@ for; and, where the host places a cell, the tree itself. Only the host puts a
 template whose pages are its own into a subtree, and each try is charged to who
 asks. What was copied by then stays, and is right: each cell counts its own
 copies and shares them with nobody. So the same request made again pays for the
-rest only, but for one case: short of memory, the kernel drops the executables
-it keeps loaded. Their pages, public until then, are now shared by the cells
-alone, and a cell that maps them copies once more. After that it shares
-nothing, and further tries copy nothing. The first pass needs the tables of a
-parked cell, and refuses the move if memory cannot hold them; that is by
-reading, for no run reached it: other checks refuse such moves too.
+rest only. A request that memory refuses leaves the executables kept loaded as
+they are (`drop-only-what-serves`). One dropped in between because that served
+another request is the one case left: its pages, public until then, are now
+shared by the cells alone, and a cell that maps them copies once more. After
+that it shares nothing, and further tries copy nothing. The first pass needs
+the tables of a parked cell, and refuses the move if memory cannot hold them;
+that is by reading, for no run reached it: other checks refuse such moves too.
 
 The time of both passes is CPU time of the cell that asked for the move, or
 that gets the child, also when it is refused: it counts against its limit and

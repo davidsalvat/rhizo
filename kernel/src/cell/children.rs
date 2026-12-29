@@ -219,7 +219,7 @@ impl Host {
                 ((l.output.is_some(), l.echo), limited)
             })
             .ok_or(ENOENT)?;
-        let aside = hold_for_copies(&fs, false, 1).ok_or(ENOMEM)?;
+        let aside = hold_for_copies(&fs, false, 1, limited).ok_or(ENOMEM)?;
         if limit / FRAME_SIZE < Quota::NONE.frames() {
             self.give_pages(t, template);
         }
@@ -287,7 +287,7 @@ impl Host {
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
             // Without memory for its files it gets none, and ends below.
-            let files = hold_for_copies(&parent.fs, false, 1).map(|_held| {
+            let files = hold_for_copies(&parent.fs, false, 1, limited).map(|_held| {
                 let mut files = parent.fs.clone();
                 files.set_program(path);
                 fork_files(files, id)

@@ -121,6 +121,7 @@ impl Host {
             capped,
             plain: true,
             own: h.left(parent, used),
+            within: h.is_limited(parent),
         })?;
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
