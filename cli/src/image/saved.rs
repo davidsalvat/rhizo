@@ -234,6 +234,13 @@ impl<'a> Names<'a> {
             };
             archive.skip(entry.size)?;
             let name = entry.path.strip_prefix(b"./").unwrap_or(&entry.path);
+            if entry.kind == Kind::Symlink && name.ends_with(b"/layer.tar") {
+                return Err(format!(
+                    "{} is a link to a layer of its own, as `docker save` wrote before Docker 25: \
+                     save it with a newer one",
+                    shown(name)
+                ));
+            }
             if entry.kind == Kind::File && at.insert(name.to_vec(), span).is_some() {
                 return Err(format!("holds two files {}", shown(name)));
             }
