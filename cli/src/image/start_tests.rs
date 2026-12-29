@@ -2,17 +2,11 @@
 
 use super::layers::{LIMITS, Tree};
 use super::saved::Start;
-use super::start::{Asked, prepared, template};
+use super::start::{Asked, Files, command};
 use super::tests::{file, link, merged, raw};
-use proptest::prelude::*;
 use rhizo_cell::elf::Machine;
-use rhizo_cell::testing::elf_with;
 use rhizo_fs::{Fs, Kind};
 use rhizo_snapshot::{Snapshot, crc32c};
-
-const EM_X86_64: u16 = 62;
-const RX: u32 = 5;
-const RW: u32 = 6;
 
 fn tree(layer: &[Vec<u8>]) -> Tree {
     merged(LIMITS, &[layer]).unwrap()
@@ -35,6 +29,26 @@ fn read(fs: &Fs, path: &str) -> String {
     let file = fs.held_file(None, path.as_bytes()).unwrap();
     let page = file.page(0);
     String::from_utf8_lossy(&page.bytes()[..file.size() as usize]).into()
+}
+
+/// A program to start: its file, arguments and environment.
+#[derive(Debug, PartialEq)]
+struct Program {
+    file: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+}
+
+/// The files the cell starts with, in its working directory, and its program.
+fn prepared(tree: &Tree, image: &Start, asked: &Asked<'_>) -> Result<(Fs, Program), String> {
+    let command = command(image, asked)?;
+    let (fs, found) = Files::new(tree)?.found(image, &command)?;
+    let program = Program {
+        file: found.file,
+        argv: found.argv,
+        env: command.env,
+    };
+    Ok((fs, program))
 }
 
 /// What starts, as `file: argv`.
@@ -263,99 +277,35 @@ fn the_working_directory_is_made() {
     refuses(&layer, &start("/app/x"), &asked, "/app/x: NotDir");
 }
 
-/// A program with a writable part of `memory` bytes, and one it needs.
-pub(super) fn program(memory: u64, needs: Option<&[u8]>) -> Vec<u8> {
-    let parts: [(u64, u32, &[u8], u64); 2] = [
-        (0x40_0000, RX, b"code", 0x1000),
-        (0x60_0000, RW, b"data", memory),
-    ];
-    elf_with(EM_X86_64, 2, &parts, needs)
-}
-
-/// The snapshot of `layer`'s `app`, as the kernel reads it, and what is told.
-fn started(layer: &[Vec<u8>], app: &str) -> Result<(Snapshot, Option<String>), String> {
-    let env = words(&["A=1"]);
-    let asked = Asked {
-        env: &env,
-        ..Asked::default()
-    };
-    let start = image(&[app, "x"]);
-    let (bytes, note) = template(&tree(layer), &start, &asked, Machine::X86_64, [7; 16])?;
-    let read = Snapshot::from_bytes(bytes, Machine::X86_64, crc32c);
-    Ok((read.expect("one the kernel takes"), note))
-}
-
-fn snapshot(layer: &[Vec<u8>]) -> Result<Snapshot, String> {
-    started(layer, "/app").map(|(snapshot, _)| snapshot)
-}
-
 /// The usual `CMD python app.py`, which Docker makes `/bin/sh -c`.
 #[test]
 fn a_shell_starts_with_a_word_of_warning() {
-    let sh = raw(b'0', b"usr/bin/dash", b"", &program(0x1000, None));
-    let layer = [sh, link("bin/sh", "/usr/bin/dash")];
-    let note = started(&layer, "/bin/sh").unwrap().1;
+    let note = |cmd: &[&str]| command(&image(cmd), &Asked::default()).unwrap().note();
     let said = "the command is /bin/sh, a shell: a cell runs one program, so what it starts may \
                 fail: `--entrypoint` names the program itself";
-    assert_eq!(note.as_deref(), Some(said));
-    let app = raw(b'0', b"app", b"", &program(0x1000, None));
-    assert_eq!(started(&[app], "/app").unwrap().1, None);
+    assert_eq!(note(&["/bin/sh", "-c", "app"]).as_deref(), Some(said));
+    assert_eq!(note(&["/app", "sh"]), None);
 }
 
+/// Spec `images`, "An image stays loaded": its template holds the image's
+/// files, and of the run that loads it nothing, nor of the image's program,
+/// which may be none.
 #[test]
-fn a_template_is_a_cell_about_to_start() {
-    let app = raw(b'0', b"app", b"", &program(0x3000, None));
-    let snapshot = snapshot(&[app, file("etc/kept", "kept")]).unwrap();
-    let fs = snapshot.files();
-    assert!(fs.has_rhizo());
-    assert_eq!(read(&fs, "/etc/kept"), "kept");
-    let held = |needle: &[u8]| {
-        (0..snapshot.pages()).any(|i| match snapshot.page(i).data {
-            rhizo_snapshot::Data::Bytes(b) => b.windows(needle.len()).any(|w| w == needle),
-            _ => false,
-        })
+fn a_template_holds_the_image_and_nothing_of_a_run() {
+    let start = Start {
+        working_dir: Some("/srv".into()),
+        env: Some(vec!["KEY=of-the-image".into()]),
+        ..image(&["/gone", "of-the-image"])
     };
-    // The code, the data and, on the stack, the words and the random bytes.
-    for needle in [&b"code"[..], b"data", b"/app\0", b"A=1\0", &[7; 16]] {
-        assert!(held(needle), "{needle:?}");
-    }
-}
-
-#[test]
-fn what_cannot_start_says_why() {
-    let app = |bytes: &[u8]| raw(b'0', b"app", b"", bytes);
-    let refuses = |layer: &[Vec<u8>], error: &str| {
-        assert_eq!(snapshot(layer).unwrap_err(), error);
-    };
-    refuses(&[app(b"words")], "/app is no program");
-    refuses(
-        &[app(&program(1 << 40, None))],
-        "/app is too large to start",
-    );
-    let needs = program(0x1000, Some(b"/lib/ld.so"));
-    let none = "/app needs a dynamic linker that is not there, or no good one";
-    refuses(&[app(&needs)], none);
-    refuses(&[app(&needs), file("lib/ld.so", "words")], none);
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
-
-    /// A program, or the one it needs, with some bytes of its headers
-    /// changed: a cell the kernel takes, or an error; never a panic.
-    #[test]
-    fn a_hostile_program_is_a_cell_or_refused(
-        changes in prop::collection::vec(
-            (any::<bool>(), 0usize..64 + 3 * 56, prop_oneof![any::<u8>(), 0u8..8, Just(255)]),
-            1..5,
-        ),
-    ) {
-        let needed = elf_with(EM_X86_64, 3, &[(0, RX, b"code", 0x1000), (0x2000, RW, b"d", 0x1800)], None);
-        let mut files = [program(0x3000, Some(b"/ld")), needed];
-        for (which, at, byte) in changes {
-            files[usize::from(which)][at] = byte;
-        }
-        let [app, ld] = &files;
-        let _ = snapshot(&[raw(b'0', b"app", b"", app), raw(b'0', b"ld", b"", ld)]);
+    let files = Files::new(&tree(&[file("etc/kept", "kept")])).unwrap();
+    for machine in [Machine::X86_64, Machine::Aarch64] {
+        let bytes = files.template(&start, machine).unwrap();
+        let held = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(held(b"kept") && !held(b"of-the-image"));
+        let snapshot = Snapshot::from_bytes(bytes, machine, crc32c);
+        let fs = snapshot.expect("one the kernel takes").files();
+        assert!(fs.has_rhizo());
+        assert_eq!(read(&fs, "/etc/kept"), "kept");
+        assert_eq!(fs.getcwd().unwrap(), b"/srv");
     }
 }
