@@ -431,10 +431,17 @@ impl Host {
         let (template, fs, _) = self.templates.swap_remove(index);
         self.forget_modules(template.id);
         let mut meter = self.take_aside(template.id);
-        self.end_template_memory(template.id, template.root, &fs, meter.as_ref());
+        let stay = self.end_template_memory(template.id, template.root, meter.as_ref());
         release_sockets(&fs, template.id, true);
         // What it has open on volumes goes while they are attached.
-        let files = (meter.as_mut()).map_or(0, |m| sched::leave_files(m, fs));
+        let files = match stay {
+            true => {
+                let (files, shared) = fs.leave_shared();
+                self.published.files.push(files);
+                (meter.as_mut()).map_or(0, |m| m.leave_files(shared))
+            }
+            false => (meter.as_mut()).map_or(0, |m| sched::leave_files(m, fs)),
+        };
         self.cell_left(template.id, Ending::Killed);
         let aside = meter.map_or(0, |m| m.end());
         memory::RESERVE.shift(files, 0);

@@ -17,6 +17,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(published_pages_come_back_after_a_shortage),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
+    ktest_case!(a_template_a_cell_copied_ends),
+    ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
     ktest_case!(a_move_refused_copies_nothing),
@@ -274,43 +276,176 @@ fn publication_decides_what_copies_share() {
 /// Its files stay as its pages do (spec `isolation`, "Copies of a template
 /// that ended").
 fn template_dropped_under_two_domains() {
-    a_template_ends_before_its_copies(false); // what the kernel keeps from then on
+    a_template_ends_before_its_copies(Shared::Published); // what the kernel keeps from then on
     let before = memory_balance();
-    for withdrawn in [false, true] {
-        a_template_ends_before_its_copies(withdrawn);
-        assert_eq!(memory_balance(), before, "gone with its last copy");
+    for how in [
+        Shared::Published,
+        Shared::Withdrawn,
+        Shared::Not,
+        Shared::InOneDomain,
+    ] {
+        a_template_ends_before_its_copies(how);
+        assert_eq!(memory_balance(), before, "{how:?}: gone with its last copy");
     }
 }
 
-/// One round of [`template_dropped_under_two_domains`], the template
-/// `withdrawn` before it ends or not.
-fn a_template_ends_before_its_copies(withdrawn: bool) {
+/// What a template and its copies are to each other: only `InOneDomain` are
+/// they not in two domains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shared {
+    Published,
+    Withdrawn,
+    Not,
+    InOneDomain,
+}
+
+/// One round of [`template_dropped_under_two_domains`].
+fn a_template_ends_before_its_copies(how: Shared) {
     let mut host = Host::new();
     let template = spawn(&mut host, "scoped", &[b"write", b"1", b"/data"]);
     until_asleep_with(&mut host, template, b"ready\n");
     assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
     assert!(host.freeze(template));
-    assert_eq!(host.publish(template, false), Ok(()));
+    if matches!(how, Shared::Published | Shared::Withdrawn) {
+        assert_eq!(host.publish(template, false), Ok(()));
+    }
     let [a, b] = [0; 2].map(|_| {
         let id = host
             .spawn_from_template(template, true, true)
             .expect("copy");
-        elsewhere(&mut host, id)
+        match how {
+            Shared::InOneDomain => id,
+            _ => elsewhere(&mut host, id),
+        }
     });
-    assert_ne!(host.domain(a), host.domain(b));
-    assert!(!withdrawn || host.withdraw(template));
+    let one = host.domain(a) == host.domain(b);
+    assert_eq!(one, how == Shared::InOneDomain);
+    assert!(how != Shared::Withdrawn || host.withdraw(template));
     assert!(host.drop_template(template));
     assert!(host.kill(b), "b ends before a writes");
     let free = memory::free_bytes();
     until_asleep_with(&mut host, a, b"written\n");
     let copied = free.saturating_sub(memory::free_bytes());
+    // Of its memory and its file.
+    let least = match how {
+        Shared::Published | Shared::Withdrawn => 2 * MIB,
+        Shared::Not => MIB, // its memory is a copy already
+        Shared::InOneDomain => 0,
+    };
     assert!(
-        copied >= 2 * MIB,
-        "every write copied, to memory and to the file: {copied} bytes"
+        (least..least + NOISE).contains(&copied),
+        "{how:?}: writes copied {copied} bytes"
     );
     assert!(host.wake(a));
     host.run(|h| h.finished(a).is_some());
     assert_eq!(ended(&host, a), (Ending::Exit(0), "written\n".into()));
+}
+
+/// A copy a cell of another domain asked for is one more of them: it writes
+/// to its file as the copies the host placed do.
+fn a_template_a_cell_copied_ends() {
+    let mut host = Host::new();
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let template = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
+    assert!(host.freeze(template));
+    let asker = spawn(&mut host, "asker", &[b"kinds"]);
+    let quota = Quota {
+        memory: 48 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, quota, 4));
+    host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    host.run(|h| {
+        let said = h.output(asker).unwrap_or(b"");
+        said.windows(11).any(|w| w == b"template 0 ")
+    });
+    let copy = host.tree().iter().find(|n| n.label().as_bytes() == b"t");
+    let copy = copy.expect("a copy").id();
+    assert_ne!(host.domain(copy), host.domain(template));
+    assert!(host.drop_template(template));
+    let free = memory::free_bytes();
+    assert!(host.write_file(copy, b"/go", b""));
+    host.run(|h| h.output(copy) == Some(b"written\n"));
+    let copied = free.saturating_sub(memory::free_bytes());
+    assert!(copied >= MIB, "every write copied: {copied} bytes");
+}
+
+/// Spec `isolation`, "A template with a limit ends": what is set aside and
+/// what is free when it is dropped are what they are for one no copy of which
+/// ever went to another domain, however much of its file the copies that live
+/// wrote.
+fn a_template_with_a_limit_ends_with_its_files_held() {
+    ends_with_a_limit(true, 2, 1); // what the kernel keeps from then on
+    let before = (memory::RESERVE.frames(), memory_balance());
+    for (wrote, idle) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)] {
+        let [held, not] = [true, false].map(|out| ends_with_a_limit(out, wrote, idle));
+        // The list of what is held takes a frame or two.
+        let list = not[1] - held[1];
+        assert!(
+            held[0] == not[0] && (0..=2).contains(&list),
+            "{wrote} copies wrote half, {idle} nothing: {held:?}, not {not:?}"
+        );
+        let after = (memory::RESERVE.frames(), memory_balance());
+        assert_eq!(after, before, "all came back");
+    }
+}
+
+/// The frames more set aside, and free, when a template of 8 MiB with a file
+/// of 2 MiB is dropped, `wrote` copies of which wrote half of the file and
+/// `idle` nothing. One more ended before, in another domain if `out`.
+fn ends_with_a_limit(out: bool, wrote: usize, idle: usize) -> [i64; 2] {
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 48 * MIB,
+        sockets: 128,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8));
+    let template = spawn(&mut host, "scoped", &[b"write", b"1", b"/data"]);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 2 << 20]));
+    let limits = Limits {
+        memory: 8 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 16,
+        cells: 0,
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    let placed = host.adopt(template, parent, spec, Actor::Host);
+    placed.expect("placed");
+    assert!(host.freeze(template));
+    let copy = |host: &mut Host| {
+        host.spawn_from_template(template, true, true)
+            .expect("copy")
+    };
+    let gone = copy(&mut host);
+    if out {
+        elsewhere(&mut host, gone);
+    }
+    assert!(host.kill(gone));
+    for _ in 0..wrote {
+        let id = copy(&mut host);
+        until_asleep_with(&mut host, id, b"written\n");
+    }
+    for _ in 0..idle {
+        copy(&mut host); // it runs no more
+    }
+    let now = || [memory::RESERVE.frames(), memory::free_bytes() / FRAME_SIZE];
+    let was = now();
+    assert!(host.drop_template(template));
+    let is = now();
+    [0, 1].map(|i| is[i] as i64 - was[i] as i64)
 }
 
 /// A root with 24 MiB to give children, and child `id` placed under it

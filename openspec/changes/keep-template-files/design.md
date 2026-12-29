@@ -2,10 +2,11 @@
 
 ## D1. When the files go
 
-The kernel keeps the list of the template's regular files when it ends, and
-nothing else of it: no descriptors, sockets or directories. It has to learn
-that no copy shares them any more, and a look at every block at every cell's
-end would take too long: an image of Python has 28,000.
+When the template ends, the kernel keeps a list of those of its regular files
+that copies share, and nothing else of it: no descriptors, sockets or
+directories. A block that no copy shares goes at once. Then the kernel has to
+learn that no copy shares the rest any more, and a look at every block at every
+cell's end would take too long: an image of Python has 28,000.
 
 What nobody shares any more is not shared again, since nothing copies the list.
 So a look starts at the last file, lets go of what nobody shares, and stops at
@@ -13,13 +14,25 @@ the first block somebody does. The next look goes on there. All the looks at
 one template together take one step for each block, and one look usually takes
 a single step.
 
-What the copies wrote over stays too until the look gets there: at most until
-the last copy ends.
+What all copies wrote over since stays too until the look gets there: at most
+until the last copy ends.
 
 **Rejected:** a count of copies in each cell's files. Every fork would pay for
 it, and copies made before the template was published would not be in it.
 
-## D2. What it does not reach
+## D2. Which templates
 
-A withdrawn template is held like one that is published. A cell cannot write a
-file-only module's files, so nothing changes for them.
+One that was published, withdrawn since or not, and one of which a copy was
+placed elsewhere, by the host or because a cell asked for it. The kernel marks
+that one when it places the copy: every template of the domain the copy leaves,
+as it does not know which one the copy is of. Of any other template the last
+copy writes in place, as before.
+
+A cell cannot write a file-only module's files, so nothing changes for them.
+
+## D3. What is set aside
+
+A template with a memory limit counts its files, and what its copies need to
+write to them is set aside once for all of them (D7 of
+`count-inherited-memory`). At its end that falls by the blocks others hold. The
+list is no such other: they are counted before it is made.

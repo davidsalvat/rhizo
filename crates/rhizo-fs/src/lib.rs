@@ -314,8 +314,8 @@ impl HeldFile {
     }
 }
 
-/// The regular files of a cell that is gone, held while others share them
-/// ([`Fs::hold`]).
+/// What others shared of the files of a cell that is gone, held while they do
+/// ([`Fs::leave_shared`]).
 #[derive(Debug)]
 pub struct HeldFiles(Vec<Arc<Inode>>);
 

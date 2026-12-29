@@ -5,11 +5,12 @@
 //!   reads a byte of each, prints `at 0xADDR` (where it mapped them) and
 //!   sleeps until the host wakes it; then maps them again, and so on until
 //!   it is ended;
-//! - `write MIB [PATH]`: maps MIB MiB and writes page `i`'s first word with
+//! - `write MIB [PATH [wait]]`: maps MIB MiB and writes page `i`'s first word with
 //!   `i + 1`, prints `ready` and sleeps until the host wakes it (or at once
 //!   in a copy of its template); then checks every page still holds what
 //!   it wrote, writes `i + 1000` into each, and a word into each page of
-//!   the first MIB MiB of file PATH, prints `written`, sleeps until woken
+//!   the first MIB MiB of file PATH (with `wait`, once it has the file
+//!   `/go`), prints `written`, sleeps until woken
 //!   again, and exits;
 //! - `hold MIB`: maps MIB MiB, writes every page, prints `ready` and waits
 //!   on a futex with no deadline for ever, so a copy of its template
@@ -50,14 +51,22 @@ fn print_hex(mut n: usize) {
     print(&digits[at..]);
 }
 
+fn exists(path: &[u8]) -> bool {
+    try_open(path, 0) >= 0
+}
+
 fn open(path: &[u8], flags: usize) -> usize {
+    let fd = try_open(path, flags);
+    check(fd >= 0, "open");
+    fd as usize
+}
+
+fn try_open(path: &[u8], flags: usize) -> isize {
     let mut name = [0u8; 64];
     check(path.len() < name.len(), "path length");
     name[..path.len()].copy_from_slice(path);
     let args = [AT_FDCWD, name.as_ptr() as usize, flags, 0, 0, 0];
-    let fd = syscall(nr::OPENAT, args);
-    check(fd >= 0, "open");
-    fd as usize
+    syscall(nr::OPENAT, args)
 }
 
 fn map(path: &[u8], pages: usize) {
@@ -95,6 +104,9 @@ fn write(mib: usize, file: Option<&[u8]>) {
         check(unsafe { word(page).read_volatile() } == page + 1, "kept");
         // SAFETY: as above.
         unsafe { word(page).write_volatile(page + 1000) };
+    }
+    while arg(4) == Some(b"wait") && !exists(b"/go") {
+        sleep_ns(1_000_000);
     }
     if let Some(path) = file {
         let fd = open(path, O_RDWR);

@@ -364,17 +364,6 @@ impl Fs {
         }
     }
 
-    /// The files, to hold them when the cell is gone.
-    pub fn hold(&self) -> HeldFiles {
-        let files = self.tables.inodes.iter().flatten();
-        HeldFiles(
-            files
-                .filter(|i| matches!(i.node, Node::File(_)))
-                .cloned()
-                .collect(),
-        )
-    }
-
     /// Lets go of the files; how many of their [`blocks`](Tables::blocks)
     /// others still hold. One look for a copy that changed no file, else one
     /// at each block of the files it changed.
@@ -384,6 +373,32 @@ impl Fs {
             None => all,
             Some(t) => t.inodes.into_iter().flatten().map(leave_record).sum(),
         }
+    }
+
+    /// [`leave`](Self::leave), but what others share stays, held. Those they
+    /// give up at once may be counted.
+    pub fn leave_shared(self) -> (HeldFiles, u64) {
+        let shared = self.blocks_shared();
+        let inodes = match Arc::try_unwrap(self.tables) {
+            Ok(tables) => tables.inodes,
+            Err(tables) => tables.inodes.clone(),
+        };
+        let held = |mut record: Arc<Inode>| {
+            if !matches!(record.node, Node::File(_)) {
+                return None;
+            }
+            if Arc::strong_count(&record) == 1
+                && let Node::File(f) = &mut Arc::make_mut(&mut record).node
+            {
+                for block in &mut f.blocks {
+                    *block = block.take().filter(held_elsewhere);
+                }
+                f.blocks.iter().flatten().next()?;
+            }
+            Some(record)
+        };
+        let files = inodes.into_iter().flatten().filter_map(held).collect();
+        (HeldFiles(files), shared)
     }
 
     /// The [`blocks`](Tables::blocks) that others hold too, for one that
