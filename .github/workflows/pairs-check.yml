@@ -1,0 +1,76 @@
+name: pairs-check
+
+# Two commits timed in turns on the same machines (bench/README.md, "Two
+# commits in pairs"): the whole benchmark of both, then the cells' figures of
+# both with every function on a line of 64 bytes. Started by hand; it gates
+# nothing, and reads and writes no baseline.
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/pairs-check]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The name keys this job's caches (.github/actions/setup): no other job
+  # reads what the two commits leave there.
+  pairs:
+    name: Pairs ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    env:
+      BASE: 005b061dab4c72a596e322ebca7a6aaef6e6dbb6
+      HEAD: f057b34660310d4410d8b69edbd997b43a7da31b
+      RHIZO_NODE: "1"
+    steps:
+      - name: Check the commits
+        run: |
+          for c in "$BASE" "$HEAD"; do
+            [[ "$c" =~ ^[0-9a-f]{40}$ ]] || { echo "not 40 hex digits: $c"; exit 1; }
+          done
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - name: Time both
+        run: |
+          mkdir pairs; grep -m1 "model name" /proc/cpuinfo | tee pairs/host.txt
+          for t in base head base-aligned head-aligned; do
+            case $t in base*) c=$BASE ;; *) c=$HEAD ;; esac
+            git worktree add --quiet --detach "../$t" "$c"
+            mkdir "../$t/target"; cp -R target/cpython target/tools "../$t/target/" 2>/dev/null || true
+          done
+          failed=0
+          run() { # TREE ROUND OPTION...
+            echo "::group::$1, round $2"
+            (cd "../$1" && cargo xtask --arch x86_64 bench --env ci --output r.json "${@:3}") || failed=1
+            mv "../$1/r.json" "pairs/$1-$2.json" || failed=1
+            echo "::endgroup::"
+          }
+          for i in 1 2 3; do
+            case $((i % 2)) in 1) order="base head" ;; *) order="head base" ;; esac
+            for t in $order; do run "$t" "$i" --no-reference --no-icount; done
+          done
+          export CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="-C relocation-model=static -C llvm-args=--align-all-functions=6"
+          for i in 1 2 3; do
+            case $((i % 2)) in 1) order="base head" ;; *) order="head base" ;; esac
+            for t in $order; do run "$t-aligned" "$i" --cells-only --vmm qemu-microvm; done
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pairs-${{ matrix.machine }}
+          path: pairs
