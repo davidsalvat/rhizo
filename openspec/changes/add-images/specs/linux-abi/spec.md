@@ -16,6 +16,23 @@ and `rename` SHALL NOT follow a link in the last name.
 
 ## MODIFIED Requirements
 
+### Requirement: Names and metadata
+The kernel SHALL implement `fstat` and `newfstatat` on files and directories
+(and `stat`, `lstat` on x86_64), `faccessat`, `getdents64`, `mkdirat` (and
+`mkdir`), `unlinkat` (and `unlink`, `rmdir`), `renameat`, `renameat2`
+without flags or with `RENAME_NOREPLACE` (and `rename`), `getcwd` and
+`chdir`. `getcwd` SHALL give a path of at most 4,096 bytes, the zero byte at
+its end counted, and fail with `ENAMETOOLONG` for a longer one, as Linux
+does.
+
+#### Scenario: Removing a non-empty directory
+- **WHEN** a cell removes a directory that still has entries
+- **THEN** it receives `-ENOTEMPTY`
+
+#### Scenario: A path too long to give
+- **WHEN** a cell goes down one directory at a time and asks for its working directory where its path takes 4,096 bytes, and one directory further
+- **THEN** it gets the first, and `-ENAMETOOLONG` for the second
+
 ### Requirement: libc startup and stdio calls
 The kernel SHALL implement `mprotect` (writable and executable as the
 requirement "Writable and executable memory" says), `prlimit64` and

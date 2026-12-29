@@ -28,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(climb_out_of_a_view),
     ktest_case!(write_through_read_only),
     ktest_case!(an_export_with_views_short_of_memory_is_refused),
+    ktest_case!(a_view_too_deep_for_an_export_is_told),
     ktest_case!(cells_add_to_a_number_under_a_lock),
     ktest_case!(a_killed_holder_frees_its_lock),
     ktest_case!(a_suspended_holder_loses_its_lock),
@@ -933,6 +934,37 @@ fn write_through_read_only() {
     assert!(host.kill(owner));
 }
 
+/// Spec `control-plane`, "A shared directory whose path is too long": an
+/// export with views says so; the cell is suspended, saved without them and
+/// resumed as any other.
+fn a_view_too_deep_for_an_export_is_told() {
+    let mut host = Host::new();
+    let ids = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    host.run(|h| ids.iter().all(|&id| h.output(id) == Some(b"idle\n")));
+    let [owner, receiver] = ids;
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    let v = host.share_view(owner, b"/work", 1 << 20).expect("shared");
+    let deep = [&b"/"[..], &[b'd'; rhizo_fs::NAME_MAX]]
+        .concat()
+        .repeat(rhizo_fs::PATH_MAX / 256);
+    let at = |name: &[u8]| [&deep, name].concat();
+    assert!(host.write_file(receiver, &at(b"/f"), b"F"));
+    let granted = host.grant_view(v, receiver, &at(b"/w"), true, b"w");
+    granted.expect("granted");
+    let copy = host.fork(receiver, 1).expect("forked")[0];
+    assert!(host.write_file(copy, &at(b"/w/c"), b"C"));
+    let snapshot = host.suspend(receiver).expect("suspended");
+    let export = host.export_with_views(&snapshot);
+    assert_eq!(export, Err(rhizo_fs::Error::NameTooLong));
+    loaded(snapshot.export(&DirectMap, arch::mem::crc32c));
+    let receiver = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert!(host.write_file(receiver, &at(b"/w/b"), b"B"));
+    assert_eq!(read(&mut host, owner, "/work/b"), Ok(b"B".to_vec()));
+    assert_eq!(read(&mut host, owner, "/work/c"), Ok(b"C".to_vec()));
+}
+
 /// An export with views holds a first export, its files decoded and a
 /// second export at once: with room for one copy of a cell's 8 MiB file
 /// above the kernel's reserve, it is refused, where it ended the kernel;
@@ -949,8 +981,12 @@ fn an_export_with_views_short_of_memory_is_refused() {
     let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap();
     let room = kept as usize + (12 << 20) / FRAME_SIZE as usize;
     let export = short_of_frames(room, || host.export_with_views(&snapshot));
-    assert!(export.is_none(), "no room for its copies");
-    assert!(host.export_with_views(&snapshot).is_some(), "with room");
+    assert_eq!(
+        export,
+        Err(rhizo_fs::Error::NoMemory),
+        "no room for its copies"
+    );
+    assert!(host.export_with_views(&snapshot).is_ok(), "with room");
     drop((snapshot, host));
     assert_eq!(memory_balance(), before, "every frame back");
 }

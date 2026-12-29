@@ -104,7 +104,9 @@ do, the phase stops there.
 **A bound on what is followed.** 40 links of 4,095 bytes each would make one
 path cost 160 KB of walking and of memory. At most 16 KiB of targets are
 followed for one path (`ENAMETOOLONG`). Linux has no such bound, and no
-ordinary path comes near it.
+ordinary path comes near it. The path of a directory is at most 4,096
+bytes, as `getcwd` gives it, also where a link leads up to it out of a
+directory the cell shares.
 
 **A link that changes while it is followed.** In a live view or a volume the
 writer can replace a link between two looks of a reader. A walk is done under
