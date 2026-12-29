@@ -32,6 +32,7 @@ mod threads;
 pub use calls::Arch;
 pub use count::{PIPE_BYTES, files_hold, queues_hold};
 pub use exec::{ExecError, exec};
+pub use execve::first_line;
 pub use pages::{FilePages, PageCache, own_copy};
 pub use services::{Handles, Kernel, Services, Sockets, drop_handed_back};
 pub use signals::frame;
