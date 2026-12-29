@@ -129,3 +129,55 @@ if 'pack' in how:
     fn find_high(&self, count: usize, partly: bool) -> Option<usize> {
 '''+body+'        None\n    }\n'+s[j+len('        self.alloc_contiguous(count)\n    }\n'):]
     open(p,'w').write(s)
+if 'frames' in how:
+    # Every frame cells take while the fork is timed: how many, how many beside
+    # the one before, and the first write of each of their 4 KiB.
+    p=t+'/kernel/src/memory.rs'; s=open(p).read()
+    a='            1 => f.alloc(),\n            _ => f.alloc_large(),\n        }\n    })\n    .flatten()\n'; assert s.count(a)==1
+    s=s.replace(a,a+'    .inspect(|&at| crate::heap::seen(at, count))\n')
+    a='        aside.fetch_sub(count as u64, Ordering::Relaxed);\n        Some(phys)\n    })\n    .flatten()\n'; assert s.count(a)==1
+    s=s.replace(a,a+'    .inspect(|&at| crate::heap::seen(at, count))\n')
+    a='            return None;\n        }\n        f.alloc()\n    })\n    .flatten()\n'; assert s.count(a)==1
+    s=s.replace(a,a+'    .inspect(|&at| crate::heap::seen(at, 1))\n')
+    open(p,'w').write(s)
+    ed('/kernel/src/heap.rs',('#[derive(Debug)]\nstruct FramePages;','''pub static F: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+#[cfg(feature = "cells")]
+pub fn seen(at: u64, count: usize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !ON.load(Relaxed) {
+        return;
+    }
+    F[if count == 1 { 0 } else { 1 }].fetch_add(1, Relaxed);
+    if F[2].swap(at + count as u64 * 4096, Relaxed) == at {
+        F[3].fetch_add(1, Relaxed);
+    }
+    for i in 0..count as u64 {
+        let to = DirectMap::virt(at + i * 4096) as *mut u8;
+        let t0 = crate::arch::timer::Counter.cycles();
+        // SAFETY: a frame just taken, nobody else's, filled after this.
+        unsafe { to.write_volatile(0) };
+        let d = crate::arch::timer::Counter.cycles() - t0;
+        F[4].fetch_add(d, Relaxed);
+        if crate::arch::timer::cycles_to_ns(d).unwrap_or(0) > 400 {
+            F[5].fetch_add(1, Relaxed);
+        }
+    }
+    F[6].fetch_min(at, Relaxed);
+    F[7].fetch_max(at, Relaxed);
+}
+#[derive(Debug)]
+struct FramePages;'''))
+    ed('/kernel/src/cell/agent.rs',('    ON.store(true, Relaxed);\n','''    crate::heap::F.iter().for_each(|f| f.store(0, Relaxed));
+    crate::heap::F[6].store(u64::MAX, Relaxed);
+    ON.store(true, Relaxed);
+'''),('    let _ = core::fmt::Write::write_fmt(\n        &mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),\n','''    let f = |i: usize| crate::heap::F[i].load(Relaxed);
+    let _ = core::fmt::Write::write_fmt(
+        &mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+        format_args!(
+            "rhizo-frames small={} large={} beside={} ns={} slow={} low={} high={}\\n",
+            f(0), f(1), f(3), ns(0, f(4)), f(5), f(6) >> 12, f(7) >> 12
+        ),
+    );
+    let _ = core::fmt::Write::write_fmt(
+        &mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+'''))
