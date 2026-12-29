@@ -308,6 +308,7 @@ impl Machine {
                     &mut Ram,
                     release,
                     true,
+                    0,
                 );
                 let pages = snapshot.counts(|_| false);
                 match meter.suspend(pages) {
