@@ -424,6 +424,7 @@ impl GangCell {
             echo: live.echo,
             random: &mut live.random,
             fp_in_cpu: false,
+            waited: false,
         };
         fault.report(&mut services, live.cell.id);
         self.end(gang, cpu, Ending::Fault);
