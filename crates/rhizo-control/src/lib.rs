@@ -71,11 +71,13 @@ use alloc::vec::Vec;
 /// binding, design D3 of `bind-states-the-rights`; 15: connections to
 /// published ports, design D4 of `publish-ports`; 16: volumes, design D9 of
 /// `add-volumes`; 17: what each cell uses, design D3 of `show-cell-usage`;
-/// 18: volumes that grow, design D2 and D4 of `grow-volumes`).
-pub const VERSION: u8 = 18;
+/// 18: volumes that grow, design D2 and D4 of `grow-volumes`; 19: images that
+/// stay loaded, design D7 of `add-images`, and budgets in `run`, design D7 of
+/// `add-budgets-v2`).
+pub const VERSION: u8 = 19;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 17;
+pub const PREVIOUS: u8 = 18;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -194,6 +196,7 @@ mod kind {
     pub const VOLUME_REMOVE: u8 = 0x2d;
     pub const USAGE: u8 = 0x2e;
     pub const VOLUME_GROW: u8 = 0x2f;
+    pub const LOAD_IMAGE: u8 = 0x30;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -530,6 +533,10 @@ impl Writer {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn raw(&mut self, v: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(v);
+        self
+    }
     fn host(&mut self, h: &Host) -> &mut Self {
         self.u32(u32::from_be_bytes(h.ip));
         self.0.extend_from_slice(&h.port.to_le_bytes());
@@ -648,6 +655,9 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Result<Vec<u8>, Error> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())
+    }
+    fn digest(&mut self) -> Result<[u8; 32], Error> {
+        self.take(32)?.try_into().map_err(|_| Error::Malformed)
     }
     fn host(&mut self) -> Result<Host, Error> {
         let ip = self.u32()?.to_be_bytes();
@@ -1194,7 +1204,6 @@ pub struct VolumeInfo {
     pub shape: VolumeShape,
     /// The number that [`Held::Volume`] names it by, while cells hold it.
     pub held: Option<u32>,
-    /// Not told by version 17.
     pub room: Option<VolumeRoom>,
 }
 
@@ -1283,10 +1292,16 @@ pub struct GrantInfo {
 /// What `run` starts (spec `control-plane`, commands).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    /// The executable: the name of one the kernel holds.
+    /// The executable: the name of one the kernel holds, or, with
+    /// `digest`, what the cell is listed as.
     pub image: Vec<u8>,
+    /// The image it starts from, loaded under this digest (version 19,
+    /// [`Request::LoadImage`]): its files are the image's, and the program is
+    /// the one `argv` names there. Written after `volumes`, as `budgets` is,
+    /// only when given.
+    pub digest: Option<[u8; 32]>,
     /// The files the cell starts with: the name of a file set the kernel
-    /// holds, or empty for none.
+    /// holds, or empty for none, as always with `digest`.
     pub files_from: Vec<u8>,
     /// Its arguments, `argv[0]` first.
     pub argv: Vec<Vec<u8>>,
@@ -1307,6 +1322,8 @@ pub struct Run {
     /// Volumes it holds from its start (version 16), each named once.
     /// Written after `watch`, whose byte says so, only when there are some.
     pub volumes: Vec<VolumeGrant>,
+    /// Its network budget and deadline, set before it first runs (version 19).
+    pub budgets: Budgets,
     /// Its module policy (version 6, `run --modules`, design D3 of
     /// `add-cell-modules`), with a kernel endpoint to add modules on, both
     /// set before it first runs. Written only when there is one, so a run
@@ -1337,6 +1354,8 @@ pub enum CpuProfile {
 /// follow (version 16).
 const WATCH: u8 = 1;
 const VOLUMES: u8 = 2;
+const DIGEST: u8 = 4;
+const BUDGETS: u8 = 8;
 
 /// The bits of `run`'s last byte (version 6): the builder flag, then the
 /// CPU profile in two bits; the others are zero.
@@ -1359,6 +1378,8 @@ impl Default for Run {
             placement: Placement::root(),
             watch: false,
             accel: Vec::new(),
+            digest: None,
+            budgets: Budgets::NONE,
             volumes: Vec::new(),
             modules: None,
             builder: false,
@@ -1555,6 +1576,15 @@ pub enum Request {
         /// `bind_accel` (then written even if empty).
         bind_volume: Vec<VolumeBind>,
     },
+    /// [`Load`](Self::Load) a template that is an image: each [`Run`] of
+    /// `digest` starts from its files (version 19, design D7 of
+    /// `add-images`). A second one of a digest is refused. Replies
+    /// [`Body::Cell`].
+    LoadImage {
+        size: u64,
+        host: Host,
+        digest: [u8; 32],
+    },
     /// The deny floor no egress policy reaches (version 4, design D7 of
     /// `add-cell-hierarchy`), in place of the one before: `deny`, beyond
     /// the host's own addresses as the guest sees them (always in it), and
@@ -1627,7 +1657,7 @@ pub enum Request {
     Volumes,
     /// Make volume `name`, empty (version 16), which can grow to `most`
     /// blocks (version 18), or as far as the kernel decides; replies its row
-    /// in a [`Body::Volumes`], or [`Body::None`] in version 17.
+    /// in a [`Body::Volumes`].
     VolumeCreate {
         name: Vec<u8>,
         shape: VolumeShape,
@@ -1750,12 +1780,13 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] for another, and in the one before
-    /// for what only this one has: a volume that grows, or is made to grow so
-    /// far.
+    /// for what only this one has: an image that stays loaded, and budgets in
+    /// `run`.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         match self {
-            Request::VolumeGrow { .. } | Request::VolumeCreate { most: Some(_), .. }
-                if version != VERSION =>
+            Request::LoadImage { .. } if version != VERSION => return Err(Error::Version),
+            Request::Run(run)
+                if version != VERSION && (run.digest.is_some() || run.budgets != Budgets::NONE) =>
             {
                 return Err(Error::Version);
             }
@@ -1775,13 +1806,23 @@ impl Request {
                 w.list(&run.files, |w, (path, data)| {
                     w.bytes(path).bytes(data);
                 });
+                let budgets = run.budgets != Budgets::NONE;
                 w.u8(run.input as u8)
                     .placement(&run.placement)
-                    .u8((run.watch as u8 * WATCH) | (!run.volumes.is_empty() as u8 * VOLUMES));
+                    .u8((run.watch as u8 * WATCH)
+                        | (!run.volumes.is_empty() as u8 * VOLUMES)
+                        | (run.digest.is_some() as u8 * DIGEST)
+                        | (budgets as u8 * BUDGETS));
                 if !run.volumes.is_empty() {
                     w.list(&run.volumes, |w, v| {
                         w.bytes(&v.name).bytes(&v.at).u8(v.write as u8);
                     });
+                }
+                if let Some(digest) = &run.digest {
+                    w.raw(digest);
+                }
+                if budgets {
+                    w.budgets(&run.budgets);
                 }
                 w.accel_grants(&run.accel);
                 if let Some(m) = &run.modules {
@@ -1901,6 +1942,10 @@ impl Request {
                     });
                 }
                 kind::LOAD
+            }
+            Request::LoadImage { size, host, digest } => {
+                w.u64(*size).host(host).raw(digest);
+                kind::LOAD_IMAGE
             }
             Request::Reparent { cell, to, cpus } => {
                 w.u32(*cell).u32(*to).u64(*cpus);
@@ -2049,7 +2094,7 @@ impl Request {
             Request::Volumes => kind::VOLUMES,
             Request::VolumeCreate { name, shape, most } => {
                 w.bytes(name).volume_shape(shape);
-                // Only when given: the frame of version 17 otherwise.
+                // Only when given: one encoding.
                 if let Some(most) = most {
                     w.u32(*most);
                 }
@@ -2100,7 +2145,8 @@ impl Request {
             ..Run::default()
         };
         let watch = r.u8()?;
-        if watch & !(WATCH | VOLUMES) != 0 {
+        let known = WATCH | VOLUMES | if r.1 { DIGEST | BUDGETS } else { 0 };
+        if watch & !known != 0 {
             return Err(Error::Malformed);
         }
         run.watch = watch & WATCH != 0;
@@ -2114,6 +2160,15 @@ impl Request {
             })?;
             // One cell holds one grant on a volume.
             distinct(&run.volumes, |v| &v.name)?;
+        }
+        if watch & DIGEST != 0 {
+            run.digest = Some(r.digest()?);
+            if !run.files_from.is_empty() {
+                return Err(Error::Malformed);
+            }
+        }
+        if watch & BUDGETS != 0 {
+            run.budgets = r.budgets()?;
         }
         run.accel = r.accel_grants()?;
 
@@ -2285,6 +2340,11 @@ impl Request {
                     bind_volume,
                 }
             }
+            kind::LOAD_IMAGE if r.1 => Request::LoadImage {
+                size: r.u64()?,
+                host: r.host()?,
+                digest: r.digest()?,
+            },
             kind::REPARENT => Request::Reparent {
                 cell: r.u32()?,
                 to: r.u32()?,
@@ -2442,12 +2502,12 @@ impl Request {
             kind::VOLUME_CREATE => Request::VolumeCreate {
                 name: r.bytes()?,
                 shape: r.volume_shape()?,
-                most: match r.1 && !r.0.is_empty() {
+                most: match !r.0.is_empty() {
                     true => Some(r.u32()?),
                     false => None,
                 },
             },
-            kind::VOLUME_GROW if r.1 => Request::VolumeGrow {
+            kind::VOLUME_GROW => Request::VolumeGrow {
                 name: r.bytes()?,
                 blocks: r.u32()?,
                 files: r.u32()?,
@@ -3005,7 +3065,7 @@ impl Body {
                 sent: r.list(Reader::u32)?,
                 pending: r.list(Reader::u32)?,
             },
-            tag @ (14 | 17) if tag == 14 || r.1 => Body::Volumes(r.list(|r| {
+            tag @ (14 | 17) => Body::Volumes(r.list(|r| {
                 Ok(VolumeInfo {
                     name: r.bytes()?,
                     shape: r.volume_shape()?,

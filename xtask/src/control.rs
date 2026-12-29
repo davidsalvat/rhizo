@@ -16,6 +16,7 @@ mod busy;
 mod chat;
 mod images;
 mod link;
+mod loaded;
 mod loads;
 mod modules;
 mod parts;
@@ -290,6 +291,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .expected("what `add-volumes` says of each request")
             .actual(why)
             .hint("`kernel/src/control/volumes.rs`")
+            .reproduce(reproduce)
+            .into_error()
+    })?;
+    loaded::check(vmm, accel, kernel).map_err(|why| {
+        Failure::new("control", "an image stays loaded, and its runs are apart")
+            .expected("cells of it by its digest, for the host alone, none with another's secrets")
+            .actual(why)
+            .hint("`Server::spawn` in `kernel/src/control.rs` and `kernel/src/cell/start.rs`")
             .reproduce(reproduce)
             .into_error()
     })?;
@@ -1911,49 +1920,45 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a cell run with `--egress full --net-rate` reaches the card",
             "`C` (connected, perhaps after `D`) and `exited 0`",
         )?;
-        // Records name the kernel's cell: the last `policy` line is this
-        // run's, and a `limits` line of the same cell comes before it.
+        // The budget is there before the first instruction, as the egress
+        // is: the record that makes the cell has both, and none follows.
         let trail = ok(&["audit", "tail"])?;
-        let lines: Vec<&str> = trail.lines().collect();
-        fn kind_cell(l: &str) -> (Option<&str>, Option<&str>) {
-            let w: Vec<&str> = l.split_whitespace().collect();
-            let cell = w
-                .iter()
-                .position(|&x| x == "cell")
-                .and_then(|i| w.get(i + 1));
-            (w.get(2).copied(), cell.copied())
-        }
-        let policy = lines.iter().rposition(|l| kind_cell(l).0 == Some("policy"));
-        let limits_first = policy.is_some_and(|p| {
-            let cell = kind_cell(lines[p]).1;
-            lines[..p]
-                .iter()
-                .any(|l| kind_cell(l) == (Some("limits"), cell) && l.contains("NetBudget"))
-        });
+        let id = trail
+            .lines()
+            .rfind(|l| l.contains(" created ") && l.contains("run reach, "))
+            .filter(|l| l.contains("NetBudget { bps: 1048576, conns: 4 }"))
+            .filter(|l| l.contains("egress Full"))
+            .and_then(|l| l.split_whitespace().skip_while(|&w| w != "cell").nth(1));
+        let later = |l: &str| {
+            let mut words = l.split_whitespace().skip(2);
+            matches!(words.next(), Some("limits" | "policy")) && words.nth(1) == id
+        };
         must(
-            limits_first,
-            "`rhizo run` sets the budget before it opens the egress",
-            &format!("a `limits` line with the budget before the cell's `policy` line:\n{trail}"),
+            id.is_some() && !trail.lines().any(later),
+            "`rhizo run` gives a cell its budget and its egress as it makes it",
+            &format!("one `created` line with both, no `limits` or `policy` line:\n{trail}"),
         )?;
-        // One that ends before its budget comes has nothing to hold: its
-        // output and its end are shown.
+        // One that ends at once is shown as without a budget.
         let out = ok(&["run", "hello", "--net-rate", "1M", "--deadline", "10m"])?;
         must(
             out.contains("hello") && out.contains(" exited 0"),
             "a program that ends at once runs with a budget",
             "`hello` and `exited 0`",
         )?;
-        // One that lives and cannot have its budget is killed.
+        // One that cannot have its budget is not made.
         let line = "run idle --detach --mem 16M --cells 1 --sockets 8 --net-rate 1M";
         let above = id_of(&ok(&line.split(' ').collect::<Vec<_>>())?)?;
         let line = format!(
             "run idle --detach --parent {above} --mem 8M --cells 0 --sockets 4 --net-rate 2M"
         );
+        let cells = ok(&["ps"])?.lines().count();
         let (made, out) = rhizo_run(&line.split(' ').collect::<Vec<_>>())?;
         must(
-            !made && out.contains("does not fit its owner's") && out.contains("the cell is killed"),
-            "a cell whose budget is refused is killed",
-            "why it is refused, and `the cell is killed`",
+            !made
+                && out.contains("does not fit its owner's")
+                && ok(&["ps"])?.lines().count() == cells,
+            "a run whose budget is refused leaves no cell",
+            "why it is refused, and as many cells in `rhizo ps` as before",
         )?;
         ok(&["kill", &above])?;
         // Killed at its deadline, with an `expired` record.
