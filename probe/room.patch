@@ -1,0 +1,583 @@
+diff --git a/crates/rhizo-abi/src/files.rs b/crates/rhizo-abi/src/files.rs
+index 07062ec..fd58c61 100644
+--- a/crates/rhizo-abi/src/files.rs
++++ b/crates/rhizo-abi/src/files.rs
+@@ -460,9 +460,11 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+     let len = len.min(MAX_COUNT);
+     let mut off = u64::from(core::mem::take(&mut thread.done));
+     let mut look = off + SMALL_LOOK;
++    cx.services.expect_output(len.saturating_sub(off));
+     while off < len {
+         if off >= look {
+             if cx.services.wanted(cell) {
++                cx.services.less_output();
+                 thread.done = off as u32; // at most `MAX_COUNT`
+                 return PIECE;
+             }
+@@ -471,6 +473,7 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+         let n = (len - off).min(CHUNK as u64) as usize;
+         let mut buf = [0u8; CHUNK];
+         if cx.read(base.wrapping_add(off), &mut buf[..n]).is_err() {
++            cx.services.less_output();
+             return if off == 0 { -EFAULT } else { off as i64 };
+         }
+         cx.services.write_bytes(&buf[..n]);
+diff --git a/crates/rhizo-abi/src/lib.rs b/crates/rhizo-abi/src/lib.rs
+index 1474c28..168ee97 100644
+--- a/crates/rhizo-abi/src/lib.rs
++++ b/crates/rhizo-abi/src/lib.rs
+@@ -1067,6 +1067,40 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+     if !read && count != 0 && streams::is_stream(cx, fd) {
+         return write_stream(cx, thread, fd, iov, count);
+     }
++    if read || !matches!(cx.fs.kind(fd as u32), Ok(rhizo_fs::Kind::Console)) {
++        return each_buffer(cx, thread, cell, fd, iov, count, read);
++    }
++    // Room for all it prints: past the first buffer the call may hold the
++    // sockets, for the cell's observers.
++    let done = u64::from(thread.done);
++    let mut all = 0u64;
++    for i in 0..count {
++        let mut len = [0u8; 8];
++        if cx.read(iov.wrapping_add(i * 16 + 8), &mut len).is_err() {
++            break;
++        }
++        all = all.saturating_add(u64::from_le_bytes(len));
++    }
++    let all = all.min(files::MAX_COUNT);
++    cx.services.expect_output(all.saturating_sub(done));
++    let result = each_buffer(cx, thread, cell, fd, iov, count, read);
++    if result != all as i64 {
++        cx.services.less_output();
++    }
++    result
++}
++
++/// The buffers of a [`writev`], one after the other.
++#[inline(always)]
++fn each_buffer<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
++    cx: &mut Context<'_, F, M, T, A, S>,
++    thread: &mut Thread,
++    cell: u32,
++    fd: u64,
++    iov: u64,
++    count: u64,
++    read: bool,
++) -> i64 {
+     let mut skip = u64::from(core::mem::take(&mut thread.done));
+     let mut total = skip as i64;
+     let before = skip;
+diff --git a/crates/rhizo-abi/src/services.rs b/crates/rhizo-abi/src/services.rs
+index 49b0c19..043329c 100644
+--- a/crates/rhizo-abi/src/services.rs
++++ b/crates/rhizo-abi/src/services.rs
+@@ -39,6 +39,15 @@ pub trait Services: Console {
+     /// is short, what it holds beyond the limits (connections still
+     /// closing) gives way.
+     fn make_room(&mut self) {}
++    /// The cell prints `bytes` in this call: room for them is made now,
++    /// before the call holds the sockets, where the kernel may wait for
++    /// it (change `wait-for-promised-room`).
++    fn expect_output(&mut self, bytes: u64) {
++        let _ = bytes;
++    }
++    /// The call ends short of what it [expected](Self::expect_output) to
++    /// print: room it did not use goes back.
++    fn less_output(&mut self) {}
+     /// The memory cells share in bytes, for `sysinfo` (fixed at boot).
+     fn memory(&mut self) -> u64 {
+         0
+diff --git a/crates/rhizo-abi/src/tests.rs b/crates/rhizo-abi/src/tests.rs
+index 34f28a0..0fd8bc9 100644
+--- a/crates/rhizo-abi/src/tests.rs
++++ b/crates/rhizo-abi/src/tests.rs
+@@ -34,6 +34,9 @@ pub(crate) struct FakeServices {
+     pub(crate) fp_replaced: u32,
+     /// Random bytes given.
+     pub(crate) random: u64,
++    /// What the calls said they print, and whether one ended short of it.
++    pub(crate) expected: Vec<u64>,
++    pub(crate) less: u32,
+     /// Whether every piece of a long call is told to give up the CPU.
+     pub(crate) wanted: bool,
+ }
+@@ -61,6 +64,12 @@ impl Services for FakeServices {
+     fn wanted(&mut self, _cell: u32) -> bool {
+         self.wanted
+     }
++    fn expect_output(&mut self, bytes: u64) {
++        self.expected.push(bytes);
++    }
++    fn less_output(&mut self) {
++        self.less += 1;
++    }
+     fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
+         if self.most.is_some_and(|most| holds > most) {
+             return false;
+@@ -661,6 +670,30 @@ fn writev_gathers_buffers() {
+     assert_eq!(w.services.console.text(), "abcde");
+ }
+ 
++/// Change `wait-for-promised-room`: a call says all it prints before its
++/// first byte, and says so when it ends short of it.
++#[test]
++fn a_print_says_its_size_first() {
++    let mut w = World::new(Arch::Aarch64);
++    assert_eq!(w.call(WRITE, &[1, DATA, 600]).0, 600);
++    assert_eq!((w.services.expected[0], w.services.less), (600, 0));
++    // The second buffer is in no memory: its room goes back.
++    let mut iov = Vec::new();
++    for (base, len) in [(DATA + 0x100, 300u64), (0xdead_0000, 4000)] {
++        iov.extend_from_slice(&base.to_le_bytes());
++        iov.extend_from_slice(&len.to_le_bytes());
++    }
++    w.poke(DATA, &iov);
++    w.services.expected.clear();
++    assert_eq!(w.call(WRITEV, &[1, DATA, 2]).0, 300);
++    assert_eq!(w.services.expected[0], 4300, "both buffers, at once");
++    assert_ne!(w.services.less, 0);
++    // Nothing of it for a file.
++    w.services.expected.clear();
++    assert_eq!(w.call(WRITEV, &[7, DATA, 2]).0, -EBADF);
++    assert!(w.services.expected.is_empty());
++}
++
+ #[test]
+ fn exit_group_reports_the_low_byte() {
+     let mut w = World::new(Arch::Aarch64);
+diff --git a/kernel/src/cell.rs b/kernel/src/cell.rs
+index 66380ee..7fe7750 100644
+--- a/kernel/src/cell.rs
++++ b/kernel/src/cell.rs
+@@ -152,7 +152,7 @@ use sched::*;
+ pub use services::Captured;
+ use services::*;
+ #[cfg(feature = "ktest")]
+-pub use services::{CALL_TURN_NS, captured};
++pub use services::{CALL_TURN_NS, PROMISES, captured, room_left};
+ #[cfg(any(feature = "control", feature = "ktest"))]
+ pub use signals::Posted;
+ use slice::*;
+diff --git a/kernel/src/cell/gang.rs b/kernel/src/cell/gang.rs
+index 7a83be7..d4251db 100644
+--- a/kernel/src/cell/gang.rs
++++ b/kernel/src/cell/gang.rs
+@@ -424,6 +424,7 @@ impl GangCell {
+             echo: live.echo,
+             random: &mut live.random,
+             fp_in_cpu: false,
++            waited: false,
+         };
+         fault.report(&mut services, live.cell.id);
+         self.end(gang, cpu, Ending::Fault);
+diff --git a/kernel/src/cell/host.rs b/kernel/src/cell/host.rs
+index d9eebdf..a146d69 100644
+--- a/kernel/src/cell/host.rs
++++ b/kernel/src/cell/host.rs
+@@ -744,6 +744,8 @@ impl Host {
+     )]
+     pub fn step(&mut self) -> bool {
+         self.lend();
++        #[cfg(feature = "ktest")]
++        sched::RUNNING.store(&raw const self.shared as u64, Ordering::Release);
+         self.poll_wire(now_ns());
+         match take(&self.shared, 0, true) {
+             Take::Run(live, now) => run_slice(&self.shared, 0, live, now, false),
+@@ -756,6 +758,8 @@ impl Host {
+             }
+             Take::Stop | Take::Look => {}
+         }
++        #[cfg(feature = "ktest")]
++        sched::RUNNING.store(0, Ordering::Release);
+         self.collect();
+         self.live() > 0
+     }
+@@ -822,6 +826,8 @@ impl Host {
+             return;
+         }
+         self.lend();
++        #[cfg(feature = "ktest")]
++        sched::RUNNING.store(&raw const self.shared as u64, Ordering::Release);
+         let cpus = crate::smp::count();
+         if cpus > 1 {
+             let shared = &self.shared as *const Global<Shared> as u64;
+@@ -872,6 +878,8 @@ impl Host {
+             debug_assert!(state.gangs.is_empty(), "every CPU left every cell");
+             debug_assert!(state.claimed.is_none(), "the host took what it claimed");
+         }
++        #[cfg(feature = "ktest")]
++        sched::RUNNING.store(0, Ordering::Release);
+         // Between runs every live cell is in the scheduler, or stopped, its
+         // wake-ups with it: a cell nudged after it ended is forgotten.
+         let state = self.state();
+diff --git a/kernel/src/cell/sched.rs b/kernel/src/cell/sched.rs
+index 98241da..4766e70 100644
+--- a/kernel/src/cell/sched.rs
++++ b/kernel/src/cell/sched.rs
+@@ -850,6 +850,20 @@ fn destroy_limited(pt: PageTable<Format>, meter: &Meter) {
+     space::destroy(pt, &mut DirectMap, &mut cell_frames(meter));
+ }
+ 
++/// In-kernel tests: the scheduler of the host running cells, 0 while none
++/// does.
++#[cfg(feature = "ktest")]
++pub(super) static RUNNING: AtomicU64 = AtomicU64::new(0);
++
++/// Whether this CPU holds the scheduler's lock.
++#[cfg(feature = "ktest")]
++pub(super) fn is_held_here() -> bool {
++    let shared = RUNNING.load(Ordering::Acquire) as *const Global<Shared>;
++    // SAFETY: set only while `Host::run` or `Host::step` borrows the host,
++    // and cells' calls, which ask this, run only then.
++    unsafe { shared.as_ref() }.is_some_and(Global::is_held_here)
++}
++
+ /// What a secondary CPU runs during [`Host::run`]: cells from the shared
+ /// scheduler until the run stops, with its preemption tick on.
+ pub(super) fn run_cpu(shared: u64) -> u64 {
+diff --git a/kernel/src/cell/services.rs b/kernel/src/cell/services.rs
+index 83a254a..6d5ee30 100644
+--- a/kernel/src/cell/services.rs
++++ b/kernel/src/cell/services.rs
+@@ -24,15 +24,37 @@ pub struct Captured {
+     pub lost: u64,
+ }
+ 
++/// How long a print waits for what other cells were promised for theirs
++/// and have not taken yet: the time of one copy of a capture's half (some
++/// 80 us), and room for a slow one. Past it the host stopped the other CPU.
++const PROMISES_NS: u64 = 200_000;
++/// In-kernel tests: that time, and how many waits there were.
++#[cfg(feature = "ktest")]
++pub static PROMISES: [AtomicU64; 2] = [AtomicU64::new(PROMISES_NS), AtomicU64::new(0)];
++
+ /// Makes room for `n` more bytes in `capture`, if the kernel has memory to
+-/// spare for it. Blocks under a balloon report are waited for, as for a
+-/// cell's frames: that shortage passes.
++/// spare for it. With `wait`, shortages that pass are waited for: blocks
++/// under a balloon report, as for a cell's frames, and memory promised to
++/// other captures (change `wait-for-promised-room`). `wait` only outside the
++/// sockets' lock and the scheduler's.
+ #[cold]
+-fn grow(capture: &mut Vec<u8>, n: usize) -> bool {
++fn grow(capture: &mut Vec<u8>, n: usize, wait: bool) -> bool {
+     let size = (capture.len() + n).max(2 * capture.capacity());
+     let parts = if size <= CAPTURE_SMALL { 4 } else { 2 };
+     let spare = || memory::spare(size as u64, parts).then_some(());
+-    if spare().or_else(|| memory::after_report(spare)).is_none() {
++    let after = || {
++        #[cfg(feature = "ktest")]
++        let limit = {
++            assert!(!NET.is_held_here(), "a wait with the sockets held");
++            assert!(!sched::is_held_here(), "a wait with the scheduler held");
++            PROMISES[1].fetch_add(1, Ordering::Relaxed);
++            PROMISES[0].load(Ordering::Relaxed)
++        };
++        #[cfg(not(feature = "ktest"))]
++        let limit = PROMISES_NS;
++        memory::after_report(spare).or_else(|| memory::after_promises(size as u64, parts, limit))
++    };
++    if spare().or_else(|| wait.then(after)?).is_none() {
+         return false;
+     }
+     let grown = capture.try_reserve(n).is_ok();
+@@ -40,6 +62,21 @@ fn grow(capture: &mut Vec<u8>, n: usize) -> bool {
+     grown
+ }
+ 
++/// Room in `capture` for `bytes` more, as much of it as is kept of one cell,
++/// or for a half, a quarter... of that: the call waits once, whatever it
++/// prints, before it can hold the sockets.
++#[cold]
++#[inline(never)]
++fn grow_ahead(capture: &mut Vec<u8>, bytes: u64) {
++    let most = CAPTURE_MAX.saturating_sub(capture.len());
++    let mut n = usize::try_from(bytes).unwrap_or(most).min(most);
++    let mut wait = true;
++    while n > capture.capacity() - capture.len() && !grow(capture, n, wait) {
++        wait = false;
++        n /= 2;
++    }
++}
++
+ /// What is captured of `bytes` that a cell prints now, for the in-kernel
+ /// tests.
+ #[cfg(feature = "ktest")]
+@@ -50,11 +87,32 @@ pub fn captured(bytes: &[u8]) -> Vec<u8> {
+         echo: false,
+         random: &mut None,
+         fp_in_cpu: false,
++        waited: false,
+     }
+     .write_bytes(bytes);
+     capture.bytes
+ }
+ 
++/// The room a capture has after a call that said it prints `expected` bytes
++/// and printed `bytes`, for the in-kernel tests.
++#[cfg(feature = "ktest")]
++pub fn room_left(expected: u64, bytes: &[u8]) -> (usize, usize) {
++    let mut capture = Captured::default();
++    let mut services = KernelServices {
++        capture: Some(&mut capture),
++        echo: false,
++        random: &mut None,
++        fp_in_cpu: false,
++        waited: false,
++    };
++    services.expect_output(expected);
++    let made = services.capture.as_ref().map_or(0, |c| c.bytes.capacity());
++    services.write_bytes(bytes);
++    services.less_output();
++    assert_eq!(capture.bytes, bytes);
++    (made, capture.bytes.capacity())
++}
++
+ /// Console output of a cell: echoed to the console and/or copied into
+ /// `capture`.
+ pub(super) struct KernelServices<'a> {
+@@ -64,6 +122,9 @@ pub(super) struct KernelServices<'a> {
+     pub(super) random: &'a mut Option<Generator>,
+     /// The calling thread's FP/SIMD state is in the CPU's registers.
+     pub(super) fp_in_cpu: bool,
++    /// The call made room for what it prints, and waited if it had to: it
++    /// waits no more, and may hold the sockets now.
++    pub(super) waited: bool,
+ }
+ 
+ impl Console for KernelServices<'_> {
+@@ -80,7 +141,9 @@ impl Console for KernelServices<'_> {
+         }) = self.capture.as_deref_mut()
+         {
+             let mut n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
+-            if n <= capture.capacity() - capture.len() || grow(capture, n) {
++            if n <= capture.capacity() - capture.len()
++                || grow(capture, n, !core::mem::replace(&mut self.waited, true))
++            {
+                 capture.extend_from_slice(&bytes[..n]);
+             } else {
+                 n = 0;
+@@ -121,6 +184,32 @@ impl Services for KernelServices<'_> {
+         closing_gives_way(0);
+     }
+ 
++    #[inline(always)]
++    fn expect_output(&mut self, bytes: u64) {
++        if let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut()
++            && bytes > (capture.capacity() - capture.len()) as u64
++            && !core::mem::replace(&mut self.waited, true)
++        {
++            grow_ahead(capture, bytes);
++        }
++    }
++
++    /// Room past what growing piece by piece could have left goes back, by a
++    /// copy that nothing depends on.
++    #[cold]
++    fn less_output(&mut self) {
++        let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut() else {
++            return;
++        };
++        if capture.capacity() > CAPTURE_SMALL.max(2 * capture.len()) {
++            let mut less = Vec::new();
++            if less.try_reserve_exact(capture.len()).is_ok() {
++                less.extend_from_slice(capture);
++                *capture = less;
++            }
++        }
++    }
++
+     /// The frames cells may have, fixed at boot: nothing another cell does
+     /// changes it (design D1 of `close-cross-cell-leaks`).
+     fn memory(&mut self) -> u64 {
+diff --git a/kernel/src/cell/signals.rs b/kernel/src/cell/signals.rs
+index dae5949..7f51fe4 100644
+--- a/kernel/src/cell/signals.rs
++++ b/kernel/src/cell/signals.rs
+@@ -447,6 +447,7 @@ fn with_cell<R>(
+         echo: live.echo,
+         random: &mut live.random,
+         fp_in_cpu: fp_owner() == key,
++        waited: false,
+     };
+     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
+     let result = sharing(live.shares, || {
+diff --git a/kernel/src/cell/slice.rs b/kernel/src/cell/slice.rs
+index ffcfe01..34b802b 100644
+--- a/kernel/src/cell/slice.rs
++++ b/kernel/src/cell/slice.rs
+@@ -23,6 +23,7 @@ pub(super) fn syscall(
+         echo: live.echo,
+         random: &mut live.random,
+         fp_in_cpu,
++        waited: false,
+     };
+     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
+     let t0 = prof::syscall_start();
+@@ -449,6 +450,7 @@ pub(super) fn run_slice(
+                         echo: live.echo,
+                         random: &mut live.random,
+                         fp_in_cpu: false,
++                        waited: false,
+                     };
+                     fault.report(&mut services, live.cell.id);
+                     break 'thread Back::End(Ending::Fault);
+@@ -515,6 +517,7 @@ pub(super) fn out_of_cpu(live: &mut Live) {
+         echo: live.echo,
+         random: &mut live.random,
+         fp_in_cpu: false,
++        waited: false,
+     };
+     let _ = writeln!(
+         rhizo_hal::ConsoleWriter(&mut services),
+diff --git a/kernel/src/memory.rs b/kernel/src/memory.rs
+index 118bebe..26c9115 100644
+--- a/kernel/src/memory.rs
++++ b/kernel/src/memory.rs
+@@ -826,10 +826,45 @@ pub fn spare(bytes: u64, parts: usize) -> bool {
+     .unwrap_or(false)
+ }
+ 
++/// [`spare`], once more where only what others were promised and have not
++/// taken yet is in the way: they take it, or not, in the time of one copy,
++/// so that is waited for, `limit` ns at most in all. `None`: refused, with
++/// nothing to wait for or past the limit.
++///
++/// The wait ends: who was promised the bytes calls [`spared`] after taking
++/// the heap's lock and the frames', which no waiter holds.
++#[cfg(feature = "cells")]
++#[cold]
++#[inline(never)]
++pub fn after_promises(bytes: u64, parts: usize, limit: u64) -> Option<()> {
++    let start = crate::cell::now_ns();
++    let mut looks = 0u32;
++    loop {
++        let promised = SPARED.load(Ordering::Acquire);
++        if spare(bytes, parts) {
++            return Some(());
++        }
++        let alone = with_frames(|f| {
++            let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames();
++            f.free_frames() as u64 >= kept + bytes.div_ceil(FRAME_SIZE)
++        });
++        if alone != Some(true) {
++            return None;
++        }
++        while SPARED.load(Ordering::Acquire) == promised {
++            looks += 1;
++            if crate::cell::now_ns().saturating_sub(start) >= limit || looks >= 1 << 28 {
++                return None;
++            }
++            core::hint::spin_loop();
++        }
++    }
++}
++
+ /// The `bytes` [`spare`] found are taken from the free frames now, or not
+ /// needed. (Whoever sees them gone from [`SPARED`] under the frames lock
+ /// sees the frames gone too: they were taken under that lock before.)
+ #[cfg(feature = "cells")]
+ pub fn spared(bytes: u64) {
+-    SPARED.fetch_sub(bytes.next_multiple_of(FRAME_SIZE), Ordering::Relaxed);
++    SPARED.fetch_sub(bytes.next_multiple_of(FRAME_SIZE), Ordering::Release);
+ }
+diff --git a/kernel/src/tests/density.rs b/kernel/src/tests/density.rs
+index b41de7f..b89023d 100644
+--- a/kernel/src/tests/density.rs
++++ b/kernel/src/tests/density.rs
+@@ -31,6 +31,9 @@ pub(super) const ALL: &[TestCase] = &[
+     ktest_case!(blocks_freed_before_quiet_are_reported),
+     ktest_case!(allocations_wait_for_a_report),
+     ktest_case!(captured_output_waits_for_a_report),
++    ktest_case!(captured_output_waits_for_a_promise),
++    ktest_case!(a_promise_nobody_takes_is_waited_for_once),
++    ktest_case!(room_not_printed_to_goes_back),
+     ktest_case!(pressure_parks_waiting_cells_before_refusing),
+     ktest_case!(memory_a_cell_filled_comes_back_whole),
+ ];
+@@ -915,6 +918,85 @@ fn captured_output_waits_for_a_report() {
+     assert!(still_out > 0, "captured before the report's last round");
+ }
+ 
++/// With `short` frames left for a capture past its first 4 KiB, and those
++/// promised to another by CPU `by`, runs `ask`.
++fn promised(ask: impl FnOnce(u64)) {
++    const LEFT: u64 = 64;
++    // Half the kernel's reserve stays free for such a capture.
++    let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
++    let mut hold = free.saturating_sub(memory::RESERVE.frames());
++    memory::RESERVE.hold(hold);
++    while !memory::spare(LEFT << 12, 2) {
++        memory::RESERVE.release(1);
++        hold -= 1;
++    }
++    ask(LEFT << 12);
++    memory::RESERVE.release(hold);
++}
++
++/// Change `wait-for-promised-room`: what a cell prints while another CPU has
++/// the promise of the memory, and has not taken it yet, is captured when
++/// that CPU has: it gives back once it sees the print wait, long before the
++/// limit, here minutes.
++fn captured_output_waits_for_a_promise() {
++    use crate::cell::{PROMISES, captured};
++    use core::sync::atomic::Ordering::Relaxed;
++    fn give_back(bytes: u64) -> u64 {
++        let waits = PROMISES[1].load(Relaxed);
++        HOLDS.store(true, Relaxed);
++        while PROMISES[1].load(Relaxed) == waits {
++            core::hint::spin_loop();
++        }
++        memory::spared(bytes);
++        0
++    }
++    static HOLDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++    if crate::smp::count() == 1 {
++        return;
++    }
++    HOLDS.store(false, Relaxed);
++    let usual = PROMISES[0].swap(600_000_000_000, Relaxed);
++    let (start, mut out) = (crate::cell::now_ns(), Vec::new());
++    promised(|bytes| {
++        crate::smp::post(1, give_back, bytes);
++        while !HOLDS.load(Relaxed) {
++            core::hint::spin_loop();
++        }
++        out = captured(&[b'x'; 32 << 10]);
++        crate::smp::join(1);
++    });
++    PROMISES[0].store(usual, Relaxed);
++    assert_eq!(out.len(), 32 << 10);
++    assert!(crate::cell::now_ns() - start < 300_000_000_000, "the limit");
++}
++
++/// The same when nobody gives back: refused at the limit, after one wait,
++/// however many pieces it prints.
++fn a_promise_nobody_takes_is_waited_for_once() {
++    use crate::cell::{PROMISES, captured};
++    use core::sync::atomic::Ordering::Relaxed;
++    promised(|bytes| {
++        let (waits, start) = (PROMISES[1].load(Relaxed), crate::cell::now_ns());
++        let out = captured(&[b'x'; 32 << 10]);
++        let took = crate::cell::now_ns() - start;
++        memory::spared(bytes);
++        assert!(out.is_empty(), "{} bytes of a promised room", out.len());
++        assert_eq!(PROMISES[1].load(Relaxed) - waits, 1);
++        assert!(took >= PROMISES[0].load(Relaxed), "gave up after {took} ns");
++        assert!(took < 10_000_000_000, "waited {took} ns");
++    });
++}
++
++/// Room a call asked for and did not print to goes back.
++fn room_not_printed_to_goes_back() {
++    let (made, left) = crate::cell::room_left(1 << 20, b"ten bytes\n");
++    assert!(made >= 1 << 20, "{made}");
++    assert!(left <= 4 << 10, "{left} of {made} kept");
++    // And nobody asks for more than is kept of one cell.
++    let (made, _) = crate::cell::room_left(u64::MAX, b"x");
++    assert_eq!(made, 1 << 20);
++}
++
+ /// Spec `snapshots`, "Parking under memory pressure": with memory held down
+ /// to 12 MiB above what cells may not take, copies of a sleeping cell
+ /// forked until the kernel refuses memory to one. Parked under pressure,

@@ -13,12 +13,12 @@ jobs:
       fail-fast: false
       matrix:
         load: [0, 12]
-        n: [1, 2]
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cp probe/grew.patch probe/wait.patch "$RUNNER_TEMP/" && git checkout --quiet 081cc9b
+      - run: cp probe/loud.py probe/room.patch "$RUNNER_TEMP/"; grep -m1 'model name' /proc/cpuinfo; git checkout --quiet d7d6c1d
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
@@ -27,8 +27,9 @@ jobs:
           sudo chmod 666 /dev/kvm
           export RHIZO_JOBS=1
           for i in $(seq ${{ matrix.load }}); do sh -c 'while :; do :; done' & done
-          for p in grew wait; do
-            git checkout -q -f 081cc9b && git apply "$RUNNER_TEMP/$p.patch"
+          for p in old new; do
+            git checkout -q -f d7d6c1d; [ $p = new ] && git apply "$RUNNER_TEMP/room.patch"
+            python3 "$RUNNER_TEMP/loud.py" . $p
             cargo xtask --arch x86_64 test --only ktest-smp --accel auto | tail -1
-            for i in $(seq 25); do timeout 300 cargo xtask --arch x86_64 test --only ktest-smp --accel auto > out.txt 2>&1 && echo "RUN $p ok" || echo "RUN $p fail"; grep -a GREW out.txt | sed "s/^/$p /"; done
+            for i in $(seq 25); do timeout 300 cargo xtask --arch x86_64 test --only ktest-smp --accel auto > out.txt 2>&1 && echo "RUN $p ok" || { echo "RUN $p fail"; grep -a -A5 FAILED out.txt; }; grep -a LOUD out.txt | sed "s/^/$p /"; done
           done
