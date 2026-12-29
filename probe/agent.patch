@@ -1,0 +1,66 @@
+diff --git a/kernel/src/cell/bench.rs b/kernel/src/cell/bench.rs
+index 36da2c1..b9a4c8b 100644
+--- a/kernel/src/cell/bench.rs
++++ b/kernel/src/cell/bench.rs
+@@ -40,7 +40,11 @@ pub fn bench(console: &mut impl Console) {
+     use core::fmt::Write;
+     #[cfg(feature = "profile")]
+     return profiled(console);
+-    // The Node.js kernel measures Node.js only (its VM has the memory).
++    if true {
++        let got = agent_figures();
++        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-only {got:?}");
++        return;
++    }
+     if cfg!(feature = "node") {
+         let _ = match node(false) {
+             Some((cold, warm, _)) => writeln!(
+diff --git a/kernel/src/cell/bench/workloads.rs b/kernel/src/cell/bench/workloads.rs
+index c3500b7..36a7a49 100644
+--- a/kernel/src/cell/bench/workloads.rs
++++ b/kernel/src/cell/bench/workloads.rs
+@@ -371,6 +371,9 @@ pub(super) fn agent_figures() -> Result<[u64; 4], alloc::string::String> {
+         }
+         samples[3].push(run.fork_ns);
+     }
++    crate::arch::console::BootConsole.write_bytes(
++        alloc::format!("rhizo-turns {:?} {:?}\n", samples[0], samples[1]).as_bytes(),
++    );
+     let mut out = [0; 4];
+     for (o, s) in out.iter_mut().zip(&mut samples) {
+         s.sort_unstable();
+diff --git a/xtask/src/bench.rs b/xtask/src/bench.rs
+index 5159325..8a134ff 100644
+--- a/xtask/src/bench.rs
++++ b/xtask/src/bench.rs
+@@ -884,6 +884,30 @@ fn measure_cells(
+         vsock: None,
+         leave_free: true,
+     };
++    if let Ok(minutes) = std::env::var("AGENT_MINUTES") {
++        let sh = |s: &str| drop(std::process::Command::new("sudo").args(["-n", "sh", "-c", s]).output());
++        let end = std::time::Instant::now() + std::time::Duration::from_secs(60 * minutes.parse::<u64>().unwrap());
++        let (mut boot, mut kept) = (0, [0, 0]);
++        while std::time::Instant::now() < end {
++            boot += 1;
++            sh("cd /sys/kernel/tracing && echo 0 > tracing_on && echo > trace && echo 32768 > buffer_size_kb && echo 1 > events/sched/sched_switch/enable && echo 1 > events/sched/sched_waking/enable && echo 1 > tracing_on");
++            let out = vmm::run(opts.vmms[0], &guest, run_opts);
++            sh("echo 0 > /sys/kernel/tracing/tracing_on");
++            let text = match out { Ok(o) => o.output, Err(e) => { println!("ERR {boot} {}", e.lines().next().unwrap_or("")); continue } };
++            let line = text.lines().find(|l| l.starts_with("rhizo-turns ")).unwrap_or("none").to_string();
++            let model = line.rsplit('[').next().unwrap_or("").trim_end_matches(']').to_string();
++            let mut v: Vec<u64> = model.split(", ").filter_map(|x| x.trim().parse().ok()).collect();
++            v.sort_unstable();
++            let mid = v.get(v.len() / 2).copied().unwrap_or(0);
++            let slow = usize::from(mid > 700_000);
++            println!("BOOT {boot} slow={slow} median={mid} {line}");
++            if kept[slow] < [3, 6][slow] {
++                kept[slow] += 1;
++                sh(&format!("mkdir -p /tmp/traces; gzip < /sys/kernel/tracing/trace > /tmp/traces/{}-{boot}.gz; chmod -R a+rX /tmp/traces", ["quick", "slow"][slow]));
++            }
++        }
++        return Ok(());
++    }
+     let mut pt_frames = None;
+     let mut snapshot_bytes = None;
+     let mut diff_bytes = None;

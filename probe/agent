@@ -1,0 +1,6 @@
+workload.agent_cpython_model_us on Cloud Hypervisor, runner class 6973P-C.
+Boots that run only the agent, with the host's scheduler traced (who waits for a
+CPU, how long, and what runs beside). Firecracker as the control.
+A boot is slow when the median of its turns' model time is over 700 us.
+The cause of chat.turn_us holds here if in slow turns a thread of the round trip
+is runnable but off its CPU for the extra time while the vCPU runs on the sibling.
