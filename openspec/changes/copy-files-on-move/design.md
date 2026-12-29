@@ -23,7 +23,9 @@ cuts nothing.
 
 One function copies from a given place on: the next record or block, until it
 is told to stop. At an end by parts (`tree-in-parts`) a part stops after 5 ms
-between two of them and keeps the place. The cell stands still from the first
+between two of them and keeps the place. The search for the next one stops too,
+after about 64 looks, as most of a large file can be a template's. Which
+templates have a file is looked up once for each file. The cell stands still from the first
 part to the last, and is not forked meanwhile, so what is copied stays its own.
 Cells that stay behind run: what they write in between is theirs, and the cell
 that leaves keeps the bytes of before.

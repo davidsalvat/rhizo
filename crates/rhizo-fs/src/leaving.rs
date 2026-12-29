@@ -13,14 +13,20 @@ pub struct Leaving {
     block: usize,
 }
 
-/// What [`Fs::next_shared`] found others hold.
+/// What [`Fs::next_shared`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
-    /// A record, for [`Tables::own_record`].
+    /// A record others hold, for [`Tables::own_record`].
     Record,
-    /// A block of a file, for [`Tables::own_block`].
+    /// A block of a file others hold, for [`Tables::own_block`].
     Block,
+    /// Nothing among as many as one call looks at: ask again.
+    More,
 }
+
+/// How many records and blocks one call of [`Fs::next_shared`] looks at,
+/// those of the templates it compares them with too.
+pub(crate) const LOOKS: usize = 64;
 
 /// The files of templates, there or [ended](HeldFiles): what a cell shares
 /// with one stays shared until the last cell lets go of it, so no cell has to
@@ -28,8 +34,12 @@ pub enum Next {
 /// anything left its domain, nothing is held.
 #[derive(Debug)]
 pub struct Templates<'a> {
-    pub there: Vec<&'a Fs>,
-    pub ended: &'a [HeldFiles],
+    there: Vec<&'a Fs>,
+    ended: &'a [HeldFiles],
+    /// The file its [`records`](Self::records) are of.
+    file: Option<usize>,
+    /// What each template that has a file of that number has there.
+    records: Vec<&'a Arc<Inode>>,
 }
 
 impl Leaving {
@@ -39,21 +49,38 @@ impl Leaving {
     }
 }
 
-impl Templates<'_> {
-    /// The records each has of inode `ino`: a copy's files keep their
-    /// numbers.
-    fn records(&self, ino: usize) -> impl Iterator<Item = &Arc<Inode>> {
-        let there = self.there.iter().filter_map(move |fs| fs.inodes.get(ino));
-        let ended = self.ended.iter().filter_map(move |held| held.record(ino));
-        there.flatten().chain(ended)
+impl<'a> Templates<'a> {
+    pub fn new(there: Vec<&'a Fs>, ended: &'a [HeldFiles]) -> Self {
+        Self {
+            there,
+            ended,
+            file: None,
+            records: Vec::new(),
+        }
     }
 
-    fn have_record(&self, ino: usize, record: &Arc<Inode>) -> bool {
-        matches!(record.node, Node::File(_)) && self.records(ino).any(|r| Arc::ptr_eq(r, record))
+    /// Looks up the records of file `ino`, once while its blocks are gone
+    /// over: a copy's files keep their numbers. Returns how many templates it
+    /// asked.
+    fn turn_to(&mut self, ino: usize) -> usize {
+        if self.file == Some(ino) {
+            return 0;
+        }
+        self.file = Some(ino);
+        self.records.clear();
+        let there = (self.there.iter()).filter_map(|fs| fs.inodes.get(ino)?.as_ref());
+        let ended = self.ended.iter().filter_map(|held| held.record(ino));
+        let files = |r: &&Arc<Inode>| matches!(r.node, Node::File(_));
+        self.records.extend(there.chain(ended).filter(files));
+        self.there.len() + self.ended.len()
     }
 
-    fn have_block(&self, ino: usize, b: usize, block: &Shared) -> bool {
-        self.records(ino).any(|r| match &r.node {
+    fn have_record(&self, record: &Arc<Inode>) -> bool {
+        self.records.iter().any(|r| Arc::ptr_eq(r, record))
+    }
+
+    fn have_block(&self, b: usize, block: &Shared) -> bool {
+        self.records.iter().any(|r| match &r.node {
             Node::File(f) => matches!(f.blocks.get(b), Some(Some(t)) if Arc::ptr_eq(t, block)),
             _ => false,
         })
@@ -63,38 +90,75 @@ impl Templates<'_> {
 impl Fs {
     /// Goes on from `at` to what the cell is to copy next before it leaves
     /// its domain, its tables being its own; `None` if nothing is left. Not
-    /// what `templates` hold, nor public files.
-    pub fn next_shared(&self, at: &mut Leaving, templates: &Templates<'_>) -> Option<Next> {
+    /// what `templates` hold, nor public files. It looks at about [`LOOKS`],
+    /// and at one at least, so that who copies can stop where there is little
+    /// to copy.
+    pub fn next_shared(&self, at: &mut Leaving, templates: &mut Templates<'_>) -> Option<Next> {
+        let mut looks = 0;
         while let Some(slot) = self.inodes.get(at.at) {
+            looks += 1;
             if let Some(record) = slot
-                && !matches!(&record.node, Node::File(f) if f.public)
-                && !templates.have_record(at.at, record)
+                && let Some(found) = shared_of(record, at, templates, &mut looks)
             {
-                if copies::is_held(record) {
-                    return Some(Next::Record);
-                }
-                if let Node::File(f) = &record.node {
-                    while let Some(slot) = f.blocks.get(at.block) {
-                        if let Some(block) = slot
-                            && held_elsewhere(block)
-                            && !templates.have_block(at.at, at.block, block)
-                        {
-                            return Some(Next::Block);
-                        }
-                        at.block += 1;
-                    }
-                }
+                return Some(found);
             }
             (at.at, at.block) = (at.at + 1, 0);
+            if looks >= LOOKS {
+                return Some(Next::More);
+            }
         }
         while let Some(slot) = self.objects.get(at.at - self.inodes.len()) {
             if slot.as_ref().is_some_and(copies::is_held) {
                 return Some(Next::Record);
             }
             at.at += 1;
+            looks += 1;
+            if looks >= LOOKS {
+                return Some(Next::More);
+            }
         }
         None
     }
+}
+
+/// [`Fs::next_shared`] in `record`, that of the inode `at` is at.
+fn shared_of(
+    record: &Arc<Inode>,
+    at: &mut Leaving,
+    templates: &mut Templates<'_>,
+    looks: &mut usize,
+) -> Option<Next> {
+    let file = match &record.node {
+        Node::File(f) if f.public => return None,
+        Node::File(f) => Some(f),
+        _ => None,
+    };
+    if file.is_some() {
+        *looks += templates.turn_to(at.at);
+        if templates.have_record(record) {
+            return None;
+        }
+    }
+    if copies::is_held(record) {
+        return Some(Next::Record);
+    }
+    let file = file?;
+    while let Some(slot) = file.blocks.get(at.block) {
+        *looks += 1;
+        if let Some(block) = slot
+            && held_elsewhere(block)
+        {
+            if !templates.have_block(at.block, block) {
+                return Some(Next::Block);
+            }
+            *looks += templates.records.len();
+        }
+        at.block += 1;
+        if *looks >= LOOKS {
+            return Some(Next::More);
+        }
+    }
+    None
 }
 
 impl Tables {

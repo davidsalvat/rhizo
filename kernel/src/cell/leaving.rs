@@ -41,11 +41,9 @@ impl Host {
                 None => Owned::All,
             };
         };
-        let templates = Templates {
-            there: self.templates.iter().map(|(_, fs, _)| fs).collect(),
-            ended: &self.published.files,
-        };
-        let done = own_files(&mut live, at, &templates, late);
+        let there = self.templates.iter().map(|(_, fs, _)| fs).collect();
+        let mut templates = Templates::new(there, &self.published.files);
+        let done = own_files(&mut live, at, &mut templates, late);
         self.requeue(live, wake);
         done
     }
@@ -54,7 +52,7 @@ impl Host {
 fn own_files(
     live: &mut Live,
     at: &mut Leaving,
-    templates: &Templates<'_>,
+    templates: &mut Templates<'_>,
     late: impl Fn() -> bool,
 ) -> Owned {
     // It has all that already: its limit refuses none of it.
@@ -72,12 +70,13 @@ fn own_files(
         let own = match next {
             Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
             Next::Block => own_block(live, at),
+            Next::More => true,
         };
         if !own {
             return Owned::NoMemory;
         }
         if late() {
-            return Owned::Part; // one at least is done
+            return Owned::Part; // it went on, by one at least
         }
     }
     live.fs.forget_others();

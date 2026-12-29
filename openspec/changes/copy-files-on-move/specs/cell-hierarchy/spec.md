@@ -6,7 +6,8 @@
 A cell that joins another domain SHALL take copies of its files, as of its
 pages, public files and what a template holds excepted. A memory limit SHALL
 NOT refuse them, as what a cell shares counts already. At an end by parts the
-kernel SHALL stop between two blocks once a part's time is over, and cells
+kernel SHALL stop between two blocks once a part's time is over, whether it
+copies them or passes them over, and cells
 that stay behind SHALL run between parts. Bytes they write SHALL NOT reach the
 cell that leaves.
 

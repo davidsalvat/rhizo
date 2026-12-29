@@ -1,6 +1,7 @@
 //! Tests of what a cell copies before it goes to another domain (module
 //! `leaving`).
 
+use super::leaving::LOOKS;
 use super::*;
 use proptest::prelude::*;
 
@@ -15,10 +16,9 @@ const RW: OpenFlags = OpenFlags {
     nofollow: false,
 };
 
-const NONE: Templates<'static> = Templates {
-    there: Vec::new(),
-    ended: &[],
-};
+fn none() -> Templates<'static> {
+    Templates::new(Vec::new(), &[])
+}
 
 fn encoded(fs: &Fs) -> Vec<u8> {
     let mut out = Vec::new();
@@ -37,7 +37,7 @@ fn write(fs: &mut Fs, path: &[u8], at: usize, byte: u8) {
 }
 
 /// Copies all `fs` is to copy; how many records and blocks.
-fn leave(fs: &mut Fs, templates: &Templates<'_>) -> (usize, usize) {
+fn leave(fs: &mut Fs, templates: &mut Templates<'_>) -> (usize, usize) {
     if fs.is_shared() {
         fs.own();
     }
@@ -52,6 +52,7 @@ fn leave(fs: &mut Fs, templates: &Templates<'_>) -> (usize, usize) {
                 assert!(fs.own_block(&at));
                 blocks += 1;
             }
+            Next::More => {}
         }
     }
     fs.forget_others();
@@ -103,7 +104,7 @@ proptest! {
         }
         while let Some(mut fs) = cells.pop() {
             let before: Vec<_> = cells.iter().chain([&fs]).map(encoded).collect();
-            leave(&mut fs, &NONE);
+            leave(&mut fs, &mut none());
             let after: Vec<_> = cells.iter().chain([&fs]).map(encoded).collect();
             prop_assert_eq!(before, after);
             prop_assert!(cells.iter().all(|c| in_common(c, &fs) == 0));
@@ -132,11 +133,8 @@ fn what_a_template_holds_stays_shared() {
             (true, true) => (None, Some(template.leave_shared().0)),
             (true, false) => (None, None),
         };
-        let templates = Templates {
-            there: there.iter().collect(),
-            ended: ended_files.as_slice(),
-        };
-        let (_, blocks) = leave(&mut fork, &templates);
+        let mut templates = Templates::new(there.iter().collect(), ended_files.as_slice());
+        let (_, blocks) = leave(&mut fork, &mut templates);
         assert_eq!(
             blocks,
             if held { 1 } else { 6 },
@@ -144,6 +142,49 @@ fn what_a_template_holds_stays_shared() {
         );
         assert_eq!(in_common(&fork, &cell), if held { 5 } else { 0 });
         assert_eq!(encoded(&fork), encoded(&cell));
+    }
+}
+
+/// The search gives its place back every so many blocks, however many
+/// templates hold what it passes, and goes on from there with templates
+/// looked up again, as after a part.
+#[test]
+fn the_search_stops_however_little_there_is_to_copy() {
+    const BLOCKS: usize = 1000;
+    let mut template = Fs::new();
+    template.write_file(b"/a", &[1; BLOCKS * BLOCK]).unwrap();
+    // Others of other files; more of them than one call looks at.
+    let others: Vec<Fs> = (0..2 * LOOKS).map(|_| Fs::new()).collect();
+    let mut cell = template.clone();
+    write(&mut cell, b"/a", BLOCKS - 1, 2);
+    let fork = cell.clone();
+    cell.own();
+    for more in [0, others.len()] {
+        let mut cell = cell.clone();
+        cell.own();
+        let there = || (others[..more].iter()).chain([&template]).collect();
+        let (mut at, mut calls, mut blocks) = (Leaving::default(), 0, 0);
+        loop {
+            let from = at;
+            let mut templates = Templates::new(there(), &[]);
+            let Some(next) = cell.next_shared(&mut at, &mut templates) else {
+                break;
+            };
+            calls += 1;
+            let passed = at.block().saturating_sub(from.block());
+            assert!(passed <= LOOKS, "{passed} blocks at once");
+            match next {
+                Next::Record => assert_eq!(cell.unasked(|fs| fs.own_record(&at)), Ok(())),
+                Next::Block => {
+                    assert!(cell.own_block(&at));
+                    blocks += 1;
+                }
+                Next::More => assert_ne!(at, from, "it goes on"),
+            }
+        }
+        assert_eq!(blocks, 1, "all but one are the template's");
+        assert!(calls > BLOCKS / LOOKS, "{calls} calls");
+        assert_eq!(in_common(&cell, &fork), BLOCKS - 1);
     }
 }
 
@@ -162,7 +203,7 @@ fn who_left_and_who_stays_learn_nothing_more() {
         } else {
             &mut copy
         };
-        leave(leaves, &NONE);
+        leave(leaves, &mut none());
         if source_leaves {
             assert_eq!((copy.lent_back(), copy.lent()), (1000, 0), "it left");
         } else {

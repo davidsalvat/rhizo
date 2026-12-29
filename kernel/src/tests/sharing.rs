@@ -509,6 +509,12 @@ fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
     let mut a = spawn(&mut host, "scoped", args);
     until_asleep_with(&mut host, a, b"ready\n");
     assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
+    if origin == Origin::Fork {
+        for n in 0..300 {
+            // For the search to stop among: nothing of them is copied.
+            assert!(host.write_file(a, alloc::format!("/{n}").as_bytes(), b"x"));
+        }
+    }
     if origin == Origin::Gone {
         assert!(host.freeze(a));
         let copy = host.spawn_from_template(a, true, true).expect("copy");
@@ -527,15 +533,16 @@ fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
         WALK_NS.store(0, Ordering::Relaxed); // a block or a cell a part
     }
     assert!(host.kill(parent));
-    let mut parts = 0;
+    let (mut parts, mut in_files) = (0, 0);
     while host.go_on_walks().is_some() {
         host.step();
         parts += 1;
+        in_files += usize::from(host.copying_files().is_some());
     }
     WALK_NS.store(ns, Ordering::Relaxed);
     assert!(
-        !by_parts || origin == Origin::Fork || parts > 256,
-        "{parts} parts"
+        !by_parts || in_files > if origin == Origin::Fork { 2 } else { 256 },
+        "{in_files} of {parts} parts stopped in the files"
     );
     assert_ne!(host.domain(a), host.domain(b));
     if let Some(id) = template {
