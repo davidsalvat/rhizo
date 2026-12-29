@@ -1,6 +1,6 @@
-module.add_us and module.add_numpy_us at d7d6c1d (before #1029), f057b34 (main) and
-6d483eb (its mend), and the last two with every function on a line of 64 bytes (a-).
-Only the packages' kernel runs, nine rounds in turns on one machine. Deciding
-figure: module.add_numpy_us of 6d483eb within 3 % of d7d6c1d or below, geometric mean
-over the VMMs within a round, median over a machine's rounds, and the aligned pair
+The final shape of the mend of module.add_us and module.add_numpy_us, with main as it
+is now: d7d6c1d (before #1029), 6439742 (main), a6bcb2f (the mend on it), and the last two with
+every function on a line of 64 bytes (a-). Five rounds in turns on two machines.
+Deciding figure: module.add_numpy_us of a6bcb2f within 3 % of d7d6c1d or below, geometric
+mean over the VMMs within a round, median over a machine's rounds, and the aligned pair
 agrees with the pair as built.

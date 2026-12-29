@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4]
+        n: [1, 2]
     steps:
       - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
       - uses: actions/checkout@v4
@@ -31,7 +31,7 @@ jobs:
             f=../$k/xtask/src/bench.rs; test "$(grep -c 'measure_runtime(opts, &mut metrics, &mut skipped, &NODE)' $f)" = 2
             sed -i '0,/measure_runtime(opts, &mut metrics, &mut skipped, &NODE)/s//measure_runtime(opts, \&mut metrics, \&mut skipped, \&NUMPY)/' $f
           done
-          for i in $(seq 0 8); do for j in $(seq 0 $((n-1))); do
+          for i in $(seq 0 4); do for j in $(seq 0 $((n-1))); do
               k=${all[$(( (i % 2 ? j : n-1-j) ))]}; unset CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS
               case $k in a-*) export CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS='-C relocation-model=static -C llvm-args=--align-all-functions=6' ;; esac
               [ $SECONDS -gt 6000 ] && continue
