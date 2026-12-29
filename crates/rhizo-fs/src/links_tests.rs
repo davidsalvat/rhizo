@@ -16,6 +16,7 @@ const READ: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 const NEW: OpenFlags = OpenFlags {
     write: true,
@@ -927,4 +928,57 @@ fn a_forged_mark_is_refused() {
     let mut back = Fs::decode(&bytes).unwrap();
     back.attach(0, &volume, true).unwrap();
     assert_eq!(read(&mut back, b"/w/l"), Err(Error::CrossDevice));
+}
+
+/// A link itself, opened with `O_PATH` and not followed, in a cell's own
+/// files, in a snapshot view and in a live one: described and read as a link,
+/// also once its name is gone, and kept by a snapshot; without `O_PATH` a file
+/// that says one is open is refused.
+#[test]
+fn a_link_is_opened_itself() {
+    let mut other = Fs::new();
+    other.put_file(b"/d/f", b"").unwrap();
+    other.symlink(b"f", None, b"/d/l").unwrap();
+    let view = other.snapshot(b"/d").unwrap();
+    let lock = |t| -> Box<dyn Lock> { Box::new(Mutex::new(Tree::new(t))) };
+    let volume = other.share(b"/d", lock).unwrap();
+    let mut fs = Fs::new();
+    fs.symlink(b"/none", None, b"/l").unwrap();
+    fs.mount_snapshot(b"/s", &view).unwrap();
+    fs.mount_live(b"/v", &volume, true).unwrap();
+    let itself = OpenFlags {
+        nofollow: true,
+        ..READ
+    };
+    let mut open = Vec::new();
+    for (path, target) in [("/l", &b"/none"[..]), ("/s/l", b"f"), ("/v/l", b"f")] {
+        let path = path.as_bytes();
+        assert_eq!(fs.open(None, path, itself, 0), Err(Error::Loop));
+        let fd = fs.open(None, path, itself, O_PATH_FLAG).unwrap();
+        let stat = fs.fstat(fd).unwrap().unwrap();
+        assert_eq!((stat.kind, stat.size), (Kind::Link, target.len() as u64));
+        assert_eq!(fs.lstat(None, path), Ok(stat));
+        assert_eq!(fs.readlink(None, path), Ok(target.to_vec()));
+        assert_eq!(fs.readlink(Some(fd), b""), Ok(target.to_vec()));
+        open.push((fd, target));
+    }
+    fs.unlink(None, b"/l", false).unwrap();
+    fs.unlink(None, b"/v/l", false).unwrap();
+    for &(fd, target) in &open {
+        assert_eq!(fs.readlink(Some(fd), b""), Ok(target.to_vec()));
+    }
+    let bytes = encoded(&fs);
+    let back = Fs::decode(&bytes).unwrap();
+    for &(fd, target) in &open[..2] {
+        assert_eq!(back.readlink(Some(fd), b""), Ok(target.to_vec()));
+    }
+    let flags = O_PATH_FLAG.to_le_bytes();
+    let at = bytes.windows(4).position(|w| w == flags).unwrap();
+    let mut forged = bytes;
+    forged[at..at + 4].fill(0);
+    assert!(Fs::decode(&forged).is_err());
+    for (fd, _) in open {
+        fs.close(fd).unwrap();
+    }
+    assert!(fs.readlink(None, b"/s/l").is_ok());
 }

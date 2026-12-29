@@ -392,6 +392,7 @@ const READ: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 const CREATE: OpenFlags = OpenFlags {
     write: true,

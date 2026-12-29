@@ -1,6 +1,7 @@
 //! Files (H8).
 
 use super::*;
+use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -12,6 +13,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_files_are_inherited),
     ktest_case!(file_data_takes_its_own_size),
     ktest_case!(device_files_are_as_on_linux),
+    ktest_case!(links_are_as_on_linux),
+    ktest_case!(links_cannot_pass_a_cells_memory),
+    ktest_case!(calls_on_links_stay_in_a_shared_directory),
     ktest_case!(locks_are_as_on_linux),
     ktest_case!(locks_go_with_a_cells_files),
 ];
@@ -96,6 +100,68 @@ fn open_file_survives_suspend_and_resume() {
         assert!(resumes >= 4, "suspended {resumes} times");
         assert_eq!(output, b"ready\nown ok\n");
     }
+}
+
+/// Spec `linux-abi`, "Calls on symbolic links".
+fn links_are_as_on_linux() {
+    assert_no_leak("links");
+}
+
+/// A cell that makes links with targets of 4,000 bytes until refused gets
+/// `ENOSPC` at its memory limit, far from the bound on their number; one it
+/// removes makes room for one, and all its memory comes back.
+fn links_cannot_pass_a_cells_memory() {
+    fn round() {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "links", &[b"fill"]);
+        let quota = Quota {
+            memory: 8 << 20,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(id, quota, 1), "room for its limit");
+        host.run(|h| h.finished(id).is_some());
+        let refused = "ENOSPC\nok ok ENOSPC\n".into();
+        assert_eq!(ended(&host, id), (Ending::Exit(0), refused));
+    }
+    round();
+    let before = memory_balance();
+    round();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `files`, "Links in shared directories", through the calls: a cell
+/// makes links in a directory another shares with it. Those that lead out
+/// open nothing for either, also with `O_CREAT`, which makes nothing outside;
+/// not followed, they are links for both.
+fn calls_on_links_stay_in_a_shared_directory() {
+    let mut host = Host::new();
+    let owner = spawn(&mut host, "links", &[b"open", b"/work"]);
+    let other = spawn(&mut host, "links", &[b"plant", b"/w"]);
+    assert!(host.write_file(owner, b"/work/a", b"in"));
+    for id in [owner, other] {
+        assert!(host.write_file(id, b"/secret", b"mine"));
+    }
+    let v = host.share_view(owner, b"/work", 1 << 20).expect("shared");
+    host.grant_view(v, other, b"/w", true, b"work")
+        .expect("granted");
+    host.run(|_| false);
+    let line = |(name, read, make): (&str, &str, &str)| {
+        alloc::format!(
+            "{name}: read {read}, O_CREAT {make}, O_NOFOLLOW ELOOP, \
+             O_CREAT | O_NOFOLLOW ELOOP, O_CREAT | O_EXCL EEXIST, itself link\n"
+        )
+    };
+    let (out, new) = (("out", "EXDEV", "EXDEV"), ("new", "EXDEV", "EXDEV"));
+    let says = |up| [out, up, new, ("in", "ok", "ok")].map(line).concat();
+    // Up from the root of a view is its root: the name is one of the view.
+    assert_eq!(
+        ended(&host, other),
+        (Ending::Exit(0), says(("up", "ENOENT", "ok")))
+    );
+    assert_eq!(
+        ended(&host, owner),
+        (Ending::Exit(0), says(("up", "EXDEV", "EXDEV")))
+    );
 }
 
 /// Spec `linux-abi`, "File lock calls" and "Waiting for a lock".
