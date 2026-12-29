@@ -597,7 +597,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         let stays = self.queues[cpu].is_empty() && allowed & 1 << cpu != 0;
         let cpu = match stays {
             true => cpu,
-            false => self.share.woken(cpu, key, allowed),
+            false => self.share.after(cpu, key, allowed).0,
         };
         self.enqueue(cpu, key, entry);
     }
