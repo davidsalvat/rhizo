@@ -911,9 +911,6 @@ pub struct Fair {
     /// Whether the last pick was over several queues: a domain's clocks on
     /// them go on as one.
     joint: bool,
-    /// The CPUs whose load was nothing and is not now, one bit each: their
-    /// [`Clock::pace`] is of another time ([`Fair::settle`]).
-    fresh: u64,
     /// The [`reciprocal`] of what all the queues of that pick weigh.
     all: u64,
     stamp: u32,
@@ -935,7 +932,6 @@ impl Share for Fair {
             spent: Vec::new(),
             sooner: Vec::new(),
             joint: false,
-            fresh: 0,
             all: 0,
             stamp: 0,
             passed: 0,
@@ -1691,9 +1687,6 @@ impl Fair {
         if self.clocks.len() == 1 || self.joint && allowed & 1 << cpu != 0 {
             return (cpu, false);
         }
-        if self.fresh & allowed != 0 {
-            self.settle(allowed);
-        }
         let (mut light, mut low) = (cpu, u64::MAX);
         if allowed & 1 << cpu != 0 {
             low = self.clocks[cpu].load;
@@ -1865,11 +1858,7 @@ impl Fair {
             if load != lane.account.weight {
                 lane.account.reweigh(load, clock.vtime, self.longest);
             }
-            if was == 0 {
-                comes |= 1 << q;
-                // The only part there: the CPU had no load.
-                self.fresh |= u64::from(clock.load == load) << q;
-            }
+            comes |= u64::from(was == 0) << q;
         }
         while comes != 0 {
             dom.come(comes.trailing_zeros() as usize, &self.clocks);
@@ -1895,22 +1884,6 @@ impl Fair {
         let dom = &self.domains[*dom as usize];
         let (share, busy) = (account.share, dom.busy + account.share);
         part(dom.weight, share, busy, self.clocks.len())
-    }
-
-    /// The CPUs of `allowed` that had no load and have some now go on at
-    /// the pace of the furthest of the others.
-    #[cold]
-    #[inline(never)]
-    fn settle(&mut self, allowed: u64) {
-        let (fresh, clocks) = (self.fresh, self.clocks.iter().enumerate());
-        let others = clocks.filter(|(c, k)| allowed & !fresh & 1 << c != 0 && k.load != 0);
-        let most = others.map(|(_, k)| k.pace()).reduce(later);
-        for (c, clock) in self.clocks.iter_mut().enumerate() {
-            if allowed & fresh & 1 << c != 0 {
-                clock.set_pace(most.unwrap_or(0));
-            }
-        }
-        self.fresh &= !allowed;
     }
 
     /// Charges `ns` of CPU time on `cpu` to the cell at `i` and its
@@ -3677,6 +3650,8 @@ mod fair_shares {
         on: Vec<u64>,
         /// How many times each ran on another CPU than the last time.
         moves: Vec<u32>,
+        /// The longest each waited from when it woke until it ran, in slices.
+        wait: Vec<f64>,
     }
 
     /// Runs the entries of `s` from slice `from` to slice `until`. Each runs
@@ -3697,6 +3672,7 @@ mod fair_shares {
         let mut left: Vec<u64> = habits.iter().map(|h| h.0).collect();
         let (mut got, mut on) = (vec![0u64; n], vec![0u64; n]);
         let (mut last, mut moves) = (vec![usize::MAX; n], vec![0; n]);
+        let (mut due, mut wait) = (vec![0; n], vec![0u64; n]);
         loop {
             let cpu = (0..cpus).min_by_key(|&c| ends[c].0).expect("a CPU");
             let (now, ns, ran) = ends[cpu];
@@ -3712,14 +3688,23 @@ mod fair_shares {
                     left[i] = run;
                     s.charge(cpu, k, ns, now);
                     s.sleep(k, now + nap);
+                    due[i] = now + nap;
                 } else {
                     s.requeue_charged(cpu, k, || (ns, now));
                 }
             }
             s.wake_due(waker, now, |_| ());
+            for due in due
+                .iter_mut()
+                .filter(|due| **due <= now && **due != 0 && **due < u64::MAX / 2)
+            {
+                *due = u64::MAX - now;
+            }
             let next = s.next(cpu, now);
             let ns = next.map_or(50_000, |k| {
                 let i = k as usize;
+                let woke = u64::MAX - core::mem::replace(&mut due[i], 0);
+                wait[i] = wait[i].max(now.saturating_sub(woke));
                 moves[i] += u32::from(last[i] != cpu && last[i] != usize::MAX);
                 (last[i], on[i]) = (cpu, on[i] | 1 << cpu);
                 match habits[i].1 {
@@ -3738,6 +3723,7 @@ mod fair_shares {
             got: got.collect(),
             on,
             moves,
+            wait: wait.iter().map(|&w| w as f64 / SLICE_NS as f64).collect(),
         }
     }
 
@@ -3783,6 +3769,38 @@ mod fair_shares {
                     "of {due}, {can}, {case}"
                 );
                 assert!(least(others) >= 0.75 * due, "the busy ones, {case}");
+            }
+        }
+    }
+
+    /// A light cell that wakes on the CPU of a heavy one waits a few slices at
+    /// most, however little it runs and whether or not that CPU looked for a
+    /// better one just before.
+    #[test]
+    fn a_cell_that_wakes_beside_a_heavy_one_runs_soon() {
+        const US: u64 = 1000;
+        let habits = [
+            (5, 100),
+            (5, 3000),
+            (100, 1000),
+            (400, 7000),
+            (1000, 13_000),
+        ];
+        for (cpus, busy, light) in [(4, 4, 1), (4, 8, 4), (4, 4, 12), (8, 8, 4), (8, 8, 12)] {
+            for (run, nap) in habits {
+                let weights = [10_000].into_iter().chain((0..busy + light).map(|_| 100));
+                let mut s = roots(cpus, weights);
+                let habit = |k| {
+                    if k <= busy {
+                        (0, 0)
+                    } else {
+                        (run * US, nap * US)
+                    }
+                };
+                let habits: Vec<_> = (0..=busy + light).map(habit).collect();
+                let seen = side(&mut s, cpus, &habits, 0, (0, 4000));
+                let wait = seen.wait.iter().copied().fold(0.0, f64::max);
+                assert!(wait <= 3.0, "{cpus} {busy} {light} {run} {nap}: {wait}");
             }
         }
     }
@@ -3920,6 +3938,25 @@ mod fair_shares {
         let seen = side(&mut s, 4, &[(0, 0); 8], 0, (1000, 1100));
         assert!(least(&seen.got) >= 0.45, "{:?}", seen.got);
         assert!(seen.moves.iter().sum::<u32>() <= 8, "{:?}", seen.moves);
+    }
+
+    /// A CPU whose own cells are gone, and that takes one that waits for
+    /// another, has no weight to go by: its clock stays.
+    #[test]
+    fn a_clock_without_weights_stays() {
+        let mut s = roots(2, [100, 100, 100, 100]);
+        for now in 1..=2 {
+            let k = s.next(0, now).expect("its own");
+            s.charge(0, k, SLICE_NS, now);
+            s.sleep(k, 1 << 60);
+        }
+        let before = s.shares().clocks[0].vtime;
+        let k = s.next(0, 3).expect("the other's");
+        s.charge(0, k, SLICE_NS, 4);
+        assert_eq!(s.shares().clocks[0].load, 0);
+        assert_eq!(s.shares().clocks[0].vtime, before);
+        s.requeue(0, k);
+        assert_ne!(s.shares().clocks[0].load, 0);
     }
 
     /// The CPU of a heavy cell falls behind for good, but never by so much
