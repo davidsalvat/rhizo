@@ -122,6 +122,13 @@ impl Host {
         self.change_counted(id, adds, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 
+    /// Makes `path` a link to `target` in live cell `id`'s files.
+    #[cfg(feature = "ktest")]
+    pub fn make_link(&mut self, id: u32, target: &[u8], path: &[u8]) -> bool {
+        let made = self.with_live(id, |l| l.fs.unasked(|t| t.symlink(target, None, path)));
+        made == Some(Ok(()))
+    }
+
     /// The contents of file `path` in live cell `id`'s files, as the cell
     /// reads them (through its views); `None` if the cell is not live.
     #[cfg(feature = "ktest")]

@@ -78,8 +78,113 @@ file and another load of the whole image. For `python -c ...` that is wrong,
 and D7 mends it. It comes later because it needs a protocol version, and
 this does not.
 
+### From the tree to a template
+
+All of this is `rhizo`'s, before a byte is sent, and an error in any step
+refuses the image.
+
+1. **Files.** The tree goes into an empty `rhizo_fs::Fs`: directories, files,
+   links. A hard link is a copy (D2). `Fs` has the kernel's own bounds and
+   refuses what passes them.
+2. **`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`** replace the image's,
+   a link at that name removed and not followed. `hosts` has `localhost` and
+   the name `rhizo`, which `uname` gives too. `resolv.conf` has the addresses
+   of `--dns <address>` and is empty without: a resolver is a way out in
+   names, so it is asked for, and `--dns` opens nothing in the egress policy.
+   It takes addresses only. If the policy given does not let the cell reach
+   port 53 of one by UDP, `rhizo` says so in one line and goes on.
+   `--file` writes come after these.
+3. **The working directory** is made if missing, as Docker does, `/` without
+   one.
+4. **The command.** The image's `ENTRYPOINT`, then the caller's words or else
+   the image's `CMD`; `--entrypoint` replaces the first and drops `CMD`. A
+   name without `/` is looked up in the `PATH` of the cell's environment, in
+   the tree and through its links. Without modes, the first file of that name
+   is the one. A file that starts with `#!` starts its interpreter, read by
+   the function `execve` uses; a script of a shell is refused (D8).
+5. **`/run/rhizo`** is made with `Fs::rhizo_dir`, as the kernel does for a new
+   cell. A loaded file brings its own, and the kernel makes none for it, so
+   without this step the cell would have none, or the image's. The layers
+   cannot bring one (D4). Where `/run` is a link or a file, `rhizo_dir` fails
+   and the image is refused: a link would lead programs that ask
+   `/run/rhizo/kernel` to a file the image chose. The step comes last, and
+   **`/run/rhizo` must not exist when it starts**, or the image is refused:
+   `rhizo_dir` takes over a directory it finds, with the names in it. The
+   working directory and `--file` could have made one, also through a link,
+   as `/var/run/rhizo/chan` does with the usual `/var/run` to `/run`.
+6. **The program.** `rhizo_abi::exec`, as the kernel's `spawn_file`, in a flat
+   memory of at most 512 MiB; past it, the program is too large. Then
+   `Snapshot::capture` and `export`. No code of the image runs on the host: its
+   ELF headers are read, by the reader that takes them from cells.
+
+**Hostile headers on the host.** Of the crates this runs, `rhizo-abi`,
+`rhizo-fs`, `rhizo-snapshot` and `rhizo-net` have no `unsafe`. That of
+`rhizo-cell` swaps the threads of a cell, and there is one; that of `rhizo-mm`
+is the kernel's heap and the counts of its frames, which `rhizo` does not use.
+Left are the bounded reads of `rhizo_hal::index`, sound by the check against
+the slice's length in the same function, whoever calls. The flat memory is a
+`Vec` behind checked slices, without `unsafe`: an address past its end would
+stop `rhizo`, not read or write elsewhere. A fuzz test changes bytes of a
+program: a snapshot that decodes, or an error, never a panic.
+
+**Architectures.** The part of the image for the kernel's architecture is
+taken, and an image without one is refused, naming those it has. `rhizo` on one
+architecture and its kernel on another: refused in one line.
+
+**Failures halfway.** From the load until the copy runs, the template is one of
+the command's unfinished cells, as a module's (`Unfinished`): any error, and
+`SIGINT`, `SIGTERM` or `SIGHUP`, end it before `rhizo` exits. A signal during
+the load waits for the kernel's answer, which gives the number to end. A
+transfer that breaks makes no template. `SIGKILL` leaves it, as it leaves a
+module's: `rhizo ps` lists it, and `rhizo kill` or `down` ends it. Only the
+kernel's own command of phase 3, which needs no template between two requests,
+closes that.
+
+### What crosses, and what the kernel checks
+
+One snapshot file, by `load --template`, and then `fork` with the placement of
+the command line. There is no request for images and no new trust: the kernel
+does not know that the file is of an image, and does what it does with a
+file from anyone.
+
+| In the file | Checked by the kernel, again |
+|---|---|
+| Header, machine, checksum | the format, this architecture |
+| Pages | in the cell's half, in order, no two over one another, never writable and executable |
+| Registers, heap and mapping bounds | addresses of the cell's half, and none with which entering the cell faults in the kernel |
+| Files | `Fs::decode`: every bound of D3, links with a target of 1 to 4,095 bytes, every file with as many names as it says and every directory with one |
+| Sockets, handles, volumes | there are none. A handle in a file is only a label until the host binds it, and this road binds none |
+| Place in the tree, limits, egress | not from the file: the placement of `fork` says them |
+
+### What the cell gets
+
+| | |
+|---|---|
+| Environment | the image's `ENV`, then `--env` over it. `PATH` as Docker's default if neither has one, `HOME=/root` and `HOSTNAME=rhizo` likewise. Nothing of the host's environment. Of a name given twice, the last value, once. An entry without `=` or without a name, or with a zero byte, refuses the image |
+| User | user 0, whatever `USER` says; shown as not kept (D5). The files are its own, as in every cell |
+| Ports | none from `EXPOSE`; shown as not kept. `--publish` opens one, as for any cell |
+| Volumes, health check, stop signal | none; shown as not kept |
+| Network, memory, CPU, place in the tree | the options of `run`, with their defaults: no egress |
+| Input | none: end of file, as in `run` today |
+| `--volume`, `--accel`, `--modules`, `--builder`, `--cpu-profile` | refused with `--image`: `fork` takes none of them. Phase 3 starts a cell with `run`, which does |
+
+**Random bytes.** `AT_RANDOM`, which seeds a program's stack canary, comes from
+the host's generator when the file is made, so the cells of one file have the
+same, as the copies of any template do. A program in one of them thereby
+knows the canary of another. `getrandom` is the kernel's and differs in each.
+Phase 3 starts every cell anew and ends this. **Phase 4, which takes anyone's
+image by name, does not open before that.** The addresses of the program, its
+stack and its mappings are the same too, and stay so: Rhizo gives every cell
+the same ones and has no address-space randomization.
+
+In task 2.3 the template goes once its copy runs; keeping it, and its file, comes
+with the operator's answer (task 2.4).
+
 Alternatives:
 
+- *Let the kernel make `/run/rhizo` in files it loads.* It would change what
+  every loaded file means, for something the host can do and must check
+  anyway.
 - *The kernel reads layers.* gzip, tar and JSON from strangers in the kernel.
   Never.
 - *A builder cell unpacks them.* The isolation is right, and it needs tar and
@@ -143,11 +248,56 @@ The list is not built, as it would serve few links that are only read: of
 those in `/usr`, 6 of 143 lead out in `debian:13-slim` and 10 of 172 in
 `python:3.13-slim`, all absolute, and 5 of each are programs.
 
+**Where that mark is kept.** It is only ever added: as long as the
+directory holds a link, no road takes it off. In memory it is a flag of the
+volume (`Shared::written`), in a snapshot one value of the byte that says
+whose the volume of a mount point is.
+
+| Road | What keeps the mark | Test |
+|---|---|---|
+| The view revoked, or its other cells ended | the flag of the volume; `keep_own` copies it | `a_shared_directorys_own_links_lead_out_until_another_writes` |
+| Fork, and cells made from a template | the same volume, or a copy with the same flag; a copy of the owner sets it (`is_a_copy`) | the same, and `links_of_another_stay_marked_in_a_file` |
+| Suspend and resume, the view still there | the volume is mounted again as it is | `links_of_another_stay_marked_in_a_file` |
+| Suspend and resume, no view to come back to | the byte; the files become a volume of the cell alone, marked (`forget_detached`) | the same |
+| Saved and loaded, once or more | the same byte and `forget_detached` | `what_another_wrote_stays_marked_in_a_snapshot` |
+| `--with-views` | the directory stays a marked mount point in the file (`Tables::marked`) | `links_of_another_stay_marked_in_a_file` |
+| A template loaded from a file | the road of a load | the same |
+| A bundle's members | each is a file of its own | `marked_views_stay_marked_in_files` |
+| A diff against a base (`--since`) | its files are whole in it, never a difference: the road of a file | as a file |
+| Promotion, another parent | the cell's files are not touched | none of its own |
+
+What each road makes of the three values of the byte, for a cell that has the
+directory at `/w`:
+
+| Road | 0, another cell's | 1, its own | 2, its own, written by another |
+|---|---|---|---|
+| Save | 0; no files of it in the file | 1 | 2 |
+| Load without its view (another kernel) | not there; the directory is empty | plain files of the cell | with a link: a volume of the cell alone, marked; without: plain files |
+| Load beside its view (`--with-views`, a bundle) | mounted again, 0 | mounted again, 1 | mounted again, 2 |
+| Fork | 0, for the copy too | the copy can write the source's: 2 | 2 |
+| View given to write, or a second cell that writes | 0 for who gets it | becomes 2 | 2 |
+| Promotion, another parent | as before it | as before it | as before it |
+
+A marked directory in which no link is left becomes a plain one when it is
+resumed without its view: there is nothing to refuse, and no other cell can
+write there any more.
+
+**A file is untrusted**, so each value is checked: the byte is 0 (another
+cell's volume, whose files are not in this file), 1 (its own) or 2 (its own,
+written by another). Any other is refused, and as the mark is a value of its
+own, no file can give it to a directory that is not the cell's. A file that
+says 1 where it was 2 gains nobody anything: who can write the file writes the
+links, the other files, the memory and the registers of the cell in it too,
+and needs no link to make it open `/secret`. The mark is against another cell,
+which writes in the directory and never in the file.
+
 **Programs.** A program starts only from the cell's own files, and a library is
 mapped only from them, not from a directory the cell shares live, with links
 or without (main has it so). To give `/usr` to read and go on running it, a
 cell gives a snapshot of it: the directory stays the cell's own, its links too,
-also after a fork.
+also after a fork. A marked directory stays shared in this sense for good, also
+in a cell loaded from a file: no program starts from it. The way out is to
+copy it to another directory, where the copy's links are the cell's own.
 
 Alternatives:
 
@@ -164,8 +314,14 @@ image's limit. In the six images that costs 0 to 3.8 MiB (one copy of `perl`
 in the Debian ones, 254 of a block in Alpine's). Two names of one inode wait
 for a program that needs them.
 
-`symlink(2)` is not in this change's first phases: no image needs it to
-start. `pip`, `venv` and `npm` make links, so it comes with phase 4.
+`symlink(2)` comes with the other calls (task 1.4): no image needs it to
+start, but `pip`, `venv` and `npm` make links, and with it the calls are
+tested by a program that makes its own. The name and the target are asked for
+and counted as a new file's name is.
+
+**A link open itself** (`O_PATH | O_NOFOLLOW`) is a description on the link's
+node. A snapshot keeps it; one on a link without `O_PATH` is refused when the
+file is read.
 
 ## D3. 16,384 entries
 
@@ -173,11 +329,15 @@ One constant. What it costs:
 
 - A cell that uses few files pays nothing: the tables grow with use.
 - The first change in a copy copies the table of entries, 8 bytes each and one
-  count to raise each: 31 us with the files of `python` (on the host), once per
-  copy that opens a file. At 16,384 it is 131 KB and about 90 us, by the same
-  slope.
+  count to raise each: 131 KB and 97 us for a full one (24 us at 4,096; on the
+  host), once per copy that opens a file. Its first change of a directory
+  copies that directory's entries: at most 0.3 ms more, for one that holds all
+  16,383 (0.04 ms at 4,096).
   The memory for it is asked for and counted (`bound-file-copies`), so a fork
   bomb is refused, not served.
+- Taking away a mounted copy of 16,183 files walks and frees them in one
+  step: 1.5 ms with 1,000 descriptors open in it (0.2 ms at 4,096), of a
+  10 ms slice.
 - The largest a cell can make the tables is 164 KB, 66 KB today. The names
   and targets count against its memory (`NAME_COST` and their bytes).
 
@@ -234,11 +394,14 @@ whatever a header says:
 | A long name, a long target, an entry's `pax` records | 1 MiB each | on the size stated, before they are read; then a path and a target have their own bounds |
 | A path | 4,095 bytes, 128 parts, 255 bytes a part | before it is looked up |
 | A link's target | 1 to 4,095 bytes, no zero byte | before it is kept; never looked up on the host |
-| A manifest, an index, a configuration | 4 MiB | task 2.2 |
-| Bytes on disk | 1 GiB | task 2.2 |
+| A saved image's file | 1 GiB, 4,096 entries | as its entries are listed |
+| A manifest, an index, a configuration | 4 MiB each, at most three indexes in one another | on the size the archive states, before it is read |
+| Layers as they are in the file, one named twice counted twice | 1 GiB | before the first is read |
 
 The entries read are bounded apart from the names, as a whiteout goes through
-what its directory holds. The 128 parts bound how deep a walk of the tree
+what its directory holds, but once for each layer: after that nothing of an
+earlier layer is left there. The worst archives of 65,536 entries found take
+0.24 s in a release build; without that rule, 12 s. The 128 parts bound how deep a walk of the tree
 recurses; the deepest path of `python` and `node` has 12.
 
 **One reading.** What is shown is what is used: the manifest, the
@@ -251,6 +414,15 @@ its manifest's; so are the configuration and the manifest itself, and the
 decompressed layer against the configuration's `diff_ids`. An image from a
 file says its own digests, so for it they prove that the file is whole, not
 who made it.
+
+**What names what.** `index.json` names a manifest or an index of several,
+those a configuration and layers, each by digest and size. The part for the
+kernel's architecture is chosen by what the index says, and the
+configuration must say the same. A document that is an index and a manifest
+at once is refused, as are several images in one file, two files of one name
+in it, and a file that is compressed whole. A `docker save` from before
+layouts has `manifest.json` instead: its configuration is named by its hash,
+and holds the layers' digests, so that hash is what is shown.
 
 The reader is safe Rust. From phase 4, when anyone's image comes by name, it
 runs in a child confined as the package proxy's (`confine-package-proxy`):
@@ -347,10 +519,10 @@ published, by the rules that exist.
 
 | Phase | Pull requests | A user can |
 |---|---|---|
-| 1 | links and the bound, in the kernel | nothing new; programs in cells follow links |
+| 1 | links and the bound, in the kernel | nothing new; programs in cells make and follow links |
 | 2 | `run --image FILE` | run `python:3.13-slim` from a saved file, one load per command |
 | 3 | a cell from a loaded template's files (protocol) | run any command of a loaded image in milliseconds |
-| 4 | the registry and the pin; the confined reader; `symlink(2)` | run it by name |
+| 4 | the registry and the pin; the confined reader | run it by name |
 | 5 | after `add-cell-processes`: scripts, `bash`, `node`'s entrypoint | run most images as they are |
 
 Phase 1 comes alone because no program of an image starts without links and

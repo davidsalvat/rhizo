@@ -57,6 +57,11 @@ impl<'a, R: Read> Archive<'a, R> {
         Self { from, left }
     }
 
+    /// Bytes that may still be read.
+    pub fn left(&self) -> u64 {
+        *self.left
+    }
+
     /// The next entry, once the data of the one before was taken.
     pub fn next(&mut self) -> Result<Option<Entry>, String> {
         let mut records = Records::default();

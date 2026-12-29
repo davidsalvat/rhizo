@@ -392,6 +392,7 @@ const READ: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 const CREATE: OpenFlags = OpenFlags {
     write: true,
@@ -1385,7 +1386,7 @@ fn a_volume_stays_out_of_copies_of_a_cells_files() {
     let mut bytes = Vec::new();
     m.fs.encode(&mut bytes);
     let mut copy = Fs::decode(&bytes).unwrap();
-    copy.forget_detached();
+    copy.forget_detached(|_| unreachable!("no link"));
     assert!(!copy.on_disk());
     assert!(copy.read(fd, &mut [0; 4], None).is_err());
     assert_eq!(copy.stat(None, b"/v/f").err(), Some(Error::NotFound));
@@ -1845,7 +1846,7 @@ fn files_open_on_a_volume_come_back_with_it() {
 
     assert_eq!(m.fs.kind(f), Err(Error::Io), "no volume yet");
     m.fs.attach(0, &m.volume, true).unwrap();
-    m.fs.forget_detached();
+    m.fs.forget_detached(|_| unreachable!("no link"));
     drop(parked);
     assert_eq!(rest(&mut m, f).unwrap(), b"rest");
     assert_eq!(m.read(gone), b"still");
@@ -1877,7 +1878,7 @@ fn a_file_locked_on_a_volume_does_not_come_back() {
 
     m.fs = Fs::decode(&bytes).unwrap();
     m.fs.attach(0, &m.volume, true).unwrap();
-    m.fs.forget_detached();
+    m.fs.forget_detached(|_| unreachable!("no link"));
     drop(parked);
     assert_eq!(rest(&mut m, f), Err(Error::Io));
     assert_eq!(m.read(gone), b"still");
@@ -1924,7 +1925,7 @@ fn files_open_on_a_volume_come_back_from_the_disk() {
     assert_eq!(rest(&mut m, gone), Err(Error::Io));
     assert_eq!(m.fs.getcwd().unwrap(), b"/v/d");
 
-    without.forget_detached();
+    without.forget_detached(|_| unreachable!("no link"));
     assert_eq!(without.kind(f), Err(Error::Io));
     assert!(list(&mut without, "/v").is_empty());
 }

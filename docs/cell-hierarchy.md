@@ -215,6 +215,10 @@ at a time. Cells never touch a device; they hold an accelerator handle:
   owner and the cells it was granted to.
 - A view cannot be escaped: `..` stops at its root and renames across its
   edge fail.
+- No program starts from a directory shared live, for its owner either. Once
+  another cell could write there and it holds a symbolic link, that lasts: also
+  with the view revoked, and in a cell loaded from a file. Copy the directory
+  to another place to start programs from it, or give a snapshot view instead.
 
 **Renaming files cannot signal.** Each cell has its own file tree. There
 is no shared namespace except the views someone granted on purpose.

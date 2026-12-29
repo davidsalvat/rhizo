@@ -1,5 +1,6 @@
 //! Host tests of symbolic links (task 1.1 of `add-images`).
 
+use super::view_tests::lock;
 use super::*;
 use proptest::prelude::*;
 use std::format;
@@ -15,6 +16,7 @@ const READ: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 const NEW: OpenFlags = OpenFlags {
     write: true,
@@ -757,5 +759,246 @@ proptest! {
         let (call, cell, linux) = both.last().unwrap();
         prop_assert!(same(call, cell, linux), "cell, Linux: {:?}", both);
         prop_assert_eq!(&trees[0], &trees[1], "{:?}", both);
+        // And the files a snapshot keeps are these.
+        let bytes = encoded(&fs);
+        let mut back = Fs::decode(&bytes).unwrap();
+        prop_assert_eq!(encoded(&back), bytes);
+        prop_assert_eq!(back.charged(), fs.charged());
+        let mut tree = Vec::new();
+        tree_of_cell(&mut back, ".", &mut tree);
+        prop_assert_eq!(&tree, &trees[0]);
     }
+}
+
+fn encoded(fs: &Fs) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    assert_eq!(bytes.len(), fs.encoded_len());
+    bytes
+}
+
+/// Spec `snapshots`, "Across suspend and a file": links read back as they
+/// were, of the longest target too, a view's among them, and count alike.
+#[test]
+fn links_are_encoded() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/usr/bin/sh", b"dash").unwrap();
+    fs.symlink(b"usr/bin", None, b"/bin").unwrap();
+    fs.symlink(&[b'a'; TARGET_MAX], None, b"/usr/long").unwrap();
+    let view = fs.snapshot(b"/usr").unwrap();
+    fs.mount_snapshot(b"/v", &view).unwrap();
+    let bytes = encoded(&fs);
+    let mut back = Fs::decode(&bytes).unwrap();
+    assert_eq!(encoded(&back), bytes, "one encoding");
+    assert_eq!(back.charged(), fs.charged());
+    assert_eq!(read(&mut back, b"/bin/sh").unwrap(), b"dash");
+    for at in [&b"/usr"[..], b"/v"] {
+        assert_eq!(listed(&mut back, at), listed(&mut fs, at));
+    }
+    back.unlink(None, b"/usr/long", false).unwrap();
+    assert!(back.charged() + TARGET_MAX as u64 <= fs.charged());
+}
+
+/// Files read back beside a template's count their links as they did: with
+/// the template's whole table, with some of its links and one of their own,
+/// and with one of its links gone.
+#[test]
+fn links_count_alike_beside_a_template() {
+    let mut template = Fs::new();
+    template.symlink(b"usr/bin", None, b"/bin").unwrap();
+    template.symlink(b"usr/lib", None, b"/lib").unwrap();
+    let base = Base::new(template.clone());
+    let mut more = template.clone();
+    more.symlink(b"/etc/mine", None, b"/mine").unwrap();
+    let mut fewer = template.clone();
+    fewer.unlink(None, b"/lib", false).unwrap();
+    for fs in [template, more, fewer] {
+        let back = Fs::decode_trusted_sharing(&encoded(&fs), &base).unwrap();
+        assert_eq!(back.charged(), fs.charged());
+        assert_eq!(encoded(&back), encoded(&fs));
+    }
+}
+
+/// Spec `snapshots`, "A forged target": refused, as is a link held open.
+#[test]
+fn forged_links_are_refused() {
+    let mut fs = Fs::new();
+    fs.symlink(b"/target", None, b"/l").unwrap();
+    let bytes = encoded(&fs);
+    let at = bytes.windows(7).position(|w| w == b"/target").unwrap();
+    let with = |target: &[u8]| {
+        let len = &(target.len() as u16).to_le_bytes()[..];
+        Fs::decode(&[&bytes[..at - 2], len, target, &bytes[at + 7..]].concat()).map(drop)
+    };
+    assert_eq!(with(&[b'a'; TARGET_MAX]), Ok(()));
+    let corrupt = Err(DecodeError::Corrupt);
+    for bad in [&b""[..], &[b'a'; TARGET_MAX + 1], &[b'a'; 5000], b"a\0b"] {
+        assert_eq!(with(bad), corrupt);
+    }
+    // A link's kind given to a file that a descriptor holds.
+    let mut fs = Fs::new();
+    let fd = fs.open(None, b"/f", NEW, 1).unwrap();
+    fs.write(fd, b"x", Some(0)).unwrap();
+    let mut open = encoded(&fs);
+    // Its present byte, kind and links, then size and blocks: a target of
+    // one byte in the place of the first three of its size, and no more.
+    let file = open
+        .windows(6)
+        .position(|w| w == [1, 1, 1, 0, 0, 0])
+        .unwrap();
+    let rest = open.split_off(file + 6 + 8 + 4 + 1 + BLOCK);
+    open.truncate(file);
+    open.extend_from_slice(&[1, 7, 1, 0, 0, 0, 1, 0, b'a']);
+    open.extend_from_slice(&rest);
+    assert_eq!(Fs::decode(&open).map(drop), corrupt);
+}
+
+/// Spec `snapshots`, "Links another cell may have made": a directory the
+/// cell shares, written by another, stays one whose links do not lead out
+/// when it is saved and loaded, however often, and in a copy.
+#[test]
+fn what_another_wrote_stays_marked_in_a_snapshot() {
+    let out = Err(Error::CrossDevice);
+    let saved = |writes: bool| {
+        let mut fs = Fs::new();
+        fs.put_file(b"/secret", b"mine").unwrap();
+        fs.put_file(b"/work/in", b"in").unwrap();
+        let volume = fs.share(b"/work", lock).unwrap();
+        let mut other = Fs::new();
+        other.mount_live(b"/v", &volume, writes).unwrap();
+        let by = if writes {
+            (&mut other, &b"/v"[..])
+        } else {
+            (&mut fs, &b"/work"[..])
+        };
+        for (target, name) in [(&b"/secret"[..], &b"/out"[..]), (b"in", b"/own")] {
+            by.0.symlink(target, None, &[by.1, name].concat()).unwrap();
+        }
+        encoded(&fs)
+    };
+    // Its own links go on leading out: the directory is as any other.
+    let mut fs = Fs::decode(&saved(false)).unwrap();
+    assert!(fs.marked().is_empty());
+    fs.forget_detached(lock);
+    assert_eq!(read(&mut fs, b"/work/out").unwrap(), b"mine");
+    assert!(fs.held_file(None, b"/work/in").is_ok());
+
+    let mut bytes = saved(true);
+    for _ in 0..3 {
+        let mut fs = Fs::decode(&bytes).unwrap();
+        assert_eq!(encoded(&fs), bytes, "as decoded");
+        assert_eq!(fs.marked(), [0]);
+        let mut left = fs.clone();
+        left.keep_detached(&[0]);
+        assert_eq!(encoded(&left), bytes, "kept");
+        let charged = fs.charged();
+        fs.forget_detached(lock);
+        assert_eq!(fs.charged(), charged);
+        assert!(!fs.has_detached());
+        let mut copy = fs.clone();
+        copy.is_a_copy();
+        for fs in [&mut fs, &mut copy] {
+            assert_eq!(read(fs, b"/work/out"), out);
+            assert_eq!(read(fs, b"/work/own").unwrap(), b"in");
+            // No program starts there, until it is copied elsewhere.
+            let no = Some(Error::NoDevice);
+            assert_eq!(fs.held_file(None, b"/work/in").err(), no);
+        }
+        bytes = encoded(&fs);
+    }
+    // Without a link left, there is nothing to refuse.
+    let mut fs = Fs::decode(&bytes).unwrap();
+    fs.forget_detached(lock);
+    for name in [&b"/work/out"[..], b"/work/own"] {
+        fs.unlink(None, name, false).unwrap();
+    }
+    let mut fs = Fs::decode(&encoded(&fs)).unwrap();
+    assert!(fs.marked().is_empty());
+    fs.forget_detached(lock);
+    assert!(fs.held_file(None, b"/work/in").is_ok());
+}
+
+/// The mark in a file is one of three values, and is its cell's own to say:
+/// a volume marked in a snapshot stays marked where it is mounted again.
+#[test]
+fn a_forged_mark_is_refused() {
+    let mut fs = Fs::new();
+    fs.mkdir(None, b"/w").unwrap();
+    let volume = fs.share(b"/w", lock).unwrap();
+    fs.symlink(b"/f", None, b"/w/l").unwrap();
+    fs.put_file(b"/f", b"f").unwrap();
+    let mut bytes = encoded(&fs);
+    // `/w` is inode 1 and ends in its write and owner bytes.
+    let mut r = codec::Reader(&bytes[8..]);
+    for _ in 0..2 {
+        codec::skip_inode(&mut r, &mut 0).unwrap();
+    }
+    let at = bytes.len() - r.0.len() - 1;
+    assert_eq!(bytes[at - 1..=at], [1, 1]);
+    for owner in 0..=255 {
+        bytes[at] = owner;
+        // 0 is another's volume, which holds nothing here.
+        assert_eq!(
+            Fs::decode(&bytes).is_ok(),
+            matches!(owner, 1 | 2),
+            "{owner}"
+        );
+    }
+    bytes[at] = 2;
+    let mut back = Fs::decode(&bytes).unwrap();
+    back.attach(0, &volume, true).unwrap();
+    assert_eq!(read(&mut back, b"/w/l"), Err(Error::CrossDevice));
+}
+
+/// A link itself, opened with `O_PATH` and not followed, in a cell's own
+/// files, in a snapshot view and in a live one: described and read as a link,
+/// also once its name is gone, and kept by a snapshot; without `O_PATH` a file
+/// that says one is open is refused.
+#[test]
+fn a_link_is_opened_itself() {
+    let mut other = Fs::new();
+    other.put_file(b"/d/f", b"").unwrap();
+    other.symlink(b"f", None, b"/d/l").unwrap();
+    let view = other.snapshot(b"/d").unwrap();
+    let lock = |t| -> Box<dyn Lock> { Box::new(Mutex::new(Tree::new(t))) };
+    let volume = other.share(b"/d", lock).unwrap();
+    let mut fs = Fs::new();
+    fs.symlink(b"/none", None, b"/l").unwrap();
+    fs.mount_snapshot(b"/s", &view).unwrap();
+    fs.mount_live(b"/v", &volume, true).unwrap();
+    let itself = OpenFlags {
+        nofollow: true,
+        ..READ
+    };
+    let mut open = Vec::new();
+    for (path, target) in [("/l", &b"/none"[..]), ("/s/l", b"f"), ("/v/l", b"f")] {
+        let path = path.as_bytes();
+        assert_eq!(fs.open(None, path, itself, 0), Err(Error::Loop));
+        let fd = fs.open(None, path, itself, O_PATH_FLAG).unwrap();
+        let stat = fs.fstat(fd).unwrap().unwrap();
+        assert_eq!((stat.kind, stat.size), (Kind::Link, target.len() as u64));
+        assert_eq!(fs.lstat(None, path), Ok(stat));
+        assert_eq!(fs.readlink(None, path), Ok(target.to_vec()));
+        assert_eq!(fs.readlink(Some(fd), b""), Ok(target.to_vec()));
+        open.push((fd, target));
+    }
+    fs.unlink(None, b"/l", false).unwrap();
+    fs.unlink(None, b"/v/l", false).unwrap();
+    for &(fd, target) in &open {
+        assert_eq!(fs.readlink(Some(fd), b""), Ok(target.to_vec()));
+    }
+    let bytes = encoded(&fs);
+    let back = Fs::decode(&bytes).unwrap();
+    for &(fd, target) in &open[..2] {
+        assert_eq!(back.readlink(Some(fd), b""), Ok(target.to_vec()));
+    }
+    let flags = O_PATH_FLAG.to_le_bytes();
+    let at = bytes.windows(4).position(|w| w == flags).unwrap();
+    let mut forged = bytes;
+    forged[at..at + 4].fill(0);
+    assert!(Fs::decode(&forged).is_err());
+    for (fd, _) in open {
+        fs.close(fd).unwrap();
+    }
+    assert!(fs.readlink(None, b"/s/l").is_ok());
 }

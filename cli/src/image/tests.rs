@@ -24,14 +24,14 @@ fn summed(mut h: Vec<u8>) -> Vec<u8> {
     h
 }
 
-fn raw(kind: u8, path: &[u8], target: &[u8], data: &[u8]) -> Vec<u8> {
+pub fn raw(kind: u8, path: &[u8], target: &[u8], data: &[u8]) -> Vec<u8> {
     let mut entry = header(kind, path, target, data.len());
     entry.extend_from_slice(data);
     entry.resize(entry.len().next_multiple_of(512), 0);
     entry
 }
 
-fn file(path: &str, data: &str) -> Vec<u8> {
+pub fn file(path: &str, data: &str) -> Vec<u8> {
     raw(b'0', path.as_bytes(), b"", data.as_bytes())
 }
 
@@ -39,7 +39,7 @@ fn dir(path: &str) -> Vec<u8> {
     raw(b'5', path.as_bytes(), b"", b"")
 }
 
-fn link(path: &str, target: &str) -> Vec<u8> {
+pub fn link(path: &str, target: &str) -> Vec<u8> {
     raw(b'2', path.as_bytes(), target.as_bytes(), b"")
 }
 
@@ -72,8 +72,8 @@ fn merged(limits: Limits, layers: &[&[Vec<u8>]]) -> Result<Tree, String> {
 
 /// Every path of the tree: a directory ends in `/`, a file shows its data, a
 /// link its target.
-fn shown(dir: &Dir, at: &str, out: &mut Vec<String>) {
-    for (name, node) in dir {
+pub fn shown(dir: &Dir, at: &str, out: &mut Vec<String>) {
+    for (name, node) in &dir.names {
         let path = format!("{at}{}", String::from_utf8_lossy(name));
         match &node.what {
             What::Dir(below) => {
@@ -208,11 +208,16 @@ fn a_whiteout_takes_what_earlier_layers_left() {
     }
     gives(&[&first, &gone], &["etc/", "etc/x=1"]);
     let opaque = file("etc/.wh..wh..opq", "");
-    for second in [[new.concat(), opaque.clone()], [opaque, new.concat()]] {
+    for second in [
+        [new.concat(), opaque.clone()],
+        [opaque.clone(), new.concat()],
+    ] {
         gives(
             &[&first, &second],
             &["etc/", "etc/d/", "etc/d/new=2", "etc/motd=2"],
         );
+        // The next layer's takes what this one gave.
+        gives(&[&first, &second, &[opaque.clone(), dir("etc")]], &["etc/"]);
     }
 }
 
@@ -536,7 +541,7 @@ fn entries() -> impl Strategy<Value = Vec<Made>> {
 /// What a tree must be, whatever it was made of.
 fn sound(dir: &Dir, depth: usize, names: &mut usize, files: &mut Vec<Rc<Vec<u8>>>) {
     assert!(depth <= 128);
-    for (name, node) in dir {
+    for (name, node) in &dir.names {
         *names += 1;
         assert!(!matches!(&name[..], b"" | b"." | b".."), "{name:?}");
         assert!(!name.contains(&b'/') && !name.contains(&0), "{name:?}");
@@ -556,9 +561,9 @@ fn check(tree: &Tree, limits: Limits) {
     assert!(names <= limits.names);
     let blocks = files.iter().map(|f| f.len().next_multiple_of(4096) as u64);
     assert!(blocks.sum::<u64>() <= limits.data);
-    assert!(!tree.root().contains_key(&b"dev"[..]));
-    if let Some(What::Dir(run)) = tree.root().get(&b"run"[..]).map(|n| &n.what) {
-        assert!(!run.contains_key(&b"rhizo"[..]));
+    assert!(!tree.root().names.contains_key(&b"dev"[..]));
+    if let Some(What::Dir(run)) = tree.root().names.get(&b"run"[..]).map(|n| &n.what) {
+        assert!(!run.names.contains_key(&b"rhizo"[..]));
     }
 }
 
