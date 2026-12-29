@@ -1075,6 +1075,40 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     if !read && count != 0 && streams::is_stream(cx, fd) {
         return write_stream(cx, thread, fd, iov, count);
     }
+    if read || !matches!(cx.fs.kind(fd as u32), Ok(rhizo_fs::Kind::Console)) {
+        return each_buffer(cx, thread, cell, fd, iov, count, read);
+    }
+    // Room for all it prints: past the first buffer the call may hold the
+    // sockets, for the cell's observers.
+    let done = u64::from(thread.done);
+    let mut all = 0u64;
+    for i in 0..count {
+        let mut len = [0u8; 8];
+        if cx.read(iov.wrapping_add(i * 16 + 8), &mut len).is_err() {
+            break;
+        }
+        all = all.saturating_add(u64::from_le_bytes(len));
+    }
+    let all = all.min(files::MAX_COUNT);
+    cx.services.expect_output(all.saturating_sub(done));
+    let result = each_buffer(cx, thread, cell, fd, iov, count, read);
+    if result != all as i64 {
+        cx.services.less_output();
+    }
+    result
+}
+
+/// The buffers of a [`writev`], one after the other.
+#[inline(always)]
+fn each_buffer<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    cell: u32,
+    fd: u64,
+    iov: u64,
+    count: u64,
+    read: bool,
+) -> i64 {
     let mut skip = u64::from(core::mem::take(&mut thread.done));
     let mut total = skip as i64;
     let before = skip;

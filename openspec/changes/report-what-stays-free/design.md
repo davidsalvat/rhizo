@@ -64,6 +64,24 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 - **Not done.** Taking the heap's single pages first in blocks partly in use (`alloc_high`) was measured too and left out: the runs alone reach the target.
 - **Figures** (x86_64 microvm, TCG, four rounds of 1,000 forks killed and reported in one boot). Free memory after each round against before the first: 240,468 KiB before; 240,276, 240,220, 240,108 and 240,108 after. So at least 98 % of the 20 MiB each round's forks took came back. On main, from the second round on, 71 % was reported (14.0 of 19.5 MiB), with 5.5 MiB freed into blocks partly in use. The whole free blocks stay as they were (116 → 115), against 115 → 112 on main.
 
+- **What it costs, and why it stays.** The runs at the low end again, against main at d7d6c1d with them at the top: main's own whole bench on both kernels, in turns on one machine, two pairs on each of six (run 52435871142). Below, change by taking the runs low; the times are means over the pairs.
+
+  | Machine | `workload.agent_fork_us`, all VMMs | the same, Firecracker alone | `laptop.resume_us`, QEMU and Cloud Hypervisor | `laptop.resume_us`, Firecracker |
+  |---|---|---|---|---|
+  | 8573C | 1,889 → 1,851 us | 2,001 → 1,931 us | 13.5 → 20.9 us | 29.5 → 154.0 us |
+  | 8573C | 2,143 → 1,987 us | 2,246 → 2,046 us | 13.8 → 21.3 us | 30.2 → 160.2 us |
+  | 6975P-C | 1,558 → 1,476 us | 1,595 → 1,546 us | 12.3 → 17.1 us | 36.0 → 214.7 us |
+  | 7763 | 1,504 → 1,492 us | 1,603 → 1,561 us | 7.5 → 10.2 us | 28.6 → 188.8 us |
+  | 7763 | 1,554 → 1,494 us | 1,646 → 1,569 us | 7.7 → 10.4 us | 29.0 → 191.1 us |
+  | 9V74 | 1,289 → 1,318 us | 1,334 → 1,350 us | 7.3 → 10.7 us | 26.0 → 164.0 us |
+
+  | Figure, the same on all six | Runs at the top | Runs low |
+  |---|---|---|
+  | `density.busy_backed_bytes` | about 0; 0.95 MB on Firecracker | 6.3 MB |
+  | `density.returned_bytes` | 16.8 MB; 16.5 MB on Firecracker | 16.8 MB; 15.6 MB on Firecracker |
+
+  So the runs at the top cost an agent's freeze, its three forks and the first run of the three 1 to 7 % on five of the six machines, on Firecracker as elsewhere (on the 9V74 they were 2 % faster, and noise is not ruled out there). That is their known price; its cause was not found. They save each lazy resume of a suspended agent 3 to 8 us, and 125 to 180 us on Firecracker, where they pay for themselves; on QEMU and Cloud Hypervisor alone the forks weigh more. A busy VM also gives back some 6 MB more. The cause of the resume's gain is a guess, not measured: a low run lands in blocks just given back to the host, which has to back them again.
+
 ## D5. What the heap's runs at the top cost a suspend
 
 The first large run lands on memory the host has not backed yet. In the

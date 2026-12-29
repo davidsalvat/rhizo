@@ -34,6 +34,9 @@ pub(crate) struct FakeServices {
     pub(crate) fp_replaced: u32,
     /// Random bytes given.
     pub(crate) random: u64,
+    /// What the calls said they print, and whether one ended short of it.
+    pub(crate) expected: Vec<u64>,
+    pub(crate) less: u32,
     /// Whether every piece of a long call is told to give up the CPU.
     pub(crate) wanted: bool,
 }
@@ -60,6 +63,12 @@ impl Services for FakeServices {
     }
     fn wanted(&mut self, _cell: u32) -> bool {
         self.wanted
+    }
+    fn expect_output(&mut self, bytes: u64) {
+        self.expected.push(bytes);
+    }
+    fn less_output(&mut self) {
+        self.less += 1;
     }
     fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
         if self.most.is_some_and(|most| holds > most) {
@@ -659,6 +668,30 @@ fn writev_gathers_buffers() {
     w.poke(DATA, &iov);
     assert_eq!(w.call(WRITEV, &[2, DATA, 2]).0, 5);
     assert_eq!(w.services.console.text(), "abcde");
+}
+
+/// Change `wait-for-promised-room`: a call says all it prints before its
+/// first byte, and says so when it ends short of it.
+#[test]
+fn a_print_says_its_size_first() {
+    let mut w = World::new(Arch::Aarch64);
+    assert_eq!(w.call(WRITE, &[1, DATA, 600]).0, 600);
+    assert_eq!((w.services.expected[0], w.services.less), (600, 0));
+    // The second buffer is in no memory: its room goes back.
+    let mut iov = Vec::new();
+    for (base, len) in [(DATA + 0x100, 300u64), (0xdead_0000, 4000)] {
+        iov.extend_from_slice(&base.to_le_bytes());
+        iov.extend_from_slice(&len.to_le_bytes());
+    }
+    w.poke(DATA, &iov);
+    w.services.expected.clear();
+    assert_eq!(w.call(WRITEV, &[1, DATA, 2]).0, 300);
+    assert_eq!(w.services.expected[0], 4300, "both buffers, at once");
+    assert_ne!(w.services.less, 0);
+    // Nothing of it for a file.
+    w.services.expected.clear();
+    assert_eq!(w.call(WRITEV, &[7, DATA, 2]).0, -EBADF);
+    assert!(w.services.expected.is_empty());
 }
 
 #[test]

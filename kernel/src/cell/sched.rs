@@ -850,6 +850,20 @@ fn destroy_limited(pt: PageTable<Format>, meter: &Meter) {
     space::destroy(pt, &mut DirectMap, &mut cell_frames(meter));
 }
 
+/// In-kernel tests: the scheduler of the host running cells, 0 while none
+/// does.
+#[cfg(feature = "ktest")]
+pub(super) static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this CPU holds the scheduler's lock.
+#[cfg(feature = "ktest")]
+pub(super) fn is_held_here() -> bool {
+    let shared = RUNNING.load(Ordering::Acquire) as *const Global<Shared>;
+    // SAFETY: set only while `Host::run` or `Host::step` borrows the host,
+    // and cells' calls, which ask this, run only then.
+    unsafe { shared.as_ref() }.is_some_and(Global::is_held_here)
+}
+
 /// What a secondary CPU runs during [`Host::run`]: cells from the shared
 /// scheduler until the run stops, with its preemption tick on.
 pub(super) fn run_cpu(shared: u64) -> u64 {

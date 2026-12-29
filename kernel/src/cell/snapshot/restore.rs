@@ -331,7 +331,10 @@ impl Host {
             && !binds.accels.is_empty()
             && origin == 0
         {
+            let had = live.fs.names();
             binds.accel_refused = self.load_sessions(&mut live, lazy.snapshot(), binds.accels);
+            // They count with its files, below.
+            live.frames.credit(live.fs.names() - had);
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it
