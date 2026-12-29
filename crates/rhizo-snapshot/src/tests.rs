@@ -85,6 +85,7 @@ fn round_trip<F: EntryFormat>() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     assert_eq!(
         snap,
@@ -100,7 +101,8 @@ fn round_trip<F: EntryFormat>() {
             &mut mem,
             &mut frames,
             unshared,
-            false
+            false,
+            0
         ),
         "deterministic"
     );
@@ -174,6 +176,7 @@ fn round_trip<F: EntryFormat>() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     assert_eq!(again, snap);
 }
@@ -216,6 +219,7 @@ fn wx_pages_and_ranges_travel<F: EntryFormat>() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let mut snap =
         Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
@@ -329,6 +333,7 @@ fn files_travel_with_the_snapshot() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     let back = snap.files();
@@ -379,6 +384,7 @@ fn socket_records_travel_one_per_descriptor() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert!(snap.has_sockets());
@@ -398,6 +404,7 @@ fn socket_records_travel_one_per_descriptor() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let none = Snapshot::from_bytes(none.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert!(!none.has_sockets());
@@ -416,6 +423,7 @@ fn socket_records_travel_one_per_descriptor() {
             &mut frames,
             unshared,
             false,
+            0,
         );
         Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c)
     };
@@ -472,6 +480,7 @@ fn parked_connections_stay_with_their_cell() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     // The cell suspended here names what it parked; its bytes do not.
     assert_eq!(snap.sockets(), std::slice::from_ref(&parked));
@@ -514,6 +523,7 @@ fn sample() -> Vec<u8> {
         &mut frames,
         unshared,
         false,
+        0,
     )
     .export(&mem, crc32c)
 }
@@ -635,6 +645,7 @@ fn x86_64_state_that_would_fault_in_the_kernel_is_refused() {
         &mut frames,
         unshared,
         false,
+        0,
     )
     .export(&mem, crc32c);
     assert!(Snapshot::from_bytes(good.clone(), Machine::X86_64, crc32c).is_ok());
@@ -700,6 +711,7 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     assert_eq!(snap.page(2).size, PageSize::Large);
     let mut frames = Fragmented(frames);
@@ -734,6 +746,7 @@ fn a_large_page_without_enough_frames_is_restored_later() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let mut snap =
         Snapshot::from_bytes(taken.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
@@ -788,6 +801,7 @@ fn rejects_malformed_threads() {
         &mut frames,
         unshared,
         false,
+        0,
     )
     .export(&mem, crc32c);
     assert!(Snapshot::from_bytes(good.clone(), Machine::Aarch64, crc32c).is_ok());
@@ -921,6 +935,7 @@ mod hostile {
             &mut frames,
             unshared,
             false,
+            0,
         )
         .export(&mem, crc32c)
     }
@@ -1209,6 +1224,7 @@ fn shared<F: EntryFormat>() {
         &mut frames,
         release,
         false,
+        0,
     );
     let kinds: Vec<bool> = (0..3)
         .map(|i| matches!(snap.page(i).data, Data::Frame(_)))
@@ -1307,6 +1323,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
         &mut frames,
         release,
         false,
+        0,
     );
     space::destroy(fork, &mut mem, &mut frames);
     assert_eq!(snap.domain(), 5);
@@ -1415,6 +1432,7 @@ fn waits_on_descriptors_keep_their_time_left() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::X86_64, crc32c).unwrap();
     let threads = snap.threads(5000);
@@ -1524,6 +1542,7 @@ fn copy_state_travels_with_the_snapshot() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     assert_eq!(snap.wx(), wx);
     let restored = snap.cell(9, 0, 0);
@@ -1599,6 +1618,7 @@ fn tree_state_round_trip() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let defaults = snap.tree();
     assert_eq!(
@@ -1659,6 +1679,7 @@ fn the_largest_tree_section_is_written_in_place() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let rules = |port: u16| -> Vec<Rule> {
         (0..RULES_MAX as u8)
@@ -1728,6 +1749,7 @@ fn forged_tree_state_is_capped() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     snap.set_tree(&rhizo_cap::Spec {
         limits: Limits {
@@ -1879,6 +1901,7 @@ fn suspend<F: EntryFormat>(
         frames,
         release,
         true,
+        0,
     );
     space::destroy(PageTable::<F>::from_root(cell.root), mem, frames);
     snap
@@ -2027,6 +2050,7 @@ fn what_a_suspend_still_copies() {
         &mut frames,
         unshared,
         true,
+        0,
     );
     assert_eq!(full.shared_bytes(), 0, "counts full: copied");
     frames.max_refs = u32::MAX;
@@ -2043,6 +2067,7 @@ fn what_a_suspend_still_copies() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     assert_eq!(stays.shared_bytes(), 0, "a template's own pages copied");
     let mut wiped = Snapshot::capture::<Aarch64>(
@@ -2058,6 +2083,7 @@ fn what_a_suspend_still_copies() {
         &mut frames,
         release,
         true,
+        0,
     );
     assert_eq!(
         wiped.shared_bytes(),
@@ -2103,6 +2129,7 @@ fn signals_return_page_is_not_captured() {
             frames,
             unshared,
             false,
+            0,
         )
     };
     let without = capture(&mut mem, &mut frames);
@@ -2156,6 +2183,7 @@ fn decode_room_counts_holes() {
         &mut frames,
         unshared,
         false,
+        0,
     );
     let now = snap.export(&mem, crc32c);
     let room = Fs::decode_room(snap.files_bytes());
@@ -2242,6 +2270,7 @@ fn a_reset_datagram_socket_is_read_from_older_files_only() {
             &mut frames,
             unshared,
             false,
+            0,
         );
         let mut bytes = snap.export(&mem, crc32c);
         if version < 22 {

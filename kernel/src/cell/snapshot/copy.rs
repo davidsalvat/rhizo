@@ -337,9 +337,14 @@ impl Host {
         if let Some(s) = cell.signals.as_deref_mut() {
             s.keep_for_copy();
         }
-        let mut bytes = 0;
-        PageTable::<Format>::from_root(cell.root)
-            .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
+        let (mut bytes, mut pages) = (0, 0);
+        PageTable::<Format>::from_root(cell.root).for_each_lower_leaf(
+            &DirectMap,
+            &mut |_, _, size, _| {
+                bytes += size.bytes();
+                pages += 1;
+            },
+        );
         // The snapshot and its export each hold its pages and its files.
         let _aside = hold(2 * (bytes + fs.encoded_len() as u64))?;
         let family = (self.held_aside.iter())
@@ -365,6 +370,7 @@ impl Host {
                 &mut KernelFrames,
                 release_frame,
                 false,
+                pages,
             )
         });
         if let Some(meter) = family {

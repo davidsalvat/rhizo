@@ -65,6 +65,7 @@ pub(super) fn exported_as(change: impl FnOnce(&mut Cell), fs: &Fs, handles: &Han
         &mut frames,
         |_, _, _| unreachable!("nothing shared"),
         false,
+        0,
     );
     snap.export(&mem, crc32c)
 }

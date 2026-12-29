@@ -71,6 +71,7 @@ fn exported(handles: &Handles) -> Vec<u8> {
         &mut frames,
         |_, _, _| unreachable!("nothing shared"),
         false,
+        0,
     );
     snap.export(&mem, crc32c)
 }

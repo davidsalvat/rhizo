@@ -271,6 +271,7 @@ fn captured<F: EntryFormat>(fs: &Fs, machine: Machine) -> Vec<u8> {
         &mut frames,
         |_, _, _| {},
         false,
+        0,
     );
     snapshot.export(&mem, crc32c)
 }
