@@ -29,13 +29,19 @@ a cell.
 ### Requirement: Tries for memory take turns
 A cell refused its tables SHALL be given a time to try again, 10 ms later or
 more and 100 us or more after the last time given to any cell. It SHALL NOT try
-before that time. A try SHALL count as CPU time of the cell that tries. Tries
-after the first SHALL drop the unused programs kept loaded once a second at
-most.
+before that time. A try SHALL count as CPU time of the cell that tries. A try
+SHALL drop of the unused programs kept loaded only what makes up for all that
+the cell lacks. Those after the first SHALL look for that in vain once a second
+at most, whichever cells try, but for a cell that lacks no more than the last
+look found.
 
 #### Scenario: Many cells short of memory
 - **WHEN** 400 parked cells are woken with memory full, and memory is given back later
 - **THEN** each tries in its turn, at times 100 us apart, and all run on once there is memory
+
+#### Scenario: Others load programs meanwhile
+- **WHEN** cells wait with memory full, and others load programs again and again, none of which makes up for what a waiting cell lacks
+- **THEN** what is kept loaded is looked through in vain once a second, a cell with a limit runs on beside them, and once what is kept makes up for two that wait, one is served and the other at its next try, not a second later
 
 ### Requirement: The console says that cells wait for memory
 The kernel SHALL write on its console how many parked cells wait for memory for
