@@ -1,6 +1,7 @@
 //! `bench-cell` with `profile`: where the time of a cell goes.
 
 use super::*;
+use rhizo_hal::PhysicalMemory;
 
 /// `bench-cell` with `profile`: the cost of a copy-on-write fault and the
 /// breakdowns of the workloads (spec `profiling`), measured apart from the
