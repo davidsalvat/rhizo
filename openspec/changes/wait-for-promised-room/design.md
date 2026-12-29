@@ -11,7 +11,10 @@ promises are in the way then. Otherwise it is refused at once, as before.
   copies the output kept so far, then ends the promise. A waiter holds neither
   lock. If the host stops the other CPU meanwhile, the limit ends the wait.
 - **The limit is 200 us.** The longest growth, to 1 MiB, takes some 80 us.
-- **Once for each call**, whatever it prints: a cell cannot chain waits.
+- **Once each time the call runs**, whatever it prints. A long print that
+  gives up the CPU between pieces runs again later and may wait again, once,
+  before its next piece: after others had the CPU, and never twice in a row.
+- **The wait is bounded in every case:** the clock is looked at on every turn.
 - **Locks a waiter holds:** its cell's, and `SHARING` if the cell shares
   memory with a fork, whose calls and page faults then wait as long. Never
   the scheduler's, nor the sockets' (D2). Kernels with the in-kernel tests
@@ -29,7 +32,8 @@ half, a quarter and so on. Growths for later pieces do not wait.
 - The room is asked for as any growth: a cell gets no more than by printing,
   and leaves the same part of the kernel's reserve.
 - A call that ends short of what it said (a bad address, the end of its time
-  slice) gives back what it did not use.
+  slice) gives back what it did not use, if the kernel has the memory to
+  spare for the copy that takes; otherwise the room stays.
 - The wait for a balloon report on this path (one second at most, if the
   device does not answer) comes before the lock too, for the same reason.
 

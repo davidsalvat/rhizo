@@ -12,7 +12,7 @@ machine with little free memory this happens thousands of times.
 ## What Changes
 
 - A print refused only because of such promises waits for them, 200 us at most
-  and once for each system call (D1).
+  and once each time the call runs (D1).
 - A system call makes the room for all it prints before its first byte (D2),
   so that no print waits, for this or for a balloon report, while it holds the
   sockets' lock.

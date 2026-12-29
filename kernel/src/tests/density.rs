@@ -34,6 +34,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(captured_output_waits_for_a_promise),
     ktest_case!(a_promise_nobody_takes_is_waited_for_once),
     ktest_case!(room_not_printed_to_goes_back),
+    ktest_case!(room_goes_back_only_with_memory_to_spare),
+    ktest_case!(a_call_waits_only_as_it_says_its_size),
+    ktest_case!(a_wait_ends_while_promises_come_and_go),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
     ktest_case!(memory_a_cell_filled_comes_back_whole),
 ];
@@ -989,12 +992,72 @@ fn a_promise_nobody_takes_is_waited_for_once() {
 
 /// Room a call asked for and did not print to goes back.
 fn room_not_printed_to_goes_back() {
-    let (made, left) = crate::cell::room_left(1 << 20, b"ten bytes\n");
+    let (made, left, _) = crate::cell::print_said(0, 1 << 20, b"ten bytes\n", |end| end());
     assert!(made >= 1 << 20, "{made}");
     assert!(left <= 4 << 10, "{left} of {made} kept");
     // And nobody asks for more than is kept of one cell.
-    let (made, _) = crate::cell::room_left(u64::MAX, b"x");
+    let (made, ..) = crate::cell::print_said(0, u64::MAX, b"x", |end| end());
     assert_eq!(made, 1 << 20);
+}
+
+/// Unless the kernel has no memory to spare for the copy: the room stays as
+/// it is then.
+fn room_goes_back_only_with_memory_to_spare() {
+    let (made, left, printed) = crate::cell::print_said(0, 1 << 20, &[b'x'; 8 << 10], |end| {
+        promised(|bytes| {
+            end();
+            memory::spared(bytes);
+        });
+    });
+    assert!(made >= 1 << 20, "{made}");
+    assert_eq!((left, printed), (made, 8 << 10));
+}
+
+/// Once a call has said its size, nothing it prints waits.
+fn a_call_waits_only_as_it_says_its_size() {
+    use crate::cell::PROMISES;
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut waits = 0;
+    let (.., printed) = crate::cell::print_said(100, 10, &[b'x'; 32 << 10], |end| {
+        promised(|bytes| {
+            waits = PROMISES[1].load(Relaxed);
+            end();
+            waits = PROMISES[1].load(Relaxed) - waits;
+            memory::spared(bytes);
+        });
+    });
+    assert_eq!((waits, printed), (0, 0));
+}
+
+/// The wait is bounded while promises come and go, too.
+fn a_wait_ends_while_promises_come_and_go() {
+    use crate::cell::{PROMISES, captured};
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    fn come_and_go(_: u64) -> u64 {
+        while !STOP.load(Relaxed) {
+            // One page, of the 64 promised: never room for a print.
+            memory::spared(4 << 10);
+            while !memory::spare(4 << 10, 2) {}
+        }
+        0
+    }
+    if crate::smp::count() == 1 {
+        return;
+    }
+    STOP.store(false, Relaxed);
+    promised(|bytes| {
+        crate::smp::post(1, come_and_go, 0);
+        let start = crate::cell::now_ns();
+        let out = captured(&[b'x'; 32 << 10]);
+        let took = crate::cell::now_ns() - start;
+        STOP.store(true, Relaxed);
+        crate::smp::join(1);
+        memory::spared(bytes);
+        assert!(out.is_empty(), "{} bytes of a promised room", out.len());
+        assert!(took >= PROMISES[0].load(Relaxed), "gave up after {took} ns");
+        assert!(took < 10_000_000_000, "waited {took} ns");
+    });
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down

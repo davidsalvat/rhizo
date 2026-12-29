@@ -5,7 +5,8 @@
 ### Requirement: Output waits for memory only promised
 Memory that is free but promised to what other cells print SHALL be waited
 for before a cell's output is given up, 200 us at most, and a system call
-SHALL wait so at most once. No other cell's network calls SHALL wait for a
+SHALL wait so at most once each time it runs (a long print that gave up the
+CPU runs again). No other cell's network calls SHALL wait for a
 print's room.
 
 #### Scenario: A cell prints while the memory is promised to another

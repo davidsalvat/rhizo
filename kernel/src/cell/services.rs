@@ -93,11 +93,21 @@ pub fn captured(bytes: &[u8]) -> Vec<u8> {
     capture.bytes
 }
 
-/// The room a capture has after a call that said it prints `expected` bytes
-/// and printed `bytes`, for the in-kernel tests.
+/// For the in-kernel tests: a call that says it prints `expected` bytes,
+/// prints `bytes` and ends, the last two when `then` is told to, with
+/// `room` in the capture beforehand. What room it had when `then` began and
+/// has at its end, and what was captured.
 #[cfg(feature = "ktest")]
-pub fn room_left(expected: u64, bytes: &[u8]) -> (usize, usize) {
-    let mut capture = Captured::default();
+pub fn print_said(
+    room: usize,
+    expected: u64,
+    bytes: &[u8],
+    then: impl FnOnce(&mut dyn FnMut()),
+) -> (usize, usize, usize) {
+    let mut capture = Captured {
+        bytes: Vec::with_capacity(room),
+        ..Captured::default()
+    };
     let mut services = KernelServices {
         capture: Some(&mut capture),
         echo: false,
@@ -107,10 +117,11 @@ pub fn room_left(expected: u64, bytes: &[u8]) -> (usize, usize) {
     };
     services.expect_output(expected);
     let made = services.capture.as_ref().map_or(0, |c| c.bytes.capacity());
-    services.write_bytes(bytes);
-    services.less_output();
-    assert_eq!(capture.bytes, bytes);
-    (made, capture.bytes.capacity())
+    then(&mut || {
+        services.write_bytes(bytes);
+        services.less_output();
+    });
+    (made, capture.bytes.capacity(), capture.bytes.len())
 }
 
 /// Console output of a cell: echoed to the console and/or copied into
@@ -122,7 +133,7 @@ pub(super) struct KernelServices<'a> {
     pub(super) random: &'a mut Option<Generator>,
     /// The calling thread's FP/SIMD state is in the CPU's registers.
     pub(super) fp_in_cpu: bool,
-    /// The call made room for what it prints, and waited if it had to: it
+    /// The call said what it prints, and waited for room if it had to: it
     /// waits no more, and may hold the sockets now.
     pub(super) waited: bool,
 }
@@ -186,16 +197,18 @@ impl Services for KernelServices<'_> {
 
     #[inline(always)]
     fn expect_output(&mut self, bytes: u64) {
-        if let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut()
+        // With room enough too: only here does a call wait.
+        if !core::mem::replace(&mut self.waited, true)
+            && let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut()
             && bytes > (capture.capacity() - capture.len()) as u64
-            && !core::mem::replace(&mut self.waited, true)
         {
             grow_ahead(capture, bytes);
         }
     }
 
     /// Room past what growing piece by piece could have left goes back, by a
-    /// copy that nothing depends on.
+    /// copy that asks for its memory as a growth does: refused, the room
+    /// stays.
     #[cold]
     fn less_output(&mut self) {
         let Some(Captured { bytes: capture, .. }) = self.capture.as_deref_mut() else {
@@ -203,7 +216,7 @@ impl Services for KernelServices<'_> {
         };
         if capture.capacity() > CAPTURE_SMALL.max(2 * capture.len()) {
             let mut less = Vec::new();
-            if less.try_reserve_exact(capture.len()).is_ok() {
+            if grow(&mut less, capture.len(), false) {
                 less.extend_from_slice(capture);
                 *capture = less;
             }

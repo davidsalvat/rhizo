@@ -851,10 +851,14 @@ pub fn after_promises(bytes: u64, parts: usize, limit: u64) -> Option<()> {
         if alone != Some(true) {
             return None;
         }
-        while SPARED.load(Ordering::Acquire) == promised {
+        // Bounded in every case: the time is looked at on every turn.
+        loop {
             looks += 1;
             if crate::cell::now_ns().saturating_sub(start) >= limit || looks >= 1 << 28 {
                 return None;
+            }
+            if SPARED.load(Ordering::Acquire) != promised {
+                break;
             }
             core::hint::spin_loop();
         }
