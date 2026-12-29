@@ -23,6 +23,25 @@ its copies as in forks.
 - **WHEN** a copy with a memory limit of 8 MiB of a template holding 24 MiB reads all of them and writes 4 MiB of them
 - **THEN** it runs, and counts at least the 4 MiB and less than 8 MiB
 
+### Requirement: What copies share of a template is the host's
+What copies share with a root's template SHALL be the host's, also after the
+template ended: each copy SHALL count what it counted before, and what they
+share SHALL come back when the last of them ends. The same SHALL hold for the
+data of a file-only module and the cells that mount it. Only what the operator
+loaded or froze SHALL be held so, and no request of a cell SHALL add to it.
+
+#### Scenario: Who has what copies share of a template that ended
+- **WHEN** a template of 16 MiB that is a root ends while two copies of it live, in one domain, in two, or below a parent whose end ends the template and keeps one copy as a root
+- **THEN** each copy that lives counts what it counted before, no more memory is held than before, and all of it comes back when the last copy ends
+
+#### Scenario: The template of a child ends with its parent
+- **WHEN** a child that has a memory limit is frozen, copied twice, and its parent ends, which keeps one copy as a root
+- **THEN** that copy counts the template's pages as it did before, and all of them come back when it ends
+
+#### Scenario: Files of a module that was unloaded
+- **WHEN** a cell with a memory limit adds a file-only module, and the module is unloaded
+- **THEN** the cell still reads the files and counts what it counted before, and their memory comes back when it ends
+
 ### Requirement: Memory set aside is free memory
 The kernel SHALL NOT set aside more memory for cells than is free. A page
 that a cell with a memory limit gives back while another cell maps it SHALL

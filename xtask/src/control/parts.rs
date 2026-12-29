@@ -42,6 +42,7 @@ pub(super) fn transfers_go_in_parts(vmm: Vmm, accel: Accel, kernel: &Path) -> Re
         saves_lose_no_memory(vm, vmm).map_err(on)?;
         queue_keeps_the_operators_place(vm, vmm).map_err(on)?;
         load_in_parts(vm, vmm).map_err(on)?;
+        a_loaded_cells_watcher_learns_of_its_end(vm, vmm).map_err(on)?;
         if cpus > 1 {
             moves_beside_watched_output(vm, vmm, cpus).map_err(on)?;
         }
@@ -272,6 +273,75 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
     let (loaded, _) = super::load(vm, vmm, bytes, false)?;
     done(vm, &Request::Resume(loaded))?;
     gone(vm, loaded)
+}
+
+/// The watcher of a loaded cell that is killed before it is resumed learns
+/// of its end, and requests are answered after it: for the operator, and for
+/// a client scoped to the cell it was loaded below, which may save or not.
+fn a_loaded_cells_watcher_learns_of_its_end(vm: &mut Vm, vmm: Vmm) -> Result {
+    let cell = ballast_of(vm, 0, "2")?;
+    done(vm, &Request::Suspend(cell))?;
+    let (file, _) = super::save(vm, vmm, cell)?;
+    gone(vm, cell)?;
+    for save in [None, Some(false), Some(true)] {
+        let on = |e: String| format!("scoped, saves {save:?}: {e}");
+        let root = ballast_of(vm, 0, "2")?;
+        let asks = |request| match save {
+            None => request,
+            Some(save) => Request::Scoped {
+                root,
+                save,
+                request: Box::new(request),
+            },
+        };
+        let transfer = Transfer::new(vmm)?;
+        let load = asks(Request::Load {
+            size: file.len() as u64,
+            template: false,
+            host: transfer.host,
+            placement: Placement {
+                parent: root,
+                limits: Limits {
+                    memory: 32 << 20,
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: 0,
+                },
+                ..Placement::root()
+            },
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+            bind_volume: Vec::new(),
+        });
+        let sent = transfer.send(file.clone());
+        let Body::Cell(loaded) = done(vm, &load).map_err(on)?.0 else {
+            return Err(on("`load` names no cell".into()));
+        };
+        sent.join().map_err(|_| "the transfer panicked")??;
+        let watch = vm.submit(&asks(Request::Output(loaded)))?;
+        let kill = vm.submit(&asks(Request::Kill(loaded)))?;
+        let (mut killed, mut told) = (false, false);
+        while !(killed && told) {
+            match vm.next(WAIT) {
+                Some(Event::Frame(f)) if f.id == watch || f.id == kill => {
+                    match Message::decode(&f) {
+                        Ok(Message::Done { .. }) => killed |= f.id == kill,
+                        Ok(Message::Ended { cell, .. }) if cell == loaded => told = true,
+                        other => return Err(on(format!("watched and killed: {other:?}"))),
+                    }
+                }
+                Some(Event::Frame(f)) => vm.keep_audit(&f),
+                Some(Event::Text(t)) => vm.console.extend(t),
+                other => {
+                    let why = format!("killed {killed}, its watcher told {told}, then {other:?}");
+                    return Err(on(why));
+                }
+            }
+        }
+        done(vm, &Request::List).map_err(on)?;
+        gone(vm, root)?;
+    }
+    Ok(())
 }
 
 /// How the host ends a load it was asked for.
