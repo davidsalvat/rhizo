@@ -189,14 +189,14 @@ fn program(fs: &Fs, image: &Start, asked: &Asked<'_>) -> Result<Program, String>
     let mut lookup = Lookup::new(argv, value(&env, b"PATH").unwrap_or_default());
     let found = loop {
         if let Some(found) = lookup.step(fs) {
-            break found.map_err(refused)?;
+            break found.map_err(|why| refused(&why))?;
         }
     };
     let (file, argv) = (found.file, found.argv);
     Ok(Program { file, argv, env })
 }
 
-fn refused(why: NoStart) -> String {
+fn refused(why: &NoStart) -> String {
     shown(why.to_string().as_bytes())
 }
 
@@ -241,7 +241,7 @@ fn captured<F: EntryFormat>(
         &env,
         random,
     )
-    .map_err(|e| refused(NoStart::Refused(program.file.clone(), e)))?;
+    .map_err(|e| refused(&NoStart::Refused(program.file.clone(), e)))?;
     let snapshot = Snapshot::capture::<F>(
         machine,
         &cell,
