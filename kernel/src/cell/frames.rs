@@ -278,10 +278,7 @@ fn page_unlimited(holds: u64) -> Option<u64> {
         let _p = cost::scope(Part::Frames);
         memory::alloc_unlimited(1, holds)
     };
-    take().or_else(|| {
-        drop_images();
-        memory::after_report(take)
-    })
+    take().or_else(|| or_giving_way(|| memory::missing(FRAME_SIZE, holds), take))
 }
 
 /// [`page_unlimited`], of 2 MiB.
@@ -292,14 +289,12 @@ fn large_unlimited(holds: u64) -> Option<u64> {
 }
 
 impl Frames for KernelFrames {
-    /// Short of frames, the images kept loaded go first (design D4 of
+    /// Short of frames, what is kept loaded gives way (design D4 of
     /// `add-image-cache`), then the blocks under a balloon report are
     /// waited for (design D8 of `park-idle-cells`).
     fn alloc(&mut self) -> Option<u64> {
-        ImageFrames::default().alloc().or_else(|| {
-            drop_images();
-            memory::after_report(|| ImageFrames::default().alloc())
-        })
+        let take = || ImageFrames::default().alloc();
+        take().or_else(|| or_giving_way(|| memory::missing(FRAME_SIZE, 0), take))
     }
 
     #[inline(always)]
@@ -331,8 +326,7 @@ impl Frames for KernelFrames {
                 if size != PageSize::Small {
                     return crate::heap::trimmed_for(take); // as in `alloc_large`
                 }
-                drop_images();
-                take()
+                giving_way(false, memory::missing_aside, take)
             })
             .or_else(|| {
                 closing_gives_way(0);
@@ -549,6 +543,13 @@ pub(super) fn may_take(meter: &Meter, bytes: u64) -> bool {
         false => 0,
     };
     bytes <= room || cells_may_take(bytes - room)
+}
+
+/// Whether the kernel lets the cell of `meter` ask for one page more, for a
+/// fault. With a limit it does: the meter answers, and says who refused
+/// (design D1 of `drop-only-what-serves`).
+pub(super) fn may_take_page(meter: &Meter) -> bool {
+    meter.limit() < Quota::NONE.frames() || cells_may_take(FRAME_SIZE)
 }
 
 /// The frames of a cell, counted by its meter against its memory quota

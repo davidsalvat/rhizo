@@ -412,12 +412,13 @@ for; and, where the host places a cell, the tree itself. Only the host puts a
 template whose pages are its own into a subtree, and each try is charged to who
 asks. What was copied by then stays, and is right: each cell counts its own
 copies and shares them with nobody. So the same request made again pays for the
-rest only, but for one case: short of memory, the kernel drops the executables
-it keeps loaded. Their pages, public until then, are now shared by the cells
-alone, and a cell that maps them copies once more. After that it shares
-nothing, and further tries copy nothing. The first pass needs the tables of a
-parked cell, and refuses the move if memory cannot hold them; that is by
-reading, for no run reached it: other checks refuse such moves too.
+rest only. A request that memory refuses leaves the executables kept loaded as
+they are (`drop-only-what-serves`). One dropped in between because that served
+another request is the one case left: its pages, public until then, are now
+shared by the cells alone, and a cell that maps them copies once more. After
+that it shares nothing, and further tries copy nothing. The first pass needs
+the tables of a parked cell, and refuses the move if memory cannot hold them;
+that is by reading, for no run reached it: other checks refuse such moves too.
 
 The time of both passes is CPU time of the cell that asked for the move, or
 that gets the child, also when it is refused: it counts against its limit and
@@ -430,6 +431,25 @@ at its first writes as a fork is, because until then both domains would map the
 same frames, and the time a read or a write takes would tell each of the other.
 Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`);
 a page two page tables share is marked copy-on-write in both.
+
+A copy of a published template that has not run maps public pages only, so its
+two passes copy page tables alone and look no page up. Every module a cell adds
+is such a copy. One function answers it, `Host::maps_public_only`, and test
+builds compare it with the look at every page each time. The pages a published
+template maps are public by definition, and the copy maps the same ones, made
+in the same request with nothing else of the host in between. What could make
+one of them private, or another page:
+
+| What | Why it does not |
+|---|---|
+| The template writes | it never runs, and the host writes no memory of a template |
+| The copy writes | it has not run: the question is asked before it is filed with the scheduler |
+| The copy is wiped (`MADV_WIPEONFORK`) | it can: zeroed frames take the place of the template's. A copy with a wipe range is looked at page by page |
+| The template gets tables or pages of its own (published as a member of a family, or moved) | those it maps now are the public ones: the list is always read from its tables |
+| A page of a file is replaced | the file has another frame then; the template goes on mapping the old one, which stays public with it |
+| The kernel drops programs or file pages it keeps, short of memory | only its own reference goes; what the template maps is public as the template's |
+| The template is withdrawn | the answer is no from then on, and its copies are private in full |
+| The template is dropped | no copy of it is made any more |
 
 ## D7. File data
 

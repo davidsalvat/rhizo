@@ -1895,6 +1895,44 @@ fn a_reserved_cell_stores_within_its_limit_when_the_kernel_is_short() {
     }
 }
 
+/// Spec `cells`, "A limit answers for its cell": past its limit a cell is
+/// refused without the kernel being asked for memory, and over pages of its
+/// own only past the whole limit, those pages in place; within it, it gets what
+/// it asks for with no other memory left. Without a limit the kernel is asked.
+#[test]
+fn a_limit_answers_for_its_cell() {
+    const MIB: u64 = 1 << 20;
+    let map = |w: &mut World, at, len, fixed| {
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | fixed;
+        w.call(MMAP, &[at, len, 3, flags, u64::MAX, 0]).0
+    };
+    let mut w = World::new(Arch::Aarch64);
+    w.frames.metered = Some((0, MIB / 4096));
+    w.services.room = Some(0);
+    let at = map(&mut w, 0, 4096, 0);
+    assert!(at > 0, "{at}: within its limit");
+    let at = at as u64;
+    w.poke(at, b"kept");
+    w.services.room = Some(8 * MIB);
+    let end = w.call(BRK, &[0]).0 as u64;
+    for _ in 0..3 {
+        assert_eq!(map(&mut w, 0, 2 * MIB, 0), -ENOMEM);
+        assert_eq!(w.call(BRK, &[end + 2 * MIB]).0 as u64, end);
+        assert_eq!(map(&mut w, at, 2 * MIB, MAP_FIXED), -ENOMEM);
+    }
+    assert_eq!(w.services.room, Some(8 * MIB), "the kernel was not asked");
+    // And with no other memory left either.
+    w.services.room = Some(0);
+    assert_eq!(map(&mut w, 0, 2 * MIB, 0), -ENOMEM);
+    assert_eq!(w.frames.over_limit, 10, "each time by the limit");
+    w.services.room = Some(8 * MIB);
+    assert_eq!(w.peek(at, 4), b"kept");
+
+    w.frames.metered = None;
+    assert!(map(&mut w, 0, 4096, 0) > 0);
+    assert_eq!(w.services.room, Some(8 * MIB - 4096), "it is now");
+}
+
 #[test]
 fn select_without_descriptors_sleeps() {
     let mut w = World::new(Arch::X86_64);

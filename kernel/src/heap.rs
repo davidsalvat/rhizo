@@ -234,20 +234,20 @@ pub fn trim_if_due() {
     ALLOCATOR.heap.with(|heap| heap.trim_if_due());
 }
 
-/// `take`, a 2 MiB page nobody found free, again if the heap gave idle pages
-/// back (`Heap::trim_small`): they lie wherever there was a frame when the
-/// memory was full, and each keeps a 2 MiB block in pieces (change
-/// `trim-heap-for-large-pages`). For callers outside the frame allocator's
-/// lock, which the heap takes under its own.
+/// `take`, refused for want of free frames, again if the heap gave idle pages
+/// back (`Heap::trim_small`, which bounds how often it looks): they lie
+/// wherever there was a frame when the memory was full, and each keeps a
+/// 2 MiB block in pieces (change `trim-heap-for-large-pages`). A larger heap
+/// is trimmed as cells end ([`trim_if_due`]), not here. For callers outside
+/// the frame allocator's lock, which the heap takes under its own.
 #[cfg(feature = "cells")]
 #[cold]
 #[inline(never)]
-pub fn trimmed_for(take: impl FnOnce() -> Option<u64>) -> Option<u64> {
-    ALLOCATOR
-        .heap
-        .with(|heap| heap.trim_small())
-        .then(take)
-        .flatten()
+pub fn trimmed_for<T>(take: impl FnOnce() -> Option<T>) -> Option<T> {
+    let trimmed = ALLOCATOR.heap.with(|heap| heap.trim_small());
+    #[cfg(feature = "ktest")]
+    TRIMS.fetch_add(u64::from(trimmed), core::sync::atomic::Ordering::Relaxed);
+    trimmed.then(take).flatten()
 }
 
 /// Gives back every idle page, for a test that then takes all memory: they
@@ -256,6 +256,10 @@ pub fn trimmed_for(take: impl FnOnce() -> Option<u64>) -> Option<u64> {
 pub fn trim() {
     ALLOCATOR.heap.with(|heap| heap.trim());
 }
+
+/// Times [`trimmed_for`] gave pages back.
+#[cfg(feature = "ktest")]
+pub static TRIMS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Frees the page tables the window of large allocations retired, now that
 /// every CPU can be asked to flush (after a host run).

@@ -825,8 +825,15 @@ fn a_promoted_cell_gives_back_what_ended_channels_held() {
 /// one runs only once its part of the cap has paid for it.
 fn a_promoted_cell_owes_its_part_of_a_cap() {
     let mut host = looking_host();
-    let burns = spawn(&mut host, "spin", &[]);
     let top = root_for_many(&mut host);
+    // Asleep before they share the cap: it would pay for their start too.
+    let idle: Vec<u32> = (0..PART_CELLS)
+        .map(|_| spawn(&mut host, "idle", &[]))
+        .collect();
+    run_until(&mut host, "they sleep", |h| {
+        h.asleep(top) && idle.iter().all(|&c| h.asleep(c))
+    });
+    let burns = spawn(&mut host, "spin", &[]);
     let capped = |limits, on_parent_end| Spec {
         limits,
         cpu_max: 10, // 1 % of a CPU
@@ -835,8 +842,7 @@ fn a_promoted_cell_owes_its_part_of_a_cap() {
     };
     host.place(top, HOST, capped(limits(64, 64), OnParentEnd::Cascade), 0)
         .expect("a cap");
-    for _ in 0..PART_CELLS {
-        let id = spawn(&mut host, "idle", &[]);
+    for id in idle {
         let spec = capped(limits(1, 0), OnParentEnd::Cascade);
         host.adopt(id, top, spec, Actor::Host).expect("placed");
     }
@@ -855,9 +861,14 @@ fn a_promoted_cell_owes_its_part_of_a_cap() {
     host.adopt(runs, top, kept, Actor::Host).expect("placed");
     let ran = || seen.word(0).load(Ordering::Relaxed);
     let before = ran();
+    // A slice is as long as the host lets it be, and 1 % pays it in 100
+    // times that.
+    let owed_ns = used(&mut host) - had;
     assert!(host.kill(top));
     all_walks_end(&mut host);
-    run_until(&mut host, "it pays", |_| ran() > before);
+    let end = now_ns() + 100 * owed_ns + 10_000 * MS;
+    host.run_until(end, |_| ran() > before);
+    assert!(ran() > before, "it pays");
     let took = now_ns() - from;
     assert!(took >= 50 * ran_ns, "{ran_ns} paid in {took}");
     assert!(host.kill(runs));

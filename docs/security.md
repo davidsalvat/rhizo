@@ -902,7 +902,11 @@ cell could map file pages past its quota by flushing and mapping again.
 stays full, and a page it has no room for is the caller's own copy from
 its own frames, counted in its quota (as is now the copy S14 gives).
 Memory pressure drops only kept pages whose dropping frees memory: those
-no mapping uses and those no file holds. *Tests:*
+no mapping uses and those no file holds. What it drops is now only what
+serves the request, and only as much as it lacks. A request past a cell's
+own limit drops nothing. One within it drops nothing while a quarter of
+the kernel's reserve is left. Some requests of the kernel beside a cell's
+limit still can (`drop-only-what-serves`). *Tests:*
 `memory_pressure_keeps_the_pages_other_cells_map` (in the kernel: `hog`
 exhausts memory while `observer page` maps a page of its own file; the
 page stays kept, where the cache was empty before the fix),

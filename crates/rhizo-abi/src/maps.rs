@@ -28,7 +28,7 @@ pub(super) fn brk<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kerne
     let (old_end, new_end) = (align_up(cell.brk, FRAME_SIZE), align_up(want, FRAME_SIZE));
     let ok = if new_end > old_end {
         // Memory that cannot be had is refused before any of it is zeroed.
-        let room = before.is_some() || cx.can_map(new_end - old_end);
+        let room = before.is_some() || cx.can_map(new_end - old_end, false);
         let range = old_end..new_end;
         match room.then(|| map_parts(cell, cx, range, false, user_rw(), None, before)) {
             Some(Ok(Some(parts))) => return Turn::Cut(parts),
@@ -211,7 +211,7 @@ pub(super) fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
     };
     let (end, wx) = (addr + len, is_wx(prot));
     if before.is_none() {
-        if prot != 0 && !wx && anonymous && !cx.can_map(len) {
+        if prot != 0 && !wx && anonymous && !cx.can_map(len, fixed) {
             return Turn::Done(-ENOMEM); // refused before any of it is zeroed
         }
         let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, wx, fixed) else {

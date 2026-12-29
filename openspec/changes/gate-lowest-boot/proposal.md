@@ -15,6 +15,9 @@ gate is red without a loss, and the limit had to be so wide that a loss of
 - For metrics named one by one, each with its shown cause, the results hold
   what every boot read, and the gate compares the lowest boot.
 - `chat.turn_us` is taken from three boots instead of one.
+- The CPython agent's turn and its request to the model
+  (`workload.agent_cpython_turn_us`, `workload.agent_cpython_model_us`) are
+  on the list too: the host's model server waits as the chat's client does.
 - Their baselines are taken by the same rule. They go down or stay.
 - The gate prints every boot and how many are over the limit. When most are,
   in two finished runs in a row of one class, the timing-gate issue says so.
