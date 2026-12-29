@@ -1041,7 +1041,11 @@ impl<F: EntryFormat> PageTable<F> {
     }
 
     /// Walks to the valid leaf entry for `virt`: (slot address, entry, level).
-    fn leaf_slot(&self, mem: &impl PhysicalMemory, virt: u64) -> Option<(u64, u64, u32)> {
+    pub(crate) fn leaf_slot(
+        &self,
+        mem: &impl PhysicalMemory,
+        virt: u64,
+    ) -> Option<(u64, u64, u32)> {
         if !is_canonical(virt) {
             return None;
         }

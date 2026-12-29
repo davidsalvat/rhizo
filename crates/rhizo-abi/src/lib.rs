@@ -25,6 +25,7 @@ mod proc;
 mod services;
 mod signals;
 mod sockets;
+pub mod start;
 mod streams;
 mod system;
 mod threads;
@@ -249,6 +250,12 @@ impl Abi {
     /// for a cell whose tables are not there (a parked one).
     pub fn notice_wakes(&self, cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
         signals::notice_wakes(cell, n)
+    }
+
+    /// Whether `n`, which wakes a thread of `cell`, ends the cell once that
+    /// thread takes it: decided from its records alone, too.
+    pub fn notice_ends(&self, cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+        signals::notice_ends(cell, n)
     }
 
     /// Posts a signal another cell or the host sent `cell` (change

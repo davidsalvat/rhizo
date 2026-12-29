@@ -428,7 +428,8 @@ A child made of a template of another domain that is not published goes the
 same way: checked, charged, then copied. It is copied at once, not page by page
 at its first writes as a fork is, because until then both domains would map the
 same frames, and the time a read or a write takes would tell each of the other.
-Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`).
+Only what the host publishes may be shared so (D21 of `add-cell-hierarchy`);
+a page two page tables share is marked copy-on-write in both.
 
 ## D7. File data
 

@@ -123,13 +123,40 @@ limit or other right: only the options of `run` do.
 ### Requirement: The operator sees what an image is given and takes
 Beside what the image asks for, `rhizo` SHALL show the network, views and
 limits the command line gives, and say that the answer covers the image and
-not them. There, and again at every start, it SHALL say how much of the VM's
-memory the image takes: each start holds it once until its cell ends, beside
-what the cell's memory limit lets it use.
+not them. There, and again when it loads the image, it SHALL say how much of
+the VM's memory the image takes while it is loaded, beside what a cell's
+memory limit lets it use.
 
 #### Scenario: An image larger than the limit
 - **WHEN** an image of 120 MiB runs with `--mem 64M`
 - **THEN** `rhizo` says that it takes 120 MiB of the VM beside those 64 MiB, and the cell starts
+
+### Requirement: An image stays loaded
+The first start of an image SHALL leave it loaded, and later ones SHALL start
+their cell from its files without sending it again. The kernel SHALL find it
+by the digest the host computed, SHALL hold a digest once, and SHALL refuse a
+scoped client both loading an image and starting a cell of one. `rhizo` SHALL
+say at the first start that it stays and how to end it, SHALL show it with its
+digest and size, and SHALL name it when memory runs short.
+
+#### Scenario: Two first runs at once
+- **WHEN** two `rhizo run` of one image start together in a VM without it
+- **THEN** both cells run, and one image is loaded
+
+#### Scenario: After a kill
+- **WHEN** the operator ends the image while a cell of it runs, and runs it again
+- **THEN** the cell goes on, and the image is loaded again
+
+### Requirement: Runs of one image are apart
+A cell of an image SHALL have its own random bytes, arguments, environment and
+files, and SHALL find nothing of another run in its memory or files. What it
+shares with cells of other domains SHALL be the image's own files, of which
+none SHALL have a page mapped in common; whether a write to them copies SHALL
+NOT depend on another cell.
+
+#### Scenario: A secret of the run before
+- **WHEN** a run gets a secret as an argument, in `--env` and in `--file` and writes one over a file of the image, and another run of that image follows
+- **THEN** none of the four is in the second cell's memory or files
 
 ### Requirement: An image runs once somebody let it
 Without a terminal to ask at, an image SHALL start only with `--yes` or an

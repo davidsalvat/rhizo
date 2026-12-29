@@ -48,3 +48,7 @@ bug on main.
 ## 7. Changes of the tree
 
 - [x] 7.1 A change of the tree updates only the budgets it touches (D11): what is left of each budget kept in `Tree::extras`, `Tree::take_touched`, `Net::follow_budgets` in place of `Net::set_budgets`, in the hold of the sockets' lock that changes the tree, and `NEXT_DEADLINE` from the clocks set; verify `cargo test -p rhizo-cap -p rhizo-net` with `budgets_are_those_of_the_whole_tree` and `budgets_hold_under_any_operations` holding it against the whole tree, `cargo xtask test --only ktest`, and `cargo xtask bench --icount-only` with no gated count beyond its threshold (x86_64 only: AArch64 is frozen, #867)
+
+## 8. Programs that end at once
+
+- [x] 8.1 `rhizo run` with a budget shows the output and the end of a program that ended before the budget came, and still kills one that lives and cannot have it (D7); verify the `control` test step (x86_64 only: AArch64 is frozen, #867)
