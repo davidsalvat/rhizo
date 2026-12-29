@@ -31,6 +31,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(blocks_freed_before_quiet_are_reported),
     ktest_case!(allocations_wait_for_a_report),
     ktest_case!(captured_output_waits_for_a_report),
+    ktest_case!(a_parked_cell_operated_on_waits_for_a_report),
+    ktest_case!(a_refused_operation_leaves_a_parked_cell_waiting),
+    ktest_case!(a_wait_ends_while_reports_go_on),
     ktest_case!(captured_output_waits_for_a_promise),
     ktest_case!(a_promise_nobody_takes_is_waited_for_once),
     ktest_case!(room_not_printed_to_goes_back),
@@ -826,17 +829,22 @@ fn blocks_freed_before_quiet_are_reported() {
 /// Calls `ask` while another CPU holds free blocks out as a report does,
 /// with too few frames left for anything until its first round is back:
 /// what is set aside for reserved domains has grown past what is free (a
-/// child with a memory limit made then). Returns the frames still out
-/// after `ask`. Not with one CPU: nobody else sees its report.
-fn short_under_report(ask: impl FnOnce()) -> u64 {
+/// child with a memory limit made then). That CPU does `hold` before each
+/// round comes back, if given, else holds it 50 ms. Returns the frames
+/// still out after `ask`. Not with one CPU: nobody else sees its report.
+fn short_under_report(hold: Option<fn()>, ask: impl FnOnce()) -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
-    // Rounds of a report, 50 ms apart: the last ends long after the first.
+    // Rounds of a report: at 50 ms each, the last ends long after the first.
     const ROUNDS: usize = 4;
     // Frames short until the first round is back.
     const SHORT: u64 = 64;
     static HELD: AtomicU64 = AtomicU64::new(0);
-    fn hold(_: u64) -> u64 {
-        crate::balloon::hold_as_reported(ROUNDS, 50_000_000, |n| HELD.store(n, Ordering::Release));
+    fn report(hold: u64) -> u64 {
+        // SAFETY: `post` below passes a `*const Option<fn()>` to this
+        // frame's `hold`, which outlives the `join` after it.
+        let hold = unsafe { *(hold as *const Option<fn()>) };
+        let hold = hold.unwrap_or(crate::balloon::hold_a_while);
+        crate::balloon::hold_as_reported(ROUNDS, hold, |n| HELD.store(n, Ordering::Release));
         0
     }
     // No report of the kernel's own takes the blocks before the hold.
@@ -852,7 +860,7 @@ fn short_under_report(ask: impl FnOnce()) -> u64 {
         arch::console::BootConsole.write_bytes(line.as_bytes());
         ballast_runs(b"64"); // free blocks to hold
         HELD.store(u64::MAX, Ordering::Relaxed);
-        crate::smp::post(1, hold, 0);
+        crate::smp::post(1, report, &raw const hold as u64);
         while HELD.load(Ordering::Acquire) == u64::MAX {
             core::hint::spin_loop();
         }
@@ -892,7 +900,7 @@ fn allocations_wait_for_a_report() {
         return;
     }
     let (mut room, mut frame, mut aside, mut kept) = (false, None, None, None);
-    let still_out = short_under_report(|| {
+    let still_out = short_under_report(None, || {
         // As cells and the host ask: the wait is their last try.
         room = crate::cell::cells_may_take(0);
         frame = KernelFrames.alloc();
@@ -919,9 +927,114 @@ fn captured_output_waits_for_a_report() {
         return;
     }
     let mut captured = alloc::vec::Vec::new();
-    let still_out = short_under_report(|| captured = crate::cell::captured(b"one line\n"));
+    let still_out = short_under_report(None, || captured = crate::cell::captured(b"one line\n"));
     assert_eq!(captured, b"one line\n");
     assert!(still_out > 0, "captured before the report's last round");
+}
+
+/// A parked cell the host operates on while memory is short under a report
+/// has its tables once a round is back, though the CPU reporting looks for
+/// cells before it gives the round back, as one that ends a slice does. What
+/// that look wakes is not lost: a cell whose deadline passed and one whose
+/// socket changed, each parked, wake as cells do that nobody operates on
+/// (spec `snapshots`, "Parked cells wake as live ones").
+fn a_parked_cell_operated_on_waits_for_a_report() {
+    use super::handles::{handles, output};
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use rhizo_cap::{Actor, Rights};
+    /// The cell to wake before the first round comes back; `DONE` after.
+    static WOKEN: AtomicU32 = AtomicU32::new(0);
+    const DONE: u32 = u32::MAX;
+    fn look() {
+        match WOKEN.swap(DONE, Relaxed) {
+            DONE => crate::balloon::hold_a_while(),
+            id => crate::cell::look_from_here(id),
+        }
+    }
+    if crate::smp::count() == 1 {
+        return;
+    }
+    // A deadline: passed, no CPU has looked until the operation waits.
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"50"]);
+    park_when_waiting(&mut host, id);
+    let slept = crate::cell::now_ns() + 50_000_000;
+    WOKEN.store(0, Relaxed); // no cell
+    let mut saved = None;
+    short_under_report(Some(look), || {
+        while crate::cell::now_ns() < slept {}
+        saved = host.beside_others(|h| h.suspend(id));
+    });
+    let saved = saved.expect("suspended once a round is back");
+    let id = host
+        .resume(saved, Resume::Eager, true, true)
+        .expect("resume");
+    host.run(|_| false);
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "slept ok\n".into()));
+
+    // A socket: a server waiting on its inbox is woken meanwhile.
+    let mut host = Host::new();
+    let server = handles(&mut host, crate::cell::no_files(), &[b"serve"]);
+    park_when_waiting(&mut host, server);
+    WOKEN.store(server, Relaxed);
+    let mut found = None;
+    short_under_report(Some(look), || {
+        found = host.beside_others(|h| h.input(server, None));
+    });
+    assert!(found.is_some(), "found once a round is back");
+    let client = handles(&mut host, crate::cell::no_files(), &[b"client", b"server"]);
+    host.grant(Actor::Host, client, server, Rights::MESSAGE, b"server")
+        .expect("message right");
+    host.grant(Actor::Host, server, client, Rights::OBSERVE, b"client")
+        .expect("the server's handle on its client");
+    host.run(|_| false);
+    assert_eq!(output(&host, server), "peer client\ngot ping\nclosed\n");
+    assert_eq!(output(&host, client), "reply pong\n");
+}
+
+/// A host operation refused on a parked cell, for want of memory for its
+/// tables, leaves it as it was: parked and waiting on its socket, not made
+/// to run, which would end it. Once memory is back it serves.
+fn a_refused_operation_leaves_a_parked_cell_waiting() {
+    use super::handles::{handles, output};
+    use rhizo_cap::{Actor, Rights};
+    let mut host = Host::new();
+    let server = handles(&mut host, crate::cell::no_files(), &[b"serve"]);
+    park_when_waiting(&mut host, server);
+    let held = take_all();
+    let refused = host.suspend(server).is_none();
+    let state = (host.is_parked(server), host.waits(server));
+    give_back(held);
+    assert!(refused, "its tables do not fit");
+    assert_eq!(state, (true, true), "parked and waiting");
+    let client = handles(&mut host, crate::cell::no_files(), &[b"client", b"server"]);
+    host.grant(Actor::Host, client, server, Rights::MESSAGE, b"server")
+        .expect("message right");
+    host.grant(Actor::Host, server, client, Rights::OBSERVE, b"client")
+        .expect("the server's handle on its client");
+    host.run(|_| false);
+    assert_eq!(output(&host, server), "peer client\ngot ping\nclosed\n");
+    assert_eq!(output(&host, client), "reply pong\n");
+}
+
+/// Rounds that end one after the other without giving a waiter room do not
+/// lengthen its wait, bounded as that for one round: here one ends at each
+/// of its tries.
+fn a_wait_ends_while_reports_go_on() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let start = crate::cell::now_ns();
+    let took = || crate::cell::now_ns() - start;
+    let gave_up = crate::balloon::paused(|| {
+        memory::OUT.fetch_add(1, Relaxed); // one frame that never comes back
+        let got = memory::after_report(|| {
+            memory::ROUNDS.fetch_add(1, Relaxed);
+            (took() > 10_000_000_000).then_some(()) // for the test to end
+        });
+        memory::OUT.fetch_sub(1, Relaxed);
+        got.is_none()
+    });
+    assert!(gave_up, "still waiting after {} ns", took());
+    assert!(took() >= crate::balloon::WAIT_NS, "after {} ns", took());
 }
 
 /// With `short` frames left for a capture past its first 4 KiB, and those

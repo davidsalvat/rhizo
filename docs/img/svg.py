@@ -2,6 +2,7 @@
 small icons. `gen.py` (charts from a benchmark run) and `diagrams.py`
 (hand-designed diagrams, no data) both draw with it, so every image has the
 same look in light and dark themes."""
+from contextlib import contextmanager
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent
@@ -45,6 +46,7 @@ def esc(s):
 class Svg:
     def __init__(self, t, h, title, desc, w=W, frame=True):
         self.t, self.h, self.w, self.parts = t, h, w, []
+        self.moves = []
         self.head = (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" '
             f'width="{w}" height="{h}" role="img" font-family="{FONT}">\n'
@@ -105,8 +107,25 @@ class Svg:
         self.add(f'<path d="{d}" fill="{fill}" stroke="{color}" stroke-width="{sw}" '
                  f'stroke-linecap="round" stroke-linejoin="round"{m}{da}/>')
 
+    @contextmanager
+    def group(self, cls, style=""):
+        """What is drawn inside moves together, as `move(cls, ...)` says."""
+        self.add(f'<g class="{cls}" style="{style}">' if style else f'<g class="{cls}">')
+        yield
+        self.add("</g>")
+
+    def move(self, cls, seconds, frames):
+        """Loops group `cls` through `frames`, {percent: CSS}. The picture as
+        drawn is the whole story: it is what shows where nothing moves, to
+        readers who ask for less motion among others."""
+        steps = "".join(f"{p}%{{{css}}}" for p, css in frames.items())
+        self.moves.append(f".{cls}{{animation:{cls} {seconds}s infinite}}"
+                          f"@keyframes {cls}{{{steps}}}")
+
     def save(self, name):
-        (OUT / name).write_text(self.head + "\n".join(self.parts) + "\n</svg>\n")
+        style = ("<style>@media (prefers-reduced-motion: no-preference){"
+                 + "".join(self.moves) + "}</style>\n") if self.moves else ""
+        (OUT / name).write_text(self.head + style + "\n".join(self.parts) + "\n</svg>\n")
 
 
 def both(name, fn):

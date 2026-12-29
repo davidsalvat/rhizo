@@ -17,7 +17,15 @@ use rhizo_control::{Item, Message, State};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(cell_handles),
+    ktest_case!(message_through_the_inbox),
+    ktest_case!(observe_and_input),
+    ktest_case!(input_waits_for_memory),
+    ktest_case!(input_reaches_a_busy_cell),
+    ktest_case!(revoked_handles_refuse),
+    ktest_case!(control_handles),
+    ktest_case!(promotion_keeps_exposure),
+    ktest_case!(promotion_under_a_cap_keeps_handles),
+    ktest_case!(more_promoted_than_a_parents_children),
     ktest_case!(handles_across_suspend_and_fork),
     ktest_case!(tcp_tool_server_behind_a_channel),
     ktest_case!(entries_count_for_the_cell_that_has_them),
@@ -61,19 +69,6 @@ fn decode(bytes: &[u8]) -> (String, Vec<Message>) {
         }
     }
     (String::from_utf8_lossy(&text).into_owned(), messages)
-}
-
-/// The tests of task 2.5, one cell pair or group after the other.
-fn cell_handles() {
-    message_through_the_inbox();
-    observe_and_input();
-    input_waits_for_memory();
-    input_reaches_a_busy_cell();
-    revoked_handles_refuse();
-    control_handles();
-    promotion_keeps_exposure();
-    promotion_under_a_cap_keeps_handles();
-    more_promoted_than_a_parents_children();
 }
 
 /// Spec `cell-hierarchy`, "Accepting from the inbox": a cell with the
@@ -167,6 +162,9 @@ fn input_waits_for_memory() {
     host.grant(Actor::Host, writer, agent, Rights::INPUT, b"agent")
         .expect("input right");
     until_printed(&mut host, writer, "open\n");
+    // In its read, so that it needs no page of its own while there is none: a
+    // loaded host may not have run it yet.
+    host.run(|h| h.waits(agent));
     let copy = host.fork(agent, 1).expect("forked")[0];
     // The agent's tables are its own again: without memory for them its own
     // read is refused as it wakes.
@@ -176,13 +174,12 @@ fn input_waits_for_memory() {
     let all = memory::free_for_cells() + 1024;
     memory::RESERVE.hold(all);
     let waits = || crate::cell::input_waits(agent);
-    host.run_until(crate::cell::now_ns() + 5_000_000_000, |_| waits());
+    host.run(|h| waits() || h.finished(agent).is_some());
+    // Time for it to arrive too early: a slow host only leaves less of it.
     host.run_until(crate::cell::now_ns() + 30_000_000, |_| false);
     assert!(waits() && host.finished(agent).is_none(), "nothing yet");
     memory::RESERVE.release(all);
-    host.run_until(crate::cell::now_ns() + 5_000_000_000, |h| {
-        h.finished(agent).is_some()
-    });
+    host.run(|h| h.finished(agent).is_some());
     assert_eq!(output(&host, agent), "echo hello\n", "input arrived");
     assert!(host.kill(writer), "never cut off");
     assert!(host.kill(copy));

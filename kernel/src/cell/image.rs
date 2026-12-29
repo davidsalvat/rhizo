@@ -224,12 +224,22 @@ fn copy_image(
     Some(kept)
 }
 
-/// The frames of [`KernelFrames`] for work under the [`IMAGES`] lock: an
-/// allocation that fails does not try to drop images.
+/// The frames of [`KernelFrames`] for work under the [`IMAGES`] lock or the
+/// scheduler's: an allocation that fails does not try to drop images, nor
+/// waits for any.
 #[derive(Debug, Default)]
 pub(super) struct ImageFrames {
     /// Frames taken.
     taken: u64,
+    /// What is set aside may come from the kernel's own reserve, as at
+    /// [`KernelFrames`]' last try.
+    last: bool,
+}
+
+impl ImageFrames {
+    pub(super) fn new(last: bool) -> Self {
+        Self { taken: 0, last }
+    }
 }
 
 impl Frames for ImageFrames {
@@ -244,6 +254,16 @@ impl Frames for ImageFrames {
         self.taken += LARGE_PAGE_SIZE / FRAME_SIZE;
         let take = || memory::alloc_for_cell((LARGE_PAGE_SIZE / FRAME_SIZE) as usize);
         take().or_else(|| crate::heap::trimmed_for(take))
+    }
+
+    fn alloc_unlimited(&mut self, size: PageSize, holds: u64) -> Option<u64> {
+        let _p = cost::scope(Part::Frames);
+        memory::alloc_unlimited((size.bytes() / FRAME_SIZE) as usize, holds)
+    }
+
+    fn alloc_set_aside(&mut self, size: PageSize, aside: &AtomicU64) -> Option<u64> {
+        let _p = cost::scope(Part::Frames);
+        memory::alloc_set_aside((size.bytes() / FRAME_SIZE) as usize, aside, !self.last)
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {
