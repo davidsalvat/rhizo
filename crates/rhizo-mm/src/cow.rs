@@ -525,6 +525,65 @@ impl<F: EntryFormat> PageTable<F> {
         Ok(copy)
     }
 
+    /// What [`copy_lower_half`](Self::copy_lower_half) with the same `keep`
+    /// takes: whether another hierarchy may reach what it copies, the most
+    /// frames, and how many of them are the tables that its 2 MiB pages need
+    /// only if they are copied into 4 KiB pages. Only read.
+    pub fn copy_needs(
+        &self,
+        mem: &impl PhysicalMemory,
+        frames: &impl Frames,
+        keep: &mut impl FnMut(u64) -> bool,
+    ) -> (bool, u64, u64) {
+        /// `writable`: as in `copy_lower_half`.
+        #[allow(clippy::too_many_arguments)]
+        fn walk<F: EntryFormat>(
+            mem: &impl PhysicalMemory,
+            frames: &impl Frames,
+            keep: &mut impl FnMut(u64) -> bool,
+            needs: &mut (bool, u64, u64),
+            table: u64,
+            level: u32,
+            entries: u64,
+            writable: bool,
+        ) {
+            for i in 0..entries {
+                let entry = mem.read_u64(table + i * 8);
+                if !F::is_valid(entry) {
+                    continue;
+                }
+                let next = F::address(entry) & !(leaf_bytes::<F>(entry, level) - 1);
+                if !F::is_leaf(entry, level) {
+                    needs.0 |= frames.is_shared(next, PageSize::Small);
+                    needs.1 += 1;
+                    let writable = writable && F::table_writable(entry);
+                    walk::<F>(mem, frames, keep, needs, next, level - 1, ENTRIES, writable);
+                    continue;
+                }
+                let own = writable && F::flags(entry).is_writable();
+                if own || !keep(next) {
+                    let size = leaf_size(level);
+                    needs.0 |= frames.is_shared(next, size);
+                    let table = u64::from(size != PageSize::Small);
+                    needs.1 += size.bytes() / FRAME_SIZE + table;
+                    needs.2 += table;
+                }
+            }
+        }
+        let mut needs = (false, 1, 0);
+        walk::<F>(
+            mem,
+            frames,
+            keep,
+            &mut needs,
+            self.root(),
+            3,
+            ENTRIES / 2,
+            true,
+        );
+        needs
+    }
+
     /// Whether another hierarchy may still reach a page of this one's user
     /// half: a table below the root, or a page `skip` does not name, with
     /// more than one reference (copy-on-write invariant: what an entry

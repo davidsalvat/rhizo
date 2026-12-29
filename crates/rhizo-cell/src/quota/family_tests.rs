@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use rhizo_hal::PhysicalMemory;
 use rhizo_hal::testing::RecordingTlb;
 use rhizo_mm::cow::Parked;
-use rhizo_mm::paging::{Aarch64, EntryFormat, PageFlags, PageTable, X86_64};
+use rhizo_mm::paging::{Aarch64, EntryFormat, MapError, PageFlags, PageTable, X86_64};
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
@@ -56,7 +56,7 @@ const LARGE_FRAMES: u64 = LARGE_PAGE_SIZE / FRAME_SIZE;
 
 /// The machine's frames, counted a 4 KiB frame at a time, all whole
 /// references to a 2 MiB page together as one to each of its frames.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Ram {
     refs: BTreeMap<u64, u32>,
     wholes: BTreeMap<u64, u32>,
@@ -508,7 +508,7 @@ impl<F: EntryFormat> Machine<F> {
                 let done = self.with(c, |pt, mem, frames| {
                     pt.translate(mem, LARGE[a]).is_some()
                         || space::map_anonymous(pt, mem, tlb, frames, LARGE[a], LARGE_PAGE_SIZE, RW)
-                            .is_ok()
+                            != Err(MapError::OutOfFrames) // or some of it is mapped
                 });
                 if done == Some(false) {
                     assert!(!has(self, c, 515), "2 MiB within the limit");
@@ -526,8 +526,7 @@ impl<F: EntryFormat> Machine<F> {
                             LARGE[a],
                             LARGE_PAGE_SIZE,
                             clean,
-                        )
-                        .is_ok()
+                        ) != Err(MapError::OutOfFrames)
                 });
                 if done == Some(false) {
                     assert!(!has(self, c, 515), "2 MiB within the limit");
@@ -863,6 +862,91 @@ impl<F: EntryFormat> Machine<F> {
         (frames, count, all)
     }
 
+    /// The cells `moves` names leave their domain, with as much memory as
+    /// they are found to need set aside, and a neighbour taking all else at
+    /// every step: each has private copies in the end.
+    fn leave_domain(&mut self, moves: u32) {
+        let limited = |m: &Meter| m.limit() < Quota::NONE.frames();
+        let needs = |s: &Self, c: usize| {
+            let Memory::Mapped(pt) = &s.cells[c].memory else {
+                return None;
+            };
+            let cached = s.cached;
+            let needs = pt.copy_needs(&s.mem, &&mut Ram::clone(&s.ram), &mut |p| p == cached);
+            let (shared, need, tables) = needs;
+            (shared && s.cells[c].role != Role::Hosted).then_some((need, tables))
+        };
+        let mut leaving = Vec::new();
+        let (mut most, mut total) = (0, 0);
+        for c in 0..self.cells.len() {
+            let meter = &self.cells[c].meter;
+            let Some((need, tables)) = (moves >> c & 1 == 1).then(|| needs(self, c)).flatten()
+            else {
+                continue;
+            };
+            let Some(own) = meter.room_for(need, tables) else {
+                continue; // refused: past its limit
+            };
+            if limited(meter) {
+                most = most.max(need - own);
+                leaving.insert(0, c);
+            } else {
+                total += need;
+                leaving.push(c);
+            }
+        }
+        let mut aside = CopyRoom::default();
+        let free = self.unpromised();
+        let admit = |frames: u64| {
+            let fits = frames <= free;
+            RESERVE.add(if fits { frames as i64 } else { 0 });
+            fits
+        };
+        if !aside.up_to(most.max(total), admit) {
+            return;
+        }
+        for c in leaving {
+            self.ram.neighbour += self.unpromised();
+            let Some((need, tables)) = needs(self, c) else {
+                continue; // those it shared with have their own by now
+            };
+            let (mem, ram, cached) = (&mut self.mem, RefCell::new(&mut self.ram), self.cached);
+            let cell = &mut self.cells[c];
+            let Memory::Mapped(old) = &cell.memory else {
+                unreachable!("found mapped");
+            };
+            let old = PageTable::<F>::from_root(old.root());
+            let own = cell
+                .meter
+                .room_for(need, tables)
+                .expect("its limit holds it");
+            assert!(aside.up_to(need - own, |_| false), "enough set aside");
+            let mem = RefCell::new(mem);
+            let copy = |used: &Meter| {
+                let mut frames = Metered::<_> {
+                    frames: &mut **ram.borrow_mut(),
+                    meter: used,
+                };
+                old.copy_lower_half(&mut **mem.borrow_mut(), &mut frames, &mut |p| p == cached)
+                    .ok()
+            };
+            let done = aside.replace(&mut cell.meter, (need, own), copy, |new, meter| {
+                cell.memory = Memory::Mapped(new);
+                let old = PageTable::<F>::from_root(old.root());
+                let mut frames = Metered::<_> {
+                    frames: &mut **ram.borrow_mut(),
+                    meter,
+                };
+                old.destroy_lower_half(&mut **mem.borrow_mut(), &mut frames);
+                meter.leave_family();
+            });
+            assert!(done, "within what it was found to need");
+            let shares = needs(self, c).is_some();
+            assert!(!shares, "private copies");
+            assert!(RESERVE.frames() <= self.ram.free_frames(), "promised twice");
+        }
+    }
+
     /// Counts, pots and the reserve against who maps what.
     fn check(&self) {
         let mut pots: BTreeMap<u32, (i64, BTreeSet<u64>, i64)> = BTreeMap::new();
@@ -877,6 +961,11 @@ impl<F: EntryFormat> Machine<F> {
                 assert!(kept, "a template's page that is not the host's");
                 continue;
             }
+            // Of no family any more, it counts a 2 MiB page's frames alone.
+            let count = match &cell.meter.pot {
+                Some(_) => count,
+                None => frames.len() as u64,
+            };
             assert_eq!(cell.meter.used(), count, "the count of cell {}", cell.id);
             assert!(count <= cell.meter.limit(), "past its limit");
             reserve += held(count, cell.meter.limit()) as i64;
@@ -887,7 +976,10 @@ impl<F: EntryFormat> Machine<F> {
             let tree = subtrees.entry(root.id).or_default();
             tree.0.extend(&frames);
             tree.1 = tree.1.saturating_add(cell.meter.limit());
-            let pot = cell.meter.pot.as_ref().unwrap().0.load(Ordering::Relaxed);
+            let Some(pot) = &cell.meter.pot else {
+                continue;
+            };
+            let pot = pot.0.load(Ordering::Relaxed);
             let family = pots.entry(cell.family).or_insert((pot, BTreeSet::new(), 0));
             family.1.extend(frames);
             family.2 += count as i64;
@@ -1178,6 +1270,88 @@ impl<F: EntryFormat> Machine<F> {
     }
 }
 
+/// The frame a 2 MiB page's table may take is set aside with the page, for a
+/// family without a limit too: with room for the page alone it is refused.
+#[test]
+fn a_large_page_needs_room_for_its_table() {
+    let _serial = serial();
+    for (free, fits) in [(LARGE_FRAMES, false), (LARGE_FRAMES + 1, true)] {
+        let mut ram = Ram {
+            neighbour: FRAMES - free,
+            ..Ram::default()
+        };
+        let cell = Meter::family(Quota::NONE.frames());
+        let mut cells = Metered::<_> {
+            frames: &mut ram,
+            meter: &cell,
+        };
+        let page = cells.alloc_large();
+        assert_eq!(page.is_some(), fits, "{free} frames free");
+        let count = if fits { LARGE_COUNT } else { 0 };
+        assert_eq!(cell.used(), count);
+        assert_eq!(RESERVE.frames(), u64::from(fits), "its table's");
+        assert!(
+            RESERVE.frames() <= cells.frames.free_frames(),
+            "and it is there"
+        );
+        if let Some(page) = page {
+            cells.free(page, PageSize::Large);
+        }
+    }
+}
+
+/// A cell that fills its limit with 2 MiB pages may leave its domain: its limit
+/// need not hold the tables these need only in 4 KiB pages, but memory must
+/// before anything is copied. If a copy takes them, it counts them past the
+/// limit, one for each 2 MiB page and none more at a further move, the cell gets
+/// nothing until it is below, and what is set aside for the next copy is there
+/// all the same.
+#[test]
+fn a_full_cell_may_have_its_own_large_pages() {
+    let _serial = serial();
+    const HAS: u64 = 3 + LARGE_FRAMES;
+    for took in [HAS, HAS + 1] {
+        let mut cell = Meter::new(HAS, HAS);
+        assert_eq!(cell.room_for(HAS + 1, 0), None, "past its limit");
+        assert_eq!(cell.room_for(HAS + 1, 1), Some(0), "but for the table");
+        let mut aside = CopyRoom::default();
+        let admit = |free| {
+            move |n| {
+                RESERVE.add(if n <= free { n as i64 } else { 0 });
+                n <= free
+            }
+        };
+        assert!(!aside.up_to(HAS + 1, admit(HAS)), "no room for the table");
+        assert_eq!((RESERVE.frames(), cell.used()), (0, HAS), "as it was");
+        assert!(aside.up_to(HAS + 1, admit(HAS + 1)));
+        let copy = |used: &Meter| {
+            used.set_used(took);
+            Some(())
+        };
+        assert!(aside.replace(&mut cell, (HAS + 1, 0), copy, |(), _| {}));
+        assert_eq!(cell.used(), took);
+        if took > HAS {
+            assert_eq!(cell.room_for(took, 0), None, "a further move adds none");
+            assert!(!cell.charge(1), "nothing more past its limit");
+            let mut ram = Ram::default();
+            let mut cells = Metered::<_> {
+                frames: &mut ram,
+                meter: &cell,
+            };
+            assert_eq!(cells.alloc(), None);
+            cell.set_used(HAS - 1);
+            assert!(cell.charge(1), "until it is below");
+            cell.credit(1);
+            cell.set_used(took);
+        }
+        // The old pages are free, and the copy's no longer.
+        let free = HAS + 1 + HAS - took;
+        assert_eq!(RESERVE.frames(), free, "set aside, and there");
+        drop(aside);
+        assert_eq!(RESERVE.frames(), 0);
+    }
+}
+
 /// A page only the cell and a snapshot hold is copied while the snapshot
 /// goes (design D6): the frame the copy took from the pot comes back with
 /// the old page.
@@ -1264,5 +1438,33 @@ proptest! {
             m.end(cell.id);
             m.check();
         }
+    }
+
+    /// Cells of any families that leave their domain together, in a memory
+    /// that has only what is set aside for them: none takes more than was
+    /// found, and all find it (design D6 of `count-inherited-memory`).
+    #[test]
+    fn what_a_move_sets_aside_is_enough(
+        ops in proptest::collection::vec((any::<usize>(), op()), 1..60),
+        no_split in proptest::bool::weighted(0.2),
+        moves in any::<u32>(),
+    ) {
+        let _serial = serial();
+        RESERVE.0.store(0, Ordering::Relaxed);
+        let mut m = Machine::<X86_64>::new();
+        m.ram.no_split = no_split;
+        m.step(0, &Op::Root(1200));
+        m.step(0, &Op::MapLarge(0));
+        for (c, op) in &ops {
+            m.step(*c, op);
+        }
+        m.ram.neighbour = 0;
+        m.leave_domain(moves);
+        m.check();
+        while let Some(cell) = m.cells.first() {
+            m.end(cell.id);
+            m.check();
+        }
+        assert_eq!(RESERVE.frames(), 0);
     }
 }
