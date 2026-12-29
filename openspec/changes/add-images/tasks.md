@@ -27,6 +27,8 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 
 ## 4. From a registry
 
+Not before section 3 is in: until then the cells of one image share `AT_RANDOM` (D1).
+
 - [ ] 4.1 Names, the token service, manifests and layers over verified TLS, redirects without credentials, the pin and `rhizo image pull` and `ls`. Verify: host tests against a fake registry that redirects, moves a tag and sends a wrong layer.
 - [ ] 4.2 The reader in a confined child (D4). Verify: the proxy's confinement tests, for this child.
 - [ ] 4.3 `symlink` and `symlinkat` for cells. Verify: the C cell of 1.4.

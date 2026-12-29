@@ -744,6 +744,8 @@ impl Host {
     )]
     pub fn step(&mut self) -> bool {
         self.lend();
+        #[cfg(feature = "ktest")]
+        sched::RUNNING.store(&raw const self.shared as u64, Ordering::Release);
         self.poll_wire(now_ns());
         match take(&self.shared, 0, true) {
             Take::Run(live, now) => run_slice(&self.shared, 0, live, now, false),
@@ -756,6 +758,8 @@ impl Host {
             }
             Take::Stop | Take::Look => {}
         }
+        #[cfg(feature = "ktest")]
+        sched::RUNNING.store(0, Ordering::Release);
         self.collect();
         self.live() > 0
     }
@@ -822,6 +826,8 @@ impl Host {
             return;
         }
         self.lend();
+        #[cfg(feature = "ktest")]
+        sched::RUNNING.store(&raw const self.shared as u64, Ordering::Release);
         let cpus = crate::smp::count();
         if cpus > 1 {
             let shared = &self.shared as *const Global<Shared> as u64;
@@ -872,6 +878,8 @@ impl Host {
             debug_assert!(state.gangs.is_empty(), "every CPU left every cell");
             debug_assert!(state.claimed.is_none(), "the host took what it claimed");
         }
+        #[cfg(feature = "ktest")]
+        sched::RUNNING.store(0, Ordering::Release);
         // Between runs every live cell is in the scheduler, or stopped, its
         // wake-ups with it: a cell nudged after it ended is forgotten.
         let state = self.state();
