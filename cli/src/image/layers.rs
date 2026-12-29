@@ -8,6 +8,7 @@ use crate::shown;
 use rhizo_fs::{BLOCK, DATA_MAX, INODES_MAX, NAME_MAX, PATH_MAX, TARGET_MAX};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::mem;
 use std::rc::Rc;
 
 /// What one image may take, checked as it is read.
@@ -37,9 +38,15 @@ pub const LIMITS: Limits = Limits {
 /// walks the tree goes.
 const DEPTH_MAX: usize = 128;
 
-/// A directory's entries. No name is empty, `.` or `..`, holds a `/` or a
-/// zero byte, or starts with `.wh.`.
-pub type Dir = BTreeMap<Vec<u8>, Node>;
+#[derive(Debug, Default)]
+pub struct Dir {
+    /// Its entries. No name is empty, `.` or `..`, holds a `/` or a zero
+    /// byte, or starts with `.wh.`.
+    pub names: BTreeMap<Vec<u8>, Node>,
+    /// The last layer whose whiteout went through it: nothing of an earlier
+    /// one is left below.
+    cleared: u32,
+}
 
 #[derive(Debug)]
 pub struct Node {
@@ -72,7 +79,7 @@ pub struct Tree {
 impl Tree {
     pub fn new(limits: Limits) -> Self {
         Self {
-            root: Dir::new(),
+            root: Dir::default(),
             limits,
             layers: 0,
             names: 0,
@@ -142,7 +149,7 @@ impl Tree {
         let what = match entry.kind {
             Kind::Dir => {
                 let layer = self.layers;
-                let there = self.dir(above)?.get_mut(name);
+                let there = self.dir(above)?.names.get_mut(name);
                 if let Some(Node {
                     what: What::Dir(_),
                     layer: of,
@@ -151,7 +158,7 @@ impl Tree {
                     *of = layer;
                     return Ok(());
                 }
-                What::Dir(Dir::new())
+                What::Dir(Dir::default())
             }
             Kind::File => {
                 // What it replaces makes room for it.
@@ -182,7 +189,9 @@ impl Tree {
         self.remove(above, name)?;
         one_more(&mut self.names, self.limits.names)?;
         let layer = self.layers;
-        self.dir(above)?.insert(name.to_vec(), Node { what, layer });
+        self.dir(above)?
+            .names
+            .insert(name.to_vec(), Node { what, layer });
         Ok(())
     }
 
@@ -192,12 +201,12 @@ impl Tree {
         let (most, layer) = (self.limits.names, self.layers);
         let mut at = &mut self.root;
         for &name in path {
-            if !at.contains_key(name) {
+            if !at.names.contains_key(name) {
                 one_more(&mut self.names, most)?;
-                let what = What::Dir(Dir::new());
-                at.insert(name.to_vec(), Node { what, layer });
+                let what = What::Dir(Dir::default());
+                at.names.insert(name.to_vec(), Node { what, layer });
             }
-            at = match at.get_mut(name).map(|n| &mut n.what) {
+            at = match at.names.get_mut(name).map(|n| &mut n.what) {
                 Some(What::Dir(dir)) => dir,
                 _ => return Err(format!("{} is no directory", named(name))),
             };
@@ -210,12 +219,12 @@ impl Tree {
         let (name, above) = path.split_last()?;
         let mut at = &self.root;
         for &name in above {
-            let What::Dir(dir) = &at.get(name)?.what else {
+            let What::Dir(dir) = &at.names.get(name)?.what else {
                 return None;
             };
             at = dir;
         }
-        match &at.get(*name)?.what {
+        match &at.names.get(*name)?.what {
             What::File(file) => Some(file.clone()),
             _ => None,
         }
@@ -223,7 +232,7 @@ impl Tree {
 
     /// Takes `name` out of directory `above`, with all below it.
     fn remove(&mut self, above: &[&[u8]], name: &[u8]) -> Result<(), String> {
-        if let Some(node) = self.dir(above)?.remove(name) {
+        if let Some(node) = self.dir(above)?.names.remove(name) {
             self.forget(node);
         }
         Ok(())
@@ -241,12 +250,12 @@ impl Tree {
             b"" | b"." | b".." => return Err("a whiteout of no name".into()),
             _ if gone.starts_with(b".wh.") => return Err("an unknown whiteout".into()),
             _ => {
-                if let Some(node) = dir.get_mut(gone) {
+                if let Some(node) = dir.names.get_mut(gone) {
                     if let What::Dir(below) = &mut node.what {
                         earlier(below, layer, &mut old);
                     }
                     if goes(node, layer) {
-                        old.extend(dir.remove(gone));
+                        old.extend(dir.names.remove(gone));
                     }
                 }
             }
@@ -261,7 +270,7 @@ impl Tree {
     fn forget(&mut self, node: Node) {
         self.names -= 1;
         match node.what {
-            What::Dir(dir) => dir.into_values().for_each(|n| self.forget(n)),
+            What::Dir(dir) => dir.names.into_values().for_each(|n| self.forget(n)),
             // Its last name: its blocks go with it.
             What::File(file) => {
                 if let Some(data) = Rc::into_inner(file) {
@@ -284,19 +293,24 @@ fn one_more(names: &mut usize, most: usize) -> Result<(), String> {
 /// Whether a whiteout of layer `layer` takes `node`, whose own entries it
 /// went through already.
 fn goes(node: &Node, layer: u32) -> bool {
-    let holds = matches!(&node.what, What::Dir(dir) if !dir.is_empty());
+    let holds = matches!(&node.what, What::Dir(dir) if !dir.names.is_empty());
     node.layer < layer && !holds
 }
 
-/// Moves what layers before `layer` left in `dir` to `old`.
+/// Moves what layers before `layer` left in `dir` to `old`, the first time
+/// this layer asks: it cannot bring more of theirs.
 fn earlier(dir: &mut Dir, layer: u32, old: &mut Vec<Node>) {
-    for node in dir.values_mut() {
+    if mem::replace(&mut dir.cleared, layer) == layer {
+        return;
+    }
+    for node in dir.names.values_mut() {
         if let What::Dir(below) = &mut node.what {
             earlier(below, layer, old);
         }
     }
     old.extend(
-        dir.extract_if(.., |_, node| goes(node, layer))
+        dir.names
+            .extract_if(.., |_, node| goes(node, layer))
             .map(|(_, n)| n),
     );
 }
