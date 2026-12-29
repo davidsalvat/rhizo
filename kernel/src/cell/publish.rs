@@ -355,6 +355,39 @@ impl Host {
     /// are now: those [`public_frames`] names, and every page of a template
     /// published now.
     pub(super) fn public_frames(&self) -> impl FnMut(u64) -> bool + use<> {
+        public_frames(Some(self.published_frames()))
+    }
+
+    /// Whether `child`, a copy of template `template` that has not run, maps
+    /// public pages only (design D6 of `count-inherited-memory`, which lists
+    /// what could change that): the template is published now, and nothing
+    /// was wiped in the copy.
+    fn maps_public_only(&self, child: &Live, template: u32) -> bool {
+        let only = self.is_published(template) && child.demand.wx.wiped().is_empty();
+        #[cfg(feature = "ktest")]
+        assert!(
+            !only
+                || needs(child.cell.root, true, &mut |_| true)
+                    == needs(child.cell.root, true, &mut self.public_frames()),
+            "a page of a published template's copy is not public"
+        );
+        only
+    }
+
+    /// [`public_frames`](Self::public_frames) for private copies of what
+    /// `child` maps, a copy of template `template` that has not run: none is
+    /// looked up if it [maps public pages only](Self::maps_public_only).
+    pub(super) fn public_frames_for(
+        &self,
+        child: &Live,
+        template: u32,
+    ) -> impl FnMut(u64) -> bool + use<> {
+        let named = !self.maps_public_only(child, template);
+        public_frames(named.then(|| self.published_frames()))
+    }
+
+    /// The pages of every template published now.
+    fn published_frames(&self) -> Vec<u64> {
         let mut frames = Vec::new();
         for (cell, ..) in &self.templates {
             if self.is_published(cell.id) {
@@ -362,7 +395,7 @@ impl Host {
                     .for_each_lower_leaf(&DirectMap, &mut |_, phys, _, _| frames.push(phys));
             }
         }
-        public_frames(frames)
+        frames
     }
 }
 
@@ -456,7 +489,11 @@ fn leave_family(old: PageTable<Format>, meter: &mut Meter) {
 /// the kernel holds (a page a cache holds never tells a cell another's
 /// end). Under [`SHARING`].
 fn still_shared(pt: &PageTable<Format>) -> bool {
-    pt.shares(&DirectMap, &KernelFrames, &mut public_frames(Vec::new()))
+    pt.shares(
+        &DirectMap,
+        &KernelFrames,
+        &mut public_frames(Some(Vec::new())),
+    )
 }
 
 /// Frees `pt`, whose tables and pages other cells may share.

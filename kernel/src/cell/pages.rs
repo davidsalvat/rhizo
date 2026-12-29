@@ -123,11 +123,16 @@ pub fn withdraw_pages(pages: &[rhizo_fs::Page]) {
 /// Tells whether a frame is of a public object, which every domain may
 /// share (design D21 of `add-cell-hierarchy`): one of `frames`, a published
 /// page of a file, or a read-only page of an executable the kernel keeps
-/// loaded (as they are now).
-pub(super) fn public_frames(mut frames: Vec<u64>) -> impl FnMut(u64) -> bool + use<> {
-    frames.extend(image_frames());
-    frames.sort_unstable();
-    move |phys| frames.binary_search(&phys).is_ok() || PAGES.with(|p| p.holds(phys))
+/// loaded (as they are now). With `None`, any frame.
+pub(super) fn public_frames(mut frames: Option<Vec<u64>>) -> impl FnMut(u64) -> bool + use<> {
+    if let Some(frames) = &mut frames {
+        frames.extend(image_frames());
+        frames.sort_unstable();
+    }
+    move |phys| match &frames {
+        Some(frames) => frames.binary_search(&phys).is_ok() || PAGES.with(|p| p.holds(phys)),
+        None => true,
+    }
 }
 
 /// [`PageCache::settle`] on the kernel's.
