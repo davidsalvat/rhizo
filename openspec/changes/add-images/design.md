@@ -143,11 +143,56 @@ The list is not built, as it would serve few links that are only read: of
 those in `/usr`, 6 of 143 lead out in `debian:13-slim` and 10 of 172 in
 `python:3.13-slim`, all absolute, and 5 of each are programs.
 
+**Where that mark is kept.** It is only ever added: as long as the
+directory holds a link, no road takes it off. In memory it is a flag of the
+volume (`Shared::written`), in a snapshot one value of the byte that says
+whose the volume of a mount point is.
+
+| Road | What keeps the mark | Test |
+|---|---|---|
+| The view revoked, or its other cells ended | the flag of the volume; `keep_own` copies it | `a_shared_directorys_own_links_lead_out_until_another_writes` |
+| Fork, and cells made from a template | the same volume, or a copy with the same flag; a copy of the owner sets it (`is_a_copy`) | the same, and `links_of_another_stay_marked_in_a_file` |
+| Suspend and resume, the view still there | the volume is mounted again as it is | `links_of_another_stay_marked_in_a_file` |
+| Suspend and resume, no view to come back to | the byte; the files become a volume of the cell alone, marked (`forget_detached`) | the same |
+| Saved and loaded, once or more | the same byte and `forget_detached` | `what_another_wrote_stays_marked_in_a_snapshot` |
+| `--with-views` | the directory stays a marked mount point in the file (`Tables::marked`) | `links_of_another_stay_marked_in_a_file` |
+| A template loaded from a file | the road of a load | the same |
+| A bundle's members | each is a file of its own | `marked_views_stay_marked_in_files` |
+| A diff against a base (`--since`) | its files are whole in it, never a difference: the road of a file | as a file |
+| Promotion, another parent | the cell's files are not touched | none of its own |
+
+What each road makes of the three values of the byte, for a cell that has the
+directory at `/w`:
+
+| Road | 0, another cell's | 1, its own | 2, its own, written by another |
+|---|---|---|---|
+| Save | 0; no files of it in the file | 1 | 2 |
+| Load without its view (another kernel) | not there; the directory is empty | plain files of the cell | with a link: a volume of the cell alone, marked; without: plain files |
+| Load beside its view (`--with-views`, a bundle) | mounted again, 0 | mounted again, 1 | mounted again, 2 |
+| Fork | 0, for the copy too | the copy can write the source's: 2 | 2 |
+| View given to write, or a second cell that writes | 0 for who gets it | becomes 2 | 2 |
+| Promotion, another parent | as before it | as before it | as before it |
+
+A marked directory in which no link is left becomes a plain one when it is
+resumed without its view: there is nothing to refuse, and no other cell can
+write there any more.
+
+**A file is untrusted**, so each value is checked: the byte is 0 (another
+cell's volume, whose files are not in this file), 1 (its own) or 2 (its own,
+written by another). Any other is refused, and as the mark is a value of its
+own, no file can give it to a directory that is not the cell's. A file that
+says 1 where it was 2 gains nobody anything: who can write the file writes the
+links, the other files, the memory and the registers of the cell in it too,
+and needs no link to make it open `/secret`. The mark is against another cell,
+which writes in the directory and never in the file.
+
 **Programs.** A program starts only from the cell's own files, and a library is
 mapped only from them, not from a directory the cell shares live, with links
 or without (main has it so). To give `/usr` to read and go on running it, a
 cell gives a snapshot of it: the directory stays the cell's own, its links too,
-also after a fork.
+also after a fork. A marked directory stays shared in this sense for good, also
+in a cell loaded from a file: no program starts from it. The way out is to
+copy it to another directory, where the copy's links are the cell's own.
 
 Alternatives:
 

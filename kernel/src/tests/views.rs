@@ -29,6 +29,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(write_through_read_only),
     ktest_case!(an_export_with_views_short_of_memory_is_refused),
     ktest_case!(a_view_too_deep_for_an_export_is_told),
+    ktest_case!(links_of_another_stay_marked_in_a_file),
     ktest_case!(cells_add_to_a_number_under_a_lock),
     ktest_case!(a_killed_holder_frees_its_lock),
     ktest_case!(a_suspended_holder_loses_its_lock),
@@ -932,6 +933,76 @@ fn write_through_read_only() {
         Err(rhizo_fs::Error::NotFound)
     );
     assert!(host.kill(owner));
+}
+
+/// Spec `snapshots`, "Links another cell may have made" (format version 23):
+/// a link another cell made in a directory `owner` shares does not lead
+/// `owner` to a file of its own, nor when it is resumed, or loaded from a
+/// file with its views or without, saved again, forked, or made a template.
+fn links_of_another_stay_marked_in_a_file() {
+    let mut host = Host::new();
+    let ids = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    host.run(|h| ids.iter().all(|&id| h.output(id) == Some(b"idle\n")));
+    let [owner, other] = ids;
+    assert!(host.write_file(owner, b"/secret", b"mine"));
+    assert!(host.write_file(owner, b"/work/in", b"in"));
+    assert!(host.write_file(other, b"/theirs/a", b"A"));
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    let theirs = host.share_view(other, b"/theirs", MIB).expect("shared");
+    let g = host.grant_view(v, other, b"/w", true, b"work");
+    let g = g.expect("granted");
+    // The first mount point: `/work` is numbered after it in a file.
+    host.grant_view(theirs, owner, b"/a", false, b"a")
+        .expect("granted");
+    assert!(host.make_link(other, b"/secret", b"/w/out"));
+    assert!(host.make_link(other, b"in", b"/w/own"));
+    let refused = |host: &mut Host, id: u32| {
+        let out = read(host, id, "/work/out");
+        assert_eq!(out, Err(rhizo_fs::Error::CrossDevice));
+        assert_eq!(read(host, id, "/work/own"), Ok(b"in".to_vec()));
+        assert_eq!(read(host, id, "/secret"), Ok(b"mine".to_vec()));
+    };
+    refused(&mut host, owner);
+    let snapshot = host.suspend(owner).expect("suspended");
+    let with = host.export_with_views(&snapshot).expect("exported");
+    let plain = snapshot.export(&DirectMap, arch::mem::crc32c);
+    let owner = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    refused(&mut host, owner);
+    for (file, views) in [(with, true), (plain, false)] {
+        let id = host
+            .resume(loaded(file), Resume::Eager, true, true)
+            .expect("loaded");
+        assert_eq!(read(&mut host, id, "/a/a").is_ok(), views);
+        refused(&mut host, id);
+        // Suspended with no view to come back to, and saved again.
+        let snapshot = host.suspend(id).expect("suspended");
+        let again = snapshot.export(&DirectMap, arch::mem::crc32c);
+        let id = host
+            .resume(snapshot, Resume::Eager, true, true)
+            .expect("resumed");
+        refused(&mut host, id);
+        let copy = host.fork(id, 1).expect("forked")[0];
+        assert!(host.write_file(copy, b"/work/in2", b"copy"));
+        assert!(read(&mut host, id, "/work/in2").is_err(), "its own");
+        let template = host.load_template(loaded(again));
+        let template = template.unwrap_or_else(|_| panic!("a template"));
+        let made = host.spawn_from_template(template, true, true);
+        let made = made.expect("spawned");
+        for id in [copy, made] {
+            refused(&mut host, id);
+            assert!(host.kill(id));
+        }
+        assert!(host.kill(id));
+        assert!(host.drop_template(template));
+    }
+    // Revoked, the links stay where they are.
+    host.revoke(Actor::Host, g).expect("revoked");
+    refused(&mut host, owner);
+    for id in [owner, other] {
+        assert!(host.kill(id));
+    }
 }
 
 /// Spec `control-plane`, "A shared directory whose path is too long": an

@@ -2163,8 +2163,8 @@ fn decode_room_counts_holes() {
     // And a little for the other sections, all of them small.
     let whole = Snapshot::decode_room(&now);
     assert!((room..room + 4096).contains(&whole), "{whole} for {room}");
-    // The previous version has the same bytes but for the signals section.
-    let mut previous = [&now[..snap.signals], &now[snap.tree..]].concat();
+    // The previous version has the same bytes.
+    let mut previous = now.clone();
     previous[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
     assert_eq!(Snapshot::decode_room(&previous), whole);
     let member = now.len() as u64 + whole;
@@ -2257,7 +2257,7 @@ fn a_reset_datagram_socket_is_read_from_older_files_only() {
         ..reset.clone()
     };
     assert_eq!(read(&reset, 20), Ok(vec![open]));
-    for version in [21, 22] {
+    for version in [21, 22, 23] {
         assert_eq!(read(&reset, version), Err(FormatError::BadSockets));
     }
     let bound = Record {

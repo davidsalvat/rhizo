@@ -239,6 +239,39 @@ fn version_12_file_upgrades_without_views() {
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
 }
 
+/// Spec `snapshots`, "Links another cell may have made" (format version
+/// 23): a directory marked so is marked in a file, in one saved again and
+/// in a bundle's member; the files captured hold its links.
+#[test]
+fn marked_views_stay_marked_in_files() {
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/w").unwrap();
+    let volume = owner.share(b"/w", lock).unwrap();
+    let mut other = Fs::new();
+    other.mount_live(b"/v", &volume, true).unwrap();
+    other.symlink(b"/secret", None, b"/v/out").unwrap();
+    owner.put_file(b"/secret", b"mine").unwrap();
+    let read = |b: Vec<u8>| Snapshot::from_bytes(b, Machine::Aarch64, crc32c).unwrap();
+    let refused = |fs: &Fs| {
+        assert_eq!(fs.marked(), [0]);
+        let mut fs = fs.clone();
+        fs.forget_detached(lock);
+        let through = fs.stat(None, b"/w/out");
+        assert_eq!(through.err(), Some(rhizo_fs::Error::CrossDevice));
+        fs
+    };
+    let mut fs = owner;
+    for _ in 0..2 {
+        let file = exported(&fs, &Handles::default());
+        fs = refused(&read(file.clone()).files());
+        let bundled = bundle::encode(Machine::Aarch64, &[(None, file)], crc32c);
+        let members = bundle::decode(&bundled, Machine::Aarch64, crc32c).unwrap();
+        for member in members {
+            refused(&member.1.files());
+        }
+    }
+}
+
 /// Design D11, `rhizo save --with-views`: files set in place of those
 /// captured (a viewer's live mounts as snapshot views) move the sections
 /// after them, which read as they did.
@@ -254,7 +287,7 @@ fn views_exported_as_snapshot_views() {
     let tree = snap.tree();
     let mut files = snap.files();
     let points = files.detached();
-    files.forget_detached();
+    files.forget_detached(lock);
     for (path, ..) in &points {
         files
             .mount_snapshot(path, &volume.snapshot().unwrap())

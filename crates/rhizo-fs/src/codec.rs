@@ -46,6 +46,11 @@
 //! to it. Descriptions opened through a live view come back revoked: they
 //! fail with `EIO`. Those on a volume on disk do too, until it is attached
 //! again at their mount point.
+//!
+//! Links (format version 23, design D2 of `add-images`): kind 7 is a link,
+//! the length of its target (`u16`) and the target. The byte that says whose
+//! a live mount point's volume is ([`owner_byte`]) says too whether another
+//! cell ever could write in it: links there may be that cell's.
 
 use super::*;
 
@@ -59,7 +64,7 @@ pub enum DecodeError {
 }
 
 use io::Object;
-use view::{Mount, Reopen, Views};
+use view::{Detached, Mount, Reopen, Views};
 
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
@@ -119,6 +124,27 @@ impl Fs {
         } else {
             Err(DecodeError::Corrupt)
         }
+    }
+
+    /// Whether `bytes`, an encoding of format version 22 or before, hold
+    /// what those did not: a link, or the mark of a directory another cell
+    /// could write in. The rest is left to [`decode`](Self::decode).
+    pub fn since_links(bytes: &[u8]) -> bool {
+        let mut r = Reader(bytes);
+        let Some(n) = r.u32().and_then(|_| r.count()).ok() else {
+            return false;
+        };
+        (0..n).any(|_| {
+            let was = r.0;
+            // Past the present byte, its kind; a mount point's last byte says
+            // whose it is.
+            skip_inode(&mut r, &mut 0).is_ok()
+                && match was[..was.len() - r.0.len()] {
+                    [1, 7, ..] => true,
+                    [1, 6, .., owner] => owner > 1,
+                    _ => false,
+                }
+        })
     }
 
     /// The bytes decoding `bytes` takes at most in memory: as many, and
@@ -286,6 +312,10 @@ pub(crate) fn skip_inode(r: &mut Reader, room: &mut u64) -> core::result::Result
                 r.u32()?;
             }
         }
+        7 => {
+            let len = r.u16()? as usize;
+            r.take(len)?;
+        }
         _ => return Err(DecodeError::Corrupt),
     }
     Ok(())
@@ -319,6 +349,17 @@ impl Sink for Count {
     }
 }
 
+/// Whose the volume of a live mount point is (format version 23): 0 for
+/// another's, 1 for the cell's own, 2 for its own where another cell ever
+/// could write.
+fn owner_byte(owner: bool, written: bool) -> u8 {
+    match (owner, written) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
+}
+
 /// Appends a directory's entries, each child numbered by `number`.
 fn encode_entries<'a>(
     out: &mut impl Sink,
@@ -339,7 +380,12 @@ fn encode_node(out: &mut impl Sink, links: u32, node: &Node) {
         Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
         Node::Stored(_) => unreachable!("no cell owns a volume on disk"),
         Node::Device(_) => unreachable!("/dev is in no table"),
-        Node::Link(_) => unreachable!("no call makes a link before the format holds them"),
+        Node::Link(target) => {
+            out.push(7);
+            out.extend_from_slice(&links.to_le_bytes());
+            out.extend_from_slice(&(target.len() as u16).to_le_bytes());
+            out.extend_from_slice(target);
+        }
         Node::Kept(kept) => {
             out.push(3);
             out.extend_from_slice(&links.to_le_bytes());
@@ -479,17 +525,19 @@ impl Tables {
                         None => out.extend_from_slice(&0u32.to_le_bytes()),
                     }
                     out.push(l.write as u8);
-                    out.push(l.owner as u8);
+                    // After its tree: who made a link in it, wrote before.
+                    out.push(owner_byte(l.owner, l.volume.written()));
                 }
                 // A volume no one attached yet: as it was decoded.
-                (Node::Dir { entries, parent }, None) if self.detached_at(i as Ino).is_some() => {
+                (Node::Dir { entries, parent }, None)
+                    if let Some(point) = self.detached_at(i as Ino) =>
+                {
                     out.push(6);
                     out.extend_from_slice(&inode.links.to_le_bytes());
                     out.extend_from_slice(&parent.to_le_bytes());
                     encode_entries(out, entries.iter(), &|c| c);
-                    let (write, owner) = self.detached_at(i as Ino).unwrap_or_default();
-                    out.push(write as u8);
-                    out.push(owner as u8);
+                    out.push(point.write as u8);
+                    out.push(owner_byte(point.owner, point.written));
                 }
                 (Node::Dir { entries, parent }, mount) => {
                     out.push(match mount {
@@ -725,12 +773,21 @@ impl Tables {
                         }));
                     }
                     if kind == 6 {
-                        let (write, owner) = (r.flag()?, r.flag()?);
+                        let write = r.flag()?;
+                        let (owner, written) = match r.u8()? {
+                            of @ 0..=2 => (of > 0, of == 2),
+                            _ => return Err(DecodeError::Corrupt),
+                        };
                         // Another's volume: an empty mount point.
                         if !owner && !entries.is_empty() {
                             return Err(DecodeError::Corrupt);
                         }
-                        views.detached.push((i as Ino, write, owner));
+                        views.detached.push(Detached {
+                            at: i as Ino,
+                            write,
+                            owner,
+                            written,
+                        });
                     }
                     Node::Dir { entries, parent }
                 }
@@ -766,6 +823,14 @@ impl Tables {
                     2 => Kept::Generation,
                     _ => return Err(DecodeError::Corrupt),
                 }),
+                7 => {
+                    let len = r.u16()? as usize;
+                    let target = r.take(len)?;
+                    if !(1..=TARGET_MAX).contains(&len) || target.contains(&0) {
+                        return Err(DecodeError::Corrupt);
+                    }
+                    Node::Link(target.into())
+                }
                 _ => return Err(DecodeError::Corrupt),
             };
             if let Node::Kept(Kept::Socket(_)) = node {
@@ -910,6 +975,9 @@ impl Tables {
                 _ => 0,
             })
             .sum();
+        let targets = (inodes.iter().flatten())
+            .map(|i| links::target_of(&i.node))
+            .sum();
         Ok(Tables {
             program: None,
             inodes,
@@ -941,7 +1009,7 @@ impl Tables {
             place_bytes: 0,
             locks: Vec::new(),
             changes: 0,
-            targets: 0,
+            targets,
             shares: false,
             owed: 0,
             own_bytes: 0,
@@ -1019,7 +1087,9 @@ impl Tables {
             match desc.target {
                 Target::Inode(ino) if dev::inode(ino).is_some() => {}
                 Target::Inode(ino) => match self.inodes.get(ino as usize) {
-                    Some(Some(i)) if !matches!(i.node, Node::Socket(_) | Node::Kept(_)) => {
+                    Some(Some(i))
+                        if !matches!(i.node, Node::Socket(_) | Node::Kept(_) | Node::Link(_)) =>
+                    {
                         open[ino as usize] = true;
                     }
                     _ => return false,
@@ -1129,7 +1199,7 @@ impl Tables {
         let mut points = 0;
         if let Some(views) = self.views() {
             let mounts = views.mounts.iter().flatten().map(|m| m.at);
-            for p in mounts.chain(views.detached.iter().map(|d| d.0)) {
+            for p in mounts.chain(views.detached.iter().map(|d| d.at)) {
                 if !is_dir(p) || p == ROOT {
                     return false;
                 }
