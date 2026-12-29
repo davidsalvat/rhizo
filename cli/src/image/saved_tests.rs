@@ -288,6 +288,11 @@ fn a_file_that_is_no_image_is_refused() {
     refused("empty", b"", none);
     refused("other", &tar(&[file("a", "")]), none);
     refused("link", &tar(&[link("index.json", "/etc/passwd")]), none);
+    // A repeated layer, as Docker wrote it before layouts.
+    let repeated = tar(&[link("2/layer.tar", "../1/layer.tar")]);
+    let old = "2/layer.tar is a link to a layer of its own, as `docker save` wrote before Docker \
+               25: save it with a newer one";
+    refused("repeated", &repeated, old);
     let twice = tar(&[file("index.json", "{}"), file("./index.json", "{}")]);
     refused("twice", &twice, "holds two files index.json");
     let mut two = one();

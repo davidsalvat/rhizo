@@ -241,7 +241,7 @@ fn begin<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
 /// after `#!`, read as Linux does: up to a newline, a zero or the file's end,
 /// blanks around each left out, the argument whole however many words it has.
 /// `None` if it names none, or its name goes past what is looked at.
-fn first_line(line: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+pub fn first_line(line: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let trim = |mut s: &[u8]| -> Vec<u8> {
         while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = s {
             s = rest;
