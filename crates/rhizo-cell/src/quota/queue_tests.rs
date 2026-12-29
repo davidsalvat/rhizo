@@ -213,7 +213,6 @@ proptest! {
     #[test]
     fn queues_find_the_room_they_count(ops in ops()) {
         let _serial = serial();
-        RESERVE.0.store(0, Ordering::Relaxed); // whatever a failed case left
         let mut m = Machine { cells: Vec::new(), free: 2_000, ids: 0 };
         for (c, op) in &ops {
             m.step(*c, op);
@@ -223,8 +222,8 @@ proptest! {
             m.end(m.cells.len() - 1); // children come after their parents
             m.check();
         }
-        prop_assert_eq!((RESERVE.frames(), RESERVE.promised()), (0, 0));
-        prop_assert_eq!(m.free, 2_000);
+        assert_eq!((RESERVE.frames(), RESERVE.promised()), (0, 0));
+        assert_eq!(m.free, 2_000);
     }
 }
 
@@ -282,7 +281,6 @@ impl Family {
 fn queues_change_the_reserve_at_once_on_every_cpu() {
     const CPUS: u64 = 4;
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed);
     let families: Vec<_> = (0..CPUS)
         .map(|_| {
             Mutex::new(Family {
@@ -338,7 +336,6 @@ fn queues_change_the_reserve_at_once_on_every_cpu() {
 #[test]
 fn what_a_copy_inherited_credits_none_of_its_queues() {
     let _serial = serial();
-    RESERVE.0.store(0, Ordering::Relaxed);
     let used = Meter::new(1, 100);
     let mut m = Metered::<_> {
         frames: CountingFrames::new(64),

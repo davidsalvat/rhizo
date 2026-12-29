@@ -620,6 +620,41 @@ fn a_wrong_byte_is_a_wrong_checksum() {
     }
 }
 
+/// Spec `snapshots`, "Checksum first in a load": another version or
+/// architecture in the header, of a file and of a bundle, is what is said if
+/// the checksum is right, and nothing but the checksum if it is not.
+#[test]
+fn a_header_is_believed_under_a_right_checksum() {
+    let (_, kinds) = small();
+    let machine = FormatError::Machine {
+        expected: Machine::Aarch64 as u16,
+        found: Machine::X86_64 as u16,
+    };
+    for file in [&kinds[0], &kinds[3]] {
+        let refused = |file: &[u8]| {
+            let mut run = Run::default();
+            read(
+                as_sent(file),
+                &LIMITS,
+                None,
+                &mut Flat::new(),
+                &mut frames(),
+                &mut run,
+            )
+            .expect_err("refused")
+        };
+        for (at, value, error) in [
+            (8, VERSION + 1, FormatError::Version(VERSION + 1)),
+            (12, Machine::X86_64 as u32, machine),
+        ] {
+            let mut other = file.clone();
+            other[at] = value as u8;
+            assert_eq!(refused(&other), BundleError::Bundle(FormatError::Checksum));
+            assert_eq!(refused(&sealed(other)), BundleError::Bundle(error));
+        }
+    }
+}
+
 /// While its pages move, a load and its frames hold no more than the file
 /// did, a piece, a step and the page at hand, and the records and sections
 /// it copied; with a 2 MiB page among them and in a bundle too.

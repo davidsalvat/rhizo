@@ -200,7 +200,10 @@ and a subtree's load, which maps every page. What passes 5 ms is
 cut in a pull request of its own.
 
 **Nothing is read before the checksum.** No byte of the file is looked at,
-its header included, before the checksum of all of it was right.
+its header included, before the checksum of all of it was right. This
+changes the scenario "Refused files": a file whose header alone was changed
+is refused as damaged, not as one of another architecture. The host's tools,
+which decode a file whole, still look at the header first.
 
 **Who holds the memory.** The transfer alone, between any two steps. No
 table of cells, templates or modules names the load, so no cell and no other
@@ -386,9 +389,10 @@ the host had backed, and the next load took it. Now that load takes memory the
 host has to back first, 220 to 280 ms at 128 MiB. Later loads cost the same as
 before.
 
-**A known limit.** A cell that was loaded and never resumed has its pages in
-the kernel's heap, not in frames, until 3.2b. Its resume during a save copies
-them all in one step.
+**A known limit.** A load reads two kinds of file in one piece (D6), a diff
+and one of the previous version. The cell of such a file has pages in the
+kernel's heap until its first resume. That resume, during a save, copies them
+all in one step.
 
 **Not in the first step of this task,** each one hold until its own pull
 request: a subtree's file, whose members are laid out one after the other,

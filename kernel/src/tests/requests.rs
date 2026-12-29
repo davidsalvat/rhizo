@@ -2,7 +2,7 @@
 //! `requests-leave-the-cpu`, design D2 and D3).
 
 use super::*;
-use crate::cell::{Stream, now_ns, read_frames};
+use crate::cell::{Load, Stream, now_ns, read_frames};
 use rhizo_cap::{HOST, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{Decoder, Item, Request};
@@ -231,7 +231,8 @@ fn a_transfer_moves_beside_a_cell_on_another_cpu() {
     };
     assert!(host.set_quota(spin, quota));
     // The host sends the eight bytes of the token back, and no more.
-    let mut stream = Stream::fetching(ip, port, 1, 1 << 20, Vec::new()).expect("a socket");
+    let mut stream =
+        Stream::fetching(ip, port, 1, Load::new(1 << 20).expect("room")).expect("a socket");
     let (mut turn, mut turns, mut moved) = (Turn::new(), 0, 0);
     host.look_every(Some(50_000));
     host.wait_unwatched();
@@ -269,12 +270,17 @@ fn a_transfer_leaves_cells_their_slices() {
         return;
     }
     let mut host = Host::new();
+    // One that nothing answers is over in its first step, with no time left.
+    let load = Load::new(1).expect("room");
+    let mut stream = Stream::fetching([0; 4], 0, 1, load).expect("a socket");
+    assert!(host.part(&mut stream, 0).is_some_and(|end| end.is_err()));
     let cells = spinners(&mut host);
     let (mut turn, mut turns, mut running) = (Turn::new(), 0, false);
     let start = now_ns();
     host.run_paced(&mut Pace::new(), &mut turn, |h, _, turn| {
         // Nothing listens there.
-        let mut stream = Stream::fetching([0; 4], 0, 1, 1, Vec::new()).expect("a socket");
+        let mut stream =
+            Stream::fetching([0; 4], 0, 1, Load::new(1).expect("room")).expect("a socket");
         let due = running && turn.is_due();
         match h.meanwhile(turn, |h, until| h.part(&mut stream, until)) {
             Some(end) => {
