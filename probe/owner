@@ -1,0 +1,17 @@
+What this run decides (written before it ran).
+
+Only machines of the class Intel Xeon 6975P-C count; a job elsewhere ends at once.
+
+1. The heap's runs at the top of memory (#632). Trees A (d7d6c1d) and B (the
+   same with the runs low, probe/low.patch), each through main's own whole
+   bench, in turns on one machine, three rounds, the order changing each round.
+   Deciding figure: `workload.agent_fork_us`, geometric mean over the four VMMs,
+   A over B within a round; the mean of a machine's rounds, then the mean of the
+   machines. Three machines; a fourth if one of three is on the other side of 0
+   or more than 3 points from their mean. This paired difference is the part of
+   #632, whatever it is. It is not what is left over from part 2.
+2. `fork_ns` between e792a94 and 9f09d1d. Three kernels under one xtask, six
+   rounds in turns. Deciding figure: `fork_ns` of the benchmark `fork`, median
+   over a machine's rounds of each step in percent, per VMM and together. The
+   same for `agent_fork`, to say how much of it each step carries.
+Round 0

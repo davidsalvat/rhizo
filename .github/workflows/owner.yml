@@ -1,0 +1,99 @@
+name: owner
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/owner]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RHIZO_NODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          set -e
+          mkdir out; git worktree add -f ../T 9f09d1d; mkdir -p ../T/target; cp -r target/cpython target/tools ../T/target/ 2>/dev/null || true
+          python3 probe/xt.py ../T x; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask out/xt
+          for k in $(cat probe/points); do
+            (cd ../T && git checkout -q -f "$k" && git clean -qfd)
+            python3 probe/order.py ../T cut; python3 probe/xt.py ../T
+            (cd ../T && cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$k"; echo "$k $(sha256sum "out/$k" | cut -c1-12) $SECONDS"
+          done
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-out
+          path: out
+          retention-days: 7
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 220
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    env:
+      RHIZO_NODE: "1"
+    steps:
+      - id: cpu
+        run: |
+          m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
+          case "$m" in *6975P-C*) echo "own=1" >> "$GITHUB_OUTPUT";; esac
+      - uses: actions/checkout@v4
+        if: steps.cpu.outputs.own
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        if: steps.cpu.outputs.own
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - uses: actions/download-artifact@v4
+        if: steps.cpu.outputs.own
+        with:
+          name: owner-out
+          path: out
+      - if: steps.cpu.outputs.own
+        run: |
+          sudo chmod 666 /dev/kvm; chmod +x out/*
+          grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
+          git worktree add -f ../T 9f09d1d
+          all=($(cat probe/points))
+          for i in $(seq 6); do for j in 0 1 2; do
+              k=${all[$(( (j * (i % 2 ? 1 : 2) + i) % 3 ))]}
+              echo "RUN $i $k $SECONDS" >> span.txt
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> span.txt
+              grep -a '^PROBE' one.log >> span.txt || tail -30 one.log >> span.txt
+          done; done
+          git worktree add -f ../A d7d6c1d; git worktree add -f ../B d7d6c1d
+          (cd ../B && git apply "$GITHUB_WORKSPACE/probe/low.patch")
+          for k in A B; do mkdir -p ../$k/target; cp -r target/cpython target/tools ../$k/target/ 2>/dev/null || true; done
+          for i in $(seq 3); do
+            case $(( (i + ${{ matrix.n }}) % 2 )) in 1) o="A B";; 0) o="B A";; esac
+            for k in $o; do
+              echo "RUN $i $k $SECONDS" >> pairs.txt
+              (cd ../$k && cargo xtask --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> pairs.txt
+              mv ../$k/r.json r-$k-$i.json || tail -30 one.log >> pairs.txt
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.cpu.outputs.own
+        with:
+          name: owner-${{ github.run_number }}-${{ matrix.n }}
+          path: |
+            host.txt
+            span.txt
+            pairs.txt
+            one.log
+            r-*.json
+          retention-days: 7
