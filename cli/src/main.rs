@@ -865,26 +865,32 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         true => builder_placement(&client, run)?,
         false => placement(&mut client, &place)?.unwrap_or_else(Placement::root),
     };
-    let whole = placement.clone();
-    let (placement, asked) = held(placement, &place);
+    // A kernel of the version before has them in a request after it.
+    let at_once = client.protocol == rhizo_control::VERSION;
+    let (placement, asked) = match at_once {
+        true => (placement, None),
+        false => held(placement, &place),
+    };
     run.publish.take(&mut client)?;
     let log = audit::dir(&dir.0);
     let before = audit::end(&log);
+    let request = Run {
+        placement,
+        watch,
+        accel: accel.collect(),
+        volumes: run.volumes.clone(),
+        builder: run.builder,
+        cpu_profile: run.cpu_profile,
+        budgets: match at_once {
+            true => place.budgets()?,
+            false => rhizo_control::Budgets::NONE,
+        },
+        ..template(run)?
+    };
     let (id, reply) = match &run.image {
-        Some(image) => {
-            let files = files(run)?;
-            image::run::start(&mut client, image, run, &files, placement, &whole, watch)?
-        }
+        Some(image) => image::run::start(&mut client, image, run, request)?,
         None => {
-            let reply = client.call(&Request::Run(Run {
-                placement,
-                watch,
-                accel: accel.collect(),
-                volumes: run.volumes.clone(),
-                builder: run.builder,
-                cpu_profile: run.cpu_profile,
-                ..template(run)?
-            }))?;
+            let reply = client.call(&Request::Run(request))?;
             match reply.body {
                 Body::Cell(id) => (id, reply),
                 other => return Err(format!("unexpected reply {other:?}")),
@@ -892,7 +898,9 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         }
     };
     let published = run.publish.name(&mut client, id)?;
-    give_budgets(&mut client, id, &place, asked)?;
+    if !at_once {
+        give_budgets(&mut client, id, &place, asked)?;
+    }
     screen::say(&format!("cell {id} started in {}", reply.timing()));
     published.iter().for_each(|line| screen::say(line));
     if run.detach {
@@ -1149,11 +1157,7 @@ fn send_bound_load(
     placement: Placement,
     (bind, bind_accel, bind_volume): Bound,
 ) -> Result<Reply, String> {
-    let size = bytes.len() as u64;
-    let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
-    let host = transfer.host;
-    let sent = transfer.send(bytes);
-    let reply = client.call(&Request::Load {
+    sent(client, bytes, |size, host| Request::Load {
         size,
         template,
         host,
@@ -1161,7 +1165,21 @@ fn send_bound_load(
         bind,
         bind_accel,
         bind_volume,
-    })?;
+    })
+}
+
+/// The reply to the load `request` makes for `bytes`, of their count and
+/// where the kernel fetches them.
+pub(crate) fn sent(
+    client: &mut Client,
+    bytes: Vec<u8>,
+    request: impl FnOnce(u64, rhizo_control::Host) -> Request,
+) -> Result<Reply, String> {
+    let size = bytes.len() as u64;
+    let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
+    let host = transfer.host;
+    let sent = transfer.send(bytes);
+    let reply = client.call(&request(size, host))?;
     sent.join().map_err(|_| "the transfer panicked")??;
     Ok(reply)
 }
@@ -1491,6 +1509,14 @@ fn describe(state: State) -> String {
     }
 }
 
+/// The state of row `c`, and whether it is an image that stays loaded.
+fn described(c: &rhizo_control::CellInfo) -> String {
+    match image::listed(c) {
+        Some(_) => "image".into(),
+        None => describe(c.state),
+    }
+}
+
 fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     let reply: Reply = client.list(&Request::List)?;
@@ -1503,7 +1529,7 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     let listed = publish::listed(dir);
     let ports = |cell| publish::shown(&listed, cell);
     if as_tree {
-        for row in tree::tree_rows(cells, client.info.leave_free, |c| describe(c.state), ports) {
+        for row in tree::tree_rows(cells, client.info.leave_free, described, ports) {
             println!("{row}");
         }
         println!("({} cells, listed in {})", cells.len(), reply.timing());
@@ -1514,8 +1540,8 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
         println!(
             "{:<6} {:<22} {}{}",
             c.id,
-            describe(c.state),
-            shown(&c.image),
+            described(c),
+            image::listed(c).unwrap_or_else(|| shown(&c.image)),
             ports(c.id)
         );
     }
@@ -1588,7 +1614,8 @@ fn limits_now(
     })
 }
 
-/// The placement to send for `run` or `load`: with a network budget its
+/// The placement to send for a `run` that cannot carry its budgets, or a
+/// `load`: with a network budget its
 /// egress and ceiling are held at `none`, and given back as the second
 /// part, until [`give_budgets`] has set the budget (decision 5 of
 /// `add-budgets-v2`).

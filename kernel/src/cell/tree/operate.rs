@@ -138,6 +138,8 @@ impl Host {
                 h.put_aside(0);
                 fits.then_some(()).ok_or(TreeError::Budget)
             })?;
+            // The tree sees an end and a new cell, not a move.
+            self.cells_left(domain);
         }
         let used = self.usage(parent);
         let ready = ready(self, used)?;

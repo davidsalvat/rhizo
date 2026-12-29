@@ -218,8 +218,10 @@ starts with count 1.
 
 **After such a template ended** what its copies share with it is still the
 host's. They count what they counted before, in one domain or in several.
-The memory comes back when the last of them ends, or sooner where they wrote
-or unmapped all of it; a published template's stays until the last one ends.
+The memory comes back when the last of them ends. Pages come back sooner where
+they wrote or unmapped all of them, and files where they wrote all of them; a
+published template's stay until the last one ends, and so do the files of one
+that has had a copy in another domain (`keep-template-files`).
 It is at most what the template held. Forks of a copy are copies here, and a
 copy kept when its parent ends, too. The file data copies share with a
 template, and that of a file-only module that was unloaded, stays in the same
