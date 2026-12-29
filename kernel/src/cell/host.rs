@@ -527,7 +527,7 @@ impl Host {
             match given {
                 // Its CPU was refused its tables.
                 Some(Some(live)) if live.parked.is_some() && tables != Tables::Leave => {
-                    self.admit(|s| signals::file_parked(s, live));
+                    self.admit(|s| park::file_parked(s, live));
                     return match tables {
                         Tables::Last => None,
                         _ => self.take_with_room(id),
@@ -680,6 +680,7 @@ impl Host {
             peak: 1,
             hold: false,
             parked: None,
+            tries_at: Default::default(),
             short: None,
         })
     }
@@ -790,7 +791,20 @@ impl Host {
             random,
         )?;
         files.set_program(path);
-        let mut live = self.new_live(cell, capture, echo, files, used.used());
+        self.admit_file(cell, files, used.used(), capture, echo)
+    }
+
+    /// Makes `cell`, just built with `files` and `used` frames, runnable.
+    pub(super) fn admit_file(
+        &mut self,
+        cell: Cell,
+        files: Fs,
+        used: u64,
+        capture: bool,
+        echo: bool,
+    ) -> Result<u32, ExecError> {
+        let id = cell.id;
+        let mut live = self.new_live(cell, capture, echo, files, used);
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory.into());

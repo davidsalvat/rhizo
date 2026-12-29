@@ -15,3 +15,41 @@ mod start_tests;
 mod tar;
 #[cfg(test)]
 mod tests;
+
+use crate::client::Client;
+use crate::size;
+use rhizo_control::{Body, CellInfo, Request, State};
+
+/// What the kernel lists an image as, before its digest.
+const LISTED: &[u8] = b"sha256:";
+
+/// The digest of the image that row `c` is, short, if it is one that stays
+/// loaded.
+pub fn listed(c: &CellInfo) -> Option<String> {
+    let digits = c.image.strip_prefix(LISTED)?;
+    let digits = String::from_utf8(digits.get(..12)?.to_vec()).ok()?;
+    let is = c.state == State::Template && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    is.then(|| format!("sha256:{digits}"))
+}
+
+/// For a refusal for want of memory: which images are loaded, what each
+/// takes and what ends it. Empty without any, or if the kernel does not say.
+pub fn loaded(client: &mut Client) -> String {
+    let mut held = || -> Result<String, String> {
+        let Body::List(cells) = client.list(&Request::List)?.body else {
+            return Err(String::new());
+        };
+        let mut out = String::new();
+        for (c, digest) in cells.iter().filter_map(|c| Some((c, listed(c)?))) {
+            let (from, cell) = (0, c.id);
+            let usage = client.list(&Request::Usage { from, cell })?.body;
+            let takes = match usage {
+                Body::Usage(rows) if rows.len() == 1 => size(rows[0].memory as usize),
+                _ => "?".into(),
+            };
+            out += &format!("\nan image is loaded, {digest}, {takes}: `rhizo kill {cell}` ends it");
+        }
+        Ok(out)
+    };
+    held().unwrap_or_default()
+}

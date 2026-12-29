@@ -163,13 +163,16 @@ impl Host {
             return Err(ENOMEM);
         }
         let domain = |h: &Self, c: u32| h.tree.get().domain(c);
-        if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
-            let mut public = self.public_frames();
+        if let Some(t) = template.filter(|&t| domain(self, t) != domain(self, by)) {
+            let mut public = self.public_frames_for(child, t);
             let copied = self.at_cost_of(Actor::Cell(by), |_| {
                 unshare_live(child, &mut CopyRoom::default(), &mut public)
             });
             if !copied {
                 return Err(ENOMEM);
+            }
+            if let Some(t) = template {
+                self.copied_out(t);
             }
         }
         let gone = change(child, |l| l.fs.rhizo_clear()).map_err(fs_errno)?;

@@ -91,6 +91,12 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-view", "own_read_ns", "cell.own_read"),
     ("rhizo-child", "spawn_ns", "cell.child_spawn"),
     ("rhizo-dynamic", "run_ns", "workload.dynamic_run"),
+    ("rhizo-image", "run_ns", "workload.image_run"),
+    (
+        "rhizo-image",
+        "published_ns",
+        "workload.image_run_published",
+    ),
     ("rhizo-volume", "poll_ns", "volume.poll"),
     ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
     ("rhizo-volume", "suspend_copies_ns", "volume.suspend_copies"),
@@ -833,6 +839,13 @@ mod tests {
     fn child_spawn_is_counted() {
         let c = counted("rhizo-child spawn_ns=7\n", "insns");
         assert_eq!(find(&c, "cell.child_spawn_insns"), Some(7.0));
+    }
+
+    #[test]
+    fn a_command_of_a_loaded_image_is_counted() {
+        let c = counted("rhizo-image run_ns=7 published_ns=3\n", "insns");
+        assert_eq!(find(&c, "workload.image_run_insns"), Some(7.0));
+        assert_eq!(find(&c, "workload.image_run_published_insns"), Some(3.0));
     }
 
     #[test]

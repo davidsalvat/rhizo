@@ -1,7 +1,8 @@
 //! Modules (spec `cell-modules`, change `add-cell-modules`).
 
 use super::*;
-use crate::cell::now_ns;
+use crate::cell::{COPIED, now_ns};
+use core::sync::atomic::Ordering;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
 use rhizo_cap::{Actor, Egress, Error as TreeError, Label, Limits, Spec};
 use rhizo_cell::quota::Quota;
@@ -9,6 +10,7 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
+    ktest_case!(only_a_published_template_lends_its_pages),
     ktest_case!(a_module_takes_an_identifier),
     ktest_case!(module_budgets_are_set_aside),
     ktest_case!(a_module_runs_beside_a_greedy_neighbour),
@@ -31,6 +33,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(file_only_module),
     ktest_case!(files_of_an_unloaded_module_stay_the_hosts),
     ktest_case!(delta_module_shares_its_base),
+    ktest_case!(a_delta_keeps_its_pages_when_its_base_moves),
     ktest_case!(requests_grants_no_internet),
     ktest_case!(module_refusals),
     ktest_case!(child_policy_is_a_subset),
@@ -56,6 +59,113 @@ fn modules_are_child_cells() {
     let before = memory_balance();
     adds();
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `cell-hierarchy`, "Unpublished template in another domain": a module
+/// of 2 MiB shares its template's pages for as long as that is published,
+/// also with the kernel's kept pages dropped, with page tables of its own
+/// after a move, published again, and made of a copy that ran and wrote. A
+/// page it wipes is its own, and withdrawn it shares none. Each copy is also
+/// checked page by page, as in every test build.
+fn only_a_published_template_lends_its_pages() {
+    const PAGES: u64 = 2 * MIB / FRAME_SIZE;
+    let (before, _) = memory_balance();
+    let mut owned = Host::new();
+    let host = &mut owned;
+    // The frames copied for a cell that adds `python` and `lua`, made of
+    // `template`; and the cells.
+    let adds = |host: &mut Host, template: u32| {
+        let (agent, echo) = agent_with_a_budget(host);
+        let least = Limits {
+            memory: 6 * MIB,
+            ..MIN
+        };
+        host.load_module(template, b"lua", b"", &[0; 64], false, Egress::None, least)
+            .expect("a module");
+        (agent, echo)
+    };
+    let copied = |host: &mut Host, (agent, echo): (u32, u32)| {
+        let was = COPIED.load(Ordering::Relaxed);
+        assert!(host.write_file(agent, b"/go", b""));
+        host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+        let copied = COPIED.load(Ordering::Relaxed) - was;
+        let out = host.output(agent).expect("live");
+        assert!(
+            out.windows(11).any(|w| w == b"\nmissing 0\n"),
+            "`lua` added"
+        );
+        host.kill_tree(agent, Actor::Host).expect("ended");
+        host.run(|h| h.tree().get(agent).is_none());
+        host.unload_module(b"python", b"3.13").expect("loaded");
+        host.unload_module(b"lua", b"").expect("loaded");
+        assert!(host.drop_template(echo));
+        copied
+    };
+    let shares = |copied: u64, way: &str| assert!(copied < PAGES / 8, "{way}: {copied} copied");
+
+    let writer = |host: &mut Host| {
+        let id = spawn(host, "scoped", &[b"write", b"2"]);
+        host.run_to_pause(id, b"ready", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+        id
+    };
+    let template = writer(host);
+    assert!(host.freeze(template));
+    let cells = adds(host, template);
+    shares(copied(host, cells), "published");
+
+    crate::cell::drop_images();
+    let cells = adds(host, template);
+    shares(copied(host, cells), "with nothing kept");
+
+    // A copy shares its page tables, so the move gives it others.
+    let holder = host
+        .spawn_from_template(template, true, false)
+        .expect("a copy");
+    let parent = spawn(host, "idle", &[]);
+    assert!(host.set_limits(parent, limit(16), 4));
+    let limits = Limits {
+        memory: 8 * MIB,
+        ..MIN
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.adopt(template, parent, spec, Actor::Host)
+        .expect("moved");
+    let cells = adds(host, template);
+    shares(copied(host, cells), "with tables of its own");
+
+    let cells = adds(host, template);
+    assert!(host.withdraw(template));
+    let all = copied(host, cells);
+    assert!(all >= PAGES, "withdrawn: {all} copied");
+    let cells = adds(host, template); // publishes it
+    shares(copied(host, cells), "published again");
+
+    // The copy writes every page once it runs, and says so.
+    host.run(|h| h.output(holder).is_some_and(|o| o.ends_with(b"written\n")));
+    assert!(host.freeze(holder));
+    let cells = adds(host, holder);
+    shares(copied(host, cells), "a copy that wrote");
+
+    let wiped = spawn(host, "parts", &[b"refill"]);
+    // It yields after the line, then ends: held there, on this CPU alone.
+    host.run_to_pause(wiped, b"marked", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(host.freeze(wiped));
+    let cells = adds(host, wiped);
+    let all = copied(host, cells);
+    assert!(all >= PAGES - PAGES / 8, "wiped: {all} copied");
+
+    assert!(host.kill(parent));
+    host.run(|h| h.finished(parent).is_some());
+    for t in [template, holder, wiped] {
+        host.drop_template(t);
+    }
+    drop(owned);
+    assert_eq!(memory_balance().0, before, "every frame came back");
 }
 
 /// A cell of 48 MiB, 16 of them for its modules, `python` among them, and
@@ -123,7 +233,8 @@ fn module_budgets_are_set_aside() {
     whole(host, 48, &[agent], 0, "given");
     // `lua` cannot take the 2 MiB it wipes within its limit.
     let big = spawn(host, "asker", &[b"secret"]);
-    host.run(|h| h.output(big) == Some(b"ready\n"));
+    host.run_to_pause(big, b"ready", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(big));
     let least = Limits { memory: MIB, ..MIN };
     host.load_module(big, b"lua", b"", &[0; 64], false, Egress::None, least)
@@ -2102,6 +2213,73 @@ fn deltas() {
     }
     host.run(|_| false);
     assert!(host.tree().is_empty());
+}
+
+/// Spec `snapshots`, "Pages shared with a base module": a page two page tables
+/// share is marked copy-on-write in both, so a delta file's template keeps its
+/// pages once its base is withdrawn and moves while a copy of it stays.
+fn a_delta_keeps_its_pages_when_its_base_moves() {
+    delta_with_a_moved_base();
+    let before = memory_balance();
+    delta_with_a_moved_base();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`a_delta_keeps_its_pages_when_its_base_moves`].
+fn delta_with_a_moved_base() {
+    let mut host = Host::new();
+    let (crc, machine) = (crate::arch::mem::crc32c, arch::user::MACHINE);
+    let (base, top) = (
+        spawn(&mut host, "scoped", &[b"write", b"2"]),
+        spawn(&mut host, "idle", &[]),
+    );
+    host.run_to_pause(base, b"ready", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(host.freeze(base));
+    let file = host.template_snapshot(base).expect("a template");
+    let file = file.export(&DirectMap, crc);
+    let digest = [0xb3; 64];
+    let delta = rhizo_snapshot::delta(&file, &file, &digest, machine, crc).expect("delta");
+
+    assert!(host.set_limits(top, limit(32), 4));
+    let limits = Limits {
+        memory: 6 * MIB,
+        cpu_ns: 1 << 36,
+        ..MIN
+    };
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.adopt(base, top, spec, Actor::Host).expect("placed");
+    host.load_module(base, b"python", b"3.13", &digest, false, Egress::None, MIN)
+        .expect("a module");
+    let taken = memory::free_for_cells();
+    let delta = host.read_snapshot(&delta).expect("valid");
+    let delta = host.load_template(delta).expect("fits");
+    let taken = taken - memory::free_for_cells();
+    assert!(taken < MIB / FRAME_SIZE, "{taken} frames, not shared");
+    let copy = |host: &mut Host, of| host.spawn_from_template(of, true, false).expect("a copy");
+    let stays = copy(&mut host, base);
+    host.reparent(stays, top, Actor::Host).expect("beside it");
+    assert!(host.withdraw(base));
+    host.reparent(base, rhizo_cap::HOST, Actor::Host)
+        .expect("moved");
+    let written = |host: &mut Host, id| {
+        host.run_to_pause(id, b"written", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+    };
+    written(&mut host, stays);
+    let later = copy(&mut host, delta);
+    written(&mut host, later);
+
+    host.unload_module(b"python", b"3.13").expect("loaded");
+    for id in [later, top] {
+        host.kill_tree(id, Actor::Host).expect("ended");
+    }
+    for t in [delta, base] {
+        assert!(host.drop_template(t));
+    }
 }
 
 /// Hostile (spec `cell-modules`, "A module never widens egress", task 1.7,

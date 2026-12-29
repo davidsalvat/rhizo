@@ -1,12 +1,13 @@
-//! From an image's files to a template (design D1 of `add-images`): the
-//! program is loaded into a memory of this process, and that cell captured
-//! before its first instruction. Nothing of the image runs here.
+//! From an image to what the kernel is given (designs D1 and D7 of
+//! `add-images`): a template with its files, whose cell never runs, and the
+//! command a run starts from them. Nothing of the image runs here.
 
 use super::layers::{Dir, Tree, What};
 use super::saved::Start;
 use crate::shown;
-use rhizo_abi::{ExecError, FilePages, exec, first_line, own_copy};
-use rhizo_cell::elf::{ElfError, Machine};
+use rhizo_abi::start::{Lookup, Program, is_shell};
+use rhizo_abi::{FilePages, exec, own_copy};
+use rhizo_cell::elf::Machine;
 use rhizo_cell::space::WxRanges;
 use rhizo_fs::{Error, Fs, Kept, Kind, Page, Place};
 use rhizo_hal::{PhysicalMemory, Tlb};
@@ -20,8 +21,7 @@ use std::net::Ipv4Addr;
 const PATH: &[u8] = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The name `uname` gives.
 const HOSTNAME: &str = "rhizo";
-/// Programs whose scripts start others: not until a cell can (design D8).
-const SHELLS: [&[u8]; 6] = [b"sh", b"ash", b"bash", b"dash", b"ksh", b"zsh"];
+const RESOLV: &[u8] = b"/etc/resolv.conf";
 
 /// What the command line says of the program and its files.
 #[derive(Debug, Default)]
@@ -35,77 +35,91 @@ pub struct Asked<'a> {
     pub dns: &'a [Ipv4Addr],
 }
 
-/// A program to start: its file, arguments and environment.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Program {
-    pub file: Vec<u8>,
+/// What one run starts, with what it adds to the image's files: nothing of
+/// it goes in the template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
     pub argv: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
+    pub files: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-/// The snapshot file of a cell of `tree` about to start what `image` and
-/// `asked` say, and what to tell of it first.
-pub fn template(
-    tree: &Tree,
-    image: &Start,
-    asked: &Asked<'_>,
-    machine: Machine,
-    random: [u8; 16],
-) -> Result<(Vec<u8>, Option<String>), String> {
-    let (fs, program) = prepared(tree, image, asked)?;
-    // It may only change place with the last of what it runs, which is all
-    // that many images ask of it.
-    let shell = is_shell(&program.file).then(|| {
-        format!(
-            "the command is {}, a shell: a cell runs one program, so what it starts may fail: \
-             `--entrypoint` names the program itself",
-            shown(&program.file)
-        )
-    });
-    let bytes = match machine {
-        Machine::X86_64 => captured::<X86_64>(&fs, &program, machine, random),
-        Machine::Aarch64 => captured::<Aarch64>(&fs, &program, machine, random),
-    }?;
-    Ok((bytes, shell))
+impl Command {
+    /// What to tell of it first: a shell may only change place with the last
+    /// of what it runs, which is all that many images ask of it.
+    pub fn note(&self) -> Option<String> {
+        let first = &self.argv[0];
+        is_shell(first).then(|| {
+            format!(
+                "the command is {}, a shell: a cell runs one program, so what it starts may \
+                 fail: `--entrypoint` names the program itself",
+                shown(first)
+            )
+        })
+    }
 }
 
-/// Whether a word of `text` names a shell: `/bin/sh`, `/usr/bin/env sh`.
-fn is_shell(text: &[u8]) -> bool {
-    let mut words = text.split(|b| matches!(b, b' ' | b'\t'));
-    words.any(|w| SHELLS.contains(&w.rsplit(|&b| b == b'/').next().unwrap_or_default()))
-}
+/// The files of an image, before what a run adds.
+pub struct Files(Fs);
 
-/// The files the cell starts with, in its working directory, and its
-/// program.
-pub(super) fn prepared(
-    tree: &Tree,
-    image: &Start,
-    asked: &Asked<'_>,
-) -> Result<(Fs, Program), String> {
-    let mut fs = Fs::new();
-    put(&mut fs, tree.root(), &mut Vec::new())?;
-    let servers = asked.dns.iter().map(|a| format!("nameserver {a}\n"));
-    for (path, data) in [
-        ("/etc/hosts", format!("127.0.0.1\tlocalhost {HOSTNAME}\n")),
-        ("/etc/hostname", format!("{HOSTNAME}\n")),
-        ("/etc/resolv.conf", servers.collect()),
-    ] {
-        // One that is a link goes, and what it names stays as it is.
-        match fs.unlink(None, path.as_bytes(), false) {
-            Ok(()) | Err(Error::NotFound) => {}
-            Err(e) => return Err(at(path.as_bytes(), e)),
+impl Files {
+    /// Those of `tree`, with the host's own `/etc/hosts`, `/etc/hostname` and
+    /// `/etc/resolv.conf`, which names no server.
+    pub fn new(tree: &Tree) -> Result<Self, String> {
+        let mut fs = Fs::new();
+        put(&mut fs, tree.root(), &mut Vec::new())?;
+        for (path, data) in [
+            (
+                &b"/etc/hosts"[..],
+                format!("127.0.0.1\tlocalhost {HOSTNAME}\n"),
+            ),
+            (b"/etc/hostname", format!("{HOSTNAME}\n")),
+            (RESOLV, String::new()),
+        ] {
+            // One that is a link goes, and what it names stays as it is.
+            match fs.unlink(None, path, false) {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => return Err(at(path, e)),
+            }
+            fs.put_file(path, data.as_bytes())
+                .map_err(|e| at(path, e))?;
         }
-        let put = fs.put_file(path.as_bytes(), data.as_bytes());
-        put.map_err(|e| at(path.as_bytes(), e))?;
+        Ok(Self(fs))
     }
-    for (path, data) in asked.files {
-        fs.put_file(path, data).map_err(|e| at(path, e))?;
+
+    /// These with `more` over them, in the working directory of `image`.
+    fn with(&self, image: &Start, more: &[(Vec<u8>, Vec<u8>)]) -> Result<Fs, String> {
+        let mut fs = self.0.clone();
+        for (path, data) in more {
+            fs.put_file(path, data).map_err(|e| at(path, e))?;
+        }
+        let dir = image.working_dir.as_deref().filter(|d| !d.is_empty());
+        enter(&mut fs, dir.unwrap_or("/").as_bytes())?;
+        kernel_dir(&mut fs)?;
+        Ok(fs)
     }
-    let dir = image.working_dir.as_deref().filter(|d| !d.is_empty());
-    enter(&mut fs, dir.unwrap_or("/").as_bytes())?;
-    let program = program(&fs, image, asked)?;
-    kernel_dir(&mut fs)?;
-    Ok((fs, program))
+
+    /// The files `command` finds and the program it starts, as the kernel
+    /// looks for it: refused here before the operator is asked.
+    pub(super) fn found(&self, image: &Start, command: &Command) -> Result<(Fs, Program), String> {
+        let fs = self.with(image, &command.files)?;
+        let path = value(&command.env, b"PATH").unwrap_or_default();
+        let mut lookup = Lookup::new(command.argv.clone(), path);
+        loop {
+            if let Some(found) = lookup.step(&fs) {
+                return Ok((fs, found.map_err(|why| shown(why.to_string().as_bytes()))?));
+            }
+        }
+    }
+
+    /// The snapshot file of the image's template.
+    pub fn template(&self, image: &Start, machine: Machine) -> Result<Vec<u8>, String> {
+        let fs = self.with(image, &[])?;
+        Ok(match machine {
+            Machine::X86_64 => captured::<X86_64>(&fs, machine),
+            Machine::Aarch64 => captured::<Aarch64>(&fs, machine),
+        })
+    }
 }
 
 /// Makes `/run/rhizo` as the kernel does for a new cell. After all else, so
@@ -157,8 +171,8 @@ fn enter(fs: &mut Fs, path: &[u8]) -> Result<(), String> {
     fs.chdir(path).map_err(|e| at(path, e))
 }
 
-/// What starts, found in `fs` as a shell in its working directory would.
-fn program(fs: &Fs, image: &Start, asked: &Asked<'_>) -> Result<Program, String> {
+/// What a run of `image` starts, as `asked`.
+pub fn command(image: &Start, asked: &Asked<'_>) -> Result<Command, String> {
     let words = |of: &Option<Vec<String>>| -> Vec<Vec<u8>> {
         let of = of.iter().flatten();
         of.map(|word| word.clone().into_bytes()).collect()
@@ -191,45 +205,17 @@ fn program(fs: &Fs, image: &Start, asked: &Asked<'_>) -> Result<Program, String>
     if argv.iter().chain(&env).any(|s| s.contains(&0)) {
         return Err("a zero byte in the image's command or environment".into());
     }
-    let Some(first) = argv.first() else {
+    if argv.is_empty() {
         return Err("the image names no command: give one after `--`".into());
-    };
-    let file = found(fs, first, value(&env, b"PATH").unwrap_or_default())
-        .ok_or_else(|| format!("the image has no program {}", shown(first)))?;
-    let head = fs.held_file(None, &file).map_err(|e| at(&file, e))?.page(0);
-    let Some(line) = head.bytes().strip_prefix(b"#!") else {
-        return Ok(Program { file, argv, env });
-    };
-    let bad = || format!("{} names no interpreter after `#!`", shown(&file));
-    let (interpreter, arg) = first_line(line).ok_or_else(bad)?;
-    if is_shell(&interpreter) || arg.as_ref().is_some_and(|a| is_shell(a)) {
-        return Err(format!(
-            "{} is a script of a shell, which starts other programs, and a cell runs one: name \
-             the program with `--entrypoint`",
-            shown(&file)
-        ));
     }
-    let script = [Some(interpreter.clone()), arg, Some(file)];
-    argv.splice(..1, script.into_iter().flatten());
-    Ok(Program {
-        file: interpreter,
-        argv,
-        env,
-    })
-}
-
-/// The file a command `name` starts.
-fn found(fs: &Fs, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-    let is_file = |p: &Vec<u8>| fs.stat(None, p).is_ok_and(|s| s.kind == Kind::File);
-    if name.contains(&b'/') {
-        return Some(name.to_vec()).filter(is_file);
-    }
-    let dirs = path.split(|&b| b == b':');
-    let mut files = dirs.map(|dir| match dir {
-        b"" => name.to_vec(),
-        dir => [dir, b"/", name].concat(),
-    });
-    files.find(is_file)
+    let servers: String = asked
+        .dns
+        .iter()
+        .map(|a| format!("nameserver {a}\n"))
+        .collect();
+    let mut files = vec![(RESOLV.to_vec(), servers.into_bytes())];
+    files.extend_from_slice(asked.files);
+    Ok(Command { argv, env, files })
 }
 
 /// The name of `NAME=VALUE`.
@@ -250,42 +236,28 @@ fn at(path: &[u8], e: Error) -> String {
     format!("{}: {why}", shown(path))
 }
 
-fn captured<F: EntryFormat>(
-    fs: &Fs,
-    program: &Program,
-    machine: Machine,
-    random: [u8; 16],
-) -> Result<Vec<u8>, String> {
-    let refused = |e| {
-        let why = match e {
-            ExecError::Elf(ElfError::NotElf) => "is no program".into(),
-            ExecError::Elf(ElfError::BadInterpreter) => {
-                "needs a dynamic linker that is not there, or no good one".into()
-            }
-            ExecError::Elf(ElfError::OutOfMemory) => "is too large to start".into(),
-            ExecError::Elf(e) => format!("cannot start: {e:?}"),
-            ExecError::File(e) => format!("cannot be read: {e:?}"),
-        };
-        format!("{} {why}", shown(&program.file))
-    };
-    let argv: Vec<&[u8]> = program.argv.iter().map(Vec::as_slice).collect();
-    let env: Vec<&[u8]> = program.env.iter().map(Vec::as_slice).collect();
+/// A snapshot of `fs` with a cell that is there because each has one: its
+/// program is four zero bytes, which end it if it ever runs.
+fn captured<F: EntryFormat>(fs: &Fs, machine: Machine) -> Vec<u8> {
+    let path = b"/none";
+    let mut of = Fs::new();
+    of.put_file(path, &nothing(machine)).expect("room");
     let (mut mem, mut frames) = (Flat(vec![0; Bump::END as usize]), Bump(FRAME_SIZE));
     let cell = exec::<F, _, _>(
         1,
         machine,
-        fs,
-        &program.file,
+        &of,
+        path,
         None,
         &mut mem,
         &mut NoTlb,
         &mut frames,
         &mut Copied,
-        &argv,
-        &env,
-        random,
+        &[path],
+        &[],
+        [0; 16],
     )
-    .map_err(refused)?;
+    .expect("a program");
     let snapshot = Snapshot::capture::<F>(
         machine,
         &cell,
@@ -300,7 +272,38 @@ fn captured<F: EntryFormat>(
         |_, _, _| {},
         false,
     );
-    Ok(snapshot.export(&mem, crc32c))
+    snapshot.export(&mem, crc32c)
+}
+
+/// The smallest program: a header, one part and four zero bytes.
+fn nothing(machine: Machine) -> Vec<u8> {
+    const BASE: u64 = 0x40_0000;
+    const SIZE: u64 = 64 + 56 + 4;
+    let kind: u16 = match machine {
+        Machine::X86_64 => 62,
+        Machine::Aarch64 => 183,
+    };
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(16, 0);
+    let mut half = |v: u16| elf.extend(v.to_le_bytes());
+    // An executable.
+    [2, kind, 1, 0].into_iter().for_each(&mut half);
+    // Where it starts, its parts, no sections.
+    for v in [BASE + SIZE - 4, 64, 0] {
+        elf.extend(v.to_le_bytes());
+    }
+    for v in [0u16, 0, 64, 56, 1, 0, 0, 0] {
+        elf.extend(v.to_le_bytes());
+    }
+    // All of it, to be read and run.
+    for v in [1u32, 5] {
+        elf.extend(v.to_le_bytes());
+    }
+    for v in [0, BASE, BASE, SIZE, SIZE, 0x1000] {
+        elf.extend(v.to_le_bytes());
+    }
+    elf.resize(SIZE as usize, 0);
+    elf
 }
 
 /// Memory from address 0 on. The host gives its pages as they are written.
@@ -331,8 +334,8 @@ impl PhysicalMemory for Flat {
 struct Bump(u64);
 
 impl Bump {
-    /// Twice what the files of a cell can hold.
-    const END: u64 = 2 * rhizo_fs::DATA_MAX;
+    /// More than [`nothing`] needs, with its stack and tables.
+    const END: u64 = 1 << 20;
 }
 
 impl Frames for Bump {

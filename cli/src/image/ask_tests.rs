@@ -1,9 +1,8 @@
 //! Task 2.4 of `add-images`: what the operator sees, answers and finds in
 //! the audit log.
 
-use super::run::{Image, allowed};
+use super::run::{Allowed, Image};
 use super::saved_tests::{Layout, OCI, tar};
-use super::start_tests::program;
 use super::tests::raw;
 use crate::args::{FileValue, Run};
 use crate::audit;
@@ -28,7 +27,7 @@ impl Drop for Host {
 
 /// The bytes of an image of one program, whose configuration says `more`.
 fn saying(more: &Value) -> Vec<u8> {
-    let app = raw(b'0', b"bin/python3", b"", &program(0x1000, None));
+    let app = raw(b'0', b"bin/python3", b"", b"code");
     let mut layout = Layout::default();
     let image = layout.image_saying("amd64", &[(OCI, tar(&[app]))], more);
     layout.index(&[image]);
@@ -76,7 +75,11 @@ impl Host {
             egress,
             ..Placement::root()
         };
-        allowed(&self.0, &info, &self.1, run, &[], &at, |q| Ok(ask(q)))
+        let request = rhizo_control::Run {
+            placement: at,
+            ..rhizo_control::Run::default()
+        };
+        Allowed::new(&self.0, &info, &self.1, run, &request, |q| Ok(ask(q)))?.file()
     }
 
     /// What the audit log says of images: each record's part `key`.
@@ -193,7 +196,7 @@ fn the_operator_sees_the_image_and_what_it_is_given() {
         "  env:         PATH, KEY\\u{d}\n".into(),
         "  not kept:    user app\\u{202e}, port 443/tcp, port 80/tcp, volume /data, health check\n"
             .into(),
-        format!("it takes {size} of the VM's memory until its cell ends, "),
+        format!("it takes {size} of the VM's memory while it is loaded, "),
         "  network:     tcp:1.1.1.1/32:443\n".into(),
         "  DNS:         1.1.1.1\n".into(),
         "  files:       /etc/x from /home/me/x\n".into(),
