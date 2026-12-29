@@ -77,6 +77,9 @@ pub(super) struct Joins {
     /// Bytes set aside for the cell that asks: they may serve what the
     /// change only borrows.
     pub own: u64,
+    /// A cell with a memory limit asks: what the change takes past `own` is
+    /// refused before anything kept loaded gives way.
+    pub within: bool,
 }
 
 /// Where a change of the tree puts cells.
@@ -96,6 +99,7 @@ impl Joins {
         capped: 0,
         plain: true,
         own: 0,
+        within: false,
     };
 
     /// One cell enters as a plain root.
@@ -138,28 +142,37 @@ fn members(
 
 /// Takes the room `walk` asks for, which the kernel keeps: first measured,
 /// and refused if cells may not take that much. For a cell with memory left
-/// of its limit (`own`), the kernel's reserve gives it instead, down to a
-/// quarter of it: its limit is not used up by tables that serve every cell,
-/// and what cells print, which leaves half, cannot take it all first.
-fn take_room(own: u64, mut walk: impl FnMut(&mut Room)) -> Result<(), TreeError> {
+/// of its limit (`own`), the kernel's reserve gives it ([`hold_past_limit`]):
+/// that limit is not used up by tables that serve every cell. What is kept
+/// loaded gives way only after that, only if it `may_drop`, and never for a
+/// cell that asks `within` its limit.
+fn take_room(
+    (own, within): (u64, bool),
+    may_drop: bool,
+    mut walk: impl FnMut(&mut Room),
+) -> Result<(), TreeError> {
     let mut room = Room::default();
     walk(&mut room);
     let bytes = room.bytes as u64;
-    if bytes > 0 {
-        let spared = !cells_may_take(bytes);
-        if spared && (own == 0 || !memory::spare(bytes, 4)) {
-            return Err(TreeError::NoMemory);
-        }
-        room.take = true;
-        walk(&mut room);
-        if spared {
-            memory::spared(bytes);
-        }
+    if bytes == 0 {
+        return Ok(());
     }
-    match room.short {
-        true => Err(TreeError::NoMemory),
-        false => Ok(()),
-    }
+    memory::beside(|| {
+        let aside = (own > 0).then(|| hold_past_limit(bytes)).flatten();
+        let fits = aside.is_some()
+            || match may_drop && !within {
+                true => cells_may_take(bytes),
+                false => memory::cell_may_hold(bytes, 0),
+            };
+        room.take = fits;
+        if fits {
+            walk(&mut room);
+        }
+        match room.short || !fits {
+            true => Err(TreeError::NoMemory),
+            false => Ok(()),
+        }
+    })
 }
 
 /// Cells share evenly from now on: those a cap holds run.
@@ -215,7 +228,7 @@ impl Host {
     pub(super) fn ready_for(&mut self, joins: Joins) -> Result<Option<Box<Ready>>, TreeError> {
         match self.room_left.checked_sub(joins.enter) {
             Some(left) => self.room_left = left,
-            None => self.queue_room(joins.enter, joins.own)?,
+            None => self.queue_room(joins.enter, (joins.own, joins.within))?,
         }
         if !self.by_weight && joins.plain {
             return Ok(None);
@@ -228,13 +241,13 @@ impl Host {
     /// others while there is memory for them.
     #[cold]
     #[inline(never)]
-    fn queue_room(&mut self, more: usize, own: u64) -> Result<(), TreeError> {
+    fn queue_room(&mut self, more: usize, own: (u64, bool)) -> Result<(), TreeError> {
         let (n, room) = self.locked(|s| {
             let live = s.live();
             (live + more, s.sched.room_for())
         });
-        if room < n + AHEAD && self.grow_queues(n + AHEAD, 0).is_err() && room < n {
-            self.grow_queues(n, own)?;
+        if room < n + AHEAD && self.grow_queues(n + AHEAD, (0, false), false).is_err() && room < n {
+            self.grow_queues(n, own, true)?;
         }
         // Cells only end meanwhile: at least this many more may enter.
         self.room_left = self.locked(|s| s.sched.room_for()) - n;
@@ -243,8 +256,8 @@ impl Host {
 
     /// Room for `n` live cells in the queues, which grow one at a time, the
     /// lock let go in between.
-    fn grow_queues(&mut self, n: usize, own: u64) -> Result<(), TreeError> {
-        take_room(own, |room| {
+    fn grow_queues(&mut self, n: usize, own: (u64, bool), may_drop: bool) -> Result<(), TreeError> {
+        take_room(own, may_drop, |room| {
             let mut table = 0;
             while self.locked(|s| s.sched.room(room, table, n)) {
                 table += 1;
@@ -267,9 +280,7 @@ impl Host {
         let each = Flat::NODE + size_of::<Shares>();
         let bytes = n * each + sets * size_of::<(u32, u64)>() + lists * size_of::<Vec<u32>>();
         // Given back at the end of the change.
-        if bytes as u64 > joins.own && !cells_may_take(bytes as u64 - joins.own) {
-            return Err(TreeError::NoMemory);
-        }
+        let past = (bytes as u64).saturating_sub(joins.own);
         let taken = || {
             Some(Ready {
                 flat: Flat::with_room(n)?,
@@ -279,7 +290,15 @@ impl Host {
                 fair: None,
             })
         };
-        let mut ready = taken().ok_or(TreeError::NoMemory)?;
+        let ready = memory::beside(|| {
+            let _aside = match past > 0 && joins.within {
+                true => hold_past_limit(past)?,
+                false => Aside::NONE,
+            };
+            let fits = past == 0 || joins.within || cells_may_take(past);
+            fits.then(taken).flatten()
+        });
+        let mut ready = ready.ok_or(TreeError::NoMemory)?;
         let (domains, new) = members(tree, joins);
         // The scheduler has room for the domains it knows, but for the one
         // cells join; an end may have made others.
@@ -292,7 +311,7 @@ impl Host {
         // Shared beside the tree: other CPUs run cells meanwhile.
         let (shared, others) = (&mut self.shared, self.others);
         let mut fair = None;
-        take_room(joins.own, |room| {
+        take_room((joins.own, joins.within), true, |room| {
             // The cells keep their lists of capped nodes.
             room.bytes += lists * above * size_of::<u32>();
             while room.take && !room.short && ready.lists.len() < lists {
@@ -343,7 +362,12 @@ impl Host {
         if self.tree.get().iter().all(plain) {
             return self.share_evenly();
         }
-        match self.ready_shares(Joins::NONE) {
+        // Tried again later: nothing kept loaded is dropped for it.
+        let joins = Joins {
+            within: true,
+            ..Joins::NONE
+        };
+        match self.ready_shares(joins) {
             Ok(ready) => self.reshare(Some(ready)),
             Err(_) => {
                 let tree = self.tree.get();

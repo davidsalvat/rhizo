@@ -19,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(every_cpu_has_its_number_and_own_stack),
     ktest_case!(kernel_globals_are_safe_across_cpus),
     ktest_case!(memory_set_aside_is_given_once),
+    ktest_case!(a_quarter_of_the_reserve_stays_whoever_asks),
     ktest_case!(memory_set_aside_within_a_copy),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),

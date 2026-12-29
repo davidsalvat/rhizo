@@ -43,6 +43,7 @@ impl<A: Frames> FilePages<DirectMap, A> for KernelPages {
 fn ready(phys: u64) {
     user::sync_code(DirectMap::virt(phys), FRAME_SIZE);
     super::frames::keep(phys);
+    look_again();
 }
 
 /// Publishes the files of `fs` (design D21 of `add-cell-hierarchy`): makes

@@ -172,9 +172,11 @@ fn published_pages_come_back_after_a_shortage() {
     let first = start(&mut host);
     let counted = host.charged_frames(first);
     assert!(host.kill(first));
-    let hog = spawn(&mut host, "hog", &[]);
-    host.run(|h| h.finished(hog).is_some());
-    assert_eq!(ended(&host, hog).1, "exhausted\n");
+    // It takes the last pages one at a time: refused more than all that is
+    // kept would free, it leaves that as it is.
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
+    assert!(host.kill(hog));
     assert_eq!(kept_pages(), 0, "they gave way");
     let (a, b) = (start(&mut host), start(&mut host));
     assert_eq!(host.charged_frames(a), counted);
@@ -466,6 +468,7 @@ fn a_move_refused_copies_nothing() {
     let mut held = Vec::new();
     // The same free memory, whatever ran before.
     crate::cell::drop_images();
+    crate::heap::trim();
     while memory::free_for_cells() > MIB / FRAME_SIZE {
         held.push(memory::alloc_for_cell(1).expect("free"));
     }
@@ -548,6 +551,7 @@ fn a_family_moves_with_room_for_one_copy() {
         let mut held = Vec::new();
         // The same free memory, whatever ran before.
         crate::cell::drop_images();
+        crate::heap::trim();
         while memory::free_for_cells() > MIB / FRAME_SIZE {
             held.push(memory::alloc_for_cell(1).expect("free"));
         }
@@ -610,10 +614,8 @@ fn a_move_asked_again_copies_the_rest() {
 
 /// Spec `cell-hierarchy`, "Asked again after a copy": a template whose pages
 /// are the host's, and which still shares them with a cell that stays, refuses
-/// the move at its turn. Asked again, a cell copies once more at most (short of
-/// memory, the kernel dropped the executables it kept loaded, whose pages the
-/// cells then share as any other), then nothing, each time at the cost of who
-/// asks, until memory holds the template's copies.
+/// the move at its turn. Asked again, the cells copy nothing more, each time at
+/// the cost of who asks, until memory holds the template's copies.
 fn a_template_without_room_refuses_after_the_others_copied() {
     let mut host = Host::new();
     let parent = spawn(&mut host, "idle", &[]);
@@ -648,6 +650,7 @@ fn a_template_without_room_refuses_after_the_others_copied() {
     let mut held = Vec::new();
     // The same free memory, whatever ran before.
     crate::cell::drop_images();
+    crate::heap::trim();
     while memory::free_for_cells() > MIB / FRAME_SIZE {
         held.push(memory::alloc_for_cell(1).expect("free"));
     }
@@ -663,9 +666,6 @@ fn a_template_without_room_refuses_after_the_others_copied() {
     assert_eq!(moved, Err(TreeError::NoMemory));
     assert!(copied >= 2 * MIB / FRAME_SIZE, "{copied} copied");
     assert!(apart(&mut host, &copies), "its own");
-    let (moved, again) = ask(&mut host);
-    assert_eq!(moved, Err(TreeError::NoMemory));
-    assert!(again < copied + 32, "once each at most: {again}");
     let (aside, free) = (memory::RESERVE.frames(), memory::free_for_cells());
     for _ in 0..10 {
         assert_eq!(ask(&mut host), (Err(TreeError::NoMemory), 0), "again");

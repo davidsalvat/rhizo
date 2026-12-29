@@ -154,7 +154,7 @@ impl Host {
         };
         // Design D3 of `bound-file-copies`.
         let handles = any_handles() && self.holds_handles(id);
-        let aside = hold_for_copies(&parent.fs, handles, n);
+        let aside = hold_for_copies(&parent.fs, handles, n, limited && !siblings);
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             if aside.is_none() || !may_copy(&parent.cell) {
@@ -482,7 +482,7 @@ impl Host {
         if limited {
             self.give_pages(id, self.templates[index].0.root);
         }
-        let aside = hold_for_copies(&self.templates[index].1, handles, 1);
+        let aside = hold_for_copies(&self.templates[index].1, handles, 1, false);
         let copy = (aside.is_some())
             .then(|| self.copy_template(id, index, true, out))
             .flatten();

@@ -1600,7 +1600,7 @@ fn stopped_cells_keep_their_part_of_a_cap() {
 }
 
 /// Every frame cells may take, taken, until [`Full::free`].
-struct Full(u64);
+pub(super) struct Full(u64);
 
 /// Frames left free where the kernel's reserve is used up too: 256 KiB,
 /// less than the shares of [`CROWD`] cells take.
@@ -1609,7 +1609,7 @@ const FEW: usize = 64;
 impl Full {
     /// With `reserve`, the kernel keeps its reserve; without, all but
     /// [`FEW`] frames are taken, as other tables of the kernel would.
-    fn new(reserve: bool) -> Self {
+    pub(super) fn new(reserve: bool) -> Self {
         crate::heap::trim();
         // The frames are listed in themselves: the heap stays as it is.
         let mut taken = u64::MAX;
@@ -1628,7 +1628,7 @@ impl Full {
         Self(taken)
     }
 
-    fn free(mut self) {
+    pub(super) fn free(mut self) {
         while self.0 != u64::MAX {
             let next = DirectMap.read_u64(self.0);
             memory::with_frames(|f| f.free_contiguous(self.0, 1));

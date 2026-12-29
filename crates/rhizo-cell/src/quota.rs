@@ -1119,6 +1119,10 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
 }
 
 impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
+    fn over_limit(&mut self) {
+        self.frames.over_limit();
+    }
+
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
         self.take(PageSize::Small, 1)
@@ -1392,6 +1396,32 @@ mod tests {
     /// Finding S30: a reference to a frame the kernel keeps (a page of
     /// its cache that the cell mapped) credits nothing when given back,
     /// however often; the cell's own frames and shared ones do.
+    /// At its limit a cell is told so, with memory left or none, and memory is
+    /// not asked; below it, without memory, its limit refused nothing.
+    #[test]
+    fn a_limit_that_refuses_says_so_whatever_memory_is_left() {
+        let _serial = serial();
+        for none_left in [false, true] {
+            let used = Meter::new(0, 2);
+            let mut m = Metered::<_> {
+                frames: CountingFrames::new(64),
+                meter: &used,
+            };
+            let first = m.alloc().expect("within the limit");
+            m.frames.limit = 1;
+            assert_eq!(m.alloc(), None, "no memory");
+            assert_eq!(m.frames.over_limit, 0, "not by the limit");
+            m.frames.limit = 2;
+            let second = m.alloc().expect("within the limit");
+            m.frames.limit = if none_left { 2 } else { usize::MAX };
+            assert_eq!(m.alloc(), None, "at the limit");
+            assert_eq!(m.frames.over_limit, 1, "none left: {none_left}");
+            for page in [first, second] {
+                m.free(page, PageSize::Small);
+            }
+        }
+    }
+
     #[test]
     fn references_to_kept_frames_credit_nothing() {
         let _serial = serial();
