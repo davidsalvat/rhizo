@@ -8,7 +8,7 @@ should stay as its pages do: one rule for all that copies share with it.
 ## What Changes
 
 - What copies share of the files of a template that ended stays until its last
-  copy ends, if it was published or a copy of it was placed elsewhere.
+  copy ends, if it was published or a copy of it went to another domain.
 
 ## Impact
 
