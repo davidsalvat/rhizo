@@ -29,8 +29,9 @@
 //   `/stop`;
 // - `storm CHILD`: prints `ready`, waits for the file `/go`, then sends
 //   CHILD 100 000 signals, every one from 1 to 64 in turn but SIGKILL and
-//   SIGSTOP, prints how many were sent, refused with EAGAIN and refused
-//   otherwise, and waits for the file `/end`.
+//   SIGSTOP, printing `storming` every 4096 of them, so that a slow host
+//   does not take it for stuck; prints how many were sent, refused with
+//   EAGAIN and refused otherwise, and waits for the file `/end`.
 // - `kept`: blocks SIGUSR1 and sends it to itself, prints `ready`, waits
 //   for the file `/go`, then prints its pid, its thread's id, and whether
 //   SIGUSR1 is still blocked and pending (the host placed it meanwhile).
@@ -266,6 +267,10 @@ static int storm(int child) {
             full++;
         } else {
             other++;
+        }
+        if (i % 4096 == 4095) {
+            printf("storming\n");
+            fflush(stdout);
         }
     }
     printf("sent %d full %d other %d\n", sent, full, other);
