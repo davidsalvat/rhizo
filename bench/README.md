@@ -783,6 +783,10 @@ pinning: `RHIZO_ALLOW_UNPINNED=1 cargo xtask bench`.
 
 ## Updating a baseline
 
+A change that is taken back needs the same whole paired bench as one that
+goes in: both kernels in turns on the same machines, every metric looked at.
+What it gave since may not be what it was made for.
+
 A baseline changes only on purpose, in a pull request that explains why:
 
 ```bash
