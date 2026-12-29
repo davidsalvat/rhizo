@@ -1733,6 +1733,43 @@ fn twice() -> i32 {
     }
 }
 
+/// Mode `refused-child`: each time the host wakes it, asks for a copy of
+/// itself that is refused once it was made, each time for another reason,
+/// and prints `refused E`: a handle with more rights than its own, two
+/// handles with one label, a channel with the label of a handle, and no room
+/// for the entry of the copy, for which the host fills its files.
+fn refused_child() -> i32 {
+    let k = open_kernel();
+    let (_, ends, _) = ask(k, CHANNEL, &(SEND | RECEIVE).to_le_bytes(), &[]);
+    let copy = |passed: &[u16], up: bool| {
+        let mut p = Payload::new();
+        p.u8(0).bytes(b"kid").u64(8 << 20).u64(u64::MAX);
+        p.u32(1).u32(0); // one socket, no descendants
+        p.u8(0).u8(0).u8(0).u8(0).u32(passed.len() as u32);
+        for rights in passed {
+            p.u8(0).u8(0).u16(*rights).bytes(b"a");
+        }
+        match up {
+            true => p.u8(1).u16(SEND).bytes(b"a"),
+            false => p.u8(0),
+        };
+        p
+    };
+    let asks = [
+        copy(&[CARRY], false),
+        copy(&[SEND, SEND], false),
+        copy(&[SEND], true),
+        copy(&[], false),
+    ];
+    for (n, p) in asks.iter().enumerate() {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let fds = &ends[..usize::from(n < 3)];
+        line(b"refused", ask(k, SPAWN, p.get(), fds).0);
+    }
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    0
+}
+
 fn child_each_wake() -> i32 {
     let k = kernel_now();
     let mut round: u32 = 0;
@@ -1839,6 +1876,7 @@ fn main() -> i32 {
         Some(b"inherits") => inherits(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
+        Some(b"refused-child") => refused_child(),
         Some(b"modules") => {
             // Once the host gave it a file `/go`, if told to `wait`.
             let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
