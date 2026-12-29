@@ -223,7 +223,7 @@ impl Host {
             .ok_or(CapError::NotFound)?
             .map_err(refused)?;
         self.with_live(receiver, |l| {
-            l.fs.mount_snapshot(at, &view)?;
+            changes::count_names(l, |l| l.fs.mount_snapshot(at, &view))?;
             l.cell.exposed = true;
             Ok(())
         })
@@ -301,7 +301,7 @@ impl Host {
         let volume = volume(view).ok_or(CapError::NotFound)?;
         let (g, owners) = self.view_grant(view, receiver, write, label)?;
         let mounted = self.with_live(receiver, |l| {
-            l.fs.mount_live(at, &volume, write)?;
+            changes::count_names(l, |l| l.fs.mount_live(at, &volume, write))?;
             l.cell.exposed = true;
             Ok(())
         });
