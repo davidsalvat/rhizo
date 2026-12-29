@@ -63,6 +63,7 @@ fn snapshot(spec: &Spec) -> (Snapshot, FakePhysicalMemory) {
         &mut frames,
         |_, _, _| unreachable!("nothing shared"),
         false,
+        0,
     );
     snap.set_tree(spec);
     (snap, mem)

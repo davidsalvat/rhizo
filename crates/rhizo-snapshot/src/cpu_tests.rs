@@ -70,6 +70,7 @@ fn snapshot(cpu: Profile) -> (Snapshot, FakePhysicalMemory) {
         &mut frames,
         |_, _, _| unreachable!("nothing shared"),
         false,
+        0,
     );
     (snap, mem)
 }

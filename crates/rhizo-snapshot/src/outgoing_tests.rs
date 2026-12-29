@@ -55,6 +55,7 @@ fn capture<F: EntryFormat>(
         frames,
         |_, _, _| {},
         frames_shared,
+        0,
     )
 }
 
