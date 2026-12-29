@@ -71,6 +71,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-snapshot", "import_ns", "cell.snapshot_import"),
     ("rhizo-ops", "syscall_ns", "cell.syscall"),
     ("rhizo-shares", "switch_ns", "cell.switch_domains"),
+    ("rhizo-shares", "switch_1k_ns", "cell.switch_1k_domains"),
     ("rhizo-barrier", "same_domain_ns", "cell.switch_same_domain"),
     (
         "rhizo-shares",
