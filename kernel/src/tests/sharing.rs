@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(published_pages_come_back_after_a_shortage),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
+    ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
     ktest_case!(a_move_refused_copies_nothing),
@@ -294,6 +295,42 @@ fn template_dropped_under_two_domains() {
     assert_eq!(ended(&host, a), (Ending::Exit(0), "written\n".into()));
     drop(host);
     assert_eq!(memory_balance(), before, "gone with its last copy");
+}
+
+/// Spec `fork`: a page two page tables share is marked copy-on-write in both.
+/// A published template that moves takes tables of its own and keeps its pages,
+/// however it moves; a copy that stays and one made later both run as before.
+fn a_moved_template_keeps_its_pages() {
+    for way in ["host", "asked", "ended", "ended in parts"] {
+        let mut host = Host::new();
+        let template = writer_template(&mut host, b"2");
+        let top = walks::root_for_many(&mut host);
+        let parent = spawn(&mut host, "idle", &[]);
+        walks::place_kept(&mut host, parent, top, walks::limits(48, 40));
+        if way == "ended in parts" {
+            walks::place_many(&mut host, parent);
+        }
+        walks::place_kept(&mut host, template, parent, walks::limits(6, 0));
+        assert_eq!(host.publish(template, false), Ok(()));
+        let copy = |host: &mut Host| host.spawn_from_template(template, true, true);
+        let stays = copy(&mut host).expect("a copy");
+        (host.reparent(stays, top, Actor::Host)).expect("in its domain");
+        match way {
+            "host" => (host.reparent(template, HOST, Actor::Host)).expect("moved"),
+            "asked" => (host.reparent(template, HOST, Actor::Cell(parent))).expect("moved"),
+            _ => assert!(host.kill(parent)),
+        }
+        walks::go_on(&mut host, |_| false);
+        assert_ne!(host.domain(template), host.domain(top), "{way}: moved");
+        assert_eq!(host.domain(stays), host.domain(top), "{way}: stays");
+        until_asleep_with(&mut host, stays, b"written\n");
+        let later = copy(&mut host).expect("a copy");
+        until_asleep_with(&mut host, later, b"written\n");
+        for id in [later, top] {
+            host.kill_tree(id, Actor::Host).expect("ended");
+        }
+        assert!(host.drop_template(template));
+    }
 }
 
 /// A root with 24 MiB to give children, and child `id` placed under it
