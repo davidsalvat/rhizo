@@ -11,6 +11,7 @@ reason to be on the list. The cause must have been shown:
 |---|---|
 | `cell.switch_untagged_ns` | 742 of 4,468 boots on four EPYC machines read 900 ns or more; the wait goes with other work on the core's second thread |
 | `chat.turn_us` | the host's scheduler traced in 237 boots: in all 344 slow turns of the 37 slow boots the client waits for a CPU whose sibling runs the vCPU |
+| `workload.agent_cpython_model_us`, and `workload.agent_cpython_turn_us`, which holds it | the scheduler traced in 16 boots: in all 230 requests over 0.7 ms the model server, ready to run, waits for a CPU whose sibling runs the vCPU |
 
 `cell.switch_fp_ns` has two levels as well, but no baseline: nothing gates it,
 so nothing changes for it.
