@@ -21,7 +21,10 @@ use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{AnySocket, Socket, dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
+    IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
+};
 
 /// Bytes of a TCP connection's buffers to and from the wire, each way.
 pub(crate) const TCP_BUF: usize = 64 << 10;
@@ -46,6 +49,9 @@ const RESET_WAIT: Duration = Duration::from_secs(2);
 /// Card ports of connections that ended, kept from new ones: the last so
 /// many.
 const LEFT_PORTS: usize = 1024;
+/// Card ports a connection tries before it waits for its peer (change
+/// `try-another-port`).
+const TRIES: u8 = 3;
 /// Longest time the card goes unpolled while cells use it and nothing else
 /// runs (design D4 of `add-virtio-net`).
 const BUSY_NS: u64 = 20_000;
@@ -175,7 +181,13 @@ pub(crate) struct Phy<'a> {
     link: &'a mut dyn NetLink,
     frame: Vec<u8>,
     left: usize,
+    /// The resets `smoltcp` answers received segments with, noted while a
+    /// connection is opening.
+    resets: Option<Vec<Reset>>,
 }
+
+/// A TCP reset we sent: from our port, to an address and port.
+type Reset = (u16, [u8; 4], u16);
 
 impl<'a> Phy<'a> {
     pub(crate) fn new(link: &'a mut dyn NetLink) -> Self {
@@ -183,6 +195,7 @@ impl<'a> Phy<'a> {
             link,
             frame: Vec::new(),
             left: POLL_FRAMES,
+            resets: None,
         }
     }
 }
@@ -196,7 +209,8 @@ impl Drop for Phy<'_> {
 }
 
 pub(crate) struct Rx<'a>(&'a [u8]);
-pub(crate) struct Tx<'a>(&'a mut dyn NetLink);
+/// With where to note a reset, if the frame answers one received.
+pub(crate) struct Tx<'a>(&'a mut dyn NetLink, Option<&'a mut Vec<Reset>>);
 
 impl RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -204,11 +218,29 @@ impl RxToken for Rx<'_> {
     }
 }
 
+/// What `frame`, one of ours, resets, if it does.
+fn reset_in(frame: &[u8]) -> Option<Reset> {
+    let ip = EthernetFrame::new_checked(frame).ok()?;
+    if ip.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(ip.payload()).ok()?;
+    if ip.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    tcp.rst()
+        .then(|| (tcp.src_port(), ip.dst_addr().octets(), tcp.dst_port()))
+}
+
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut frame = vec![0u8; len];
         let r = f(&mut frame);
         self.0.send(&frame);
+        if let Some(resets) = self.1 {
+            resets.extend(reset_in(&frame));
+        }
         r
     }
 }
@@ -233,11 +265,12 @@ impl Device for Phy<'_> {
         if !self.link.recv(&mut |f| frame.extend_from_slice(f)) {
             return None;
         }
-        Some((Rx(&self.frame), Tx(&mut *self.link)))
+        let answer = Tx(&mut *self.link, self.resets.as_mut());
+        Some((Rx(&self.frame), answer))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(&mut *self.link))
+        Some(Tx(&mut *self.link, None))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -585,8 +618,11 @@ impl Net {
         }
         let wire = self.wire.as_mut()?;
         let mut phy = Phy::new(link);
+        phy.resets = wire.opens_by.map(|_| Vec::new());
         let changed = wire.iface.poll(now, &mut phy, &mut wire.sockets);
         let more = phy.left == 0;
+        let resets = phy.resets.take();
+        drop(phy);
         if changed == PollResult::SocketStateChanged {
             self.changes += 1;
             // Every socket on the wire may have changed; connections that
@@ -685,6 +721,10 @@ impl Net {
             !done
         });
         wire.note_closing();
+        for reset in resets.into_iter().flatten() {
+            self.another_port(reset);
+        }
+        let wire = self.wire.as_mut()?;
         if more {
             return Some(0);
         }
@@ -696,6 +736,42 @@ impl Net {
         // connection still opening when it is given up.
         let opens = wire.opens_by.map(|by| (by - now).total_micros() * 1000);
         [delay, starved, opens].into_iter().flatten().min()
+    }
+
+    /// Starts the connection we just reset while it was opening again, from
+    /// another card port: the reset answered an acknowledgement of nothing
+    /// we sent, so its peer has a connection from that port still (of a
+    /// boot before, or of another machine behind one address).
+    #[cold]
+    fn another_port(&mut self, (card, ip, port): Reset) {
+        let to = Some(Addr::Inet { ip, port });
+        let found = self.sockets.iter().position(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.card == card && s.ty == Type::Stream && s.remote == to)
+        });
+        let Some(h) = found else { return };
+        let net = self.sockets[h].as_ref().map_or(0, |s| s.net);
+        let (Some(mine), true) = (self.wire_addr(), self.allows(net, Proto::Tcp, ip, port)) else {
+            return;
+        };
+        let Ok(next) = self.card_port() else { return };
+        let (Some(wire), Some(s)) = (self.wire.as_mut(), self.sockets[h].as_mut()) else {
+            return;
+        };
+        let State::Wire { handle, ports, .. } = &mut s.state else {
+            return;
+        };
+        let socket = wire.sockets.get_mut::<tcp::Socket>(*handle);
+        if socket.state() != tcp::State::SynSent || *ports >= TRIES {
+            return;
+        }
+        // The same socket: its buffers, options and deadline stay.
+        socket.abort();
+        let started = socket.connect(wire.iface.context(), (v4(ip), port), (v4(mine), next));
+        debug_assert!(started.is_ok(), "{started:?}");
+        *ports += 1;
+        s.card = next;
+        leave(&mut wire.left, card);
     }
 
     /// Turns Nagle's algorithm off (`no_delay`) or on for wire socket `handle`.
@@ -774,6 +850,7 @@ impl Net {
             ever_open: false,
             until: None,
             timed_out: false,
+            ports: 1,
             report: true,
             domain,
         };
