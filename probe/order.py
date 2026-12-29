@@ -10,6 +10,17 @@ one("    benchmarks(console);\n    // Again in retired","    benchmarks(console)
 s=s.replace(agent,agent+STOP)
 if how=='first':
     a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+agent+STOP)
+if how=='wire':
+    a='         switch_untagged_ns={untagged}"\n    );\n'
+    one(a,a+'''    for _ in 0..3 {
+        if let Ok((rtt, rules, budget)) = wire_rtts() {
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-wire tcp_rtt_ns={rtt} tcp_rtt_rules_ns={rules} tcp_rtt_budget_ns={budget}"
+            );
+        }
+    }
+'''+STOP)
 if how=='sus':
     x=s.index("    let s = suspend_resume();"); y=s.index("    );\n",x)+len("    );\n"); snap=s[x:y]
     a='         switch_untagged_ns={untagged}"\n    );\n'; one(a,a+snap+STOP)
