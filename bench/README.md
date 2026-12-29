@@ -861,8 +861,8 @@ gh workflow run pairs.yml -f base=<commit> -f head=<commit>
 
 runs the whole benchmark of two commits in turns, three rounds on each of
 four machines, then the cells' figures of both on `microvm` with every
-function on a line of 64 bytes. Compare within a round, then across the
-machines: the artifacts are `pairs-N`.
+function on a line of 64 bytes: about two hours. Compare within a round, then
+across the machines: the artifacts are `pairs-N`.
 
 Where the linker puts the functions moves `cell.run_us`, `cell.run_kpti_us`,
 `cell.switch_untagged_ns` and `cell.syscall_ns`. The same code in six orders
@@ -874,7 +874,9 @@ aligned functions read 0.4 % apart there and 0.8 % on a 7763 (run
 - A step as built only is place. The pull request says so, with the run.
 - A step with aligned functions only is looked at.
 - The limit: alignment can hide a loss that comes from which functions lie
-  side by side, so the pair as built is never left out. Seen on two classes.
+  side by side, so the pair as built is never left out. Seen on two classes,
+  both EPYC; on a Xeon 6973P-C `cell.switch_untagged_ns` still read 4 % apart
+  with aligned functions, and 2.5 % the other way as built (run 52553454344).
 
 "Place" excuses no loss without the aligned pair of that very change. When the
 gate on main is red on one of the four, the aligned pair of the merges in its
@@ -882,7 +884,8 @@ range comes before anyone searches the code.
 
 Alignment does not steady `cell.resume_us` (three orders, aligned: 19 % apart
 on both classes), `cell.resume_eager_us` (3.0 and 7.5 %) or `cell.suspend_us`
-(5.1 and 4.0 %). Why is open.
+(5.1 and 4.0 %), nor `cell.fork_us` (rounds of one pair on one machine: from 1 %
+less to 48 % more). Why is open.
 
 By hand, for any commit: put
 `CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="-C relocation-model=static -C llvm-args=--align-all-functions=6"`
