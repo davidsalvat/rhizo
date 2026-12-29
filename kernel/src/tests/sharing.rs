@@ -271,10 +271,25 @@ fn publication_decides_what_copies_share() {
 /// domains share it keeps its memory until its last copy ends, so a copy
 /// never becomes the sole owner of a frame another domain shared: every
 /// write of the last copy still copies. Then every frame comes back.
+/// Its files stay as its pages do (spec `isolation`, "Copies of a template
+/// that ended").
 fn template_dropped_under_two_domains() {
+    a_template_ends_before_its_copies(false); // what the kernel keeps from then on
     let before = memory_balance();
+    for withdrawn in [false, true] {
+        a_template_ends_before_its_copies(withdrawn);
+        assert_eq!(memory_balance(), before, "gone with its last copy");
+    }
+}
+
+/// One round of [`template_dropped_under_two_domains`], the template
+/// `withdrawn` before it ends or not.
+fn a_template_ends_before_its_copies(withdrawn: bool) {
     let mut host = Host::new();
-    let template = writer_template(&mut host, b"1");
+    let template = spawn(&mut host, "scoped", &[b"write", b"1", b"/data"]);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
+    assert!(host.freeze(template));
     assert_eq!(host.publish(template, false), Ok(()));
     let [a, b] = [0; 2].map(|_| {
         let id = host
@@ -283,17 +298,19 @@ fn template_dropped_under_two_domains() {
         elsewhere(&mut host, id)
     });
     assert_ne!(host.domain(a), host.domain(b));
+    assert!(!withdrawn || host.withdraw(template));
     assert!(host.drop_template(template));
     assert!(host.kill(b), "b ends before a writes");
     let free = memory::free_bytes();
     until_asleep_with(&mut host, a, b"written\n");
     let copied = free.saturating_sub(memory::free_bytes());
-    assert!(copied >= MIB, "every write copied: {copied} bytes");
+    assert!(
+        copied >= 2 * MIB,
+        "every write copied, to memory and to the file: {copied} bytes"
+    );
     assert!(host.wake(a));
     host.run(|h| h.finished(a).is_some());
     assert_eq!(ended(&host, a), (Ending::Exit(0), "written\n".into()));
-    drop(host);
-    assert_eq!(memory_balance(), before, "gone with its last copy");
 }
 
 /// A root with 24 MiB to give children, and child `id` placed under it

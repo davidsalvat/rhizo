@@ -588,3 +588,33 @@ fn every_place_given_back_is_used_again() {
     }
     assert_eq!(fs.put_file(b"/more", b""), Err(Error::NoSpace));
 }
+
+/// The files of a cell that is gone are held while others share a block of
+/// them, whichever, and only then.
+#[test]
+fn held_files_stay_while_shared() {
+    let mut source = Fs::new();
+    for path in [b"/a", b"/b"] {
+        source.write_file(path, &[1; 3 * BLOCK]).unwrap();
+    }
+    let mut copies = [source.clone(), source.clone()];
+    let mut held = source.hold();
+    drop(source);
+    assert!(held.are_shared());
+    for (path, at) in [(b"/b", 2), (b"/a", 0), (b"/b", 0), (b"/a", 2), (b"/a", 1)] {
+        for fs in &mut copies {
+            fs.own();
+            fs.unasked(|fs| {
+                let fd = fs.open(None, path, RW, 2).unwrap();
+                assert_eq!(fs.write(fd, &[2], Some(at * BLOCK as u64)), Ok(1));
+            });
+            assert!(held.are_shared(), "block 1 of /b is");
+        }
+    }
+    let [first, last] = copies;
+    drop(first);
+    assert!(held.are_shared());
+    drop(last);
+    assert!(!held.are_shared());
+    assert!(!held.are_shared(), "and stays so");
+}

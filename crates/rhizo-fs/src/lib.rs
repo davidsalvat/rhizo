@@ -314,6 +314,34 @@ impl HeldFile {
     }
 }
 
+/// The regular files of a cell that is gone, held while others share them
+/// ([`Fs::hold`]).
+#[derive(Debug)]
+pub struct HeldFiles(Vec<Arc<Inode>>);
+
+impl HeldFiles {
+    /// Whether others still share something of them. It lets go of what it
+    /// finds nobody does and goes on there the next time: what nobody shares
+    /// is not shared again, so all its looks together are one at each block.
+    pub fn are_shared(&mut self) -> bool {
+        while let Some(last) = self.0.last_mut() {
+            if Arc::strong_count(last) > 1 {
+                return true;
+            }
+            if let Node::File(f) = &mut Arc::make_mut(last).node {
+                while let Some(block) = f.blocks.last() {
+                    if block.as_ref().is_some_and(held_elsewhere) {
+                        return true;
+                    }
+                    f.blocks.pop();
+                }
+            }
+            self.0.pop();
+        }
+        false
+    }
+}
+
 /// Contents of a regular file: blocks never written are holes (zeros).
 #[derive(Debug, Clone, Default)]
 struct File {

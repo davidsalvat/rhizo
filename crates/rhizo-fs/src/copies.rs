@@ -364,6 +364,17 @@ impl Fs {
         }
     }
 
+    /// The files, to hold them when the cell is gone.
+    pub fn hold(&self) -> HeldFiles {
+        let files = self.tables.inodes.iter().flatten();
+        HeldFiles(
+            files
+                .filter(|i| matches!(i.node, Node::File(_)))
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// Lets go of the files; how many of their [`blocks`](Tables::blocks)
     /// others still hold. One look for a copy that changed no file, else one
     /// at each block of the files it changed.

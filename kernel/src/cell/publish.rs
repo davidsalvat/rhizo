@@ -16,6 +16,8 @@ pub(super) struct Published {
     /// The tables of templates that were published and are dropped, held
     /// until no other cell shares their memory (item 12 of design D12).
     held: Vec<u64>,
+    /// Their files, held as long as a cell shares them.
+    files: Vec<rhizo_fs::HeldFiles>,
 }
 
 /// Why [`Host::publish`] refused.
@@ -126,14 +128,22 @@ impl Host {
     /// once, unless it was ever published and another cell still shares
     /// it, which then keeps it until none does (item 12 of design D12: no
     /// copy in one domain is ever the sole owner of a frame another domain
-    /// shared, so no copy's write cost tells another copy's end).
+    /// shared, so no copy's write cost tells another copy's end). Its files
+    /// `fs` stay as its pages do.
     /// `meter` counts it, of a template that has something set aside.
-    pub(super) fn end_template_memory(&mut self, id: u32, root: u64, meter: Option<&Meter>) {
+    pub(super) fn end_template_memory(
+        &mut self,
+        id: u32,
+        root: u64,
+        fs: &Fs,
+        meter: Option<&Meter>,
+    ) {
         self.withdraw(id);
         let pt = PageTable::<Format>::from_root(root);
         let published = self.published.templates.iter().position(|(t, _)| *t == id);
         if let Some(at) = published {
             self.published.templates.swap_remove(at);
+            self.published.files.push(fs.hold());
             if sharing(true, || still_shared(&pt)) {
                 self.published.held.push(root);
                 return;
@@ -147,9 +157,10 @@ impl Host {
         }
     }
 
-    /// Frees the memory of the dropped templates held that no cell shares
-    /// any more: called whenever cells end.
+    /// Frees the memory and the files of the dropped templates held that no
+    /// cell shares any more: called whenever cells end.
     pub(super) fn release_held(&mut self) {
+        self.published.files.retain_mut(|f| f.are_shared());
         if self.published.held.is_empty() {
             return;
         }
