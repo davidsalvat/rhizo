@@ -1935,6 +1935,27 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run` sets the budget before it opens the egress",
             &format!("a `limits` line with the budget before the cell's `policy` line:\n{trail}"),
         )?;
+        // One that ends before its budget comes has nothing to hold: its
+        // output and its end are shown.
+        let out = ok(&["run", "hello", "--net-rate", "1M", "--deadline", "10m"])?;
+        must(
+            out.contains("hello") && out.contains(" exited 0"),
+            "a program that ends at once runs with a budget",
+            "`hello` and `exited 0`",
+        )?;
+        // One that lives and cannot have its budget is killed.
+        let line = "run idle --detach --mem 16M --cells 1 --sockets 8 --net-rate 1M";
+        let above = id_of(&ok(&line.split(' ').collect::<Vec<_>>())?)?;
+        let line = format!(
+            "run idle --detach --parent {above} --mem 8M --cells 0 --sockets 4 --net-rate 2M"
+        );
+        let (made, out) = rhizo_run(&line.split(' ').collect::<Vec<_>>())?;
+        must(
+            !made && out.contains("does not fit its owner's") && out.contains("the cell is killed"),
+            "a cell whose budget is refused is killed",
+            "why it is refused, and `the cell is killed`",
+        )?;
+        ok(&["kill", &above])?;
         // Killed at its deadline, with an `expired` record.
         let out = ok(&[
             "run",

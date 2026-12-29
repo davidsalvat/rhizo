@@ -384,7 +384,8 @@ connections u32, bytes per second u64, deadline ns u64
 3. sends `policy` with the egress and ceiling asked for.
 
 So no byte crosses the card before the budget holds. If step 2 or 3 is
-refused, `rhizo` kills the cell it made and prints the refusal. A
+refused, `rhizo` kills the cell it made and prints the refusal, unless the
+cell ended before: then there is nothing to hold, and its end is shown. A
 deadline alone needs only step 2: the cell lives a few hundred
 microseconds without it.
 
