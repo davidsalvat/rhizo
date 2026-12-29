@@ -1,0 +1,49 @@
+diff --git a/xtask/src/bench.rs b/xtask/src/bench.rs
+index e1c8e93..55d0422 100644
+--- a/xtask/src/bench.rs
++++ b/xtask/src/bench.rs
+@@ -884,6 +884,44 @@ fn measure_cells(
+         vsock: None,
+         leave_free: true,
+     };
++    if let Ok(minutes) = std::env::var("AGENT_MINUTES") {
++        let traced = std::env::var_os("AGENT_TRACE").is_some();
++        let sh = |s: &str| {
++            if traced {
++                drop(std::process::Command::new("sudo").args(["-n", "sh", "-c", s]).output())
++            }
++        };
++        let end = std::time::Instant::now()
++            + std::time::Duration::from_secs(60 * minutes.parse::<u64>().unwrap());
++        let (mut boot, mut kept) = (0, [0, 0]);
++        while std::time::Instant::now() < end {
++            boot += 1;
++            sh("cd /sys/kernel/tracing && echo 0 > tracing_on && echo > trace && echo 65536 > buffer_size_kb && echo 1 > events/sched/sched_switch/enable && echo 1 > events/sched/sched_waking/enable && echo 1 > tracing_on");
++            let out = vmm::run(opts.vmms[0], &guest, run_opts);
++            sh("echo 0 > /sys/kernel/tracing/tracing_on");
++            let text = match out {
++                Ok(o) => o.output,
++                Err(e) => {
++                    println!("ERR {boot} {}", e.lines().next().unwrap_or(""));
++                    continue;
++                }
++            };
++            for l in text.lines().filter(|l| l.starts_with("rhizo-")) {
++                println!("L {boot} {l}");
++            }
++            let Some(Ok([turn, model, _, fork])) = parse_agent_line(&text) else {
++                println!("ERR {boot} no agent line");
++                continue;
++            };
++            let slow = usize::from(model > 700_000);
++            println!("BOOT {boot} slow={slow} model={model} turn={turn} fork={fork}");
++            if kept[slow] < [2, 5][slow] {
++                kept[slow] += 1;
++                sh(&format!("mkdir -p /tmp/traces; gzip < /sys/kernel/tracing/trace > /tmp/traces/{}-{boot}.gz; chmod -R a+rX /tmp/traces", ["quick", "slow"][slow]));
++            }
++        }
++        return Ok(());
++    }
+     let mut pt_frames = None;
+     let mut snapshot_bytes = None;
+     let mut diff_bytes = None;

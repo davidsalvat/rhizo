@@ -6,3 +6,4 @@ The cause of chat.turn_us holds here if in slow turns a thread of the round trip
 is runnable but off its CPU for the extra time while the vCPU runs on the sibling.
 Second start: the first six jobs met no 6973P-C.
 Start 3: the jobs before met no 6973P-C.
+whole kernel of main, each boot

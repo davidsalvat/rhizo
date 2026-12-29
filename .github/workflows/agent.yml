@@ -15,33 +15,30 @@ jobs:
       matrix:
         n: [1, 2, 3, 4, 5, 6]
     steps:
-      - id: cpu
-        run: |
-          m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"; case "$m" in *6973P*) echo "ok=1" >> "$GITHUB_OUTPUT";; esac
-      - if: steps.cpu.outputs.ok
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - if: steps.cpu.outputs.ok
-        run: cp probe/agent.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet d5f0c36 && git apply "$RUNNER_TEMP/agent.patch"
-      - if: steps.cpu.outputs.ok
-        uses: ./.github/actions/setup
+      - run: |
+          m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
+          cp probe/whole.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet c36154a && git apply "$RUNNER_TEMP/whole.patch"
+      - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
-      - if: steps.cpu.outputs.ok
-        run: |
+      - run: |
           sudo chmod 666 /dev/kvm; { grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu -e; } > host.txt
-          for v in cloud-hypervisor firecracker; do
-            AGENT_MINUTES=$([ $v = firecracker ] && echo 5 || echo 25) cargo xtask --arch x86_64 bench --cells-only --vmm $v --accel kvm --output x.json > $v.txt 2>&1 || true
-            sudo mv /tmp/traces traces-$v || true; grep -c BOOT $v.txt || true; head -c 600 $v.txt
+          for v in cloud-hypervisor firecracker qemu-microvm qemu-q35; do
+            export AGENT_MINUTES=6; unset AGENT_TRACE
+            if [ $v = cloud-hypervisor ] && grep -q 6973P host.txt; then export AGENT_MINUTES=22 AGENT_TRACE=1; fi
+            cargo xtask --arch x86_64 bench --cells-only --vmm $v --accel kvm --output x.json > $v.txt 2>&1 || true
+            sudo mv /tmp/traces traces-$v || true
+            grep -c BOOT $v.txt || { tail -30 $v.txt; exit 1; }
           done
-      - if: always() && steps.cpu.outputs.ok
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: agent-${{ matrix.n }}
           path: |
-            host.txt
             *.txt
             traces-*
           retention-days: 7
