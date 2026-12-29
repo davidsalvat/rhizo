@@ -2,6 +2,12 @@
 set -e; cd "$1"; v=$2; ld=kernel/linker.ld
 one() { test "$(grep -cF "$1" "$2")" = 1 || { echo "anchor: $1"; exit 1; }; }
 case $v in
+  ?o*) one '*(.text .text.*)' $ld
+    case $v in ?o1*) g='*se*';; ?o2*) g='*fr*';; ?o3*) g='*st*';; ?o4*) g='*4cell*';; ?o5*) g='*re*';; ?o6*) g='*ta*';; esac
+    sed -i "s/\*(\.text \.text\.\*)/*(.text.$g) *(.text .text.*)/" $ld;;
+esac
+case $v in
+  ?o?) ;;
   *page) one '__text_end = .;' $ld; sed -i 's/__text_end = \.;/. = . + 4096; __text_end = .;/' $ld;;
   *16|*32|*48) one '__text_start = .;' $ld; sed -i "s/__text_start = \.;/__text_start = .; . = . + ${v: -2};/" $ld;;
   *touch) python3 - <<'P'

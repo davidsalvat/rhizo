@@ -1,0 +1,5 @@
+cell.run_us (and the switches) at 4eefbc1 (A) with its functions linked in another
+order, nothing else changed (Ao1 to Ao5), beside A and 5de3327 (B); and three of
+those orders with every function on a line of 64 bytes (Ao1fun to Ao3fun). Only on
+the two classes that showed a step. Deciding figures: whether A's orders reach B's
+value, and whether the aligned ones all read the same.

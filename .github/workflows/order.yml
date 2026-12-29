@@ -1,0 +1,57 @@
+name: order
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/order]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - id: cpu
+        run: |
+          m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
+          case "$m" in *7763*|*9V74*) echo "own=1" >> "$GITHUB_OUTPUT";; esac
+      - uses: actions/checkout@v4
+        if: steps.cpu.outputs.own
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        if: steps.cpu.outputs.own
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - if: steps.cpu.outputs.own
+        run: |
+          sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
+          git fetch -q origin main keep-ignoring-cells-waiting
+          all=(A B Ao1 Ao2 Ao3 Ao4 Ao5 Ao1fun Ao2fun Ao3fun)
+          for k in "${all[@]}"; do
+            case $k in A*) c=4eefbc1;; B*) c=5de3327;; esac
+            git worktree add -f --detach ../$k $c; bash probe/place.sh $PWD/../$k $k
+            mkdir -p ../$k/target; cp -r target/cpython target/tools ../$k/target/ 2>/dev/null || true
+          done
+          for i in 0 1 2; do for j in $(seq 0 9); do
+              k=${all[$(( i % 2 ? 9-j : j ))]}
+              [ $SECONDS -gt 7800 ] && continue
+              echo "RUN $i $k $SECONDS" | tee -a out.txt
+              (cd ../$k && cargo xtask --arch x86_64 bench --env ci --cells-only --vmm microvm --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
+              if [ -f ../$k/r.json ]; then mv ../$k/r.json r-$k-$i.json; else tail -30 one.log | tee -a out.txt; fi
+              if [ $i = 0 ]; then n=$(ls ../$k/target/x86_64-unknown-none/release/rhizo-kernel); echo "KERNEL $k $(realpath $n) $(nm $n | grep -E ' __(text_start|text_end|kernel_phys_end)$' | tr '\n' ' ')" >> out.txt; fi
+          done; done
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.cpu.outputs.own
+        with:
+          name: order-${{ matrix.n }}
+          path: |
+            host.txt
+            out.txt
+            one.log
+            r-*.json
+          retention-days: 7
