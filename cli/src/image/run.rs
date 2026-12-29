@@ -134,7 +134,8 @@ fn room(bytes: u64, memory: u64) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "takes {}, too much for this VM of {memory} MiB: start one with `rhizo up --memory {}`",
+        "takes {}, too much for this VM of {memory} MiB: end it with `rhizo down` and start \
+         one with `rhizo up --memory {}`",
         size(bytes as usize),
         needed.div_ceil(1 << 20).next_multiple_of(64)
     ))
@@ -151,8 +152,8 @@ mod tests {
         assert_eq!(room(python, 288), Ok(()));
         assert_eq!(
             room(python, 256).unwrap_err(),
-            "takes 124.4 MiB, too much for this VM of 256 MiB: start one with `rhizo up --memory \
-             320`"
+            "takes 124.4 MiB, too much for this VM of 256 MiB: end it with `rhizo down` and \
+             start one with `rhizo up --memory 320`"
         );
         assert!(room(python, 280).is_err());
     }
