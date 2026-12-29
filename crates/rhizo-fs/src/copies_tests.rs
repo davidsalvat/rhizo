@@ -542,3 +542,40 @@ fn a_block_two_write_at_once_is_copied_once() {
         assert_eq!(one + two, BLOCKS as u64, "round {round}");
     }
 }
+
+/// However a file goes (its name, a view it is in, or into a directory's
+/// volume), its place is there for another: a cell holds as many as it may,
+/// and no more.
+#[test]
+fn every_place_given_back_is_used_again() {
+    let mut other = Fs::new();
+    for i in 0..10 {
+        other.put_file(format!("/d/{i}").as_bytes(), b"").unwrap();
+    }
+    let view = other.snapshot(b"/d").unwrap();
+    let mut fs = Fs::new();
+    fs.mkdir(None, b"/work").unwrap();
+    let mut filled = 0;
+    let mut fill = |fs: &mut Fs, more: usize| {
+        for _ in 0..more {
+            filled += 1;
+            fs.put_file(format!("/work/{filled}").as_bytes(), b"")
+                .unwrap();
+        }
+        let one_more = fs.put_file(b"/more", b"");
+        assert_eq!(one_more, Err(Error::NoSpace));
+    };
+    fs.mount_snapshot(b"/v", &view).unwrap();
+    fill(&mut fs, INODES_MAX - 2 - 11);
+    fs.unlink(None, b"/work/7", false).unwrap();
+    fs.unlink(None, b"/work/9", false).unwrap();
+    fill(&mut fs, 2);
+    fs.unmount(b"/v").unwrap(); // its directory stays
+    fill(&mut fs, 10);
+    let lock = |t| -> Box<dyn view::Lock> { Box::new(std::sync::Mutex::new(Tree::new(t))) };
+    fs.share(b"/work", lock).unwrap();
+    for i in 0..INODES_MAX - 3 {
+        fs.put_file(format!("/x{i}").as_bytes(), b"").unwrap();
+    }
+    assert_eq!(fs.put_file(b"/more", b""), Err(Error::NoSpace));
+}

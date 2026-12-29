@@ -1686,7 +1686,7 @@ impl Tables {
                 self.holes -= holes;
             }
             self.targets -= links::target_of(&self.inode(ino).node);
-            self.inodes[ino as usize] = None;
+            self.empty(ino);
         }
         if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
             let names = names_of(entries);
@@ -2145,7 +2145,7 @@ impl Tables {
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {}
             }
             if ino != root {
-                self.inodes[ino as usize] = None;
+                self.empty(ino);
             }
         }
         if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {

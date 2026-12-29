@@ -43,17 +43,21 @@ impl Tables {
             self.inodes[ino as usize] = inode;
             return Ok(ino);
         }
-        match self.inodes.iter().position(Option::is_none) {
-            Some(i) => {
-                self.inodes[i] = inode;
-                Ok(i as Ino)
-            }
-            None if self.inodes.len() >= INODES_MAX => Err(Error::NoSpace),
-            None => {
-                self.inodes.push(inode);
-                Ok((self.inodes.len() - 1) as Ino)
-            }
+        let free = self.inodes[self.full..].iter().position(Option::is_none);
+        self.full = free.map_or(self.inodes.len(), |i| self.full + i);
+        match self.inodes.get_mut(self.full) {
+            Some(slot) => *slot = inode,
+            None if self.full >= INODES_MAX => return Err(Error::NoSpace),
+            None => self.inodes.push(inode),
         }
+        self.full += 1;
+        Ok((self.full - 1) as Ino)
+    }
+
+    /// Empties slot `ino`, for the next inode made.
+    pub(super) fn empty(&mut self, ino: Ino) -> Option<Arc<Inode>> {
+        self.full = self.full.min(ino as usize);
+        self.inodes[ino as usize].take()
     }
 
     /// Frees `ino` if no name and no open description refers to it.
@@ -87,7 +91,7 @@ impl Tables {
 
     /// Drops the record of `ino`, whose blocks are no longer held.
     pub(super) fn drop_record(&mut self, ino: Ino) {
-        let Some(record) = self.inodes[ino as usize].take() else {
+        let Some(record) = self.empty(ino) else {
             return;
         };
         if let Node::File(f) = &record.node {

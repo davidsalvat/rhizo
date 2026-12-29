@@ -239,9 +239,16 @@ pub(super) fn big_cells(
     ok(&["save", &kept, &path])?;
     ok(&["kill", &kept])?;
     let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len() >> 20;
-    // Room for the file's pages and the cell's own copy of what it held, little
-    // more: its executable is the one the VM has loaded already.
-    let own = format!("{}M", free()? - (size + HELD + 2));
+    // Executables nobody runs, which the VM keeps loaded, go once memory is
+    // short: a cell of more than is free, made or refused, has them go now,
+    // or the loaded cell would find their room.
+    let more = format!("{}M", free()? + 1);
+    if let Ok(out) = ok(&["run", "idle", "--detach", "--mem", &more]) {
+        ok(&["kill", &cell_in(&out)?.to_string()])?;
+    }
+    // Room for the file's pages, which come once and become the cell's own,
+    // and little more.
+    let own = format!("{}M", free()? - (size + 6));
     let other = cell_in(&ok(&["run", "idle", "--detach", "--mem", &own])?)?.to_string();
     let out = ok(&["load", &path])?;
     let loaded = out

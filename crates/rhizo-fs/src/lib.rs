@@ -567,6 +567,9 @@ fn free_slot(free: &mut Vec<u32>, len: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct Tables {
     inodes: Vec<Option<Arc<Inode>>>,
+    /// No slot of `inodes` before this one is free, so that a new file does
+    /// not look at every other.
+    full: usize,
     descs: Vec<Option<Desc>>,
     /// Descriptor → description index, and the close-on-exec flag.
     fds: Vec<Option<(u32, bool)>>,
@@ -667,6 +670,7 @@ impl Tables {
         };
         Self {
             inodes: vec![Some(Arc::new(root))],
+            full: 0,
             descs: vec![Some(console)],
             fds: vec![Some((0, false)); 3],
             cwd: ROOT,
