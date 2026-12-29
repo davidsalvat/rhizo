@@ -628,6 +628,10 @@ struct Clock {
     /// Of [`vtime`](Self::vtime), what is not CPU time that was given: see
     /// [`pace`](Self::pace).
     jumped: u64,
+    /// The CPU time it gave since [`LOOK_NS`] of it last went by: then, until
+    /// it runs again, all that go to its queue look for a better CPU
+    /// ([`Fair::goes`]).
+    ran: u64,
     /// The cell that came last for being behind: another goes next.
     came: Option<u32>,
     /// The parts of the domains' weights here, and their [`reciprocal`],
@@ -1234,6 +1238,11 @@ const LAG: u64 = 8;
 /// than a CPU is behind for good.
 const LONGEST_LAG: u64 = 16;
 
+/// How long a CPU runs cells before those that go to its queue look for a
+/// better one again: cells that yield, sleep or wake more often than this do
+/// not pay for a look each time, nor change CPU each time.
+const LOOK_NS: u64 = crate::SLICE_NS / 16;
+
 impl Fair {
     /// How many cells it knows.
     #[allow(clippy::len_without_is_empty, reason = "nobody asks")]
@@ -1685,6 +1694,16 @@ impl Fair {
     ///   better ones. Not one that is due a CPU by itself, nor one alone.
     #[inline]
     fn goes(&mut self, cpu: usize, i: Option<usize>, key: u32, allowed: u64) -> (usize, bool) {
+        // Seldom: however often its cells yield, sleep or wake.
+        if self.clocks[cpu].ran < LOOK_NS && allowed & 1 << cpu != 0 {
+            return (cpu, false);
+        }
+        self.look(cpu, i, key, allowed)
+    }
+
+    /// [`goes`](Self::goes), as it is time to look.
+    #[inline(never)]
+    fn look(&mut self, cpu: usize, i: Option<usize>, key: u32, allowed: u64) -> (usize, bool) {
         if self.clocks.len() == 1 || self.joint && allowed & 1 << cpu != 0 {
             return (cpu, false);
         }
@@ -1910,6 +1929,8 @@ impl Fair {
     #[inline(always)]
     fn charge_at(&mut self, i: usize, cpu: usize, ns: u64) {
         let clock = &mut self.clocks[cpu];
+        let ran = if clock.ran < LOOK_NS { clock.ran } else { 0 };
+        clock.ran = ran + ns;
         if self.joint {
             // It alone runs what is in the queues: their clocks go on as one.
             let on = paced(ns, self.all);
