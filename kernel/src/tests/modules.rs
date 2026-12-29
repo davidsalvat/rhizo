@@ -151,7 +151,9 @@ fn only_a_published_template_lends_its_pages() {
     shares(copied(host, cells), "a copy that wrote");
 
     let wiped = spawn(host, "parts", &[b"refill"]);
-    host.run(|h| h.output(wiped).is_some_and(|o| o.ends_with(b"marked\n")));
+    // It yields after the line, then ends: held there, on this CPU alone.
+    host.run_to_pause(wiped, b"marked", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(wiped));
     let cells = adds(host, wiped);
     let all = copied(host, cells);
