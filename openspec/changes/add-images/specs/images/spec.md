@@ -37,8 +37,9 @@ no other. It SHALL run as user 0 and have no input.
 `/run/rhizo` of an image's cell SHALL hold what the kernel puts there for any
 new cell and nothing of the image. An image where `/run` is not a directory,
 or where the layers, the working directory or the files of the command line
-make a `/run/rhizo`, by any path, SHALL be refused before anything is sent to
-the kernel.
+make a `/run/rhizo`, by any path, SHALL be refused, and no cell started. One
+that has not run before SHALL be refused before anything is sent to the
+kernel.
 
 #### Scenario: A link in its place
 - **WHEN** an image has `/run` as a link to `/opt`, and a file `/opt/rhizo/kernel`

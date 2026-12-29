@@ -519,8 +519,8 @@ rhizo run --image FILE
 
 **What the kernel keeps.** A template, as now, with two things more: the
 digest it was loaded under, and that it is an image. Its cell never runs. It
-is there because a snapshot is of a cell: the program this image starts, with
-its path as only argument, no environment, and nothing of the command line.
+is there because a snapshot is of a cell: a program of four zero bytes that
+the host makes, as an image can name none, or one that `--file` brings.
 `--env`, `--file`, `--dns` and the arguments go in the `run`, never in the
 template.
 
@@ -555,6 +555,8 @@ The image is hostile input, also there:
   passed over, as Linux does. One name follows at most 40 links and 16 KiB of
   their targets, the bounds of `rhizo-fs`.
 - `#!` is read once. An interpreter that is a script itself is refused.
+- What the program takes is held to the cell's memory limit from its first
+  piece on, before there is a cell.
 - `exec` checks again what was found, in the cell's own files: a regular file
   there, and a program for this architecture, as for each `execve`. A cell's
   files have no permission bits, so a file the image did not mark executable
