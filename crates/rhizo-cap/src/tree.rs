@@ -792,6 +792,8 @@ pub struct Tree {
     tops: u32,
     /// Promoted subtrees waiting for their walk, by top (design D2).
     lags: Vec<Lag>,
+    /// The domain cells last left for another ([`take_left`](Self::take_left)).
+    left: u32,
 }
 
 /// How many cells have an egress other than `None`, and a ceiling other
@@ -911,7 +913,17 @@ impl Tree {
             policed: Policed::default(),
             tops: 0,
             lags: Vec::new(),
+            left: HOST,
         }
+    }
+
+    /// The domain that cells left for another since this was asked last, by a
+    /// move or a promotion: one at most, if it is asked after each change.
+    pub fn take_left(&mut self) -> Option<u32> {
+        if self.left == HOST {
+            return None;
+        }
+        Some(core::mem::replace(&mut self.left, HOST))
     }
 
     /// Roots without a memory limit: the cells no reservation holds.
@@ -2500,6 +2512,7 @@ impl Tree {
     /// top is its root and it shares the count of the one they leave (room
     /// reserved).
     fn renumber(&mut self, sub: &[u32], domain: u32, fresh: bool) {
+        self.left = self.node(sub[0]).domain;
         if fresh {
             let family = self.family_of(self.node(sub[0]).domain);
             self.family_joined(family);

@@ -5,7 +5,7 @@
 use super::*;
 use crate::cell::{COPIED, COPIES_LEFT, Refused, kept_pages, test_image};
 use core::sync::atomic::Ordering;
-use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Spec};
+use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Spec};
 use rhizo_cell::MMAP_BASE;
 use rhizo_cell::quota::Quota;
 use rhizo_snapshot::Snapshot;
@@ -18,7 +18,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(a_template_a_cell_copied_ends),
+    ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
+    ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
     ktest_case!(a_move_refused_copies_nothing),
@@ -377,6 +379,94 @@ fn a_template_a_cell_copied_ends() {
     assert!(copied >= MIB, "every write copied: {copied} bytes");
 }
 
+/// How copies of a template go from their parent to domains of their own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Promoted {
+    /// The host moves them, then their parent ends.
+    Moved,
+    AtTheEnd,
+    /// At an end that goes over its cells in parts.
+    ByParts,
+}
+
+/// Copies promoted to domains of their own are more of them, however they
+/// went, and whether the template ended with their parent or later.
+fn a_template_whose_copies_were_promoted_ends() {
+    promoted_copies_write(Promoted::ByParts, true); // what the kernel keeps from then on
+    let before = memory_balance();
+    for how in [Promoted::Moved, Promoted::AtTheEnd, Promoted::ByParts] {
+        for with_parent in [false, true] {
+            let copied = promoted_copies_write(how, with_parent);
+            assert!(
+                (MIB..MIB + NOISE).contains(&copied),
+                "{how:?}, with its parent {with_parent}: writes copied {copied} bytes"
+            );
+            assert_eq!(memory_balance(), before, "gone with its last copy");
+        }
+    }
+}
+
+/// What a cell's writes to a file of 1 MiB copied: one of two copies of a
+/// template both promoted, the other ended since.
+fn promoted_copies_write(how: Promoted, with_parent: bool) -> u64 {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    if how == Promoted::ByParts {
+        host.end_by_parts();
+    }
+    let place = |host: &mut Host, id, parent, mib, on_parent_end| {
+        let limits = Limits {
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: mib as u32,
+            cells: mib as u32 - 1,
+        };
+        let spec = Spec {
+            limits,
+            on_parent_end,
+            ..Spec::default()
+        };
+        host.place(id, parent, spec, 0).expect("placed");
+    };
+    let (cascade, promote) = (OnParentEnd::Cascade, OnParentEnd::Promote);
+    let [top, parent] = [0; 2].map(|_| spawn(&mut host, "idle", &[]));
+    place(&mut host, top, HOST, 64, cascade);
+    place(&mut host, parent, top, 40, cascade);
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let template = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, template, b"ready\n");
+    assert!(host.write_file(template, b"/data", &alloc::vec![7; 1 << 20]));
+    let above = if with_parent { parent } else { top };
+    place(&mut host, template, above, 4, cascade);
+    assert!(host.freeze(template));
+    let [a, b] = [0; 2].map(|_| {
+        let id = host
+            .spawn_from_template(template, true, true)
+            .expect("copy");
+        place(&mut host, id, parent, 4, promote);
+        id
+    });
+    if how == Promoted::ByParts {
+        walks::place_many(&mut host, parent);
+    }
+    if how == Promoted::Moved {
+        for id in [a, b] {
+            host.reparent(id, HOST, Actor::Host).expect("moved");
+        }
+    }
+    assert!(host.kill(parent));
+    while host.go_on_walks().is_some() {
+        host.step();
+    }
+    assert!(host.domain(a) != host.domain(b) && host.domain(a) != host.domain(top));
+    assert_eq!(host.drop_template(template), !with_parent);
+    assert!(host.kill(b), "b ends before a writes");
+    let free = memory::free_bytes();
+    assert!(host.write_file(a, b"/go", b""));
+    host.run(|h| h.output(a) == Some(b"written\n"));
+    free.saturating_sub(memory::free_bytes())
+}
+
 /// Spec `isolation`, "A template with a limit ends": what is set aside and
 /// what is free when it is dropped are what they are for one no copy of which
 /// ever went to another domain, however much of its file the copies that live
@@ -446,6 +536,42 @@ fn ends_with_a_limit(out: bool, wrote: usize, idle: usize) -> [i64; 2] {
     assert!(host.drop_template(template));
     let is = now();
     [0, 1].map(|i| is[i] as i64 - was[i] as i64)
+}
+
+/// Spec `fork`: a page two page tables share is marked copy-on-write in both.
+/// A published template that moves takes tables of its own and keeps its pages,
+/// however it moves; a copy that stays and one made later both run as before.
+fn a_moved_template_keeps_its_pages() {
+    for way in ["host", "asked", "ended", "ended in parts"] {
+        let mut host = Host::new();
+        let template = writer_template(&mut host, b"2");
+        let top = walks::root_for_many(&mut host);
+        let parent = spawn(&mut host, "idle", &[]);
+        walks::place_kept(&mut host, parent, top, walks::limits(48, 40));
+        if way == "ended in parts" {
+            walks::place_many(&mut host, parent);
+        }
+        walks::place_kept(&mut host, template, parent, walks::limits(6, 0));
+        assert_eq!(host.publish(template, false), Ok(()));
+        let copy = |host: &mut Host| host.spawn_from_template(template, true, true);
+        let stays = copy(&mut host).expect("a copy");
+        (host.reparent(stays, top, Actor::Host)).expect("in its domain");
+        match way {
+            "host" => (host.reparent(template, HOST, Actor::Host)).expect("moved"),
+            "asked" => (host.reparent(template, HOST, Actor::Cell(parent))).expect("moved"),
+            _ => assert!(host.kill(parent)),
+        }
+        walks::go_on(&mut host, |_| false);
+        assert_ne!(host.domain(template), host.domain(top), "{way}: moved");
+        assert_eq!(host.domain(stays), host.domain(top), "{way}: stays");
+        until_asleep_with(&mut host, stays, b"written\n");
+        let later = copy(&mut host).expect("a copy");
+        until_asleep_with(&mut host, later, b"written\n");
+        for id in [later, top] {
+            host.kill_tree(id, Actor::Host).expect("ended");
+        }
+        assert!(host.drop_template(template));
+    }
 }
 
 /// A root with 24 MiB to give children, and child `id` placed under it
