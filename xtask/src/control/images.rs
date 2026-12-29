@@ -7,7 +7,6 @@ use crate::tools::run;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
 
 /// `python:3.13-slim` of 19 December 2026.
 const PYTHON: &str =
@@ -155,7 +154,7 @@ pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
 }
 
 /// The image `docker save` writes of [`PYTHON`], of the store the host's
-/// Docker has (task 2.5), run twice.
+/// Docker has (task 2.5).
 pub(super) fn docker(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     let file = files.join("docker.tar");
     run(Command::new("docker").args(["pull", "--quiet", PYTHON]))?;
@@ -170,13 +169,6 @@ pub(super) fn docker(files: &Path, rhizo: &Rhizo<'_>) -> Result {
         "-c",
         "import json, ssl; print(6 * 7)",
     ];
-    for time in ["first", "second"] {
-        let t0 = Instant::now();
-        says(rhizo, &path, &args, true, &["\n42\n", " exited 0"])?;
-        crate::report::text(&format!(
-            "[xtask] python:3.13-slim from `docker save`, {time} run: {} ms",
-            t0.elapsed().as_millis()
-        ));
-    }
+    says(rhizo, &path, &args, true, &["\n42\n", " exited 0"])?;
     fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))
 }
