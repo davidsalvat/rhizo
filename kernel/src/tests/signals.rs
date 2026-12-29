@@ -1388,9 +1388,11 @@ fn storm_next_to_a_neighbour() {
         .expect("number 2");
     let chatter = spawn(&mut host, "chatter", &[b"c"]);
     assert!(host.write_file(storm, b"/go", b""));
+    // A line every 4096 signals: silence is a storm that is stuck.
+    let storming = alloc::string::String::from("ready\n") + &"storming\n".repeat(24) + "sent ";
     let done = |h: &mut Host| {
         h.output(storm)
-            .is_some_and(|o| o.starts_with(b"ready\nsent ") && o.ends_with(b"\n"))
+            .is_some_and(|o| o.starts_with(storming.as_bytes()) && o.ends_with(b"\n"))
     };
     host.run(|h| done(h) && h.finished(chatter).is_some());
     assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
