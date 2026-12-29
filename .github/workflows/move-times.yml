@@ -1,0 +1,56 @@
+name: move-times
+
+# Times of two kernels in turns on the same machines. `a` and `c` are the
+# same commit: how far they differ is what these machines cannot tell.
+on:
+  push:
+    branches: [move-times]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BUILDS: a:f057b34660310d4410d8b69edbd997b43a7da31b b:25bb71077c676ec644388fc2515a224dcfa521e0 c:f057b34660310d4410d8b69edbd997b43a7da31b
+
+jobs:
+  times:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - name: Times
+        run: |
+          here="$PWD"; mkdir -p out
+          echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+          for b in $BUILDS; do
+            name="${b%%:*}"
+            git worktree add -q --detach "../$name" "${b#*:}"
+            if [ -d target/cpython ]; then mkdir -p "../$name/target"; cp -r target/cpython "../$name/target/"; fi
+          done
+          order=($BUILDS)
+          for round in $(seq 9); do
+            for b in "${order[@]}"; do
+              name="${b%%:*}"; cd "$here/../$name"
+              cargo xtask --arch x86_64 bench --vmm qemu-microvm,firecracker --env local --cells-only --output r.json > r.log 2>&1 || { echo "$name $round failed"; tail -5 r.log; continue; }
+              jq -r '.metrics[] | "\(.name) \(.vmm // "-") \(.median)"' r.json | sed "s/^/T $name $round /" >> "$here/out/all.txt"
+            done
+            order=("${order[@]:1}" "${order[0]}")
+          done
+          wc -l "$here/out/all.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: times-${{ matrix.machine }}
+          path: out
+          retention-days: 7
