@@ -292,6 +292,24 @@ impl Paced {
     fn charge(&mut self, ns: u64) {
         self.vtime = self.vtime.wrapping_add(paced(ns, self.inv));
     }
+
+    /// The CPU time it is owed as its CPU's clock reads `clock`, or owes
+    /// (less than nothing), in ns.
+    fn balance(&self, clock: u64) -> i64 {
+        match before(self.vtime, clock) {
+            true => self.time(clock.wrapping_sub(self.vtime)) as i64,
+            false => -(self.time(self.vtime.wrapping_sub(clock)) as i64),
+        }
+    }
+
+    /// Sets its [`balance`](Self::balance).
+    fn set_balance(&mut self, ns: i64, clock: u64) {
+        let off = paced(ns.unsigned_abs(), self.inv);
+        self.vtime = match ns < 0 {
+            true => clock.wrapping_add(off),
+            false => clock.wrapping_sub(off),
+        };
+    }
 }
 
 /// `ns * 2^28 / weight`, `weight` in [`PARTS`], from its [`reciprocal`]
@@ -323,6 +341,16 @@ fn reciprocal(weight: u64) -> u64 {
 #[inline]
 fn scaled(ns: u64, inv: u64) -> u128 {
     (u128::from(ns) * u128::from(inv)) >> 32
+}
+
+/// [`scaled`] for a time that may be less than nothing.
+fn virt(ns: i64, weight: u64) -> i128 {
+    i128::from(ns.signum()) * scaled(ns.unsigned_abs(), reciprocal(weight)) as i128
+}
+
+/// The time, in ns, that takes the virtual time of `weight` `off` further.
+fn time(off: i128, weight: u64) -> i64 {
+    ((off * i128::from(weight)) >> 32) as i64
 }
 
 /// No CPU: see [`Member::home`].
@@ -402,7 +430,8 @@ impl Default for Lane {
             count: 0,
             load: 0,
             owed: 0,
-            clock: 0,
+            // Far enough on that it never goes back to 0.
+            clock: 1 << 96,
             queued: 0,
             rate: (0, 0),
         }
@@ -410,6 +439,22 @@ impl Default for Lane {
 }
 
 impl Lane {
+    /// The virtual time of a cell here that is owed nothing, with the `all`
+    /// that its domain is owed (ns, or less than nothing) parted among them.
+    fn even(&self, all: i64) -> u128 {
+        self.clock.wrapping_add(virt(all, self.count) as u128)
+    }
+
+    /// Its domain is owed `all` here, and `count` is the shares of the cells
+    /// that count: its clock changes so that each is owed what it was.
+    fn settle(&mut self, all: i64, count: u64, now: u64) {
+        let even = self.even(self.account.balance(now));
+        self.account.set_balance(all, now);
+        if count != 0 {
+            self.clock = even.wrapping_sub(virt(all, count) as u128);
+        }
+    }
+
     /// Its clock goes on: a cell ran for `ns`, and the shares of those with
     /// work, its own among them, are `busy`.
     #[inline]
@@ -511,11 +556,10 @@ impl Dom {
 
     /// It comes to CPU `q`, none of its cells there: as far ahead of the
     /// clock, in CPU time, or behind it, as it was when it left. If it left
-    /// the CPU its cell comes `from`, or the one it last ran on, that comes
-    /// along. None is ahead by more
+    /// the CPU it last ran on too, that comes along. None is ahead by more
     /// than a slice on each CPU and two more: a longer lead is a clock that
     /// went round while it slept.
-    fn come(&mut self, q: usize, from: u32, clocks: &[Clock]) {
+    fn come(&mut self, q: usize, clocks: &[Clock]) {
         let lead = |lane: &Lane, q: usize| {
             let lead = lane.account.vtime.wrapping_sub(clocks[q].vtime);
             let lead = if before(lead, 0) { 0 } else { lead };
@@ -523,11 +567,7 @@ impl Dom {
             let most = most.saturating_mul(clocks.len() as u64 + 2);
             lane.account.time(lead.min(most))
         };
-        let left = self.lanes.get(from as usize);
-        let home = match left.is_some_and(|l| l.count == 0) {
-            true => from as usize,
-            false => self.home as usize,
-        };
+        let home = self.home as usize;
         let (mut ahead, mut owed) = (lead(&self.lanes[q], q), self.lanes[q].owed);
         if home != q && self.lanes[home].count == 0 {
             let left = &mut self.lanes[home];
@@ -934,7 +974,7 @@ impl Share for Fair {
         }
         for d in 0..self.domains.len() {
             if self.domains[d].on != 0 {
-                self.part_out(d, NOWHERE);
+                self.part_out(d);
             }
         }
     }
@@ -1137,18 +1177,17 @@ impl Share for Fair {
         let lane = &self.domains[d as usize].lanes[cpu];
         // The last of the heap: none waits for it, and it runs late.
         let slot = *lane.heap.last()?;
+        let i = slot.cell as usize;
         if Some(slot.key) == self.clocks[cpu].came {
             return None;
         }
-        let i = slot.cell as usize;
-        if !much_less(self.clocks[to].load + self.weighs(i), self.clocks[cpu].load) {
+        let (there, here) = (self.clocks[to].load + self.weighs(i), self.clocks[cpu].load);
+        if !much_less(there, here) {
             return None;
         }
         let lane = &mut self.domains[d as usize].lanes[cpu];
         lane.heap.pop();
-        let account = &mut self.cells[i].account;
-        lane.queued -= account.share;
-        account.leave(lane.clock);
+        lane.queued -= self.cells[i].account.share;
         self.count(i, to);
         self.move_to(i, to);
         self.queue_at(i, to, slot.key, arrival);
@@ -1661,9 +1700,50 @@ impl Fair {
         let m = &mut self.cells[i];
         m.runs = NOWHERE;
         let from = core::mem::replace(&mut m.on, cpu as u32);
-        if from != cpu as u32 {
-            self.recount(i, from, cpu as u32);
+        if from == cpu as u32 {
+            return;
         }
+        if from == NOWHERE || m.home != from {
+            // It comes, or is new in its domain.
+            return self.recount(i, from, cpu as u32);
+        }
+        self.carry(i, from as usize, cpu);
+    }
+
+    /// The cell at `i`, that counted on `from` and always had work, counts
+    /// on `to`. All it is owed, or owes, goes along: by its domain's clock,
+    /// and its part of what its domain is owed or owes there. What the other
+    /// cells of its domain are owed on either CPU stays the same.
+    #[cold]
+    #[inline(never)]
+    fn carry(&mut self, i: usize, from: usize, to: usize) {
+        let Member { dom, account, .. } = &self.cells[i];
+        let (d, share, vtime) = (*dom as usize, account.share, account.vtime);
+        let (lane, clock) = (&mut self.domains[d].lanes[from], self.clocks[from].vtime);
+        let all = lane.account.balance(clock);
+        let own = time(lane.even(all).wrapping_sub(vtime) as i128, share);
+        let rest = match lane.count - share {
+            0 => 0,
+            _ => all - own,
+        };
+        lane.settle(rest, lane.count - share, clock);
+        self.recount(i, from as u32, to as u32);
+        let (lane, clock) = (&mut self.domains[d].lanes[to], self.clocks[to].vtime);
+        let all = lane.account.balance(clock);
+        if lane.count > share {
+            // As before it came: its share does not count yet.
+            lane.count -= share;
+            let even = lane.even(all);
+            lane.settle(all + own, lane.count + share, clock);
+            lane.count += share;
+            self.cells[i].account.vtime = even.wrapping_sub(virt(own, share) as u128);
+        } else {
+            lane.account.set_balance(all + own, clock);
+            self.cells[i].account.vtime = lane.clock;
+        }
+        let m = &mut self.cells[i];
+        m.account.owed = lane.clock.saturating_sub(m.account.vtime);
+        m.home = to as u32;
     }
 
     /// The cell at `i` neither is queued nor runs any more.
@@ -1702,13 +1782,12 @@ impl Fair {
         if to != NOWHERE {
             dom.add(to, share);
         }
-        self.part_out(d, from);
+        self.part_out(d);
     }
 
     /// Parts the weight of domain `d` anew among the CPUs, by the shares of
-    /// its cells that count on each. One of them counted on `from` until now,
-    /// or nowhere.
-    fn part_out(&mut self, d: usize, from: u32) {
+    /// its cells that count on each.
+    fn part_out(&mut self, d: usize) {
         let dom = &mut self.domains[d];
         let (cpus, mut on, mut comes) = (self.clocks.len(), dom.on, 0u64);
         while on != 0 {
@@ -1737,7 +1816,7 @@ impl Fair {
             comes |= u64::from(was == 0) << q;
         }
         while comes != 0 {
-            dom.come(comes.trailing_zeros() as usize, from, &self.clocks);
+            dom.come(comes.trailing_zeros() as usize, &self.clocks);
             comes &= comes - 1;
         }
     }
