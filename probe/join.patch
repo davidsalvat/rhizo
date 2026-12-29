@@ -1,0 +1,655 @@
+diff --git a/cli/src/image/start.rs b/cli/src/image/start.rs
+index 33fa49d..cd06fd4 100644
+--- a/cli/src/image/start.rs
++++ b/cli/src/image/start.rs
+@@ -271,6 +271,7 @@ fn captured<F: EntryFormat>(fs: &Fs, machine: Machine) -> Vec<u8> {
+         &mut frames,
+         |_, _, _| {},
+         false,
++        0,
+     );
+     snapshot.export(&mem, crc32c)
+ }
+diff --git a/crates/rhizo-snapshot/src/accel_tests.rs b/crates/rhizo-snapshot/src/accel_tests.rs
+index e04e643..05f3405 100644
+--- a/crates/rhizo-snapshot/src/accel_tests.rs
++++ b/crates/rhizo-snapshot/src/accel_tests.rs
+@@ -71,6 +71,7 @@ fn exported(handles: &Handles) -> Vec<u8> {
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     snap.export(&mem, crc32c)
+ }
+diff --git a/crates/rhizo-snapshot/src/base_tests.rs b/crates/rhizo-snapshot/src/base_tests.rs
+index b5d419d..47386b9 100644
+--- a/crates/rhizo-snapshot/src/base_tests.rs
++++ b/crates/rhizo-snapshot/src/base_tests.rs
+@@ -63,6 +63,7 @@ pub(super) fn exported<F: EntryFormat>(
+         frames,
+         release,
+         false,
++        0,
+     );
+     let bytes = snap.export(mem, crc32c);
+     drop(snap);
+diff --git a/crates/rhizo-snapshot/src/cpu_tests.rs b/crates/rhizo-snapshot/src/cpu_tests.rs
+index 2d4050e..38dfe99 100644
+--- a/crates/rhizo-snapshot/src/cpu_tests.rs
++++ b/crates/rhizo-snapshot/src/cpu_tests.rs
+@@ -70,6 +70,7 @@ fn snapshot(cpu: Profile) -> (Snapshot, FakePhysicalMemory) {
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     (snap, mem)
+ }
+diff --git a/crates/rhizo-snapshot/src/diff_tests.rs b/crates/rhizo-snapshot/src/diff_tests.rs
+index 2310e81..1da01d9 100644
+--- a/crates/rhizo-snapshot/src/diff_tests.rs
++++ b/crates/rhizo-snapshot/src/diff_tests.rs
+@@ -60,6 +60,7 @@ fn capture_with<F: EntryFormat>(
+         frames,
+         |_, _, _| {},
+         false,
++        0,
+     )
+ }
+ 
+diff --git a/crates/rhizo-snapshot/src/family_tests.rs b/crates/rhizo-snapshot/src/family_tests.rs
+index 16f9b57..0697402 100644
+--- a/crates/rhizo-snapshot/src/family_tests.rs
++++ b/crates/rhizo-snapshot/src/family_tests.rs
+@@ -308,6 +308,7 @@ impl Machine {
+                     &mut Ram,
+                     release,
+                     true,
++                    0,
+                 );
+                 let pages = snapshot.counts(|_| false);
+                 match meter.suspend(pages) {
+diff --git a/crates/rhizo-snapshot/src/handle_tests.rs b/crates/rhizo-snapshot/src/handle_tests.rs
+index 3b6876e..e350ea0 100644
+--- a/crates/rhizo-snapshot/src/handle_tests.rs
++++ b/crates/rhizo-snapshot/src/handle_tests.rs
+@@ -101,6 +101,7 @@ pub(super) fn exported(handles: &Handles) -> Vec<u8> {
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     snap.export(&mem, crc32c)
+ }
+diff --git a/crates/rhizo-snapshot/src/join_tests.rs b/crates/rhizo-snapshot/src/join_tests.rs
+index b3cf2f7..fb3e2e1 100644
+--- a/crates/rhizo-snapshot/src/join_tests.rs
++++ b/crates/rhizo-snapshot/src/join_tests.rs
+@@ -112,6 +112,7 @@ fn neighbours<F: EntryFormat>(
+         frames,
+         |_, _, _| {},
+         true,
++        0,
+     );
+     space::destroy(pt, mem, frames);
+     (snap, run[0])
+diff --git a/crates/rhizo-snapshot/src/lib.rs b/crates/rhizo-snapshot/src/lib.rs
+index 4b19338..1537411 100644
+--- a/crates/rhizo-snapshot/src/lib.rs
++++ b/crates/rhizo-snapshot/src/lib.rs
+@@ -644,6 +644,7 @@ impl Snapshot {
+         frames: &mut impl Frames,
+         release: Release,
+         ending: bool,
++        most: usize,
+     ) -> Self {
+         let pt = PageTable::<F>::from_root(cell.root);
+         let own = pt.unshare_tables(mem, frames).is_ok();
+@@ -654,34 +655,9 @@ impl Snapshot {
+             let end = virt + size.bytes();
+             wx.wiped().iter().any(|&(s, e)| virt < e && s < end)
+         };
+-        let (mut refers, mut data_len) = (Vec::new(), 0usize);
+-        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
+-            // The AArch64 return page of signal handlers is the kernel's,
+-            // mapped again when a handler needs it (design D5 of
+-            // `add-signals`): never in a snapshot.
+-            if virt >= USER_END {
+-                return;
+-            }
+-            // A frame the cell holds alone is no one else's to change once
+-            // the cell ends: with `ending`, referred to. One it shares is
+-            // referred to read-only only. With every table its own, a
+-            // writable entry is the frame's only one (copy-on-write
+-            // invariant): without `ending` it is copied, unasked.
+-            let refer = own
+-                && !wiped(virt, size)
+-                && match flags.is_writable() {
+-                    true => ending && !frames.is_shared(phys, size),
+-                    false => ending || frames.is_shared(phys, size),
+-                }
+-                && frames.try_share(phys, size);
+-            if !refer {
+-                data_len += size.bytes() as usize;
+-            }
+-            refers.push(refer);
+-        });
+-        let (pages, threads) = (refers.len(), cell.threads.len());
++        let threads = cell.threads.len();
+         let ranges = wx.ranges();
+-        let data_start = HEADER + STATE + threads * THREAD + ranges.len() * RANGE + pages * RECORD;
++        let records_start = HEADER + STATE + threads * THREAD + ranges.len() * RANGE;
+         // Encoded in place below: a vector of its own would grow to twice
+         // the files, then be copied (a cell's files reach 256 MiB). Their
+         // length makes room for them; the section's length is what was
+@@ -720,24 +696,66 @@ impl Snapshot {
+             },
+             &mut tree,
+         );
+-        // Allocated at its final size and zeroed once (this crate is
+-        // always optimized: one `memset`), then filled in place: no copy of
+-        // the pages when it grows. With room for the largest tree section
+-        // without a module policy, so that `set_tree` rewrites it in place:
+-        // growing the vector would copy every page held here, and leave the
+-        // kernel heap holding the snapshot twice. Only a cell with a module
+-        // policy, which few have, grows it, by exactly what the policy
+-        // needs: room for the largest one (about 10 KiB) in every snapshot
+-        // cost a scenario of 45 cells 400 KiB (`laptop.memory_bytes`). The
+-        // room is capacity only, never zeroed.
++        // Allocated at its final size, but for the pages it copies, which
++        // the walk finds, and filled in place. With room for the largest
++        // tree section without a module policy, so that `set_tree` rewrites
++        // it in place: growing the vector would copy every page held here,
++        // and leave the kernel heap holding the snapshot twice. Only a cell
++        // with a module policy, which few have, grows it, by exactly what
++        // the policy needs: room for the largest one (about 10 KiB) in every
++        // snapshot cost a scenario of 45 cells 400 KiB
++        // (`laptop.memory_bytes`). The room is capacity only, never zeroed.
++        let rest = 16 + files_len + records.len() + held.len() + tree.len().max(tree::ROOM);
++        let after = if ending { rest } else { 0 };
++        let mut b = Vec::with_capacity(records_start + most * RECORD + after);
++        b.resize(records_start, 0u8);
++        // The record of every page, in one walk. That of a page to copy has
++        // its frame until it is copied below, its reference the cell's.
++        let (mut data_len, mut frames_held) = (0usize, 0);
++        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
++            // The AArch64 return page of signal handlers is the kernel's,
++            // mapped again when a handler needs it (design D5 of
++            // `add-signals`): never in a snapshot.
++            if virt >= USER_END {
++                return;
++            }
++            let wiped = wiped(virt, size);
++            // A frame the cell holds alone is no one else's to change once
++            // the cell ends: with `ending`, referred to. One it shares is
++            // referred to read-only only. With every table its own, a
++            // writable entry is the frame's only one (copy-on-write
++            // invariant): without `ending` it is copied, unasked.
++            let refer = own
++                && !wiped
++                && match flags.is_writable() {
++                    true => ending && !frames.is_shared(phys, size),
++                    false => ending || frames.is_shared(phys, size),
++                }
++                && frames.try_share(phys, size);
++            match refer {
++                true => frames_held += 1,
++                false => data_len += size.bytes() as usize,
++            }
++            let mut r = [0; RECORD];
++            r[..8].copy_from_slice(&virt.to_le_bytes());
++            r[8..16].copy_from_slice(&phys.to_le_bytes());
++            r[16] = (size == PageSize::Large) as u8;
++            r[17] = encode_flags(flags);
++            r[REFERS] = refer as u8;
++            // A page of the wipe ranges is zeros here, whatever the last
++            // tracked save holds: never "the same as the base".
++            r[CLEAN_AT] = (flags.contains(PageFlags::CLEAN) && !wiped) as u8;
++            b.extend_from_slice(&r);
++        });
++        let data_start = b.len();
++        let pages = (data_start - records_start) / RECORD;
+         let data_end = data_start + data_len;
+-        let len = data_end + 16 + files_len + records.len() + held.len() + tree.len();
+-        let mut b = Vec::with_capacity(len - tree.len() + tree.len().max(tree::ROOM));
++        b.reserve_exact(data_len + rest);
+         b.resize(data_end + 8, 0u8);
+-        let mut rec = 0;
++        let mut at = 0;
+         let mut put = |bytes: &[u8]| {
+-            b[rec..rec + bytes.len()].copy_from_slice(bytes);
+-            rec += bytes.len();
++            b[at..at + bytes.len()].copy_from_slice(bytes);
++            at += bytes.len();
+         };
+         put(MAGIC);
+         put(&VERSION.to_le_bytes());
+@@ -771,37 +789,28 @@ impl Snapshot {
+         for v in state.into_iter().chain(words).chain(ranges) {
+             put(&v.to_le_bytes());
+         }
+-        // Records and data in one walk: both places are known now.
+-        let (mut offset, mut i) = (0u64, 0);
+-        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
+-            if virt >= USER_END {
+-                return; // the return page, as above
+-            }
+-            let r = &mut b[rec..rec + RECORD];
+-            r[..8].copy_from_slice(&virt.to_le_bytes());
+-            if refers[i] {
+-                r[8..16].copy_from_slice(&phys.to_le_bytes());
+-                r[REFERS] = 1;
+-            } else {
+-                r[8..16].copy_from_slice(&offset.to_le_bytes());
+-                let (at, n) = (data_start + offset as usize, size.bytes() as usize);
++        if data_len > 0 {
++            let (head, data) = b.split_at_mut(data_start);
++            let mut offset = 0;
++            for r in head[records_start..].chunks_exact_mut(RECORD) {
++                if r[REFERS] == 1 {
++                    continue;
++                }
++                let (virt, phys) = (u64_at(r, 0), u64_at(r, 8));
++                let size = match r[16] {
++                    1 => PageSize::Large,
++                    _ => PageSize::Small,
++                };
++                r[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
++                let to = &mut data[offset..offset + size.bytes() as usize];
+                 if !wiped(virt, size) {
+-                    mem.read_pages(phys, &mut b[at..at + n]);
++                    mem.read_pages(phys, to);
+                 } else if size != PageSize::Small {
+-                    read_unwiped(mem, phys, virt, wx.wiped(), &mut b[at..at + n]);
++                    read_unwiped(mem, phys, virt, wx.wiped(), to);
+                 }
+-                offset += size.bytes();
+-            }
+-            b[rec + 16] = (size == PageSize::Large) as u8;
+-            b[rec + 17] = encode_flags(flags);
+-            // A page of the wipe ranges is zeros here, whatever the last
+-            // tracked save holds: never "the same as the base".
+-            if flags.contains(PageFlags::CLEAN) && !wiped(virt, size) {
+-                b[rec + CLEAN_AT] = 1;
++                offset += to.len();
+             }
+-            rec += RECORD;
+-            i += 1;
+-        });
++        }
+         // The rest is appended within the capacity, unless a volume grew.
+         files.encode(&mut b);
+         let written = (b.len() - data_end - 8) as u64;
+@@ -814,10 +823,10 @@ impl Snapshot {
+         b.extend_from_slice(&tree); // with its length
+         Self {
+             bytes: b,
+-            frames: refers.iter().map(|&r| u32::from(r)).sum(),
++            frames: frames_held,
+             release,
+             meter: None,
+-            records: data_start - pages * RECORD,
++            records: records_start,
+             origin: cell.id,
+             domain: cell.domain,
+             files: data_end,
+@@ -1185,8 +1194,8 @@ impl Snapshot {
+     /// records, `files` with their sockets, and `handles` handles besides
+     /// those.
+     pub fn capture_room(cell: &Cell, pages: usize, files: &Fs, handles: usize) -> u64 {
+-        // A record, and what is noted of the page, in a list that grows.
+-        let pages = pages * (RECORD + 3);
++        // Its record, copied once if a page is.
++        let pages = pages * 2 * RECORD;
+         let fixed = HEADER + STATE + 2 * tree::ROOM + cell.threads.len() * THREAD;
+         let held = (files.sockets_held() as usize + handles) * HELD_ROOM;
+         // Written into a list that grows, then into the snapshot.
+diff --git a/crates/rhizo-snapshot/src/module_tests.rs b/crates/rhizo-snapshot/src/module_tests.rs
+index 100fba7..682a7eb 100644
+--- a/crates/rhizo-snapshot/src/module_tests.rs
++++ b/crates/rhizo-snapshot/src/module_tests.rs
+@@ -63,6 +63,7 @@ fn snapshot(spec: &Spec) -> (Snapshot, FakePhysicalMemory) {
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     snap.set_tree(spec);
+     (snap, mem)
+diff --git a/crates/rhizo-snapshot/src/outgoing_tests.rs b/crates/rhizo-snapshot/src/outgoing_tests.rs
+index 1f98c5d..e20ffe7 100644
+--- a/crates/rhizo-snapshot/src/outgoing_tests.rs
++++ b/crates/rhizo-snapshot/src/outgoing_tests.rs
+@@ -55,6 +55,7 @@ fn capture<F: EntryFormat>(
+         frames,
+         |_, _, _| {},
+         frames_shared,
++        0,
+     )
+ }
+ 
+diff --git a/crates/rhizo-snapshot/src/signal_tests.rs b/crates/rhizo-snapshot/src/signal_tests.rs
+index f24b957..21a566d 100644
+--- a/crates/rhizo-snapshot/src/signal_tests.rs
++++ b/crates/rhizo-snapshot/src/signal_tests.rs
+@@ -119,6 +119,7 @@ fn both(c: &Cell, now: u64) -> [Snapshot; 2] {
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     let read = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+     [snap, read]
+diff --git a/crates/rhizo-snapshot/src/tests.rs b/crates/rhizo-snapshot/src/tests.rs
+index 82317a7..5fbccb7 100644
+--- a/crates/rhizo-snapshot/src/tests.rs
++++ b/crates/rhizo-snapshot/src/tests.rs
+@@ -85,6 +85,7 @@ fn round_trip<F: EntryFormat>() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     assert_eq!(
+         snap,
+@@ -100,7 +101,8 @@ fn round_trip<F: EntryFormat>() {
+             &mut mem,
+             &mut frames,
+             unshared,
+-            false
++            false,
++            0
+         ),
+         "deterministic"
+     );
+@@ -174,6 +176,7 @@ fn round_trip<F: EntryFormat>() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     assert_eq!(again, snap);
+ }
+@@ -216,6 +219,7 @@ fn wx_pages_and_ranges_travel<F: EntryFormat>() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let mut snap =
+         Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+@@ -329,6 +333,7 @@ fn files_travel_with_the_snapshot() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+     let back = snap.files();
+@@ -379,6 +384,7 @@ fn socket_records_travel_one_per_descriptor() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+     assert!(snap.has_sockets());
+@@ -398,6 +404,7 @@ fn socket_records_travel_one_per_descriptor() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let none = Snapshot::from_bytes(none.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+     assert!(!none.has_sockets());
+@@ -416,6 +423,7 @@ fn socket_records_travel_one_per_descriptor() {
+             &mut frames,
+             unshared,
+             false,
++            0,
+         );
+         Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c)
+     };
+@@ -472,6 +480,7 @@ fn parked_connections_stay_with_their_cell() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     // The cell suspended here names what it parked; its bytes do not.
+     assert_eq!(snap.sockets(), std::slice::from_ref(&parked));
+@@ -514,6 +523,7 @@ fn sample() -> Vec<u8> {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     )
+     .export(&mem, crc32c)
+ }
+@@ -635,6 +645,7 @@ fn x86_64_state_that_would_fault_in_the_kernel_is_refused() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     )
+     .export(&mem, crc32c);
+     assert!(Snapshot::from_bytes(good.clone(), Machine::X86_64, crc32c).is_ok());
+@@ -700,6 +711,7 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     assert_eq!(snap.page(2).size, PageSize::Large);
+     let mut frames = Fragmented(frames);
+@@ -734,6 +746,7 @@ fn a_large_page_without_enough_frames_is_restored_later() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let mut snap =
+         Snapshot::from_bytes(taken.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+@@ -788,6 +801,7 @@ fn rejects_malformed_threads() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     )
+     .export(&mem, crc32c);
+     assert!(Snapshot::from_bytes(good.clone(), Machine::Aarch64, crc32c).is_ok());
+@@ -921,6 +935,7 @@ mod hostile {
+             &mut frames,
+             unshared,
+             false,
++            0,
+         )
+         .export(&mem, crc32c)
+     }
+@@ -1209,6 +1224,7 @@ fn shared<F: EntryFormat>() {
+         &mut frames,
+         release,
+         false,
++        0,
+     );
+     let kinds: Vec<bool> = (0..3)
+         .map(|i| matches!(snap.page(i).data, Data::Frame(_)))
+@@ -1307,6 +1323,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
+         &mut frames,
+         release,
+         false,
++        0,
+     );
+     space::destroy(fork, &mut mem, &mut frames);
+     assert_eq!(snap.domain(), 5);
+@@ -1415,6 +1432,7 @@ fn waits_on_descriptors_keep_their_time_left() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::X86_64, crc32c).unwrap();
+     let threads = snap.threads(5000);
+@@ -1524,6 +1542,7 @@ fn copy_state_travels_with_the_snapshot() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     assert_eq!(snap.wx(), wx);
+     let restored = snap.cell(9, 0, 0);
+@@ -1599,6 +1618,7 @@ fn tree_state_round_trip() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let defaults = snap.tree();
+     assert_eq!(
+@@ -1659,6 +1679,7 @@ fn the_largest_tree_section_is_written_in_place() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let rules = |port: u16| -> Vec<Rule> {
+         (0..RULES_MAX as u8)
+@@ -1728,6 +1749,7 @@ fn forged_tree_state_is_capped() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     snap.set_tree(&rhizo_cap::Spec {
+         limits: Limits {
+@@ -1879,6 +1901,7 @@ fn suspend<F: EntryFormat>(
+         frames,
+         release,
+         true,
++        0,
+     );
+     space::destroy(PageTable::<F>::from_root(cell.root), mem, frames);
+     snap
+@@ -2027,6 +2050,7 @@ fn what_a_suspend_still_copies() {
+         &mut frames,
+         unshared,
+         true,
++        0,
+     );
+     assert_eq!(full.shared_bytes(), 0, "counts full: copied");
+     frames.max_refs = u32::MAX;
+@@ -2043,6 +2067,7 @@ fn what_a_suspend_still_copies() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     assert_eq!(stays.shared_bytes(), 0, "a template's own pages copied");
+     let mut wiped = Snapshot::capture::<Aarch64>(
+@@ -2058,6 +2083,7 @@ fn what_a_suspend_still_copies() {
+         &mut frames,
+         release,
+         true,
++        0,
+     );
+     assert_eq!(
+         wiped.shared_bytes(),
+@@ -2103,6 +2129,7 @@ fn signals_return_page_is_not_captured() {
+             frames,
+             unshared,
+             false,
++            0,
+         )
+     };
+     let without = capture(&mut mem, &mut frames);
+@@ -2156,6 +2183,7 @@ fn decode_room_counts_holes() {
+         &mut frames,
+         unshared,
+         false,
++        0,
+     );
+     let now = snap.export(&mem, crc32c);
+     let room = Fs::decode_room(snap.files_bytes());
+@@ -2242,6 +2270,7 @@ fn a_reset_datagram_socket_is_read_from_older_files_only() {
+             &mut frames,
+             unshared,
+             false,
++            0,
+         );
+         let mut bytes = snap.export(&mem, crc32c);
+         if version < 22 {
+diff --git a/crates/rhizo-snapshot/src/view_tests.rs b/crates/rhizo-snapshot/src/view_tests.rs
+index ac1e943..9b1f812 100644
+--- a/crates/rhizo-snapshot/src/view_tests.rs
++++ b/crates/rhizo-snapshot/src/view_tests.rs
+@@ -65,6 +65,7 @@ pub(super) fn exported_as(change: impl FnOnce(&mut Cell), fs: &Fs, handles: &Han
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     snap.export(&mem, crc32c)
+ }
+diff --git a/crates/rhizo-snapshot/tests/decode_room.rs b/crates/rhizo-snapshot/tests/decode_room.rs
+index f231e80..8f3d8e0 100644
+--- a/crates/rhizo-snapshot/tests/decode_room.rs
++++ b/crates/rhizo-snapshot/tests/decode_room.rs
+@@ -118,6 +118,7 @@ fn snapshot_of(
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     (snapshot, mem)
+ }
+@@ -564,6 +565,7 @@ fn signals_restored_take_the_room_said() {
+         &mut frames,
+         |_, _, _| unreachable!("nothing shared"),
+         false,
++        0,
+     );
+     let start = HELD.get().0;
+     HELD.set((start, start));
+diff --git a/kernel/src/cell/snapshot.rs b/kernel/src/cell/snapshot.rs
+index c9a1913..0a3a540 100644
+--- a/kernel/src/cell/snapshot.rs
++++ b/kernel/src/cell/snapshot.rs
+@@ -161,6 +161,7 @@ impl Host {
+                 &mut KernelFrames,
+                 release,
+                 true,
++                pages,
+             )
+         });
+         drop(aside);
+diff --git a/kernel/src/cell/snapshot/copy.rs b/kernel/src/cell/snapshot/copy.rs
+index cae1463..9b08657 100644
+--- a/kernel/src/cell/snapshot/copy.rs
++++ b/kernel/src/cell/snapshot/copy.rs
+@@ -337,9 +337,14 @@ impl Host {
+         if let Some(s) = cell.signals.as_deref_mut() {
+             s.keep_for_copy();
+         }
+-        let mut bytes = 0;
+-        PageTable::<Format>::from_root(cell.root)
+-            .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
++        let (mut bytes, mut pages) = (0, 0);
++        PageTable::<Format>::from_root(cell.root).for_each_lower_leaf(
++            &DirectMap,
++            &mut |_, _, size, _| {
++                bytes += size.bytes();
++                pages += 1;
++            },
++        );
+         // The snapshot and its export each hold its pages and its files.
+         let _aside = hold(2 * (bytes + fs.encoded_len() as u64))?;
+         let family = (self.held_aside.iter())
+@@ -365,6 +370,7 @@ impl Host {
+                 &mut KernelFrames,
+                 release_frame,
+                 false,
++                pages,
+             )
+         });
+         if let Some(meter) = family {

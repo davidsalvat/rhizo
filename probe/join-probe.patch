@@ -1,0 +1,118 @@
+diff --git a/kernel/src/cell/bench.rs b/kernel/src/cell/bench.rs
+index 5802ad9..724c1da 100644
+--- a/kernel/src/cell/bench.rs
++++ b/kernel/src/cell/bench.rs
+@@ -40,6 +40,20 @@ pub fn bench(console: &mut impl Console) {
+     use core::fmt::Write;
+     #[cfg(feature = "profile")]
+     return profiled(console);
++    if true {
++        for _ in 0..3 {
++            let s = suspend_resume();
++            let [forked, saved] = many_pages();
++            let (crowd, diff) = (crowd()[2], suspend_diff()[0]);
++            let _ = writeln!(
++                rhizo_hal::ConsoleWriter(console),
++                "rhizo-probe suspend={} p90={} forked={forked} saved={saved} crowd={crowd} diff={diff}",
++                s[0],
++                s[7]
++            );
++        }
++        return;
++    }
+     // The Node.js kernel measures Node.js only (its VM has the memory).
+     if cfg!(feature = "node") {
+         let _ = match node(false) {
+diff --git a/kernel/src/cell/bench/cells.rs b/kernel/src/cell/bench/cells.rs
+index 6012c74..6fd26b5 100644
+--- a/kernel/src/cell/bench/cells.rs
++++ b/kernel/src/cell/bench/cells.rs
+@@ -1547,3 +1547,40 @@ pub(super) fn crowd() -> [u64; 6] {
+         s[s.len() / 2]
+     })
+ }
++
++/// Medians of 14: the suspend of a fork of `ballast` (8 MiB, all shared), and
++/// the snapshot of a template of it, whose every page is copied.
++pub(super) fn many_pages() -> [u64; 2] {
++    let (mut forked, mut saved) = (Vec::new(), Vec::new());
++    for _ in 0..14 {
++        let mut host = Host::new();
++        let id = host
++            .spawn(test_image("ballast"), &[b"ballast"], true, false)
++            .expect("spawn");
++        while host.output(id) != Some(b"filled\n") {
++            host.step();
++        }
++        let copy = host.fork(id, 1).expect("fork")[0];
++        let t0 = bench_clock();
++        let snapshot = host.suspend(copy).expect("live");
++        forked.push(bench_ns(bench_clock() - t0).unwrap_or(0));
++        drop(snapshot);
++        host.kill(id);
++        let id = host
++            .spawn(test_image("ballast"), &[b"ballast"], true, false)
++            .expect("spawn");
++        while host.output(id) != Some(b"filled\n") {
++            host.step();
++        }
++        assert!(host.freeze(id));
++        let t0 = bench_clock();
++        let snapshot = host.template_snapshot(id).expect("saved");
++        saved.push(bench_ns(bench_clock() - t0).unwrap_or(0));
++        drop(snapshot);
++        host.drop_template(id);
++    }
++    [forked, saved].map(|mut v| {
++        v.sort_unstable();
++        v[v.len() / 2]
++    })
++}
+diff --git a/xtask/src/bench.rs b/xtask/src/bench.rs
+index e1c8e93..ecf447b 100644
+--- a/xtask/src/bench.rs
++++ b/xtask/src/bench.rs
+@@ -884,6 +884,43 @@ fn measure_cells(
+         vsock: None,
+         leave_free: true,
+     };
++    if let Ok(minutes) = std::env::var("AGENT_MINUTES") {
++        if let Ok(out) = std::env::var("KERNEL_OUT") {
++            let Guest::Rhizo(k) = &guest else {
++                unreachable!()
++            };
++            std::fs::copy(k, out).unwrap();
++            return Ok(());
++        }
++        let kernels: Vec<String> = std::env::var("KERNELS")
++            .unwrap()
++            .split(' ')
++            .map(Into::into)
++            .collect();
++        let end = std::time::Instant::now()
++            + std::time::Duration::from_secs(60 * minutes.parse::<u64>().unwrap());
++        for round in 0.. {
++            if std::time::Instant::now() >= end {
++                break;
++            }
++            let mut order = kernels.clone();
++            order.rotate_left(round / 2 % kernels.len());
++            if round % 2 == 1 {
++                order.reverse();
++            }
++            for k in order {
++                match vmm::run(opts.vmms[0], &Guest::Rhizo(k.clone().into()), run_opts) {
++                    Ok(o) => {
++                        for l in o.output.lines().filter(|l| l.starts_with("rhizo-probe")) {
++                            println!("P {round} {k} {l}");
++                        }
++                    }
++                    Err(e) => println!("ERR {round} {k} {}", e.lines().next().unwrap_or("")),
++                }
++            }
++        }
++        return Ok(());
++    }
+     let mut pt_frames = None;
+     let mut snapshot_bytes = None;
+     let mut diff_bytes = None;

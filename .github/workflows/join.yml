@@ -1,0 +1,46 @@
+name: pairs-join
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/join]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          m=$(grep -m1 'model name' /proc/cpuinfo); echo "::notice title=cpu::$m"
+          cp probe/join.patch probe/join-probe.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet 0a63c44 && git apply "$RUNNER_TEMP/join-probe.patch"
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: |
+          sudo chmod 666 /dev/kvm; { grep -m1 'model name' /proc/cpuinfo; uname -r; } > host.txt
+          bench() { cargo xtask --arch x86_64 bench --cells-only --vmm "$1" --accel kvm --output x.json; }
+          export AGENT_MINUTES=6
+          KERNEL_OUT=$PWD/k-main bench qemu-microvm > build-main.txt 2>&1 || true
+          git apply "$RUNNER_TEMP/join.patch"
+          KERNEL_OUT=$PWD/k-join bench qemu-microvm > build-join.txt 2>&1 || true
+          sha256sum k-main k-join | tee -a host.txt; ! cmp -s k-main k-join
+          export KERNELS="$PWD/k-main $PWD/k-join"
+          for v in cloud-hypervisor firecracker qemu-microvm qemu-q35; do
+            bench $v > $v.txt 2>&1 || true
+            grep -c "^P" $v.txt || { tail -30 $v.txt; exit 1; }
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: join-${{ matrix.n }}
+          path: "*.txt"
+          retention-days: 7
