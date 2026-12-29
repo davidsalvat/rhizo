@@ -43,7 +43,9 @@
 //   handlers saw (the host suspended or copied it meanwhile).
 // - `wait HOW`: a handler for SIGUSR1, SIGUSR2 blocked; prints `ready` and
 //   waits for SIGUSR1 in a `nap` (`nanosleep`), a `spin` without calls or a
-//   `futex`, or takes SIGUSR2 with `sigtimedwait` (`take`); prints what the
+//   `futex`, or takes SIGUSR2 with `sigtimedwait` (`take`), or waits in
+//   `poll` for its standard input (`input`), again if a signal ends the
+//   call, and takes a byte of it; prints what the
 //   call returned and how often the handler ran (the host saved it
 //   meanwhile and loaded a file it changed).
 #define _GNU_SOURCE
@@ -55,6 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
@@ -381,6 +384,12 @@ static int wait_in(const char *how) {
         r = sigtimedwait(&usr2, &info, &far);
     } else if (strcmp(how, "futex") == 0) {
         r = syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    } else if (strcmp(how, "input") == 0) {
+        struct pollfd in = {0, POLLIN, 0};
+        while ((r = poll(&in, 1, -1)) < 0 && errno == EINTR) {
+        }
+        char byte;
+        r = r == 1 ? read(0, &byte, 1) : r;
     } else {
         while (hits == 0) {
         }

@@ -9,7 +9,7 @@ use crate::{
 use rhizo_cell::Cell;
 use rhizo_cell::signals::{self, Blocking, Info, SIG_DFL, Signals, UNBLOCKABLE};
 use rhizo_cell::space::Frames;
-use rhizo_cell::threads::Wait;
+use rhizo_cell::threads::{Thread, Wait};
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::paging::EntryFormat;
 
@@ -459,14 +459,30 @@ pub(crate) fn wakes(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
             let Some(s) = cell.signals.as_deref() else {
                 return true; // not dropped: its default action acts
             };
-            let waited = matches!(t.wait, Wait::Sleep(_))
-                && s.thread(t.tid).is_some_and(
-                    |ts| matches!(ts.blocking, Blocking::TimedWait { set, .. } if set & b != 0),
-                );
             let open = s.mask(t.tid) & b & !UNBLOCKABLE == 0;
             let acts = b & UNBLOCKABLE != 0 || !s.action(n.sig).ignores(n.sig);
-            waited || (open && acts)
+            waited(s, t, b) || (open && acts)
         })
+}
+
+/// Whether posting `n` into `cell` would end it once a thread takes it: it
+/// [`wakes`] one, its action is the default, and no thread it may go to
+/// waits for it (`rt_sigtimedwait`).
+pub(crate) fn ends(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+    let b = signals::bit(n.sig);
+    wakes(cell, n)
+        && cell.signals.as_deref().is_none_or(|s| {
+            let mut to = (cell.threads.iter()).filter(|t| n.tid == 0 || t.tid == n.tid);
+            s.action(n.sig).handler == SIG_DFL && !to.any(|t| waited(s, t, b))
+        })
+}
+
+/// Whether thread `t` waits for signal `b` (its bit) in `rt_sigtimedwait`.
+fn waited(s: &Signals, t: &Thread, b: u64) -> bool {
+    matches!(t.wait, Wait::Sleep(_))
+        && s.thread(t.tid).is_some_and(
+            |ts| matches!(ts.blocking, Blocking::TimedWait { set, .. } if set & b != 0),
+        )
 }
 
 /// Whether a thread in `wait` waits in a call a signal can end.

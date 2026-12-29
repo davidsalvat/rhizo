@@ -302,7 +302,10 @@ impl Host {
         let mut own = count_held(live.cell.root, live.parked.as_ref(), true);
         own.pages += park::tables(&live);
         live.frames.count_own(&own);
-        self.requeue(live, wake);
+        match live.parked.is_some() {
+            true => self.admit(|s| signals::file_parked(s, live)),
+            false => self.requeue(live, wake),
+        }
     }
 }
 
