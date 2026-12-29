@@ -23,6 +23,7 @@ pub(super) fn syscall(
         echo: live.echo,
         random: &mut live.random,
         fp_in_cpu,
+        waited: false,
     };
     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
     let t0 = prof::syscall_start();
@@ -449,6 +450,7 @@ pub(super) fn run_slice(
                         echo: live.echo,
                         random: &mut live.random,
                         fp_in_cpu: false,
+                        waited: false,
                     };
                     fault.report(&mut services, live.cell.id);
                     break 'thread Back::End(Ending::Fault);
@@ -515,6 +517,7 @@ pub(super) fn out_of_cpu(live: &mut Live) {
         echo: live.echo,
         random: &mut live.random,
         fp_in_cpu: false,
+        waited: false,
     };
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(&mut services),
