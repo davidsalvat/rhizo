@@ -8,7 +8,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 120
     env:
       RHIZO_NODE: "1"
     steps:
@@ -22,7 +22,7 @@ jobs:
           set -e
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
           mkdir out; git worktree add -f ../T 6f2de8f; mkdir -p ../T/target; cp -r target/cpython target/tools ../T/target/ 2>/dev/null || true
-          (cd ../T && git checkout -q -f 6f2de8f && git clean -qfd); python3 probe/xt.py ../T x; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask out/xtB
+          (cd ../T && git checkout -q -f 6f2de8f && git clean -qfd); python3 probe/xt.py ../T x; python3 probe/noballoon.py ../T; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask out/xtB
           for k in $(cat probe/tail-points); do
             (cd ../T && git checkout -q -f "${k%.*}" && git clean -qfd)
             python3 probe/order.py ../T sus; python3 probe/xt.py ../T; python3 probe/shuffle.py ../T "${k#*.}"
@@ -58,7 +58,7 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
           all=($(cat probe/tail-points)); n=${#all[@]}
           for i in $(seq 40); do for j in $(seq 0 $((n-1))); do
-              k=${all[$(( (j * (i % 2 ? 1 : n-1) + i * 3) % n ))]}
+              k=${all[$(( (j * (i % 2 ? 1 : n-1) + i * 3 + ${{ matrix.n }} * 5) % n ))]}
               [ $SECONDS -gt 5400 ] && continue
               echo "RUN $i $k $SECONDS" >> out.txt
               (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xtB" --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
