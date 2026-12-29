@@ -6,7 +6,8 @@
 From format version 23, a snapshot SHALL keep a cell's symbolic links.
 Decoding SHALL refuse a link with an empty target, one longer than 4,095 bytes
 or holding a zero byte, one that has entries, and an open description of a
-link. A file of an earlier format version holds none, and SHALL load as it did.
+link. A file of an earlier format version SHALL load as it did, and be refused
+if it holds a link or a mark of the next requirement.
 
 #### Scenario: Across suspend and a file
 - **WHEN** a cell with links is suspended, saved, loaded in another VM and resumed
@@ -26,7 +27,7 @@ whether another cell ever could write there. As long as such a directory holds
 a link, its links that lead out SHALL fail with `EXDEV` for the cell and its
 copies however it comes back: resumed, or loaded from a file with its views or
 without, any number of times. Decoding SHALL refuse a directory whose mark is
-none of the known values, or that is marked and not the cell's own.
+none of the known values; it cannot be told of one that is not the cell's own.
 
 #### Scenario: Saved, loaded and saved again
 - **WHEN** a cell shares `/work`, another cell that may write there makes `/work/out` a link to `/secret`, and the first is saved and loaded, twice, with its views and without

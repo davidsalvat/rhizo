@@ -2531,7 +2531,7 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             19 => from_19(&bytes),
             20 => from_20(&mut bytes)?,
             21 => from_21(&mut bytes)?,
-            _ => from_22(&bytes),
+            _ => from_22(&bytes)?,
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -2767,8 +2767,15 @@ fn from_21(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
 
 /// Version 22 to 23 (`bytes` without their checksum): nothing to add. No
 /// version-22 cell had a link when it was saved, so none in a directory it
-/// shares is another's.
-fn from_22(_bytes: &[u8]) {}
+/// shares is another's: bytes that say otherwise are refused, as version 22
+/// did.
+fn from_22(bytes: &[u8]) -> Result<(), FormatError> {
+    let files = section_after(bytes, 0)? + 8..section_after(bytes, 1)?;
+    match Fs::since_links(&bytes[files]) {
+        true => Err(FormatError::BadFiles),
+        false => Ok(()),
+    }
+}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which

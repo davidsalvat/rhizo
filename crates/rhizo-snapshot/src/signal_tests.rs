@@ -418,6 +418,26 @@ fn version_22_file_upgrades() {
     let direct = read(&v22).unwrap();
     assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
     assert!(direct.files().marked().is_empty());
+    // What version 22 did not know is refused in it, and read in 23.
+    let file = |fs: &Fs| super::view_tests::exported_as(|_| {}, fs, &Handles::default());
+    let mut linked = Fs::new();
+    linked.symlink(b"/w", None, b"/l").unwrap();
+    let mut shares = Fs::new();
+    shares.mkdir(None, b"/w").unwrap();
+    shares.share(b"/w", super::view_tests::lock).unwrap();
+    let own = file(&shares);
+    shares.is_a_copy(); // another could write there
+    for (mut file, known) in [(own, true), (file(&shares), false), (file(&linked), false)] {
+        assert!(read(&file).is_ok());
+        let end = file.len() - CHECKSUM;
+        file[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
+        let sum = crc32c(&file[..end]);
+        file[end..].copy_from_slice(&sum.to_le_bytes());
+        match known {
+            true => assert!(read(&file).is_ok()),
+            false => assert_eq!(read(&file).err(), Some(FormatError::BadFiles)),
+        }
+    }
     let mut bad = v22;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));

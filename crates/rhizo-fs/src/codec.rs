@@ -126,6 +126,27 @@ impl Fs {
         }
     }
 
+    /// Whether `bytes`, an encoding of format version 22 or before, hold
+    /// what those did not: a link, or the mark of a directory another cell
+    /// could write in. The rest is left to [`decode`](Self::decode).
+    pub fn since_links(bytes: &[u8]) -> bool {
+        let mut r = Reader(bytes);
+        let Some(n) = r.u32().and_then(|_| r.count()).ok() else {
+            return false;
+        };
+        (0..n).any(|_| {
+            let was = r.0;
+            // Past the present byte, its kind; a mount point's last byte says
+            // whose it is.
+            skip_inode(&mut r, &mut 0).is_ok()
+                && match was[..was.len() - r.0.len()] {
+                    [1, 7, ..] => true,
+                    [1, 6, .., owner] => owner > 1,
+                    _ => false,
+                }
+        })
+    }
+
     /// The bytes decoding `bytes` takes at most in memory: as many, and
     /// what each inode, name and block takes besides (a free slot or a hole
     /// is one byte here). One walk that allocates nothing; of a damaged
