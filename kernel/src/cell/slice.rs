@@ -203,11 +203,20 @@ pub(super) fn run_slice(
 ) {
     barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
-        match park::unpark(&mut live) {
-            // Its tables do not fit: it ends as a fault on memory would.
+        match park::unpark_to_run(&mut live) {
             park::Unparked::Refused => {
-                live.short = short(&live.frames);
-                give_back(shared, cpu, live, Back::End(Ending::Fault));
+                let mut back = match signals::kept_end(&live) {
+                    Some(ending) => Back::End(ending),
+                    None => {
+                        park::refused(&mut live);
+                        Back::Parked
+                    }
+                };
+                // Its try is its own time.
+                if live.cell.quota.cpu_ns != u64::MAX {
+                    back = check_cpu_quota(&mut live, cpu, back);
+                }
+                give_back(shared, cpu, live, back);
                 return;
             }
             park::Unparked::Kept => {

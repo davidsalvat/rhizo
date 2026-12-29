@@ -18,7 +18,8 @@ is one, and its fraction, rounded down, of the weight less one for each CPU. A
 domain on one CPU has its whole weight there.
 
 A CPU's *load* is the sum of the parts there. Its clock goes on by the time it
-ran over its load.
+ran over its load: it runs at the rate of the weights that count there, also
+after one leaves.
 
 ## D2. An account on each CPU
 

@@ -887,6 +887,10 @@ impl Share for Fair {
                 self.part_out(d);
             }
         }
+        // Also where a domain left and no other's part changed.
+        for clock in &mut self.clocks {
+            clock.inv = reciprocal(clock.load);
+        }
     }
 
     #[inline]
@@ -2206,7 +2210,7 @@ mod fair_shares {
 
     /// The parts of each domain's weight are where its cells that are queued
     /// or run are, all of the weight and no more; what a CPU weighs is the
-    /// sum of those on it.
+    /// sum of those on it, and its clock goes by that.
     fn parts_add_up(s: &mut Scheduler<u32, Fair>) {
         s.refresh();
         let f = s.shares();
@@ -2220,6 +2224,7 @@ mod fair_shares {
         for (q, clock) in f.clocks.iter().enumerate() {
             let on = f.domains.iter().map(|d| d.lanes[q].load).sum::<u64>();
             assert_eq!(clock.load, on, "CPU {q}");
+            assert!(on == 0 || clock.inv == reciprocal(on), "CPU {q}");
         }
     }
 
@@ -3257,6 +3262,42 @@ mod fair_shares {
             let (got, _, all, _) = comes_and_goes(1, 5 * SLICE_NS, nap);
             assert!(got <= 1.02 * all / 3.0, "{nap}: {got} of {all}");
         }
+    }
+
+    /// A heavy root ends beside others that always have work: the clock goes
+    /// by the weights left, and each gets its part of what comes after, within
+    /// two slices.
+    #[test]
+    fn a_clock_goes_by_the_weights_left() {
+        let weights = [2u32, 12, 35, 98, 20, 2];
+        let heavy = weights.len() as u32;
+        let mut s: Scheduler<u32, Fair> = Scheduler::fair(1);
+        for (k, &weight) in (0..).zip(weights.iter().chain(&[10_000])) {
+            s.shares().set_domain(k, weight);
+            s.shares().set_cell(k, k, WHOLE, Vec::new());
+            s.place(k);
+        }
+        let mut now = 0;
+        let mut turn = |s: &mut Scheduler<u32, Fair>, back: bool| {
+            let k = s.next(0, now).expect("work");
+            now += SLICE_NS;
+            if back || k != heavy {
+                s.requeue_charged(0, k, || (SLICE_NS, now));
+            }
+            k
+        };
+        (0..300).for_each(|_| _ = turn(&mut s, true));
+        while turn(&mut s, false) != heavy {}
+        s.shares().retain(|k| k != heavy);
+        let mut got = [0u32; 6];
+        for slices in 1..=5000 {
+            got[turn(&mut s, true) as usize] += 1;
+            for (&got, &weight) in got.iter().zip(&weights) {
+                let due = f64::from(slices * weight) / 169.0;
+                assert!((f64::from(got) - due).abs() <= 2.0, "{got} of {due}");
+            }
+        }
+        parts_add_up(&mut s);
     }
 
     /// A cap holds for the machine, however many CPUs its cells run on.

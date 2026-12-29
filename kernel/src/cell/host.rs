@@ -470,7 +470,7 @@ impl Host {
     fn take(&mut self, id: u32, tables: Tables) -> Option<(Box<Live>, Option<u64>)> {
         let mut kept = false;
         let (tried, idle) = self.try_take(id, tables, &mut kept);
-        self.taken(id, tried, idle, kept)
+        self.taken(id, tried, idle, kept, tables)
     }
 
     /// [`take`](Self::take) of a cell refused its tables, as there is room
@@ -484,7 +484,7 @@ impl Host {
             tried => Some(tried),
         });
         let (tried, idle) = tried.unwrap_or((Err(0), 0));
-        self.taken(id, tried, idle, kept)
+        self.taken(id, tried, idle, kept, Tables::Last)
     }
 
     /// The end of [`take`](Self::take): waits for the CPUs that run the cell.
@@ -495,6 +495,7 @@ impl Host {
         running: Tried,
         idle: u32,
         kept: bool,
+        tables: Tables,
     ) -> Option<(Box<Live>, Option<u64>)> {
         wake_cpus(idle);
         match running {
@@ -524,6 +525,14 @@ impl Host {
                 done.then_some(live)
             });
             match given {
+                // Its CPU was refused its tables.
+                Some(Some(live)) if live.parked.is_some() && tables != Tables::Leave => {
+                    self.admit(|s| park::file_parked(s, live));
+                    return match tables {
+                        Tables::Last => None,
+                        _ => self.take_with_room(id),
+                    };
+                }
                 Some(Some(live)) => return Some((live, None)),
                 Some(None) => {
                     self.gather(); // its record, for `finished`
@@ -671,6 +680,7 @@ impl Host {
             peak: 1,
             hold: false,
             parked: None,
+            tries_at: Default::default(),
             short: None,
         })
     }
