@@ -18,6 +18,30 @@ SHALL be started through its interpreter.
 - **WHEN** the image has no variant for the kernel's architecture
 - **THEN** it is refused, naming the architectures the image has
 
+### Requirement: What a cell gets of its image
+The cell SHALL get the image's environment with that of the command line over
+it, a `PATH`, a `HOME` and a `HOSTNAME` if neither has one, and nothing of the
+host's environment. Its `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`
+SHALL be the host's own making, the last with the addresses `--dns` gives and
+no other. It SHALL run as user 0 and have no input.
+
+#### Scenario: A variable of the host
+- **WHEN** `rhizo run --image` is started with `AWS_SECRET_ACCESS_KEY` in its environment, and the cell prints its own
+- **THEN** the variable is not there
+
+#### Scenario: Name servers of the host
+- **WHEN** an image runs without `--dns`
+- **THEN** its `/etc/resolv.conf` names no server, whatever the image's or the host's does
+
+### Requirement: The kernel's directory is the kernel's
+`/run/rhizo` of an image's cell SHALL hold what the kernel puts there for any
+new cell and nothing of the image. An image where `/run` is not a directory
+SHALL be refused before anything is sent to the kernel.
+
+#### Scenario: A link in its place
+- **WHEN** an image has `/run` as a link to `/opt`, and a file `/opt/rhizo/kernel`
+- **THEN** it is refused, saying that `/run` is no directory, and no template is made
+
 ### Requirement: Layers are merged in memory
 The host SHALL build the image's files from its layers in memory and SHALL
 NOT write a path of an image to its own file system. A later layer's entry
