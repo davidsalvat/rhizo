@@ -913,6 +913,7 @@ impl Tables {
         Ok(Tables {
             program: None,
             inodes,
+            full: 0,
             descs,
             fds,
             cwd,

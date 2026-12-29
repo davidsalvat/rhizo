@@ -165,7 +165,10 @@ impl Host {
         let domain = |h: &Self, c: u32| h.tree.get().domain(c);
         if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
             let mut public = self.public_frames();
-            if !unshare_live(child, &mut public) {
+            let copied = self.at_cost_of(Actor::Cell(by), |_| {
+                unshare_live(child, &mut CopyRoom::default(), &mut public)
+            });
+            if !copied {
                 return Err(ENOMEM);
             }
         }
@@ -423,8 +426,9 @@ impl Host {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
         shut_channels(&[id]);
-        Self::discard(child);
+        // Its limit goes back while its meter still has it.
         self.leave_child(child);
+        Self::discard(child);
     }
 }
 

@@ -11,6 +11,9 @@ use rhizo_mm::cow::Frames;
 use rhizo_mm::paging::{EntryFormat, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 
+mod room;
+pub use room::CopyRoom;
+
 /// Most descriptors any cell may have open (`rhizo_fs::FD_MAX`).
 pub const FILES_MAX: u32 = 1024;
 
@@ -516,6 +519,7 @@ impl Meter {
     /// back, so that nobody takes in between what is promised to the parent.
     /// The meter counts nothing and has no limit left.
     #[inline]
+    #[must_use]
     pub fn end(&self) -> u64 {
         let aside = held(0, self.limit()) + self.budget.get();
         // Outside a family it gave back what others shared with it too, and
@@ -833,6 +837,17 @@ impl Meter {
         self.set_used(pages + self.heap.get().div_ceil(FRAME_SIZE));
     }
 
+    /// Of `pages` frames that are to replace those counted, and are taken
+    /// before these go, how many the limit has set aside already; `None` if
+    /// they do not fit it beside the other kernel memory. `tables` of them are
+    /// for 2 MiB pages that no 2 MiB of memory is found for: the limit need
+    /// not hold these, or a cell that filled it with such pages could never
+    /// have others.
+    pub fn room_for(&self, pages: u64, tables: u64) -> Option<u64> {
+        let all = pages - tables + self.heap.get().div_ceil(FRAME_SIZE);
+        (all <= self.cap.get()).then(|| pages.min(self.held()))
+    }
+
     /// Counts `bytes` of kernel memory besides frames; `false`, counting
     /// nothing, when that would take the count past the limit.
     pub fn charge(&self, bytes: u64) -> bool {
@@ -1114,14 +1129,17 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         if self.meter.pot.is_none() {
             return self.take(PageSize::Large, LARGE_PAGE_SIZE / FRAME_SIZE);
         }
-        let phys = self.take(PageSize::Large, LARGE_COUNT)?;
         // The page table's frame stays set aside, now for the pot: a new
-        // promise only without a limit.
+        // promise only without a limit, made before the page is looked for,
+        // which then leaves it free.
+        let new = i64::from(self.meter.limit() >= Quota::NONE.frames());
+        RESERVE.add(new);
+        let Some(phys) = self.take(PageSize::Large, LARGE_COUNT) else {
+            RESERVE.add(-new);
+            return None;
+        };
         if let Some(pot) = &self.meter.pot {
             pot.0.fetch_add(1, Ordering::Relaxed);
-        }
-        if self.meter.limit() >= Quota::NONE.frames() {
-            RESERVE.add(1);
         }
         Some(phys)
     }

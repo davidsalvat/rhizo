@@ -212,6 +212,36 @@ pub(super) fn copy_rewrites_files() -> u64 {
     robust(&mut samples)
 }
 
+/// `cell.make_file`: making a file in the files of a cell that holds 3,000,
+/// the mean of 16. What it takes may not grow with them.
+pub(super) fn make_file() -> u64 {
+    let mut fs = Fs::new();
+    let make = |fs: &mut Fs, path: alloc::string::String| {
+        let flags = rhizo_fs::OpenFlags {
+            write: true,
+            create: true,
+            ..Default::default()
+        };
+        fs.open(None, path.as_bytes(), flags, 1).expect("made")
+    };
+    for dir in 0..60 {
+        fs.mkdir(None, alloc::format!("/{dir}").as_bytes())
+            .expect("made");
+        for file in 0..50 {
+            let fd = make(&mut fs, alloc::format!("/{dir}/{file}"));
+            fs.close(fd).expect("open");
+        }
+    }
+    let mut made = 0;
+    for file in 0..16 {
+        let path = alloc::format!("/30/new{file}");
+        let t0 = bench_clock();
+        make(&mut fs, path);
+        made += bench_clock() - t0;
+    }
+    bench_ns(made).unwrap_or(0) / 16
+}
+
 /// Robust figures (see [`robust`]) of the time per round trip: `piper`
 /// writing one byte into a pipe and reading it back, and the two threads
 /// of a `loopback pair` cell exchanging a 64-byte message over TCP on
