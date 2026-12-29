@@ -22,11 +22,15 @@ it, and copies made before the template was published would not be in it.
 
 ## D2. Which templates
 
-One that was published, withdrawn since or not, and one of which a copy was
-placed elsewhere, by the host or because a cell asked for it. The kernel marks
-that one when it places the copy: every template of the domain the copy leaves,
-as it does not know which one the copy is of. Of any other template the last
-copy writes in place, as before.
+One that was published, withdrawn since or not, and one with a copy in another
+domain: made there because a cell asked for it, or gone there since, placed or
+moved by the host or a cell, or promoted at its parent's end. Of any other
+template the last copy writes in place, as before.
+
+When cells leave a domain the kernel marks every template there, as it does not
+know which one they are copies of. The tree of cells says which domain a change
+made cells leave, and the kernel asks it after every change, before what ends
+with that change goes: a template that ends with the same parent is marked too.
 
 A cell cannot write a file-only module's files, so nothing changes for them.
 

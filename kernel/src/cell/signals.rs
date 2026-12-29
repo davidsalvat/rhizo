@@ -70,6 +70,20 @@ pub(super) fn post_kept(live: &mut Live) -> bool {
     runs
 }
 
+/// The signal among those kept for `live` that ends it by its default action,
+/// if one does: it needs no tables for that.
+#[cold]
+#[inline(never)]
+pub(super) fn kept_end(live: &Live) -> Option<Ending> {
+    let id = live.cell.id;
+    let ends = |k: &mut Notices| {
+        let mut kept = k.of(id);
+        kept.find(|n| live.abi.notice_ends(&live.cell, n))
+            .map(|n| Ending::Signal(n.sig.into()))
+    };
+    has_kept(id).then(|| KEPT.with(ends)).flatten()
+}
+
 /// Drops the notices kept for cell `id`, which ends: called where every
 /// cell ends (`sched::end`), its record still in hand, so that no notice
 /// is kept for it after.
@@ -175,9 +189,10 @@ impl Host {
     /// `SIGKILL` ends a live one at once. A parked one whose tables do not
     /// fit (change `park-idle-cells`) stays parked: a notice that wakes
     /// none of its threads is posted into its records, which needs no
-    /// tables; one that wakes a thread is kept, and the cell runs next,
-    /// to get it with its tables ([`post_kept`]), or end as a fault if
-    /// they still do not fit, as it would at its deadline.
+    /// tables; one that wakes a thread is kept, to be posted with its tables
+    /// ([`post_kept`]). Either way it waits on as it did, trying again for
+    /// its tables while one is kept; one that ends it by its default action
+    /// has it run next, to end ([`kept_end`]).
     fn post_notice(&mut self, notice: Notice) -> Posted {
         if self.is_suspended(notice.target) {
             return match self.held_signals.hold(notice) {
@@ -193,12 +208,22 @@ impl Host {
                 return Posted::Live;
             }
             let mut runs = false;
-            match park::unpark(&mut live) {
+            // Not before its next try, however many are sent to it.
+            let tables = match live.tries_at.get() != 0 && live.tries_at.get() > now_ns() {
+                true => park::Unparked::Refused,
+                false => park::unpark(&mut live),
+            };
+            match tables {
                 park::Unparked::Refused
                     if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
                 {
+                    let ends = live.abi.notice_ends(&live.cell, &notice);
                     keep_notice(notice);
-                    self.requeue(live, None);
+                    // Not if it was dropped, past a bound.
+                    match ends && has_kept(live.cell.id) {
+                        true => self.requeue(live, None),
+                        false => self.admit(|s| park::file_parked(s, live)),
+                    }
                     return Posted::Live;
                 }
                 park::Unparked::Refused | park::Unparked::Back => {}
@@ -214,7 +239,10 @@ impl Host {
                 self.end(live, Ending::Signal(sig.into()));
                 return Posted::Live;
             }
-            self.requeue(live, if runs { None } else { wake });
+            match live.parked.is_some() {
+                true => self.admit(|s| park::file_parked(s, live)),
+                false => self.requeue(live, if runs { None } else { wake }),
+            }
             return Posted::Live;
         }
         Posted::Gone

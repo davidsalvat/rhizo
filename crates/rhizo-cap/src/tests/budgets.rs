@@ -145,6 +145,34 @@ fn a_promotion_when_the_parent_ends_creates_no_budget() {
     t.check().unwrap();
 }
 
+/// What went to another domain is known by the one it left, once: also when
+/// the end that promoted it closed that domain.
+#[test]
+fn a_change_says_which_domain_cells_left() {
+    let mut t = family();
+    assert_eq!(t.take_left(), None, "cells came");
+    t.reparent(2, HOST, Actor::Host, &none, 0, &mut fresh())
+        .unwrap();
+    assert_eq!((t.take_left(), t.take_left()), (Some(1), None));
+    let mut t = Tree::new();
+    t.add_root(1, spec(limits(64 * MIB, 8)), 0).unwrap();
+    let promote = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits(4 * MIB, 0))
+    };
+    for (id, spec) in [
+        (2, promote.clone()),
+        (3, spec(limits(MIB, 0))),
+        (4, promote),
+    ] {
+        t.add_child(id, 1, spec, Actor::Host, &none).unwrap();
+    }
+    t.end(3, 0, &mut fresh()).unwrap();
+    assert_eq!(t.take_left(), None, "an end is no move");
+    t.end(1, 0, &mut fresh()).unwrap();
+    assert_eq!(t.take_left(), Some(1));
+}
+
 #[test]
 fn extras_follow_their_cells() {
     let mut t = family();

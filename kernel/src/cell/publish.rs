@@ -162,6 +162,17 @@ impl Host {
         copied.or(published).is_some()
     }
 
+    /// Cells left `domain` for another: each may be a copy of any template
+    /// there, or that template. One that left before was marked then.
+    pub(super) fn cells_left(&mut self, domain: u32) {
+        for i in 0..self.templates.len() {
+            let template = &self.templates[i].0;
+            if template.domain == domain {
+                self.copied_out(template.id);
+            }
+        }
+    }
+
     /// A copy of template `id` is in another domain.
     pub(super) fn copied_out(&mut self, id: u32) {
         if !self.published.copied.contains(&id) {
@@ -216,16 +227,7 @@ impl Host {
         ready: impl FnOnce(&mut Self) -> Result<(), CapError>,
     ) -> Result<(), CapError> {
         let mut cells = self.tree.get().subtree(id)?;
-        self.at_cost_of(by, |h| h.unshare_all(&mut cells, ready))?;
-        // What leaves may be a copy of any template there.
-        let domain = |h: &Self, c| h.tree.get().domain(c);
-        for i in 0..self.templates.len() {
-            let template = self.templates[i].0.id;
-            if domain(self, template) == domain(self, id) {
-                self.copied_out(template);
-            }
-        }
-        Ok(())
+        self.at_cost_of(by, |h| h.unshare_all(&mut cells, ready))
     }
 
     /// [`unshare_subtree`](Self::unshare_subtree) of `cells`, whose list it

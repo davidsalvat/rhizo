@@ -252,6 +252,12 @@ impl Abi {
         signals::notice_wakes(cell, n)
     }
 
+    /// Whether `n`, which wakes a thread of `cell`, ends the cell once that
+    /// thread takes it: decided from its records alone, too.
+    pub fn notice_ends(&self, cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+        signals::notice_ends(cell, n)
+    }
+
     /// Posts a signal another cell or the host sent `cell` (change
     /// `add-signals`, design D8): the threads it interrupts wake. Returns
     /// whether a thread of `cell` can run now.
