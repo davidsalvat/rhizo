@@ -680,7 +680,7 @@ described below. A metric is on this list (`LOWEST_OF_BOOTS` in
 |---|---|---|
 | `cell.switch_untagged_ns` | 5 | Cloud Hypervisor gives its vCPU a core of its own, so the vCPU waits while anything else of the host runs on the sibling CPU. 17 % of the boots on `amd-epyc-7763` and `9V74` read 900 ns or more, the others about 260 to 350 (issue #259) |
 | `chat.turn_us` | 3 | The same, the other way round: when the client's thread sits on the sibling CPU, it waits until the vCPU stops: 1.67 ms, every second turn, in 16 % of the boots on `amd-epyc-7763` (issue #259). A user's client on such a host meets the same |
-| `workload.agent_cpython_model_us` | 5 | As for `chat.turn_us`, with the thread of the host's fake model: 1.4 to 1.85 ms in place of 0.1 to 0.25 for the median request of a boot, in 14 of 113 boots on five classes, and in none on Firecracker or QEMU. In 16 traced boots, every request over 0.7 ms had that thread ready to run and put off a CPU whose sibling ran the vCPU (issue #259). A user's model server on the same host can meet the same |
+| `workload.agent_cpython_model_us` | 5 | As for `chat.turn_us`, with the thread of the host's fake model: 0.8 to 1.85 ms in place of 0.1 to 0.25 for the median request of a boot, in 18 of 191 boots on five classes, in none of 59 on `intel-xeon-6975p-c`, and in none on Firecracker or QEMU. In 16 traced boots, every request over 0.7 ms had that thread ready to run and put off a CPU whose sibling ran the vCPU (issue #259). A user's model server on the same host can meet the same |
 | `workload.agent_cpython_turn_us` | 5 | It holds the request of the row above |
 
 `--check` prints what every boot read and how many are over the limit. When
