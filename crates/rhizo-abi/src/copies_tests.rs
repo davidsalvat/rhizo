@@ -109,9 +109,10 @@ fn no_call_copies_shared_tables_without_memory() {
 #[test]
 fn calls_on_shared_files_are_refused_and_then_work() {
     // Name, number, arguments, and what it returns with memory.
-    let calls: [(&str, u64, &[u64], i64); 15] = [
+    let calls: [(&str, u64, &[u64], i64); 16] = [
         ("openat", 56, &[AT_FDCWD, A, 0o102], 9),
         ("mkdirat", 34, &[AT_FDCWD, A, 0], 0),
+        ("symlinkat", 36, &[B, AT_FDCWD, A], 0),
         ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
         ("renameat2", 276, &[AT_FDCWD, B, AT_FDCWD, A, 0], 0),
         ("write", 64, &[FILE, DATA, 100], 100),
@@ -152,7 +153,7 @@ fn calls_on_shared_files_are_refused_and_then_work() {
         let (room, refused) = match what {
             // Room for the name (without it: `ENOSPC`) or the bytes on their
             // way (`ENOBUFS`), not for the directory or the pipe.
-            "openat" | "mkdirat" | "renameat2" | "write to a pipe" => (1000, -ENOMEM),
+            "openat" | "mkdirat" | "symlinkat" | "renameat2" | "write to a pipe" => (1000, -ENOMEM),
             "write" | "pwrite64" | "ftruncate" => (0, -28), // ENOSPC
             _ => (0, -ENOMEM),
         };
@@ -227,9 +228,10 @@ impl rhizo_fs::Lock for Locked {
 /// memory.
 #[test]
 fn calls_on_a_kept_volume_are_refused_and_then_work() {
-    let calls: [(&str, u64, &[u64], i64); 8] = [
+    let calls: [(&str, u64, &[u64], i64); 9] = [
         ("openat", 56, &[AT_FDCWD, A, 0o102], 9),
         ("mkdirat", 34, &[AT_FDCWD, A, 0], 0),
+        ("symlinkat", 36, &[B, AT_FDCWD, A], 0),
         ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
         ("renameat2", 276, &[AT_FDCWD, B, AT_FDCWD, A, 0], 0),
         ("chdir", 49, &[B], 0),

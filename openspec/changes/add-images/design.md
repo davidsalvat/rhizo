@@ -209,8 +209,14 @@ image's limit. In the six images that costs 0 to 3.8 MiB (one copy of `perl`
 in the Debian ones, 254 of a block in Alpine's). Two names of one inode wait
 for a program that needs them.
 
-`symlink(2)` is not in this change's first phases: no image needs it to
-start. `pip`, `venv` and `npm` make links, so it comes with phase 4.
+`symlink(2)` comes with the other calls (task 1.4): no image needs it to
+start, but `pip`, `venv` and `npm` make links, and with it the calls are
+tested by a program that makes its own. The name and the target are asked for
+and counted as a new file's name is.
+
+**A link open itself** (`O_PATH | O_NOFOLLOW`) is a description on the link's
+node. A snapshot keeps it; one on a link without `O_PATH` is refused when the
+file is read.
 
 ## D3. 16,384 entries
 
@@ -377,10 +383,10 @@ published, by the rules that exist.
 
 | Phase | Pull requests | A user can |
 |---|---|---|
-| 1 | links and the bound, in the kernel | nothing new; programs in cells follow links |
+| 1 | links and the bound, in the kernel | nothing new; programs in cells make and follow links |
 | 2 | `run --image FILE` | run `python:3.13-slim` from a saved file, one load per command |
 | 3 | a cell from a loaded template's files (protocol) | run any command of a loaded image in milliseconds |
-| 4 | the registry and the pin; the confined reader; `symlink(2)` | run it by name |
+| 4 | the registry and the pin; the confined reader | run it by name |
 | 5 | after `add-cell-processes`: scripts, `bash`, `node`'s entrypoint | run most images as they are |
 
 Phase 1 comes alone because no program of an image starts without links and

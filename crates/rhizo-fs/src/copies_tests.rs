@@ -12,6 +12,7 @@ const RW: OpenFlags = OpenFlags {
     truncate: false,
     append: false,
     directory: false,
+    nofollow: false,
 };
 
 fn encoded(fs: &Fs) -> Vec<u8> {
