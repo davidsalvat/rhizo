@@ -438,7 +438,7 @@ impl Host {
     }
 
     /// Whether cell `id` has a memory limit.
-    pub(super) fn is_limited(&self, id: u32) -> bool {
+    pub(in crate::cell) fn is_limited(&self, id: u32) -> bool {
         let own = self.tree.get().own(id);
         own.is_some_and(|own| own.memory != u64::MAX)
     }

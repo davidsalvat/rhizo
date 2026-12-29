@@ -121,15 +121,55 @@ pub fn withdraw_pages(pages: &[rhizo_fs::Page]) {
     PAGES.with(|cache| pages.iter().for_each(|page| cache.withdraw(page)));
 }
 
+/// Who needs a [`frame_list`]: what memory it may come from beside what is free
+/// and the kernel's reserve down to a quarter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Needs {
+    /// A cell with a memory limit asked: nothing else.
+    Limited,
+    /// The host or another cell asked: what is kept loaded.
+    Open,
+    /// A cell that did not ask and would end without it: that too, and then
+    /// the rest of the reserve.
+    Unasked,
+}
+
+/// Every frame `each` calls for, in rising order, as a list asked for whole
+/// before it is filled (design D7 of `drop-only-what-serves`). `None` without
+/// room for it.
+pub(super) fn frame_list(whose: Needs, each: impl Fn(&mut dyn FnMut(u64))) -> Option<Vec<u64>> {
+    let mut frames = Vec::new();
+    loop {
+        let (mut n, room) = (0, frames.capacity());
+        each(&mut |phys| {
+            n += 1;
+            if n <= room {
+                frames.push(phys);
+            }
+        });
+        if n <= room {
+            frames.sort_unstable();
+            return Some(frames);
+        }
+        // Counted now; once more if another CPU loads a program meanwhile.
+        frames = memory::beside(|| {
+            let bytes = (n * size_of::<u64>()) as u64;
+            let asked = hold_past_limit(bytes);
+            let aside = asked.or_else(|| (whose != Needs::Limited).then(|| hold(bytes))?);
+            if aside.is_none() && whose != Needs::Unasked {
+                return None;
+            }
+            let mut list = Vec::new();
+            list.try_reserve_exact(n).ok().map(|()| list)
+        })?;
+    }
+}
+
 /// Tells whether a frame is of a public object, which every domain may
 /// share (design D21 of `add-cell-hierarchy`): one of `frames`, a published
 /// page of a file, or a read-only page of an executable the kernel keeps
-/// loaded (as they are now). With `None`, any frame.
-pub(super) fn public_frames(mut frames: Option<Vec<u64>>) -> impl FnMut(u64) -> bool + use<> {
-    if let Some(frames) = &mut frames {
-        frames.extend(image_frames());
-        frames.sort_unstable();
-    }
+/// loaded, those of `frames` in rising order. With `None`, any frame.
+pub(super) fn public_frames(frames: Option<Vec<u64>>) -> impl FnMut(u64) -> bool + use<> {
     move |phys| match &frames {
         Some(frames) => frames.binary_search(&phys).is_ok() || PAGES.with(|p| p.holds(phys)),
         None => true,
