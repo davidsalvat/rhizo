@@ -46,9 +46,11 @@ fn image(dir: &Path, file: &Path) -> Result {
     tar(&parts, file)
 }
 
-/// Runs the image's command, others of it, and one that cannot be placed,
-/// with `rhizo`, whose success and output it gives.
-pub(super) fn check(files: &Path, rhizo: &dyn Fn(&[&str]) -> Result<(bool, String)>) -> Result {
+/// Runs `rhizo` with some words: whether it succeeded, and what it said.
+type Rhizo<'a> = dyn Fn(&[&str]) -> Result<(bool, String)> + 'a;
+
+/// Runs the image's command, others of it, and one that cannot be placed.
+pub(super) fn check(files: &Path, rhizo: &Rhizo<'_>) -> Result {
     let file = files.join("image.tar");
     image(&files.join("image"), &file)?;
     let file = file.to_string_lossy();

@@ -743,8 +743,11 @@ fn cmd_down(dir: &Dir) -> Result<(), String> {
     Ok(())
 }
 
-/// The paths and contents of `run`'s `--file`s.
-fn files(run: &args::Run) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+/// A path in a cell, and what is there.
+type Put = (Vec<u8>, Vec<u8>);
+
+/// What `run`'s `--file`s put.
+fn files(run: &args::Run) -> Result<Vec<Put>, String> {
     let read = |(path, value): &(String, FileValue)| {
         let data = match value {
             FileValue::Text(text) => text.clone().into_bytes(),
