@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
     ktest_case!(promoted_cells_have_files_of_their_own),
+    ktest_case!(the_search_for_what_to_copy_stops),
     ktest_case!(promoted_cells_at_their_limit_are_kept),
     ktest_case!(a_promoted_cell_is_written_beside_and_killed_half_way),
     ktest_case!(a_moved_template_keeps_its_pages),
@@ -513,12 +514,6 @@ fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
     let mut a = spawn(&mut host, "scoped", args);
     until_asleep_with(&mut host, a, b"ready\n");
     assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
-    if origin == Origin::Fork {
-        for n in 0..300 {
-            // For the search to stop among: nothing of them is copied.
-            assert!(host.write_file(a, alloc::format!("/{n}").as_bytes(), b"x"));
-        }
-    }
     if origin == Origin::Gone {
         assert!(host.freeze(a));
         let copy = host.spawn_from_template(a, true, true).expect("copy");
@@ -537,16 +532,11 @@ fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
         WALK_NS.store(0, Ordering::Relaxed); // a block or a cell a part
     }
     assert!(host.kill(parent));
-    let (mut parts, mut in_files) = (0, 0);
-    while host.go_on_walks().is_some() {
-        host.step();
-        parts += 1;
-        in_files += usize::from(host.copying_files().is_some());
-    }
+    let places = places_stopped_at(&mut host);
     WALK_NS.store(ns, Ordering::Relaxed);
     assert!(
-        !by_parts || in_files > if origin == Origin::Fork { 2 } else { 256 },
-        "{in_files} of {parts} parts stopped in the files"
+        !by_parts || origin == Origin::Fork || places.len() >= 256,
+        "stopped at {places:?}"
     );
     assert_ne!(host.domain(a), host.domain(b));
     if let Some(id) = template {
@@ -564,6 +554,43 @@ fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
         });
         free.saturating_sub(memory::free_bytes())
     })
+}
+
+/// Goes on with the open walks to the end; the places in files its parts
+/// stopped at. The last stays once a cell is done, and counts once.
+fn places_stopped_at(host: &mut Host) -> Vec<(u32, usize)> {
+    let mut places = Vec::new();
+    while host.go_on_walks().is_some() {
+        host.step();
+        places.extend(host.copying_files());
+    }
+    places.dedup();
+    places
+}
+
+/// The search for what to copy stops too: among 512 blocks of a promoted
+/// cell's file that a template has, after 256 that nobody else has.
+fn the_search_for_what_to_copy_stops() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let parent = walks::root_for_many(&mut host);
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let a = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, a, b"ready\n");
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; 3 << 20]));
+    walks::place_kept(&mut host, a, parent, walks::limits(8, 0));
+    let template = host.fork(a, 1).expect("fork")[0];
+    assert!(host.freeze(template));
+    assert!(host.write_file(a, b"/go", b""));
+    host.wake(a);
+    until_asleep_with(&mut host, a, b"ready\nwritten\n");
+    walks::place_many(&mut host, parent);
+    let ns = WALK_NS.swap(0, Ordering::Relaxed);
+    assert!(host.kill(parent));
+    let places = places_stopped_at(&mut host);
+    WALK_NS.store(ns, Ordering::Relaxed);
+    let among = places.iter().filter(|p| p.0 == a && p.1 > 256).count();
+    assert!(among >= 8, "stopped at {places:?}");
 }
 
 /// A cell at its limit, and its fork, are kept at their parent's end: they
