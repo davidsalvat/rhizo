@@ -14,7 +14,7 @@
 
 use crate::client::Client;
 use crate::tree::{endpoint_rule, parse_rule};
-use rhizo_control::{Proto, Request, Rule};
+use rhizo_control::{Egress, Proto, Request, Rule};
 use std::net::Ipv4Addr;
 use xtask::vmm::Vmm;
 
@@ -258,6 +258,35 @@ pub fn text(r: &Rule) -> String {
     format!("{proto}:{a}.{b}.{c}.{d}/{}:{}-{}", r.prefix, r.lo, r.hi)
 }
 
+/// Why a cell of policy `egress` does not reach a name server at `at`, and
+/// what lets it, if so.
+pub fn no_dns(floor: Option<&Floor>, egress: &Egress, at: Ipv4Addr) -> Option<String> {
+    let to =
+        |r: &Rule| r.proto != Proto::Tcp && (r.lo..=r.hi).contains(&53) && within(at.octets(), r);
+    let rule = format!("udp:{at}/32:53");
+    let allowed = match egress {
+        Egress::None => false,
+        Egress::Rules(rules) => rules.iter().any(to),
+        Egress::Full => true,
+    };
+    if !allowed {
+        return Some(format!(
+            "its policy leaves it out: add {rule} to `--egress`"
+        ));
+    }
+    let [a, b, ..] = at.octets();
+    let always = at.is_private()
+        || at.is_loopback()
+        || at.is_link_local()
+        || a == 0
+        || a >= 240
+        || (a == 100 && b & 0xc0 == 64);
+    let denied = always || floor.is_some_and(|f| f.deny.iter().any(to));
+    let carved = floor.is_some_and(|f| f.carved.iter().any(to));
+    (denied && !carved)
+        .then(|| format!("the VM's deny floor holds it: `rhizo up --allow {rule}` takes it out"))
+}
+
 /// The rule that opens the model endpoint `endpoint` (`IP:PORT`) in the
 /// deny floor for the cell whose policy holds it, and no other (design D1
 /// of `floor-openings-per-cell`); without the mark if the floor carves it
@@ -437,5 +466,38 @@ mod tests {
         assert_eq!(Floor::decode(&empty.encode()), Some(empty));
         assert_eq!(Floor::decode("pid=1\n"), None, "a server that sent none");
         assert_eq!(Floor::decode("floor_deny=bad\nfloor_carved=\n"), None);
+    }
+
+    /// Design D1 of `add-images`: `--dns` opens nothing, and says so.
+    #[test]
+    fn a_name_server_out_of_reach_is_told() {
+        let rules = |r: &[&str]| Egress::Rules(r.iter().map(|r| parse_rule(r).unwrap()).collect());
+        let policy = "its policy leaves it out: add udp:9.9.9.9/32:53 to `--egress`";
+        let public = Ipv4Addr::new(9, 9, 9, 9);
+        let why = |egress: &Egress| no_dns(None, egress, public);
+        for closed in [
+            Egress::None,
+            rules(&["tcp:9.9.9.9/32:53", "udp:9.9.9.9/32:54", "udp:8.0.0.0/8:53"]),
+        ] {
+            assert_eq!(why(&closed).unwrap(), policy);
+        }
+        for open in [Egress::Full, rules(&["any:9.9.0.0/16:1-100"])] {
+            assert_eq!(why(&open), None);
+        }
+        // QEMU's own, in the floor of every VM until it is carved out.
+        let qemu = Ipv4Addr::new(10, 0, 2, 3);
+        let floored = "the VM's deny floor holds it: `rhizo up --allow udp:10.0.2.3/32:53` takes \
+                       it out";
+        assert_eq!(no_dns(None, &Egress::Full, qemu).unwrap(), floored);
+        let floor = |given: &str| {
+            options(given)
+                .unwrap()
+                .floor(Vmm::QemuMicrovm, &[])
+                .unwrap()
+        };
+        let carved = floor("--allow udp:10.0.2.3/32:53");
+        assert_eq!(no_dns(Some(&carved), &Egress::Full, qemu), None);
+        let denied = floor("--deny 9.0.0.0/8");
+        assert!(no_dns(Some(&denied), &Egress::Full, public).is_some());
     }
 }

@@ -150,6 +150,21 @@ Commands:
                              Lets --publish take an address other machines
                              reach (0.0.0.0:8080:80): nothing encrypts or
                              authenticates what they send
+  run --image <file> [options] [-- args...]
+                             Start a cell of a container image saved in a
+                             file (`docker save`, or an OCI layout in a tar
+                             archive). A file is as trusted as where it is
+                             from: nothing in it says who made it. Args go
+                             in place of the image's CMD. The program runs
+                             alone, as user 0, with no USER, EXPOSE, VOLUME
+                             or HEALTHCHECK of the image kept; the options
+                             are `run`'s, but not --accel, --volume,
+                             --modules, --builder and --cpu-profile
+      --entrypoint <program> Start this in place of the image's ENTRYPOINT
+                             and CMD, for one that is a shell script: a cell
+                             runs one program
+      --dns <address>        A name server for the cell (none by default);
+                             its --egress has to allow it too
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -506,6 +521,8 @@ pub struct Run {
     pub cpu_profile: rhizo_control::CpuProfile,
     /// Ports of the host for ports of it (change `publish-ports`).
     pub publish: crate::publish::Publish,
+    /// The saved image it is of, instead of a template (`add-images`).
+    pub image: Option<crate::image::run::Image>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1859,6 +1876,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
     };
     let (mut accel, mut label) = (None, String::from("chat"));
     let mut budget = default_accel_budget();
+    let mut image = crate::image::run::Image::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if run.publish.option(arg, &mut it)? {
@@ -1888,6 +1906,13 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             }
             "--volume" => run.volumes.push(crate::volume::given(&value("--volume")?)?),
             "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
+            "--image" => image.file = PathBuf::from(value("--image")?),
+            "--entrypoint" => image.entrypoint = Some(value("--entrypoint")?),
+            "--dns" => {
+                let server = value("--dns")?;
+                let bad = |_| format!("--dns {server}: expected an address, A.B.C.D");
+                image.dns.push(server.parse().map_err(bad)?);
+            }
             "--detach" | "-d" => run.detach = true,
             "--builder" => run.builder = true,
             "--cpu-profile" => {
@@ -1934,6 +1959,14 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             word => run.args.push(word.into()),
         }
     }
+    if !image.file.as_os_str().is_empty() {
+        of_image(&mut run, accel.is_some())?;
+        run.image = Some(image);
+        return Ok(run);
+    }
+    if image != Default::default() {
+        return Err("--entrypoint and --dns are for `run --image`".into());
+    }
     if run.template.is_empty() {
         return Err("usage: rhizo run <template> [options] [-- args...]".into());
     }
@@ -1969,6 +2002,34 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
     Ok(run)
 }
 
+/// Checks `run`, of a saved image: no word before `--` is a template's name,
+/// and nothing is asked for that a template's copy does not take.
+fn of_image(run: &mut Run, accel: bool) -> Result<(), String> {
+    let none = |given: bool, what: &str| match given {
+        true => Err(format!("{what} does not go with --image yet")),
+        false => Ok(()),
+    };
+    none(accel, "--accel")?;
+    none(!run.volumes.is_empty(), "--volume")?;
+    none(run.modules.is_some(), "--modules")?;
+    none(run.builder, "--builder")?;
+    none(
+        run.cpu_profile != rhizo_control::CpuProfile::Host,
+        "--cpu-profile",
+    )?;
+    none(
+        run.model.is_some() || run.transcript,
+        "python-agent's --model or --transcript",
+    )?;
+    if run.llm.is_some() && !run.place.egress.as_ref().is_some_and(|e| e.model) {
+        return Err("--llm names the endpoint of --egress model".into());
+    }
+    if !run.template.is_empty() {
+        run.args.insert(0, std::mem::take(&mut run.template));
+    }
+    run.publish.check()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1980,6 +2041,43 @@ mod tests {
 
     fn command(words: &str) -> Command {
         parse_words(words).expect("parses").command
+    }
+
+    /// `rhizo run --image` (design D1 of `add-images`).
+    #[test]
+    fn an_image_takes_the_words_of_a_run() {
+        let run = |words: &str| match command(&format!("run --image a.tar {words}")) {
+            Command::Run(run) => run,
+            other => panic!("{other:?}"),
+        };
+        let r = run("--entrypoint node --dns 1.1.1.1 --dns 9.9.9.9 --env A=1 app -- -v");
+        let image = r.image.unwrap();
+        assert_eq!(image.file, PathBuf::from("a.tar"));
+        assert_eq!(image.entrypoint.as_deref(), Some("node"));
+        let servers: Vec<String> = image.dns.iter().map(|a| a.to_string()).collect();
+        assert_eq!(servers, ["1.1.1.1", "9.9.9.9"]);
+        assert_eq!(
+            (r.args, r.template),
+            (vec!["app".into(), "-v".into()], String::new())
+        );
+        let refused = |words: &str, error: &str| {
+            assert_eq!(parse_words(&format!("run {words}")).unwrap_err(), error);
+        };
+        for (words, what) in [
+            ("--accel fake:infer", "--accel"),
+            ("--volume data:/data", "--volume"),
+            ("--modules m.toml", "--modules"),
+            ("--builder", "--builder"),
+            ("--cpu-profile baseline", "--cpu-profile"),
+        ] {
+            let error = format!("{what} does not go with --image yet");
+            refused(&format!("--image a.tar {words}"), &error);
+        }
+        let name = "--dns one.one: expected an address, A.B.C.D";
+        refused("--image a.tar --dns one.one", name);
+        let only = "--entrypoint and --dns are for `run --image`";
+        refused("hello --entrypoint x", only);
+        refused("hello --dns 1.1.1.1", only);
     }
 
     #[test]
