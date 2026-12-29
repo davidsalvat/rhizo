@@ -628,6 +628,14 @@ offers: `cell.switch_ns`, `cell.switch_untagged_ns`, `cell.run_us` and
 `cell.spawn_us` hold the medians of three runs (51492762035, 51501434425
 and 51504793977), not the five of a learned class. Their gates stayed.
 
+`cell.save_diff_us`, `laptop.resume_us` and
+`workload.agent_suspend_resume_us` were lowered by hand, here and in the
+default, once main had long read far less: the medians of the class's first
+five runs since #979 (52294823473, 52320374758, 52368114152, 52377318518 and
+52420423508). The gate of the last went from 6 to 11 %, twice the spread of
+those runs. The class got its own p99 values on Cloud Hypervisor then
+(`density.sched_p99_us`, `density.wake_p99_us`).
+
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first
 run that recorded its runner landed on it, an `Intel(R) Xeon(R) 6975P-C`
@@ -641,8 +649,17 @@ median of the `intel-xeon-6975p-c` runs (`cell.run_us`, the agent turns,
 runs, as the default stores a median; the threshold is the default's.
 `cell.suspend_us` is there too, lower than the default: the class runs it
 faster since the suspends come before the exports (design D5 of
-`report-what-stays-free`). Everything else on that class gates against
-the default.
+`report-what-stays-free`). It also holds its own `cell.save_diff_us`,
+`cell.spawn_us`, `cell.resume_touch_us`, `laptop.resume_us`,
+`workload.agent_suspend_resume_us`, `workload.dynamic_run_us` and the p50 and
+p99 of `density.sched` and `density.wake`: medians of five runs (52300219422,
+52335616465, 52393730756, 52395062130 and 52420779955), but for the two p99
+on Cloud Hypervisor, set higher so that twice the spread of the five fits.
+Everything else on that class gates against the default.
+
+The default's p99 of `density.sched` and `density.wake` judge unknown classes
+only: they are the highest that main read on any class from run 52294823473
+to 52447837665.
 
 ### Figures with two levels (change `gate-lowest-boot`)
 
