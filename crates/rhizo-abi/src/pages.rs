@@ -109,6 +109,16 @@ impl PageCache {
         self.len() < before
     }
 
+    /// Builds the maps anew from their entries, all of which stay, and
+    /// returns how many there are: the heap blocks the maps take then depend
+    /// only on that, not on what came and went beside them. For tests that
+    /// count the kernel's.
+    pub fn settle(&mut self) -> usize {
+        self.pages = core::mem::take(&mut self.pages).into_iter().collect();
+        self.frames = core::mem::take(&mut self.frames).into_iter().collect();
+        self.pages.len() + self.frames.len()
+    }
+
     /// The frame of published `page`, with one reference for the caller, and
     /// whether it was written now: it is again if it gave way and the page
     /// is still pinned. `None` for any other page, without memory in

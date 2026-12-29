@@ -46,13 +46,16 @@ pub(super) const ALL: &[TestCase] = &[
 /// the heap's live allocations; measured with no image kept loaded (spec
 /// `cells`, image cache: those frames are the kernel's until dropped), the
 /// file system cells without files share already built (once, on first
-/// use: its allocations are the kernel's from then on) and no connection
-/// through the card still closing ([`settle_wire`]).
+/// use: its allocations are the kernel's from then on), no connection
+/// through the card still closing ([`settle_wire`]) and the maps of
+/// published pages built anew, each of their entries counted as well: how
+/// many blocks they take depends on what came and went in them.
 pub(super) fn memory_balance() -> (u64, usize) {
     settle_wire();
     crate::cell::drop_images();
     drop(crate::cell::no_files());
-    (free_or_in_heap(), crate::heap::stats().live)
+    let entries = crate::cell::settle_pages();
+    (free_or_in_heap(), crate::heap::stats().live + entries)
 }
 
 /// Waits until every connection through the network card has finished
