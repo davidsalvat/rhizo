@@ -327,6 +327,16 @@ impl Tables {
         added
     }
 
+    /// What [`rhizo_put`](Self::rhizo_put) at `place` adds to the
+    /// [`names`](Self::names) of files that have `/run/rhizo`.
+    pub fn rhizo_put_cost(&self, place: Place<'_>) -> u64 {
+        let (sub, name) = place.split();
+        let missing = |sub: &&[u8]| self.rhizo.is_none_or(|r| self.step(r, sub).is_err());
+        let names = [Some(name), sub.filter(missing)];
+        let cost = |n: &[u8]| NAME_COST + n.len() as u64;
+        names.into_iter().flatten().map(cost).sum()
+    }
+
     /// Whether an entry can be put in subdirectory `sub` of `/run/rhizo`, or
     /// in `/run/rhizo` itself: every directory there is on the way to it is
     /// asked for at once. Nothing is looked up for a change that is not

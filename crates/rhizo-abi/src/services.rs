@@ -39,6 +39,15 @@ pub trait Services: Console {
     /// is short, what it holds beyond the limits (connections still
     /// closing) gives way.
     fn make_room(&mut self) {}
+    /// The cell prints `bytes` in this call: room for them is made now,
+    /// before the call holds the sockets, where the kernel may wait for
+    /// it (change `wait-for-promised-room`).
+    fn expect_output(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
+    /// The call ends short of what it [expected](Self::expect_output) to
+    /// print: room it did not use goes back.
+    fn less_output(&mut self) {}
     /// The memory cells share in bytes, for `sysinfo` (fixed at boot).
     fn memory(&mut self) -> u64 {
         0

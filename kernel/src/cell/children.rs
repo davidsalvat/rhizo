@@ -391,9 +391,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Cell(by), Object::Cell(id), ask)
         });
         let entry = control.map_err(cap_errno).and_then(|g| {
-            match self.change_files(by, |l| {
-                l.fs.rhizo_put(Place::Cell(name.as_bytes()), Kept::Grant(g))
-            }) {
+            match self.put_entry(by, Place::Cell(name.as_bytes()), Kept::Grant(g)) {
                 Some(Ok(())) => Ok(()),
                 put => {
                     // The handle on the child goes with it.
@@ -426,15 +424,16 @@ impl Host {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
         shut_channels(&[id]);
-        Self::discard(child);
+        // Its limit goes back while its meter still has it.
         self.leave_child(child);
+        Self::discard(child);
     }
 }
 
 /// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes
 /// with the child if that fails.
 pub(super) fn put(child: &mut Live, (place, kept): (Place<'_>, Kept)) -> Result<(), u16> {
-    match change(child, |l| l.fs.rhizo_put(place, kept)) {
+    match put_entry(child, place, kept) {
         Ok(()) => Ok(()),
         Err(e) => {
             if let Kept::Socket(h) = kept {

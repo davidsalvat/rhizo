@@ -474,6 +474,18 @@ impl Volume {
 #[derive(Debug, Clone)]
 pub struct Subtree(Vec<Arc<Inode>>);
 
+impl Subtree {
+    /// What a mount of it adds to the [`names`](Tables::names) of the files
+    /// it is mounted in, but its mount point's.
+    pub fn names(&self) -> u64 {
+        let names = |i: &Arc<Inode>| match &i.node {
+            Node::Dir { entries, .. } => names_of(entries),
+            node => links::target_of(node),
+        };
+        self.0.iter().map(names).sum()
+    }
+}
+
 /// Where a view is mounted, and what it is.
 #[derive(Debug, Clone)]
 pub(crate) struct Mount {
