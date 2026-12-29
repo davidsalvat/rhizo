@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        n: [1, 2, 3, 4, 5, 6]
     env:
       RHIZO_NODE: "1"
     steps:
@@ -26,16 +26,16 @@ jobs:
           sources: "true"
       - run: |
           sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo > host.txt; uname -r >> host.txt
-          git worktree add -f ../A 2174d5e; git worktree add -f ../B 6f2de8f; git worktree add -f ../C 6f2de8f
-          (cd ../C && git apply "$GITHUB_WORKSPACE/probe/suspend.patch")
-          for k in A B C; do python3 probe/harness.py ../$k; mkdir -p ../$k/target; cp -r target/cpython target/tools ../$k/target/ 2>/dev/null || true; done
-          for i in $(seq 9); do
-            case $((i % 3)) in 1) o="A B C";; 2) o="B C A";; 0) o="C A B";; esac
+          git worktree add -f ../A d7d6c1d; git worktree add -f ../B d7d6c1d
+          (cd ../B && git apply "$GITHUB_WORKSPACE/probe/low.patch")
+          for k in A B; do mkdir -p ../$k/target; cp -r target/cpython target/tools ../$k/target/ 2>/dev/null || true; done
+          for i in $(seq 4); do
+            case $(( (i + ${{ matrix.n }}) % 2 )) in 1) o="A B";; 0) o="B A";; esac
             for k in $o; do
-              [ $SECONDS -gt 5400 ] && continue
+              [ $SECONDS -gt 5000 ] && continue
               echo "RUN $i $k $SECONDS" | tee -a out.txt
               (cd ../$k && cargo xtask --arch x86_64 bench --env ci --output r.json) > one.log 2>&1 || echo "exit $?" >> out.txt
-              grep -a '^PROBE' one.log >> out.txt || tail -30 one.log | tee -a out.txt
+              mv ../$k/r.json r-$k-$i.json || tail -30 one.log | tee -a out.txt
             done
           done
       - uses: actions/upload-artifact@v4
@@ -46,4 +46,5 @@ jobs:
             host.txt
             out.txt
             one.log
+            r-*.json
           retention-days: 7
