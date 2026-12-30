@@ -2185,12 +2185,19 @@ impl Fair {
 
     /// The queued cell at `i`, new in its domain, enters its lane on `cpu`.
     fn enter(&mut self, i: usize, cpu: usize, arrival: u64) {
+        self.settle(i, cpu);
+        self.queue_at(i, cpu, self.cells[i].key, arrival);
+    }
+
+    /// The cell at `i`, queued on `cpu`, counts there, by its lane's clock.
+    fn settle(&mut self, i: usize, cpu: usize) {
         if self.cells[i].on != cpu as u32 {
             self.shift(i, self.cells[i].on, cpu as u32);
         }
         (self.cells[i].on, self.cells[i].runs) = (cpu as u32, NOWHERE);
-        self.move_to(i, cpu);
-        self.queue_at(i, cpu, self.cells[i].key, arrival);
+        if self.cells[i].home != cpu as u32 {
+            self.move_to(i, cpu);
+        }
     }
 
     /// Puts what is queued in domain `d`'s lane on `cpu` in its place again:
@@ -2209,11 +2216,14 @@ impl Fair {
                 self.clocks[cpu].strays.push((slot.arrival, slot.key));
                 return false;
             };
-            let m = &self.cells[i];
-            if (m.dom, m.on) != (d as u32, cpu as u32) {
+            if self.cells[i].dom != d as u32 {
                 self.enter(i, cpu, slot.arrival);
                 return false;
             }
+            // Or it left the domain, and came back.
+            slot.cell = i as u32;
+            self.settle(i, cpu);
+            let m = &self.cells[i];
             queued += m.account.share;
             slot.finish = m.account.finish();
             true
@@ -2222,11 +2232,7 @@ impl Fair {
             self.clocks[cpu].strays.sort_unstable();
         }
         let lane = &mut self.domains[d].lanes[cpu];
-        for slot in core::mem::replace(&mut lane.heap, heap) {
-            queued += self.cells[slot.cell as usize].account.share;
-            lane.heap.push(slot);
-        }
-        lane.queued = queued;
+        (lane.heap, lane.queued) = (heap, queued);
         lane.order();
     }
 
@@ -3051,10 +3057,11 @@ mod fair_shares {
         }
     }
 
-    /// Learning every queue again changes nothing: what was learnt of the
-    /// changes alone is all there is. (But for the place of those `worked`
+    /// Learning the changes since the last time gives what learning every
+    /// queue again does. (But for the place of those `worked`
     /// for while they were queued, which is only learnt with a change.)
     fn learnt_whole(s: &mut Scheduler<u32, Fair>, worked: &BTreeSet<u32>) {
+        let mut again = s.clone();
         s.refresh();
         let seen = |s: &mut Scheduler<u32, Fair>| {
             let f = s.shares();
@@ -3114,7 +3121,6 @@ mod fair_shares {
             all.push(alloc::format!("{} work", f.working));
             all
         };
-        let mut again = s.clone();
         (again.shares().dirty, again.shares().whole) = (true, true);
         again.refresh();
         for (one, all) in seen(s).iter().zip(&seen(&mut again)) {
@@ -3131,7 +3137,7 @@ mod fair_shares {
         fn lanes_follow_the_queues(
             cpus in 1usize..5,
             entries in 1u32..12,
-            ops in proptest::collection::vec(op(), 1..300),
+            ops in proptest::collection::vec((op(), any::<bool>()), 1..300),
         ) {
             let mut s = Scheduler::fair(cpus);
             for e in 0..entries {
@@ -3142,7 +3148,8 @@ mod fair_shares {
             let mut running: Vec<Option<u32>> = alloc::vec![None; cpus];
             let mut worked = BTreeSet::new();
             let mut now = 0;
-            for op in ops {
+            // Several changes may come before they are learnt.
+            for (op, learn) in ops {
                 match op {
                     Op::Take(c) if c < cpus && running[c].is_none() => {
                         let due = s.next_wake().is_some_and(|t| t <= now);
@@ -3195,8 +3202,10 @@ mod fair_shares {
                     }
                     _ => {}
                 }
-                parts_add_up(&mut s);
-                learnt_whole(&mut s, &worked);
+                if learn {
+                    learnt_whole(&mut s, &worked);
+                    parts_add_up(&mut s);
+                }
             }
             let held = running.iter().flatten().count();
             prop_assert_eq!(s.len() + held, entries as usize);

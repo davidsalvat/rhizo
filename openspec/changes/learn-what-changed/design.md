@@ -22,7 +22,8 @@ another weight. Then, before the next turn:
 
 1. Of a domain whose cells changed, each queued cell gets its place in the order
    again, by its account now. One of another domain now enters that one's
-   order; one that no cell is known for runs first, as before.
+   order; one that no cell is known for runs first, as before; and one that
+   left the domain and came back meanwhile starts there as a new one.
 2. The weight of each domain noted is parted anew among the CPUs.
 3. A domain without cells leaves the CPUs' lists, and its place is free.
 
@@ -35,8 +36,8 @@ leave one by one that looking for each costs more than learning all. Both go
 through the same code as before.
 
 The result is the same either way. `lanes_follow_the_queues` compares the two
-after every step of its random runs: accounts, parts, loads and the order of
-each queue.
+after one or more steps of its random runs, from the same state: accounts,
+parts, loads and the order of each queue.
 
 ## D4. Memory
 
