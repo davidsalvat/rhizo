@@ -21,8 +21,11 @@ pub(super) const ALL: &[TestCase] = &[
 const MIB: u64 = 1 << 20;
 
 /// The nanoseconds the kernel's work for a cell lasts at least: far more than
-/// the cell needs to ask and to read the answer.
-const MUCH: u64 = 200_000_000;
+/// the cell runs to ask and to read the answer, on a busy host too.
+const MUCH: u64 = 1_000_000_000;
+
+/// Tries at a cell that ends before the work for it does.
+const TRIES: usize = 20;
 
 /// Counted, but never used up.
 const COUNTED: u64 = 1 << 40;
@@ -150,12 +153,12 @@ fn a_request_counts_against_the_cap() {
     assert!(host.set_limits(parent, ROOT, 4));
     let [id, child] = [(); 2].map(|()| spawn(&mut host, "asker", &[b"each-wake"]));
     let mut capped = Spec {
-        cpu_max: 100,
+        cpu_max: 250,
         ..below(1)
     };
     host.adopt(id, parent, capped.clone(), Actor::Host)
         .expect("placed");
-    capped.cpu_max = 50;
+    capped.cpu_max = 100;
     capped.limits = Limits {
         memory: 3 * MIB,
         cpu_ns: COUNTED / 16,
@@ -182,9 +185,9 @@ fn a_request_counts_against_the_cap() {
     assert!(host.cap_holds(child), "held with the one above it");
     assert_eq!(host.cpu_ns(child), Some(used[1]), "within its own cap");
     host.run(|h| h.has_output(id) && h.has_output(child));
-    // Of each 100 ms, 10 are paid.
+    // Of each 100 ms, 25 are paid: 4 s in all, one of them while it worked.
     let held = now_ns() - from;
-    assert!(held > MUCH * 5, "held for {held} ns");
+    assert!(held > 2 * MUCH, "held for {held} ns");
     for id in [child, id] {
         assert_eq!(host.output(id), Some(&b"answered 0\n"[..]), "answered");
         assert!(host.kill(id));
@@ -194,7 +197,9 @@ fn a_request_counts_against_the_cap() {
 
 /// The same requirement: a cell that ends while its request is answered has
 /// paid for it: its domain has. The cell ends once it has the answer, which
-/// is made before the rest of that work.
+/// is made before the rest of that work. What it ran itself is taken away:
+/// what is left of its domain's time is the work done for it after its end,
+/// and nothing if it ended later, which is only tried again.
 fn a_request_of_a_cell_that_ends_is_its_domains() {
     if crate::smp::count() == 1 {
         return; // no other CPU runs the cell meanwhile
@@ -204,25 +209,32 @@ fn a_request_of_a_cell_that_ends_is_its_domains() {
     assert!(host.set_limits(root, ROOT, 4));
     let capped = keep_weights(&mut host);
     host.run(|h| h.asleep(root) && h.asleep(capped));
-    let id = spawn(&mut host, "asker", &[b"goes"]);
-    host.adopt(id, root, below(0), Actor::Host).expect("placed");
-    host.grant_kernel(id, kernel::CHANNEL)
-        .expect("kernel endpoint");
-    drag_work_for(id, MUCH);
-    last_look();
-    let before = host.charged_ns(root).expect("shared by weight");
-    let mut answered = false;
-    host.run(|h| {
-        let look = last_look();
-        assert_eq!(look.refused, 0, "a channel was made");
-        answered |= look.cells().contains(&id);
-        h.finished(id).is_some()
-    });
-    drag_work_for(0, 0);
-    assert!(answered, "its request was looked at");
-    let ended = host.finished(id).map(|f| f.ending);
-    assert_eq!(ended, Some(Ending::Exit(0)), "with its answer");
-    let charged = host.charged_ns(root).expect("by weight") - before;
+    let mut charged = 0;
+    for _ in 0..TRIES {
+        let id = spawn(&mut host, "asker", &[b"goes"]);
+        host.adopt(id, root, below(0), Actor::Host).expect("placed");
+        host.grant_kernel(id, kernel::CHANNEL)
+            .expect("kernel endpoint");
+        drag_work_for(id, MUCH);
+        last_look();
+        let before = host.charged_ns(root).expect("shared by weight");
+        let mut answered = false;
+        host.run(|h| {
+            let look = last_look();
+            assert_eq!(look.refused, 0, "a channel was made");
+            answered |= look.cells().contains(&id);
+            h.finished(id).is_some()
+        });
+        drag_work_for(0, 0);
+        assert!(answered, "its request was looked at");
+        let ended = host.take_finished().pop().expect("ended");
+        assert_eq!(ended.ending, Ending::Exit(0), "with its answer");
+        let all = host.charged_ns(root).expect("by weight") - before;
+        charged = all.saturating_sub(ended.cpu_ns);
+        if charged >= MUCH {
+            break;
+        }
+    }
     assert!(charged >= MUCH, "{charged} ns");
     assert!(host.kill(capped) && host.kill(root));
 }
