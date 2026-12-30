@@ -275,6 +275,9 @@ pub(super) fn python() -> Option<(u64, u64)> {
 /// Measures one runtime of the script; `None` when it was not packed.
 pub(super) type Measure = fn() -> Option<Javascript>;
 
+/// Copies of a warm template whose memory is measured.
+const COPIES: u64 = 10;
+
 /// The figures of a JavaScript runtime ([`javascript`]).
 pub(super) struct Javascript {
     /// Nanoseconds from a spawn, and from a copy, to the end.
@@ -286,7 +289,8 @@ pub(super) struct Javascript {
     /// `mark-zero-pages`).
     pub looked: u64,
     /// Bytes the first cell took once warm, its files' pages included, and
-    /// ten copies of it more, each of which answered.
+    /// [`COPIES`] copies of it more, each of which answered (0 where no
+    /// metric reads them).
     pub cell: u64,
     pub copies: u64,
 }
@@ -299,7 +303,8 @@ pub(super) fn node(jit: bool) -> Option<Javascript> {
         false => &[b"/usr/bin/node", b"--jitless", b"/app/demo.js", b"wait"],
         true => &[b"/usr/bin/node", b"/app/demo.js", b"wait"],
     };
-    Some(javascript(&node_files()?, argv, &[]))
+    let copies = if jit { 0 } else { COPIES };
+    Some(javascript(&node_files()?, argv, &[], copies))
 }
 
 /// The same script compiled ahead of time by Bun (change
@@ -311,14 +316,19 @@ pub(super) fn bun() -> Option<Javascript> {
         b"BUN_JSC_structureHeapSizeInKB=8192",
         b"BUN_JSC_markedBlockCageSizeInMB=64",
     ];
-    Some(javascript(&bun_files()?, &[b"/app/demo", b"wait"], &envp))
+    Some(javascript(
+        &bun_files()?,
+        &[b"/app/demo", b"wait"],
+        &envp,
+        COPIES,
+    ))
 }
 
 /// `argv`, whose last word is `wait`, spawned cold from `files` (`ld.so`, the
 /// runtime's start-up, warm-up, answer, exit), and forked from a template
 /// frozen after its warm-up. Medians over 7 rounds, after a first spawn that
-/// fills the page cache.
-fn javascript(files: &Fs, argv: &[&[u8]], envp: &[&[u8]]) -> Javascript {
+/// fills the page cache. Then the memory of `copies` copies.
+fn javascript(files: &Fs, argv: &[&[u8]], envp: &[&[u8]], copies: u64) -> Javascript {
     const ROUNDS: usize = 7;
     let script = argv.len() - 1; // without `wait`
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
@@ -383,7 +393,18 @@ fn javascript(files: &Fs, argv: &[&[u8]], envp: &[&[u8]]) -> Javascript {
     let looked = prof::stop().count(Count::ZeroLooks) * FRAME_SIZE;
     cold.sort_unstable();
     warm.sort_unstable();
-    // Ten copies that answered and wait.
+    let mut figures = Javascript {
+        cold: cold[ROUNDS / 2],
+        warm: warm[ROUNDS / 2],
+        flips,
+        looked,
+        cell,
+        copies: 0,
+    };
+    if copies == 0 {
+        return figures;
+    }
+    // Copies that answered and wait.
     let answer = host.finished(id).expect("ended").output.clone();
     let answer = answer.trim_ascii_end();
     host.finished.clear();
@@ -392,21 +413,15 @@ fn javascript(files: &Fs, argv: &[&[u8]], envp: &[&[u8]]) -> Javascript {
     warmed_up(&mut host, template);
     assert!(host.freeze(template));
     let free = memory::free_bytes();
-    for _ in 0..10 {
+    for _ in 0..copies {
         let id = host
             .spawn_from_template(template, true, false)
             .expect("fork");
         host.run_to_pause(id, answer, Pause::Waits)
             .unwrap_or_else(|why| panic!("{why}"));
     }
-    Javascript {
-        cold: cold[ROUNDS / 2],
-        warm: warm[ROUNDS / 2],
-        flips,
-        looked,
-        cell,
-        copies: free - memory::free_bytes(),
-    }
+    figures.copies = free - memory::free_bytes();
+    figures
 }
 
 /// Runs live cell `id` into its pause after `warm`.
