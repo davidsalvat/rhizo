@@ -39,7 +39,7 @@ jobs:
               sub('../T/kernel/src/workloads.rs','    let idle_ms = opts.secs.unwrap_or(2) as u64 * 1000;\n    let start = memory::free_bytes();\n    let ip = ','''    let mut live: Vec<u32> = Vec::new();
               for i in 0..400usize {
                   live.push(host.spawn(test_image("idle"), &[b"idle"], true, false).expect("spawn"));
-                  for _ in 0..4 { host.step(); }
+                  while !host.waits(live[live.len() - 1]) { host.step(); }
                   if live.len() > 24 {
                       let id = live.swap_remove(i * 7 % 24);
                       assert!(host.kill(id));
