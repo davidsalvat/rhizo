@@ -7,14 +7,14 @@ impl Tables {
     /// [`FD_MAX`]) and sockets (`ENFILE` past it). Descriptors already open
     /// stay open. Not encoded: the kernel sets them from the cell's quota.
     pub fn set_limits(&mut self, files: usize, sockets: usize) {
-        self.own.fd_limit = files.min(FD_MAX);
+        self.own.fd_limit = files.min(FD_MAX) as u32;
         self.socket_limit = sockets;
     }
 
     /// The limits [`set_limits`](Self::set_limits) set: descriptors and
     /// sockets ([`FD_MAX`] and [`SOCKETS_DEFAULT`] until set).
     pub fn limits(&self) -> (usize, usize) {
-        (self.own.fd_limit, self.socket_limit)
+        (self.own.fd_limit as usize, self.socket_limit)
     }
 
     pub(super) fn inode(&self, ino: Ino) -> &Inode {
