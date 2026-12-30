@@ -52,6 +52,8 @@ pub enum Only {
     Dataset,
     /// The Node.js workload (change `add-node-workload`).
     Node,
+    /// The same script compiled by Bun (change `add-bun-workload`).
+    Bun,
     /// The control plane's figures (change `measure-control-path`).
     Control,
 }
@@ -168,11 +170,12 @@ impl Options {
                         "server" => Only::Server,
                         "dataset" => Only::Dataset,
                         "node" => Only::Node,
+                        "bun" => Only::Bun,
                         "control" => Only::Control,
                         other => {
                             return Err(format!(
                                 "unknown workload `{other}` (expected laptop, server, dataset, \
-                                 node or control)"
+                                 node, bun or control)"
                             ));
                         }
                     });
@@ -635,6 +638,8 @@ fn measure(opts: &Options) -> Result<Results> {
             crate::profile::measure_icount(&mut metrics, &mut skipped)?;
         } else if opts.workload == Some(Only::Node) {
             measure_runtime(opts, &mut metrics, &mut skipped, &NODE)?;
+        } else if opts.workload == Some(Only::Bun) {
+            measure_runtime(opts, &mut metrics, &mut skipped, &BUN)?;
         } else if opts.workload == Some(Only::Control) {
             crate::control::measure(&opts.vmms, opts.accel, &mut metrics, &mut skipped)?;
         } else {
@@ -719,6 +724,7 @@ fn measure(opts: &Options) -> Result<Results> {
     }
     measure_cells(opts, &mut metrics, &mut skipped)?;
     measure_runtime(opts, &mut metrics, &mut skipped, &NODE)?;
+    measure_runtime(opts, &mut metrics, &mut skipped, &BUN)?;
     measure_runtime(opts, &mut metrics, &mut skipped, &NUMPY)?;
     crate::control::measure(&opts.vmms, opts.accel, &mut metrics, &mut skipped)?;
     crate::profile::measure(opts, &mut metrics, &mut skipped)?;
@@ -1592,10 +1598,21 @@ struct Runtime {
 const NODE: Runtime = Runtime {
     feature: "node",
     name: "node",
-    parse: parse_node_line,
-    extra: parse_node_jit_line,
+    parse: |output| parse_cold_warm(output, "rhizo-node"),
+    extra: parse_node_extra,
     title: "Node.js",
     unavailable: crate::node_unavailable_reason,
+    memory_mib: crate::NODE_MEMORY_MIB,
+};
+
+/// The Node.js script compiled by Bun (change `add-bun-workload`).
+const BUN: Runtime = Runtime {
+    feature: "bun",
+    name: "bun",
+    parse: |output| parse_cold_warm(output, "rhizo-bun"),
+    extra: parse_bun_extra,
+    title: "Bun",
+    unavailable: crate::bun_unavailable_reason,
     memory_mib: crate::NODE_MEMORY_MIB,
 };
 
@@ -1706,26 +1723,20 @@ fn measure_runtime(
     Ok(())
 }
 
-/// `(cold_ns, warm_ns)` of the `rhizo-node` line of a Node.js `bench-cell`
+/// `(cold_ns, warm_ns)` of the line `line` of a runtime's `bench-cell`
 /// kernel.
-fn parse_node_line(output: &str) -> Option<(u64, u64)> {
-    let line = output.lines().find(|l| l.starts_with("rhizo-node "))?;
-    let field = |key: &str| -> Option<u64> {
-        line.split_whitespace()
-            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))?
-            .parse()
-            .ok()
-    };
+fn parse_cold_warm(output: &str, line: &str) -> Option<(u64, u64)> {
+    let field = |key| crate::profile::field(output, line, key);
     Some((field("cold_ns")?, field("warm_ns")?))
 }
 
-/// The metrics of the `rhizo-node-jit` line of a Node.js `bench-cell`
-/// kernel: Node.js with its JIT, cold and warm, and the changes of
-/// write-or-execute pages in one cold run (change `node-jit`). First what
-/// `rhizo-node` says one warm turn read of the memory it gave up (change
-/// `mark-zero-pages`).
-fn parse_node_jit_line(output: &str) -> Vec<(&'static str, &'static str, f64)> {
-    let read = crate::profile::field(output, "rhizo-node", "advice_bytes");
+/// The further metrics of a Node.js `bench-cell` kernel: of its line
+/// `rhizo-node`, what one warm turn read of the memory it gave up (change
+/// `mark-zero-pages`) and the memory of a cell and of ten copies (change
+/// `add-bun-workload`); of `rhizo-node-jit`, Node.js with its JIT, cold and
+/// warm, and the changes of write-or-execute pages in one cold run (change
+/// `node-jit`).
+fn parse_node_extra(output: &str) -> Vec<(&'static str, &'static str, f64)> {
     let field = |key| crate::profile::field(output, "rhizo-node-jit", key);
     let jit = match (field("cold_ns"), field("warm_ns"), field("flips")) {
         (Some(cold), Some(warm), Some(flips)) => vec![
@@ -1735,8 +1746,38 @@ fn parse_node_jit_line(output: &str) -> Vec<(&'static str, &'static str, f64)> {
         ],
         _ => Vec::new(),
     };
-    let read = read.map(|n| ("workload.node_advice_bytes", "bytes", n as f64));
-    read.into_iter().chain(jit).collect()
+    let memory = [
+        ("advice_bytes", "workload.node_advice_bytes"),
+        ("cell_bytes", "workload.node_cell_bytes"),
+        ("copies_bytes", "workload.node_copies_bytes"),
+    ];
+    let memory = bytes_of(output, "rhizo-node", &memory);
+    memory.into_iter().chain(jit).collect()
+}
+
+/// The memory metrics of the `rhizo-bun` line (change `add-bun-workload`).
+fn parse_bun_extra(output: &str) -> Vec<(&'static str, &'static str, f64)> {
+    let memory = [
+        ("cell_bytes", "workload.bun_cell_bytes"),
+        ("copies_bytes", "workload.bun_copies_bytes"),
+    ];
+    bytes_of(output, "rhizo-bun", &memory)
+}
+
+/// The fields of the line `line` that `names` pairs with metrics in bytes.
+fn bytes_of(
+    output: &str,
+    line: &str,
+    names: &[(&str, &'static str)],
+) -> Vec<(&'static str, &'static str, f64)> {
+    let value = |(key, name): &(&str, &'static str)| {
+        Some((
+            *name,
+            "bytes",
+            crate::profile::field(output, line, key)? as f64,
+        ))
+    };
+    names.iter().filter_map(value).collect()
 }
 
 /// The module metrics the packages' kernel prints after numpy's (task 5.1
@@ -4992,26 +5033,40 @@ mod tests {
     #[test]
     fn node_line_is_parsed() {
         assert_eq!(
-            parse_node_line("rhizo-ready\nrhizo-node cold_ns=90000000 warm_ns=4000000\n"),
+            (NODE.parse)("rhizo-ready\nrhizo-node cold_ns=90000000 warm_ns=4000000\n"),
             Some((90_000_000, 4_000_000))
         );
-        assert_eq!(parse_node_line("rhizo-node not packed\n"), None);
+        assert_eq!((NODE.parse)("rhizo-node not packed\n"), None);
         let jit =
             "rhizo-node cold_ns=9 warm_ns=4\nrhizo-node-jit cold_ns=60000 warm_ns=3000 flips=812\n";
         assert_eq!(
-            parse_node_jit_line(jit),
+            (NODE.extra)(jit),
             vec![
                 ("workload.node_jit_cold_us", "us", 60.0),
                 ("workload.node_jit_warm_us", "us", 3.0),
                 ("workload.node_jit_flips", "flips", 812.0),
             ]
         );
-        assert_eq!(parse_node_line(jit), Some((9, 4)), "the jitless line");
-        assert!(parse_node_jit_line("rhizo-node cold_ns=9 warm_ns=4\n").is_empty());
+        assert_eq!((NODE.parse)(jit), Some((9, 4)), "the jitless line");
+        assert!((NODE.extra)("rhizo-node cold_ns=9 warm_ns=4\n").is_empty());
         assert_eq!(
-            parse_node_jit_line("rhizo-node cold_ns=9 warm_ns=4 advice_bytes=4096\n"),
+            (NODE.extra)("rhizo-node cold_ns=9 warm_ns=4 advice_bytes=4096\n"),
             vec![("workload.node_advice_bytes", "bytes", 4096.0)]
         );
+    }
+
+    #[test]
+    fn bun_line_is_parsed() {
+        let out = "rhizo-bun cold_ns=30 warm_ns=2 flips=0 cell_bytes=8192 copies_bytes=4096\n";
+        assert_eq!((BUN.parse)(out), Some((30, 2)));
+        assert_eq!(
+            (BUN.extra)(out),
+            vec![
+                ("workload.bun_cell_bytes", "bytes", 8192.0),
+                ("workload.bun_copies_bytes", "bytes", 4096.0),
+            ]
+        );
+        assert_eq!((BUN.parse)("rhizo-bun not packed\n"), None);
     }
 
     #[test]

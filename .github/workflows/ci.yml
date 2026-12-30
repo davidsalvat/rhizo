@@ -183,6 +183,8 @@ jobs:
       # Downloads and packs the pinned Node.js build (xtask/src/tools.rs)
       # and runs its tests and benchmarks (change `add-node-workload`).
       RHIZO_NODE: "1"
+      # The same for the pinned Bun build (change `add-bun-workload`).
+      RHIZO_BUN: "1"
     steps:
       - uses: actions/checkout@v4
       - id: setup
