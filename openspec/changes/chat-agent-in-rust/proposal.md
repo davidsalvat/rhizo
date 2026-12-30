@@ -14,5 +14,5 @@
 ## Impact
 
 - Specs: `workloads` (the static chat agent).
-- Code: `cells/chat` (new crate `rhizo-chat`), `xtask` (its build, crate rules), `rust-toolchain.toml` (one more target, about 40 MB to download).
+- Code: `cells/chat` (new crate `rhizo-chat`), `xtask` (its build, crate rules), `rust-toolchain.toml` (two more targets, 39 and 29 MB to download).
 - No kernel change.

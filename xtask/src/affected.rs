@@ -45,7 +45,9 @@ impl Affected {
         match step {
             "host" => !self.host_crates().is_empty() || *self == Affected::Everything,
             "differential" => self.reaches("rhizo-cells"),
-            "control" => self.reaches("rhizo-kernel") || self.reaches("rhizo-cli"),
+            "control" => ["rhizo-kernel", "rhizo-cli", "rhizo-chat"]
+                .iter()
+                .any(|c| self.reaches(c)),
             s if s == "boot" || s.starts_with("ktest") => kernel,
             _ => true,
         }
@@ -83,6 +85,7 @@ fn owner(path: &str) -> Owner {
     let name = match dir.as_slice() {
         ["crates", name, ..] => *name,
         ["kernel", ..] => "rhizo-kernel",
+        ["cells", "chat"] => "rhizo-chat",
         ["cells", ..] => "rhizo-cells",
         ["cli", ..] => "rhizo-cli",
         // The harness itself: what any step runs may have changed.
@@ -192,6 +195,13 @@ mod tests {
         let a = of(&["cells/c/libc_net.c"]);
         assert!(a.wants("differential") && a.wants("ktest") && a.wants("boot"));
         assert!(!a.wants("host"));
+    }
+
+    #[test]
+    fn the_chat_agent_reaches_its_tests_and_the_control_plane() {
+        let a = of(&["cells/chat/src/json.rs"]);
+        assert!(a.host_crates().contains(&"rhizo-chat") && a.wants("control"));
+        assert!(!a.wants("ktest") && !a.wants("differential"));
     }
 
     #[test]
