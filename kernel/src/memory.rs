@@ -5,9 +5,13 @@ use crate::arch::cpu::{self, CpuTlb};
 use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
+#[cfg(feature = "ktest")]
+use core::sync::atomic::AtomicI64;
 #[cfg(feature = "cells")]
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "cells")]
+use rhizo_cell::quota::Reserve;
 #[cfg(feature = "cells")]
 use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
@@ -289,8 +293,23 @@ pub fn kernel_tables() -> PageTable<Format> {
 
 /// Runs `f` with the frame allocator, or returns `None` before memory setup.
 pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> Option<R> {
-    FRAMES.with(|slot| slot.as_mut().map(f))
+    FRAMES.with(|slot| {
+        let frames = slot.as_mut()?;
+        let done = f(frames);
+        #[cfg(feature = "ktest")]
+        LEAST_LEFT.fetch_min(
+            frames.free_frames() as i64 - RESERVE.promised() as i64,
+            Ordering::Relaxed,
+        );
+        Some(done)
+    })
 }
+
+/// The fewest frames that were free beside those promised to cells
+/// ([`Reserve::promised`]) as the frame allocator was used, for a test that
+/// sets it.
+#[cfg(feature = "ktest")]
+pub static LEAST_LEFT: AtomicI64 = AtomicI64::new(i64::MAX);
 
 /// How often CPUs waited for the frame allocator (spec `profiling`).
 #[cfg(all(feature = "bench-cell", feature = "profile"))]
@@ -489,23 +508,26 @@ pub fn admit(bytes: u64) -> bool {
 }
 
 /// Frames each CPU holds in [`RESERVE`] for a copy it is making
-/// ([`set_aside`]), less those the kernel heap took for it since.
+/// ([`set_aside`]), less those the kernel heap took for it since, with those
+/// the limit of a cell has set aside already and has not counted yet: as it
+/// is in the reserve ([`Reserve::with_own`]).
 #[cfg(feature = "cells")]
 static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Sets `bytes` aside in [`RESERVE`] if cells may take them
-/// ([`cell_may_hold`]), under one hold of the allocator's lock, and
-/// `counted` more, which a memory limit has set aside already for a cell
-/// that is about to count them: no other CPU sees them free, until this one
-/// takes them for its heap or calls [`release_aside`]. One at a time on a
-/// CPU.
+/// ([`cell_may_hold`]), under one hold of the allocator's lock, and more that
+/// is set aside for a cell already: `own` of what its memory limit leaves,
+/// promised to it once all the same ([`Reserve::with_own`]), and `kept` beside
+/// that. No other CPU sees them free, until this one takes them for its heap
+/// or calls [`release_aside`]. One at a time on a CPU.
 ///
-/// `counted` alone is refused only where it would leave less than a quarter of
-/// the kernel's reserve: what a cell holds beyond its count must not end in an
-/// allocation of the kernel that cannot fail.
+/// What is set aside already is refused only where it would leave less than a
+/// quarter of the kernel's reserve: what a cell holds beyond its count must not
+/// end in an allocation of the kernel that cannot fail.
 #[cfg(feature = "cells")]
-pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
-    let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
+pub fn set_aside(bytes: u64, own: u64, kept: u64, holds: u64) -> bool {
+    let (bytes, own) = (bytes.div_ceil(FRAME_SIZE), own.div_ceil(FRAME_SIZE));
+    let counted = own + kept.div_ceil(FRAME_SIZE);
     with_frames(|f| {
         let fits = match bytes {
             0 if (f.free_frames() as u64) < counted + reserve_frames(f) as u64 / 4 => {
@@ -516,8 +538,9 @@ pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
             _ => leaves_plenty(f, bytes) || leaves_enough(f, bytes, holds),
         };
         if fits {
-            RESERVE.hold(bytes + counted);
-            let held = ASIDE[cpu::index()].swap(bytes + counted, Ordering::Relaxed);
+            let word = Reserve::with_own(bytes + counted, own);
+            RESERVE.add(word);
+            let held = ASIDE[cpu::index()].swap(word as u64, Ordering::Relaxed);
             debug_assert_eq!(held, 0, "set aside before");
         }
         fits
@@ -572,7 +595,42 @@ pub static HOLDERS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// what it did not take goes back.
 #[cfg(feature = "cells")]
 pub fn release_aside() {
-    RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+    settle_aside(0);
+}
+
+/// [`release_aside`] as a suspended cell goes, in one change with `files`
+/// frames set aside for it that go with it: what its snapshot took of its own
+/// is its snapshot's from now on.
+#[cfg(feature = "cells")]
+pub fn settle_aside(files: u64) {
+    let held = ASIDE[cpu::index()].swap(0, Ordering::Relaxed);
+    RESERVE.add(-((files + held) as i64));
+}
+
+/// The limit of the cell counts `frames` of its own part of what this CPU
+/// holds from now on ([`rhizo_cell::quota::Meter::charge_own`]).
+#[cfg(feature = "cells")]
+pub fn own_counted(frames: u64) {
+    let aside = &ASIDE[cpu::index()];
+    if frames > 0 {
+        let word = aside.load(Ordering::Relaxed);
+        aside.store(
+            word - Reserve::with_own(0, frames) as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The memory that held twice what a cell took of its own part is free again:
+/// that part is promised to it. The rest stays held.
+#[cfg(feature = "cells")]
+pub fn own_is_back() {
+    let aside = &ASIDE[cpu::index()];
+    let (held, own) = Reserve::held_and_own(aside.load(Ordering::Relaxed) as i64);
+    if own > 0 {
+        aside.store(held, Ordering::Relaxed);
+        RESERVE.add(-Reserve::with_own(0, own));
+    }
 }
 
 /// Runs `op`, which sets memory aside of its own and lets go of it, beside
@@ -622,10 +680,11 @@ pub fn release_within() {
 #[cfg(feature = "cells")]
 pub fn heap_took(count: usize) {
     let aside = &ASIDE[cpu::index()];
-    let held = aside.load(Ordering::Relaxed);
+    let word = aside.load(Ordering::Relaxed);
+    let (held, _) = Reserve::held_and_own(word as i64);
     if held > 0 {
         let taken = held.min(count as u64);
-        aside.store(held - taken, Ordering::Relaxed);
+        aside.store(word - taken, Ordering::Relaxed);
         RESERVE.release(taken);
     }
 }

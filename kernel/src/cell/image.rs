@@ -236,18 +236,18 @@ pub(super) fn each_image_frame(f: &mut impl FnMut(u64)) {
 
 /// Sets memory aside for a copy a cell is about to make, dropping what is
 /// kept loaded if that serves it ([`memory::set_aside`]).
-pub(super) fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
-    memory::set_aside(bytes, counted, holds) || set_aside_giving_way(bytes, counted, holds)
+pub(super) fn set_aside(bytes: u64, own: u64, kept: u64, holds: u64) -> bool {
+    memory::set_aside(bytes, own, kept, holds) || set_aside_giving_way(bytes, own, kept, holds)
 }
 
 #[cold]
 #[inline(never)]
-fn set_aside_giving_way(bytes: u64, counted: u64, holds: u64) -> bool {
+fn set_aside_giving_way(bytes: u64, own: u64, kept: u64, holds: u64) -> bool {
     let missing = || match bytes {
-        0 => memory::missing_counted(counted),
+        0 => memory::missing_counted(own + kept),
         _ => memory::missing(bytes, holds),
     };
-    let take = || memory::set_aside(bytes, counted, holds).then_some(());
+    let take = || memory::set_aside(bytes, own, kept, holds).then_some(());
     or_giving_way(missing, take).is_some()
 }
 

@@ -164,7 +164,6 @@ impl Host {
                 pages,
             )
         });
-        drop(aside);
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
@@ -225,7 +224,11 @@ impl Host {
             live.frames.hand_files(&mut mapped);
             live.frames = mapped;
         }
+        // What the snapshot took is the cell's own until its end gives back
+        // what it held (`memory::settle_aside`): its files with the rest.
+        drop(files);
         self.end(live, Ending::Suspended);
+        drop(aside);
         Some(snapshot)
     }
 }
