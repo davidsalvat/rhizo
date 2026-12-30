@@ -152,7 +152,9 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       aria-label="Conversation"
     >
       <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 compact:max-w-none compact:px-3 compact:py-1">
-        {task.cut && <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>}
+        {(task.cut || talk.cut) && (
+          <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
+        )}
         {all.filter((b) => !waiting.includes(b)).map(show)}
         {task.state === "working" && begun && (
           <Turn who="Agent">

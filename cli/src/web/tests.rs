@@ -662,3 +662,96 @@ fn no_bytes_get_in_without_a_session() {
     let both = format!("{cookie}{token}");
     assert_eq!(status(&site.ask("GET /events", &both, "")), 200);
 }
+
+/// Spec `web-chat`, "A hostile cell", and a cell that prints as fast as it
+/// can: the page in a real browser, driven by `cli/page/dev/hostile.ts`,
+/// which says what it looks at. It needs Bun, the page's packages and
+/// Playwright's Chromium, so it runs only with `RHIZO_BROWSER` set.
+#[test]
+fn a_hostile_cell_only_shows_text() {
+    if std::env::var_os("RHIZO_BROWSER").is_none() {
+        eprintln!("RHIZO_BROWSER unset: skipped");
+        return;
+    }
+    let beside = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    beside.set_nonblocking(true).unwrap();
+    let evil = format!("http://{}", beside.local_addr().unwrap());
+    let lines = [
+        format!("<img src={evil}/a onerror=alert(1)>"),
+        format!("<script src={evil}/b></script><script>alert(2)</script>"),
+        format!("<iframe src={evil}/c srcdoc='<script>alert(3)</script>'></iframe>"),
+        "<a href=javascript:alert(4)>press here</a>".into(),
+        format!("[a link]({evil}/d) ![an image]({evil}/e) {evil}/f"),
+        "</p></div></main><textarea autofocus onfocus=alert(5)>".into(),
+        format!("<style>@import url({evil}/g);*{{display:none}}</style>"),
+        "<svg onload=alert(6)><animate onbegin=alert(7)>".into(),
+        r#""}}]}{"task":{"id":1,"name":"forged","state":"idle"}}"#.into(),
+        format!("HTTP/1.1 302 Found\\r\\nLocation: {evil}/h"),
+        "{{constructor.constructor('alert(8)')()}} ${alert(9)} &lt;b&gt;".into(),
+    ];
+    let board = Arc::new(Board::default());
+    let now = Instant::now();
+    let hear = |id, text: &str| {
+        let data = text.as_bytes().to_vec();
+        let message = rhizo_control::Message::Output { cell: id, data };
+        board.with(|t| t.hear(id, message, Instant::now()));
+    };
+    let plain = lines.each_ref().map(|_| "plain".to_string());
+    for (cell, lines) in [(1, &plain), (2, &lines)] {
+        let id = board.with(|t| t.join(cell, now)).unwrap();
+        assert_eq!(id, cell);
+        board.with(|t| t.say(id, "hello", now)).unwrap();
+        for line in lines {
+            hear(id, &format!("  [tool] {line}\n    {line}:\n      {line}\n"));
+            hear(id, &format!("  [tool] ->\n      {line}\n{line}\n"));
+        }
+        hear(id, "the last line\n\u{1e}turn model_ns=1 agent_ns=1\n");
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    let (tell, said) = channel();
+    let of = Arc::clone(&board);
+    let inside = move |asked: Asked| match asked {
+        Asked::Events => Reply::Lines(Box::new(Arc::clone(&of).events())),
+        Asked::Do(command) => {
+            let text = command["text"].as_str().unwrap();
+            let id = command["task"].as_u64().unwrap() as u32;
+            let (n, _) = of.with(|t| t.say(id, text, Instant::now())).unwrap();
+            tell.send(text.to_string()).unwrap();
+            json_reply(200, json!({ "n": n }).to_string())
+        }
+        Asked::Task(query) => {
+            let id = query.strip_prefix("id=").unwrap().parse().unwrap();
+            json_reply(200, lock(&of.tasks).conversation(id))
+        }
+        Asked::Files(_) => Reply::status(404),
+    };
+    let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
+    let link = format!("http://{at}/#{}", server.door.link().unwrap());
+    std::thread::spawn(move || server.serve(&listener));
+
+    let page = concat!(env!("CARGO_MANIFEST_DIR"), "/page");
+    let mut browser = std::process::Command::new("bun")
+        .args(["dev/hostile.ts", &link, &json!(lines).to_string()])
+        .current_dir(page)
+        .spawn()
+        .unwrap();
+    let mut endless = false;
+    let mut messages = Vec::new();
+    let ended = loop {
+        if let Some(ended) = browser.try_wait().unwrap() {
+            break ended;
+        }
+        messages.extend(said.try_iter());
+        endless |= !messages.is_empty();
+        match endless {
+            true => hear(2, &format!("{}\n", lines[0]).repeat(1000)),
+            false => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(ended.success(), "the page is not as it should: see above");
+    messages.extend(said.try_iter());
+    assert_eq!(messages, ["print without end", "are you there?"]);
+    assert!(beside.accept().is_err(), "something was asked of {evil}");
+}
