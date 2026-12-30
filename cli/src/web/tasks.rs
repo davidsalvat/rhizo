@@ -1,0 +1,806 @@
+//! The page's tasks (design D2 of `add-web-chat`): their conversations, the
+//! messages that wait, and each change as the line of JSON the browsers get.
+//! It is told what the kernel says and what is asked, and says which message
+//! to give to which cell: it speaks to nobody itself.
+
+use crate::chat::session::{Event, Heard};
+use crate::{describe, shown_lines};
+use rhizo_control::{MAX_INPUT, Message};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::time::Instant;
+
+/// Most tasks, those that ended included.
+const MAX_TASKS: usize = 256;
+/// Most messages that wait on a task.
+pub const MAX_WAITING: usize = 16;
+/// Most of what was said that is kept, of a task and in all.
+const MAX_TASK: usize = 1 << 20;
+const MAX_SAID: usize = 64 << 20;
+/// Most of the last changes kept for browsers that are behind.
+const MAX_CHANGES: usize = 4 << 20;
+/// What a line kept takes besides its text.
+const LINE: usize = 64;
+
+/// A message for a task's cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Give {
+    pub task: u32,
+    pub cell: u32,
+    /// The message's number, as the browsers know it.
+    pub n: u64,
+    pub text: String,
+}
+
+/// What the agent's lines are part of. It prints a tool's call as `  [tool]
+/// NAME`, its arguments, `  [tool] ->` and the result, both indented. A cell
+/// can print such lines without any call: this tells what it printed, not
+/// what it did.
+#[derive(Default)]
+enum Part {
+    #[default]
+    Text,
+    Args,
+    Result,
+}
+
+impl Part {
+    /// What `line` is, and its text without what says so; `None` for the
+    /// line between a call and its result.
+    fn of<'a>(&mut self, line: &'a str) -> Option<(&'static str, &'a str)> {
+        match (line.strip_prefix("  [tool] "), &*self) {
+            (Some("->"), Part::Args) => {
+                *self = Part::Result;
+                return None;
+            }
+            (Some(name), _) => {
+                *self = Part::Args;
+                return Some(("tool", name));
+            }
+            _ => {}
+        }
+        let inner = line.strip_prefix("    ");
+        let inner = inner.map(|l| l.strip_prefix("  ").unwrap_or(l));
+        match (inner, &*self) {
+            (Some(text), Part::Args) => Some(("args", text)),
+            (Some(text), Part::Result) => Some(("result", text)),
+            _ => {
+                *self = Part::Text;
+                Some(("text", line))
+            }
+        }
+    }
+}
+
+struct Task {
+    id: u32,
+    name: String,
+    /// Its agent's cell, once there is one.
+    cell: Option<u32>,
+    /// Its agent does not read its input yet.
+    starting: bool,
+    /// Since when it works on a message, or starts.
+    busy: Option<Instant>,
+    ended: bool,
+    heard: Heard,
+    part: Part,
+    /// What was said, each line as the browsers get it, by number.
+    said: VecDeque<(u64, String)>,
+    /// What `said` takes.
+    size: usize,
+    /// The first of `said` was dropped.
+    cut: bool,
+    /// The number of the end of the last answer.
+    answer: u64,
+    waiting: VecDeque<(u64, String)>,
+}
+
+impl Task {
+    /// What the list of tasks shows of it.
+    fn summary(&self, now: Instant) -> Value {
+        let state = match (self.ended, self.busy) {
+            (true, _) => "ended",
+            (_, Some(_)) => "working",
+            _ => "idle",
+        };
+        let busy = self.busy.map(|since| now.duration_since(since));
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "state": state,
+            "busy_ms": busy.map(|b| b.as_millis() as u64),
+            "answer": self.answer,
+            "cut": self.cut,
+        })
+    }
+}
+
+/// A message as the browsers get it.
+fn message(task: u32, n: u64, kind: &str, text: &str) -> Value {
+    json!({ "task": task, "n": n, "kind": kind, "text": shown_lines(text.as_bytes()) })
+}
+
+#[derive(Default)]
+pub struct Tasks {
+    /// Whether the page may start agents.
+    pub fresh: bool,
+    tasks: Vec<Task>,
+    /// The number of the last line said, or message that waits.
+    last: u64,
+    /// What all of `said` takes.
+    size: usize,
+    /// The last changes, what they take, and how many there were before them.
+    changes: VecDeque<String>,
+    changes_size: usize,
+    before: u64,
+}
+
+impl Tasks {
+    /// A task that waits for its agent to start, to give it `text`.
+    pub fn new_task(&mut self, text: &str, now: Instant) -> Result<u32, String> {
+        let text = checked(text)?;
+        let name = text.lines().next().unwrap_or_default();
+        let name = name.chars().take(80).collect::<String>();
+        let id = self.open(&name, None, now)?;
+        self.wait(id, text);
+        Ok(id)
+    }
+
+    /// A task on the agent in `cell`, which is there already.
+    pub fn join(&mut self, cell: u32, now: Instant) -> Result<u32, String> {
+        self.open(&format!("Cell {cell}"), Some(cell), now)
+    }
+
+    fn open(&mut self, name: &str, cell: Option<u32>, now: Instant) -> Result<u32, String> {
+        if self.tasks.len() == MAX_TASKS {
+            return Err(format!("there are {MAX_TASKS} tasks already"));
+        }
+        let id = self.tasks.len() as u32 + 1;
+        self.tasks.push(Task {
+            id,
+            name: shown_lines(name.as_bytes()),
+            cell,
+            starting: cell.is_none(),
+            busy: cell.is_none().then_some(now),
+            ended: false,
+            heard: Heard::default(),
+            part: Part::default(),
+            said: VecDeque::new(),
+            size: 0,
+            cut: false,
+            answer: 0,
+            waiting: VecDeque::new(),
+        });
+        self.tell(id, now);
+        Ok(id)
+    }
+
+    /// The agent of task `id` runs in `cell`.
+    pub fn started(&mut self, id: u32, cell: u32) {
+        self.at(id).cell = Some(cell);
+    }
+
+    /// Somebody writes `text` in task `id`: the message's number, and the
+    /// message to give now unless it waits.
+    pub fn say(
+        &mut self,
+        id: u32,
+        text: &str,
+        now: Instant,
+    ) -> Result<(u64, Option<Give>), String> {
+        let text = checked(text)?;
+        let task = self.at(id);
+        if task.ended {
+            return Err("its agent has ended".into());
+        }
+        if task.waiting.len() == MAX_WAITING {
+            return Err(format!("{MAX_WAITING} messages wait already"));
+        }
+        let idle = task.busy.is_none();
+        let n = self.wait(id, text);
+        Ok(match idle {
+            true => (n, self.next(id, now)),
+            false => (n, None),
+        })
+    }
+
+    /// Adds `text` to what waits on task `id`.
+    fn wait(&mut self, id: u32, text: &str) -> u64 {
+        self.last += 1;
+        let n = self.last;
+        self.at(id).waiting.push_back((n, text.into()));
+        self.change(&json!({ "said": message(id, n, "waiting", text) }));
+        n
+    }
+
+    /// The next message that waits on task `id`, which works on it from now
+    /// on; without one, it is idle.
+    fn next(&mut self, id: u32, now: Instant) -> Option<Give> {
+        let task = self.at(id);
+        let next = task.cell.zip(task.waiting.pop_front());
+        task.busy = next.is_some().then_some(now);
+        let give = next.map(|(cell, (n, text))| {
+            // The clock starts here, before its cell can end the turn.
+            task.heard.asked.insert(cell, now);
+            let task = id;
+            Give {
+                task,
+                cell,
+                n,
+                text,
+            }
+        });
+        if let Some(Give { n, text, .. }) = &give {
+            self.add(id, "you", text, json!({ "was": n }), now);
+        }
+        self.tell(id, now);
+        give
+    }
+
+    /// The kernel did not take `give`: it comes back to who wrote it, and the
+    /// next message is to be given.
+    pub fn refused(&mut self, give: &Give, why: &str, now: Instant) -> Option<Give> {
+        self.at(give.task).heard.asked.remove(&give.cell);
+        self.unsent(give.task, give.n, &give.text, why, now);
+        match self.at(give.task).ended {
+            true => None,
+            false => self.next(give.task, now),
+        }
+    }
+
+    fn unsent(&mut self, id: u32, n: u64, text: &str, why: &str, now: Instant) {
+        let more = json!({ "was": n, "why": shown_lines(why.as_bytes()) });
+        self.add(id, "unsent", text, more, now);
+    }
+
+    /// Takes what the kernel says of the cell of task `id`: the message to
+    /// give it next, if its turn ended and one waits.
+    pub fn hear(&mut self, id: u32, message: Message, now: Instant) -> Option<Give> {
+        if let Err(why) = self.at(id).heard.hear(message, now) {
+            self.ended(id, &why, now);
+        }
+        let mut free = false;
+        while let Some(event) = self.at(id).heard.events.pop_front() {
+            match event {
+                Event::Line { text, .. } => {
+                    if let Some((kind, text)) = self.at(id).part.of(&text) {
+                        self.add(id, kind, text, json!({}), now);
+                    }
+                }
+                // Any cell can print this line again: it says nothing then.
+                Event::Ready { .. } => {
+                    free |= std::mem::take(&mut self.at(id).starting);
+                }
+                Event::Turn { total, times, .. } => {
+                    let more = json!({
+                        "total_ns": total.as_nanos() as u64,
+                        "model_ns": times.model_ns,
+                        "agent_ns": times.agent_ns,
+                    });
+                    self.at(id).part = Part::Text;
+                    self.at(id).answer = self.add(id, "turn", "", more, now);
+                    free = true;
+                }
+                Event::Ended { state, .. } => self.ended(id, &describe(state), now),
+            }
+        }
+        match free && !self.at(id).ended {
+            true => self.next(id, now),
+            false => None,
+        }
+    }
+
+    /// The agent of task `id` is no more: what waited comes back.
+    pub fn ended(&mut self, id: u32, why: &str, now: Instant) {
+        let task = self.at(id);
+        if std::mem::replace(&mut task.ended, true) {
+            return;
+        }
+        task.busy = None;
+        for (n, text) in std::mem::take(&mut task.waiting) {
+            self.unsent(id, n, &text, "its agent has ended", now);
+        }
+        self.add(id, "end", why, json!({}), now);
+        self.tell(id, now);
+    }
+
+    /// Whether there is a task `id`.
+    pub fn has(&self, id: u32) -> bool {
+        (1..=self.tasks.len() as u32).contains(&id)
+    }
+
+    /// Task `id`, which [`has`](Self::has) found or this made.
+    fn at(&mut self, id: u32) -> &mut Task {
+        &mut self.tasks[id as usize - 1]
+    }
+
+    /// Adds a line to what was said in task `id`, dropping the oldest where
+    /// there is no room; its number.
+    fn add(&mut self, id: u32, kind: &str, text: &str, more: Value, now: Instant) -> u64 {
+        self.last += 1;
+        let n = self.last;
+        let mut line = message(id, n, kind, text);
+        if let (Value::Object(line), Value::Object(more)) = (&mut line, more) {
+            line.extend(more);
+        }
+        let text = line.to_string();
+        self.change(&json!({ "said": line }));
+        let size = text.len() + LINE;
+        self.size += size;
+        let task = self.at(id);
+        task.size += size;
+        task.said.push_back((n, text));
+        while self.at(id).size > MAX_TASK {
+            self.drop_first(id, now);
+        }
+        while self.size > MAX_SAID {
+            let first = |t: &&Task| t.said.front().map_or(u64::MAX, |(n, _)| *n);
+            let Some(oldest) = self.tasks.iter().min_by_key(first).map(|t| t.id) else {
+                break;
+            };
+            self.drop_first(oldest, now);
+        }
+        n
+    }
+
+    fn drop_first(&mut self, id: u32, now: Instant) {
+        let task = self.at(id);
+        let size = task.said.pop_front().map_or(0, |(_, t)| t.len() + LINE);
+        task.size -= size;
+        let first = !std::mem::replace(&mut task.cut, true);
+        self.size -= size;
+        if first {
+            self.tell(id, now);
+        }
+    }
+
+    /// Tells the browsers how task `id` stands.
+    fn tell(&mut self, id: u32, now: Instant) {
+        let task = self.at(id).summary(now);
+        self.change(&json!({ "task": task }));
+    }
+
+    fn change(&mut self, change: &Value) {
+        let line = change.to_string();
+        self.changes_size += line.len() + LINE;
+        self.changes.push_back(line);
+        while self.changes_size > MAX_CHANGES {
+            let Some(old) = self.changes.pop_front() else {
+                break;
+            };
+            self.changes_size -= old.len() + LINE;
+            self.before += 1;
+        }
+    }
+
+    /// The conversation of task `id`, for a browser that opens it.
+    pub fn conversation(&self, id: u32) -> String {
+        let task = &self.tasks[id as usize - 1];
+        let waiting = |(n, text): &(u64, String)| message(id, *n, "waiting", text).to_string();
+        let said = task.said.iter().map(|(_, line)| line.clone());
+        let all: Vec<String> = said.chain(task.waiting.iter().map(waiting)).collect();
+        format!("{{\"said\":[{}]}}", all.join(","))
+    }
+
+    /// All the tasks, and how many changes there were up to them.
+    pub fn whole(&self, now: Instant) -> (String, u64) {
+        let tasks: Vec<Value> = self.tasks.iter().map(|t| t.summary(now)).collect();
+        let whole = json!({ "tasks": tasks, "fresh": self.fresh });
+        (whole.to_string(), self.count())
+    }
+
+    /// The changes after the first `seen`, a line each and empty if there are
+    /// none; `None` if some are not kept any more.
+    pub fn changes(&self, seen: u64) -> Option<String> {
+        let from = seen.checked_sub(self.before)? as usize;
+        let lines: Vec<&str> = self.changes.range(from..).map(String::as_str).collect();
+        Some(lines.join("\n"))
+    }
+
+    /// How many changes there were.
+    pub fn count(&self) -> u64 {
+        self.before + self.changes.len() as u64
+    }
+}
+
+/// A message as somebody wrote it, if it can be given.
+fn checked(text: &str) -> Result<&str, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("the message is empty".into());
+    }
+    if text.len() >= MAX_INPUT {
+        return Err(format!("a message holds at most {} bytes", MAX_INPUT - 1));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhizo_control::State;
+    use std::time::Duration;
+
+    const READY: &str = "\x1eready\n";
+    const TURN: &str = "\x1eturn model_ns=2000000 agent_ns=3000000\n";
+
+    fn output(cell: u32, data: &str) -> Message {
+        let data = data.as_bytes().to_vec();
+        Message::Output { cell, data }
+    }
+
+    /// The kind and the text of all that a browser shows of task `id`.
+    fn shown(tasks: &Tasks, id: u32) -> Vec<(String, String)> {
+        let whole: Value = serde_json::from_str(&tasks.conversation(id)).unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        let said = whole["said"].as_array().unwrap().iter();
+        said.map(|s| (text(&s["kind"]), text(&s["text"]))).collect()
+    }
+
+    fn state(tasks: &Tasks, id: u32) -> String {
+        let whole: Value = serde_json::from_str(&tasks.whole(Instant::now()).0).unwrap();
+        whole["tasks"][id as usize - 1]["state"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    /// A task that is idle, on cell 7.
+    fn joined() -> (Tasks, u32, Instant) {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.join(7, now).unwrap();
+        (tasks, id, now)
+    }
+
+    /// The first message waits for the agent, those written in a turn for
+    /// its end, and each is given once, in order.
+    #[test]
+    fn messages_wait_for_their_turn() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.new_task("first\nof two lines", now).unwrap();
+        assert_eq!(tasks.say(id, "second", now).unwrap().1, None);
+        tasks.started(id, 7);
+        assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
+        let give = tasks.hear(id, output(7, READY), now).unwrap();
+        assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
+        // The agent's words for the start and for a turn are not lines.
+        assert_eq!(tasks.hear(id, output(7, READY), now), None);
+        assert_eq!(tasks.say(id, "third", now).unwrap().1, None);
+        let give = tasks.hear(id, output(7, &format!("one\n{TURN}")), now);
+        assert_eq!(give.unwrap().text, "second");
+        let give = tasks.hear(id, output(7, TURN), now);
+        assert_eq!(give.unwrap().text, "third");
+        assert_eq!(state(&tasks, id), "working");
+        assert_eq!(tasks.hear(id, output(7, TURN), now), None);
+        assert_eq!(state(&tasks, id), "idle");
+        let kinds: Vec<_> = shown(&tasks, id)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            ["text", "you", "text", "turn", "you", "turn", "you", "turn"]
+        );
+        assert!(tasks.say(id, "fourth", now).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn waiting_messages_are_bounded() {
+        let (mut tasks, id, now) = joined();
+        assert!(tasks.say(id, "works", now).unwrap().1.is_some());
+        for _ in 0..MAX_WAITING {
+            assert!(tasks.say(id, "waits", now).unwrap().1.is_none());
+        }
+        assert!(tasks.say(id, "too many", now).is_err());
+        assert!(tasks.say(id, " \n ", now).is_err(), "empty");
+        tasks.hear(id, output(7, TURN), now);
+        assert!(tasks.say(id, &"a".repeat(MAX_INPUT), now).is_err());
+        assert!(tasks.say(id, &"a".repeat(MAX_INPUT - 1), now).is_ok());
+    }
+
+    /// A tool's call is told apart with its arguments and its result.
+    #[test]
+    fn a_tool_call_is_told_apart() {
+        let (mut tasks, id, now) = joined();
+        let printed = "    not a call\n  [tool] write_file\n    path:\n      /a\n    \
+                       content:\n      x = 1\n        y\n  [tool] ->\n      wrote\n      \n\
+                       Done.\n      indented\n  [tool] list_dir\n      /\n  [tool] ->\n";
+        tasks.hear(id, output(7, printed), now);
+        let expected = [
+            ("text", "    not a call"),
+            ("tool", "write_file"),
+            ("args", "path:"),
+            ("args", "/a"),
+            ("args", "content:"),
+            ("args", "x = 1"),
+            ("args", "  y"),
+            ("result", "wrote"),
+            ("result", ""),
+            ("text", "Done."),
+            ("text", "      indented"),
+            ("tool", "list_dir"),
+            ("args", "/"),
+        ];
+        assert_eq!(
+            shown(&tasks, id),
+            expected.map(|(k, t)| (k.into(), t.into()))
+        );
+    }
+
+    /// What moves or hides text is written out, whoever writes it.
+    #[test]
+    fn texts_only_show() {
+        let (mut tasks, id, now) = joined();
+        let bad = "<b>\x1b[2J\u{202e}";
+        tasks.say(id, bad, now).unwrap();
+        tasks.hear(id, output(7, &format!("{bad}\n  [tool] {bad}\n")), now);
+        tasks.ended(id, bad, now);
+        let safe = r"<b>\u{1b}[2J\u{202e}";
+        for (_, text) in shown(&tasks, id) {
+            assert_eq!(text, safe);
+        }
+        let named = tasks.new_task(bad, now).unwrap();
+        let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+        assert_eq!(whole["tasks"][named as usize - 1]["name"], safe);
+    }
+
+    /// A message the kernel refuses comes back, and the next one goes.
+    #[test]
+    fn a_refused_message_comes_back() {
+        let (mut tasks, id, now) = joined();
+        let give = tasks.say(id, "first", now).unwrap().1.unwrap();
+        tasks.say(id, "second", now).unwrap();
+        let next = tasks.refused(&give, "no such cell", now).unwrap();
+        assert_eq!(next.text, "second");
+        assert_eq!(tasks.refused(&next, "no such cell", now), None);
+        assert_eq!(state(&tasks, id), "idle");
+        let unsent = |t: &str| ("unsent".to_string(), t.to_string());
+        assert_eq!(shown(&tasks, id)[1], unsent("first"));
+        assert_eq!(shown(&tasks, id)[3], unsent("second"));
+        // Its turn is over: an end of one says nothing.
+        assert_eq!(tasks.hear(id, output(7, TURN), now), None);
+        assert_eq!(shown(&tasks, id).len(), 4);
+    }
+
+    #[test]
+    fn what_waits_comes_back_when_the_agent_ends() {
+        let (mut tasks, id, now) = joined();
+        let give = tasks.say(id, "first", now).unwrap().1.unwrap();
+        tasks.say(id, "second", now).unwrap();
+        let state_ = State::Exited(1);
+        let ended = Message::Ended {
+            cell: 7,
+            state: state_,
+            signal: None,
+        };
+        assert_eq!(tasks.hear(id, ended, now), None);
+        assert_eq!(tasks.refused(&give, "it ended", now), None);
+        assert_eq!(state(&tasks, id), "ended");
+        let kinds: Vec<_> = shown(&tasks, id)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(kinds, ["you", "unsent", "end", "unsent"]);
+        assert!(tasks.say(id, "more", now).is_err());
+    }
+
+    /// An agent joined in the middle of an answer: its end counts for the
+    /// first message, no message is lost, and after a pause all is in step.
+    #[test]
+    fn a_task_joined_in_an_answer_gets_in_step() {
+        let (mut tasks, id, now) = joined();
+        assert!(tasks.say(id, "first", now).unwrap().1.is_some());
+        let rest = output(7, &format!("rest\n{TURN}"));
+        assert_eq!(tasks.hear(id, rest, now), None);
+        assert_eq!(state(&tasks, id), "idle");
+        let own = output(7, &format!("to first\n{TURN}"));
+        assert_eq!(tasks.hear(id, own, now), None);
+        assert!(tasks.say(id, "second", now).unwrap().1.is_some());
+        let own = output(7, &format!("to second\n{TURN}"));
+        assert_eq!(tasks.hear(id, own, now), None);
+        assert_eq!(state(&tasks, id), "idle");
+        let kinds: Vec<_> = shown(&tasks, id)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            ["you", "text", "turn", "text", "you", "text", "turn"]
+        );
+    }
+
+    /// The oldest lines go first, of the task and of all, and the page is
+    /// told.
+    #[test]
+    fn what_was_said_is_bounded() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let line = format!("{}\n", "x".repeat(60 << 10));
+        let ids: Vec<u32> = (0..70).map(|c| tasks.join(c, now).unwrap()).collect();
+        for &id in &ids {
+            tasks.hear(id, output(id - 1, &format!("first of {id}\n")), now);
+            for _ in 0..20 {
+                tasks.hear(id, output(id - 1, &line), now);
+            }
+            assert!(tasks.at(id).size <= MAX_TASK && tasks.at(id).cut);
+        }
+        let held = |t: &Tasks| t.tasks.iter().map(|t| t.size).sum::<usize>();
+        assert!(tasks.size <= MAX_SAID && tasks.size == held(&tasks));
+        assert!(tasks.at(1).said.is_empty(), "the oldest of all");
+        assert!(tasks.at(70).said.len() > 10);
+        let kept: usize = tasks.changes.iter().map(|c| c.len() + LINE).sum();
+        assert!(kept <= MAX_CHANGES && kept == tasks.changes_size);
+        assert_eq!(tasks.changes(0), None, "too far behind");
+        assert_eq!(tasks.changes(tasks.count()).unwrap(), "");
+        for c in 70..MAX_TASKS as u32 {
+            tasks.join(c, now).unwrap();
+        }
+        assert!(tasks.join(999, now).is_err());
+    }
+
+    /// The whole state and the changes after it make the state there is.
+    #[test]
+    fn changes_follow_the_whole_state() {
+        let (mut tasks, id, now) = joined();
+        let (whole, seen) = tasks.whole(now);
+        assert!(whole.contains("\"state\":\"idle\""));
+        tasks.say(id, "hello", now).unwrap();
+        let later = now + Duration::from_millis(1500);
+        tasks.hear(id, output(7, &format!("hi\n{TURN}")), later);
+        let changes = tasks.changes(seen).unwrap();
+        let changes: Vec<Value> = changes
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let expected = [
+            json!({"said": {"task": 1, "n": 1, "kind": "waiting", "text": "hello"}}),
+            json!({"said": {"task": 1, "n": 2, "kind": "you", "text": "hello", "was": 1}}),
+            json!({"task": {"id": 1, "name": "Cell 7", "state": "working", "busy_ms": 0,
+                "answer": 0, "cut": false}}),
+            json!({"said": {"task": 1, "n": 3, "kind": "text", "text": "hi"}}),
+            json!({"said": {"task": 1, "n": 4, "kind": "turn", "text": "",
+                "total_ns": 1_500_000_000_u64, "model_ns": 2_000_000, "agent_ns": 3_000_000}}),
+            json!({"task": {"id": 1, "name": "Cell 7", "state": "idle", "busy_ms": null,
+                "answer": 4, "cut": false}}),
+        ];
+        assert_eq!(changes, expected);
+    }
+
+    /// Writes down what the browsers get while something happens, with the
+    /// time between: `cli/page/dev` plays it.
+    struct Recorder {
+        tasks: Tasks,
+        now: Instant,
+        /// Of the last line written.
+        last: Instant,
+        seen: u64,
+        out: String,
+    }
+
+    impl Recorder {
+        fn new(tasks: Tasks, now: Instant) -> Self {
+            let (whole, seen) = tasks.whole(now);
+            let out = format!("{{\"after\":0,\"event\":{whole}}}\n");
+            Recorder {
+                tasks,
+                now,
+                last: now,
+                seen,
+                out,
+            }
+        }
+
+        /// `ms` later, cell `cell` of task `id` prints `data`.
+        fn prints(&mut self, ms: u64, id: u32, cell: u32, data: &str) {
+            self.does(ms, |t, now| _ = t.hear(id, output(cell, data), now));
+        }
+
+        fn does(&mut self, ms: u64, what: impl FnOnce(&mut Tasks, Instant)) {
+            self.now += Duration::from_millis(ms);
+            what(&mut self.tasks, self.now);
+            for event in self.tasks.changes(self.seen).unwrap().lines() {
+                let after = (self.now - self.last).as_millis();
+                self.out += &format!("{{\"after\":{after},\"event\":{event}}}\n");
+                self.last = self.now;
+            }
+            self.seen = self.tasks.count();
+        }
+
+        /// Holds what was written against recording `name`.
+        fn is(&self, name: &str) {
+            let path = format!(
+                "{}/page/dev/recordings/{name}.jsonl",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            if std::env::var_os("RHIZO_RECORD").is_some() {
+                std::fs::write(&path, &self.out).unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                self.out,
+                "{path} is not what the server sends: write it again with RHIZO_RECORD=1"
+            );
+        }
+    }
+
+    const WRITES: &str = "  [tool] write_file\n    path:\n      /checkout.py\n    content:\n      \
+                          import queue\n      \n      def pay(order):\n          return \
+                          queue.add(order)\n  [tool] ->\n      wrote 61 bytes\n";
+
+    /// Spec `web-chat`: a slow answer with a tool's call, a message that
+    /// waits, one refused, an agent that ends and one that fails to start.
+    #[test]
+    fn the_recorded_conversation_is_what_the_server_sends() {
+        let now = Instant::now();
+        let tasks = Tasks {
+            fresh: true,
+            ..Tasks::default()
+        };
+        let mut r = Recorder::new(tasks, now);
+        let first = "The checkout test fails about one time in five.\nFind out why.";
+        r.does(200, |t, now| _ = t.new_task(first, now));
+        r.does(0, |t, _| t.started(1, 7));
+        r.prints(400, 1, 7, READY);
+        r.prints(1500, 1, 7, WRITES);
+        r.does(500, |t, now| {
+            _ = t.say(1, "And run the test ten times.", now)
+        });
+        let answer = "The payment service sometimes answers late, and checkout gives up \
+                      after one try.\nI put the order in a queue instead.\n";
+        r.prints(1500, 1, 7, answer);
+        r.prints(0, 1, 7, TURN);
+        r.prints(2000, 1, 7, &format!("Ten of ten pass.\n{TURN}"));
+        r.does(500, |t, now| {
+            let give = t.say(1, "Write it down for the team.", now).unwrap().1;
+            t.refused(&give.unwrap(), "not running: the cell is suspended", now);
+        });
+        r.does(500, |t, now| _ = t.new_task("Look for a race", now));
+        r.does(300, |t, now| t.ended(2, "out of memory", now));
+        r.is("conversation");
+    }
+
+    #[test]
+    fn the_recorded_twenty_tasks_are_what_the_server_sends() {
+        let now = Instant::now();
+        let mut tasks = Tasks {
+            fresh: true,
+            ..Tasks::default()
+        };
+        let names = [
+            "Fix the failing test",
+            "Write the release notes",
+            "Find the slow query",
+            "Rename the config option",
+            "Explain the borrow error",
+            "Add a dark theme",
+            "Check the links",
+            "Sort imports",
+            "Port the script to Rust",
+            "Read the crash log",
+            "Draft an answer to the issue",
+            "Count the unused crates",
+            "Try the new parser",
+            "Clean the fixtures",
+            "Compare both schedulers",
+            "Update the guide",
+            "Shrink the image",
+            "Name the next version",
+            "Look for a race",
+            "A task whose name is so long that no list of any sensible width could ever show it whole",
+        ];
+        for (name, cell) in names.iter().zip(1..) {
+            let id = tasks.new_task(name, now).unwrap();
+            tasks.started(id, cell);
+            tasks.hear(id, output(cell, READY), now);
+            if id != 1 {
+                tasks.hear(id, output(cell, &format!("Done: {name}.\n{TURN}")), now);
+            }
+        }
+        for id in [18, 19] {
+            tasks.ended(id, "exited 0", now);
+        }
+        let mut r = Recorder::new(tasks, now);
+        r.prints(4000, 1, 1, &format!("It passes now.\n{TURN}"));
+        r.does(3000, |t, now| _ = t.say(5, "Once more, shorter.", now));
+        r.is("twenty-tasks");
+    }
+}

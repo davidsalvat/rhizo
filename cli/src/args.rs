@@ -182,6 +182,10 @@ Commands:
                              agent (default) adds module `python` at its
                              first snippet; `--agent python` is CPython
   chat <id>                  Talk to it again, resuming it if suspended
+  web <the same> [--port <n>]
+                             The same on a page that only this computer
+                             reaches, on 127.0.0.1 (port 7446): it prints
+                             a link that works once
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
@@ -515,6 +519,14 @@ pub enum Chat {
     Cell(u32),
 }
 
+/// What `web` serves, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Web {
+    pub chat: Chat,
+    /// On 127.0.0.1.
+    pub port: u16,
+}
+
 /// Options of `run`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Run {
@@ -560,6 +572,7 @@ pub enum Command {
     /// Boxed: the largest options by far.
     Run(Box<Run>),
     Chat(Chat),
+    Web(Web),
     Ps,
     /// `ps --tree`.
     PsTree,
@@ -936,6 +949,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "__serve" => Command::Serve(parse_up(args)?),
         "run" => Command::Run(Box::new(parse_run(args)?)),
         "chat" => Command::Chat(parse_chat(args)?),
+        "web" => Command::Web(parse_web(args)?),
         "ps" | "list" => match args {
             [] => Command::Ps,
             [flag] if flag == "--tree" => Command::PsTree,
@@ -1820,6 +1834,21 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         return Err("--store-size goes with --store".into());
     }
     Ok(up)
+}
+
+fn parse_web(args: &[String]) -> Result<Web, String> {
+    let mut args = args.to_vec();
+    let mut port = 7446;
+    if let Some(at) = args.iter().position(|a| a == "--port") {
+        let value = args.get(at + 1).ok_or("--port needs a value")?;
+        port = match value.parse() {
+            Ok(port) if port > 0 => port,
+            _ => return Err(format!("--port: `{value}` is no port")),
+        };
+        args.drain(at..at + 2);
+    }
+    let chat = parse_chat(&args).map_err(|e| e.replace("rhizo chat", "rhizo web"))?;
+    Ok(Web { chat, port })
 }
 
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
@@ -2919,6 +2948,30 @@ mod tests {
         assert!(parse_words("chat --model m").is_err());
         assert!(parse_words("chat --llm http://h:1 --model").is_err());
         assert!(parse_words("chat --llm http://h:1 --model m 3").is_err());
+    }
+
+    #[test]
+    fn web_takes_what_chat_takes_and_a_port() {
+        let web = |port| {
+            Command::Web(Web {
+                chat: Chat::Cell(12),
+                port,
+            })
+        };
+        assert_eq!(command("web 12"), web(7446));
+        assert_eq!(command("web --port 80 12"), web(80));
+        assert_eq!(command("web 12 --port 80"), web(80));
+        assert!(matches!(
+            command("web --llm http://h:1 --port 9 --model m"),
+            Command::Web(Web {
+                chat: Chat::New { .. },
+                port: 9
+            })
+        ));
+        for words in ["web", "web --port 80", "web 12 --port", "web 12 --port 0"] {
+            assert!(parse_words(words).is_err(), "{words}");
+        }
+        assert!(parse_words("web x --port 1 --port 2").is_err());
     }
 
     #[test]

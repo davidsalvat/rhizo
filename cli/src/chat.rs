@@ -12,7 +12,7 @@
 //! waits for the turn to end, and the chat says so (change
 //! `fix-chat-tools`).
 
-mod session;
+pub mod session;
 
 use crate::client::{Client, duration};
 use crate::{args, describe, screen};
