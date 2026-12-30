@@ -117,6 +117,9 @@ fn main() -> ExitCode {
     {
         proxy::serve(given);
     }
+    if matches!(&words[..], [command] if command == image::reader::COMMAND) {
+        image::reader::main();
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {

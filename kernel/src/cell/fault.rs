@@ -98,6 +98,10 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         self.0.lazy.is_some()
     }
 
+    fn is_pending(&self, addr: u64) -> bool {
+        self.0.owed(addr).is_some()
+    }
+
     fn wx(&mut self) -> Option<&mut WxRanges> {
         Some(&mut self.0.wx)
     }

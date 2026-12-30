@@ -7,6 +7,7 @@ mod ask_tests;
 mod layers;
 mod name;
 pub mod pull;
+pub mod reader;
 mod registry;
 pub mod run;
 mod saved;
@@ -21,7 +22,16 @@ mod tests;
 
 use crate::client::Client;
 use crate::size;
+use rhizo_cell::elf::Machine;
 use rhizo_control::{Body, CellInfo, Request, State};
+
+/// This host's architecture, as images call it and as the kernel does.
+fn host() -> (&'static str, Machine) {
+    match std::env::consts::ARCH {
+        "x86_64" => ("amd64", Machine::X86_64),
+        _ => ("arm64", Machine::Aarch64),
+    }
+}
 
 /// What the kernel lists an image as, before its digest.
 const LISTED: &[u8] = b"sha256:";

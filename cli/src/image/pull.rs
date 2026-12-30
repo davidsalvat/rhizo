@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long a pull may take before what it left is another's to remove.
@@ -51,11 +51,8 @@ pub fn run(dir: &Dir, what: &Do) -> Result<(), String> {
     match what {
         Do::Pull(name) => {
             let agent = proxy::direct(&proxy::roots(&proxy::Config::default())?)?;
-            let arch = match std::env::consts::ARCH {
-                "x86_64" => "amd64",
-                _ => "arm64",
-            };
-            let (pin, was) = pull(dir, name, arch, agent).map_err(|e| format!("{name}: {e}"))?;
+            let (pin, was) =
+                pull(dir, name, super::host().0, agent).map_err(|e| format!("{name}: {e}"))?;
             println!("{name} is {}, {}", pin.digest, size(pin.size as usize));
             if let Some(was) = was.filter(|was| was.digest != pin.digest) {
                 println!("it was {}", was.digest);
@@ -123,6 +120,19 @@ const PINS: &str = "pins.json";
 pub fn file(dir: &Dir, digest: Sum) -> PathBuf {
     let name = digest.to_string().replace(':', "-");
     dir.0.join("images").join(format!("{name}.tar"))
+}
+
+/// The file `run --image` starts `given` from: the one at that path, or else
+/// the image pulled by that name.
+pub fn found(dir: &Dir, given: &Path) -> Result<PathBuf, String> {
+    let name = given.to_str().and_then(|text| Name::parse(text).ok());
+    let Some(name) = name.filter(|_| !given.is_file()) else {
+        return Ok(given.into());
+    };
+    let none = || format!("no file, and no image pulled: `rhizo image pull {name}` fetches it");
+    let pins = pins(dir)?;
+    let pin = pins.get(&name.to_string()).ok_or_else(none)?;
+    Ok(file(dir, Sum::parse(&pin.digest)?))
 }
 
 pub fn pins(dir: &Dir) -> Result<Pins, String> {
@@ -319,13 +329,31 @@ mod tests {
         let two = fake.push("1", &[(OCI, tar(&[entry("new", "x")]))]);
         let name = fake.name(":1").to_string();
         assert_eq!(pins(&dir).unwrap()[&name].digest, one);
+        let runs = || found(&dir, Path::new(&name)).unwrap();
+        assert_eq!(runs(), file(&dir, Sum::parse(&one).unwrap()));
         let (pin, was) = pull(&dir, &fake.name(":1"), "amd64", client()).unwrap();
         assert_eq!((&pin.digest, &was.unwrap().digest), (&two, &one));
         assert_eq!(files(&dir, &pin), ["new=x"]);
+        assert_eq!(runs(), file(&dir, Sum::parse(&two).unwrap()));
         assert_eq!(pins(&dir).unwrap()[&name], pin);
         assert!(!file(&dir, Sum::parse(&one).unwrap()).exists());
         assert!(table(&pins(&dir).unwrap()).contains(&name));
         let _ = fs::remove_dir_all(&dir.0);
+    }
+
+    /// A path is a file's first, then a name's.
+    #[test]
+    fn what_was_not_pulled_is_told() {
+        let dir = state("none");
+        let why = found(&dir, Path::new("alpine")).unwrap_err();
+        let why = why.strip_prefix("no file, and no image pulled: ").unwrap();
+        assert_eq!(
+            why,
+            "`rhizo image pull docker.io/library/alpine:latest` fetches it"
+        );
+        for path in ["/proc/self/exe", "./missing.tar"].map(Path::new) {
+            assert_eq!(found(&dir, path).unwrap(), path);
+        }
     }
 
     /// What is not what its digest names is refused, whatever part it is and
@@ -412,6 +440,39 @@ mod tests {
         );
         let long = refused(&dir, |_| (200, vec![], vec![b' '; (4 << 20) + 1]));
         assert_eq!(long, "latest: over 4194304 bytes are too many");
+        let _ = fs::remove_dir_all(&dir.0);
+    }
+
+    /// A manifest may name anything. What names no part, is not whole in a
+    /// saved image or cannot be one is refused before it is asked for.
+    #[test]
+    fn a_manifest_that_misleads_is_refused() {
+        let dir = state("hostile");
+        let sum = |i: usize| Sum::of(&i.to_le_bytes()).to_string();
+        let layer = |digest: String, size: u64, kind: &str| serde_json::json!({"mediaType": kind, "digest": digest, "size": size});
+        let many = (0..129).map(|i| layer(sum(i), 1, OCI)).collect();
+        for (layers, why) in [
+            (
+                vec![layer("sha256:../../../x".into(), 1, OCI)],
+                "no SHA-256",
+            ),
+            (vec![layer("../../../x".into(), 1, OCI)], "no SHA-256"),
+            (vec![layer(sum(0), 1 << 30, OCI)], "are too large"),
+            (
+                vec![layer(sum(0), u64::MAX, OCI), layer(sum(1), 9, OCI)],
+                "are too large",
+            ),
+            (vec![layer(sum(0), 1, &format!("{OCI}+zstd"))], "zstd"),
+            (many, "more than 128 layers"),
+        ] {
+            let config = layer(sum(200), 1, "application/json");
+            let manifest = serde_json::json!({"config": config, "layers": layers});
+            let manifest = manifest.to_string().into_bytes();
+            let got = refused(&dir, move |_| (200, vec![], manifest.clone()));
+            assert!(got.contains(why), "{got}");
+            let left = fs::read_dir(dir.0.join("images")).unwrap();
+            assert_eq!(left.count(), 0, "{why}");
+        }
         let _ = fs::remove_dir_all(&dir.0);
     }
 

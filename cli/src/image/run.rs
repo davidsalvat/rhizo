@@ -2,13 +2,13 @@
 //! saved image, from the files of a template that stays loaded.
 
 use super::ask;
-use super::layers::Tree;
+use super::pull;
+use super::reader::{self, Made};
 use super::saved::Saved;
-use super::start::{self, Asked, Command, Files};
+use super::start::{self, Asked, Command};
 use crate::client::{Client, Reply, upgrade};
 use crate::state::{Dir, Info};
 use crate::{args, audit, floor, screen, size};
-use rhizo_cell::elf::Machine;
 use rhizo_control::{Body, Error, Request, Run, VERSION};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use std::path::PathBuf;
 /// What `--image` and the options that need it gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Image {
+    /// Its file, or the name it was pulled by.
     pub file: PathBuf,
     pub entrypoint: Option<String>,
     pub dns: Vec<Ipv4Addr>,
@@ -77,11 +78,10 @@ pub fn start(
 pub(super) struct Allowed {
     pub saved: Saved,
     pub command: Command,
-    machine: Machine,
     /// Of the VM, in MiB.
     memory: u64,
-    /// The snapshot file of its template, if the question needed its size.
-    bytes: Option<Vec<u8>>,
+    /// What its layers came to, if the question needed it.
+    made: Option<Made>,
 }
 
 impl Allowed {
@@ -101,11 +101,7 @@ impl Allowed {
                 std::env::consts::ARCH
             ));
         }
-        let (arch, machine) = match kernel {
-            "x86_64" => ("amd64", Machine::X86_64),
-            _ => ("arm64", Machine::Aarch64),
-        };
-        let saved = Saved::open(&image.file, arch)?;
+        let saved = Saved::open(&pull::found(dir, &image.file)?, super::host().0)?;
         let bytes = |words: &[String]| -> Vec<Vec<u8>> {
             words.iter().map(|w| w.as_bytes().to_vec()).collect()
         };
@@ -122,24 +118,17 @@ impl Allowed {
         let mut this = Self {
             saved,
             command,
-            machine,
             memory: vm.memory_mib.into(),
-            bytes: None,
+            made: None,
         };
         let given = ask::given(image, run, &request.placement)?;
         let of = (&*this.saved.digest.to_string(), kernel);
         let question = || {
-            let tree = this.saved.tree()?;
-            let bytes = this.template(&tree, Some(&this.command))?;
-            let takes = ask::takes(bytes.len());
-            this.bytes = Some(bytes);
-            Ok(ask::question(
-                image,
-                (&this.saved, &tree),
-                kernel,
-                &takes,
-                &given,
-            ))
+            let made = this.read(Some(&this.command))?;
+            let takes = ask::takes(made.snapshot.len());
+            let question = ask::question(image, (&this.saved, &made), kernel, &takes, &given);
+            this.made = Some(made);
+            Ok(question)
         };
         ask::agreed(dir, of, question, &given, image, ask)?;
         if let Some(note) = this.command.note() {
@@ -153,28 +142,27 @@ impl Allowed {
         Ok(this)
     }
 
-    /// The snapshot file of its template with the files of `tree`, where
-    /// `command`, if given, is found.
-    fn template(&self, tree: &Tree, command: Option<&Command>) -> Result<Vec<u8>, String> {
-        if tree.left_out_dev() {
+    /// Has its layers read, among whose files `command`, if given, is found.
+    fn read(&self, command: Option<&Command>) -> Result<Made, String> {
+        let Saved {
+            file,
+            config,
+            layers,
+            ..
+        } = &self.saved;
+        let job = (&layers[..], &config.config, command);
+        let made = reader::read(file, job, |bytes| room(bytes, self.memory))?;
+        if made.left_out_dev {
             screen::warn("the image's /dev is left out: a cell has the kernel's");
         }
-        let files = Files::new(tree)?;
-        if let Some(command) = command {
-            files.found(&self.saved.config.config, command)?;
-        }
-        let bytes = files.template(&self.saved.config.config, self.machine)?;
-        room(bytes.len() as u64, self.memory)?;
-        Ok(bytes)
+        Ok(made)
     }
 
     /// The snapshot file of its template, whose layers are read now if the
     /// operator's answer was kept.
     pub fn file(&mut self) -> Result<Vec<u8>, String> {
-        match self.bytes.take() {
-            Some(bytes) => Ok(bytes),
-            None => self.template(&self.saved.tree()?, None),
-        }
+        let made = self.made.take().map_or_else(|| self.read(None), Ok)?;
+        Ok(made.snapshot)
     }
 
     /// Loads it, and says what that means.
@@ -199,8 +187,8 @@ impl Allowed {
 
 /// Whether a VM of `memory` MiB can take a template of `bytes` at all: the
 /// kernel holds the file and the files decoded from it at once (design D8).
-fn room(bytes: u64, memory: u64) -> Result<(), String> {
-    let needed = 2 * bytes + BESIDE;
+pub(super) fn room(bytes: u64, memory: u64) -> Result<(), String> {
+    let needed = bytes.saturating_mul(2).saturating_add(BESIDE);
     if needed <= memory << 20 {
         return Ok(());
     }
@@ -227,5 +215,6 @@ mod tests {
              start one with `rhizo up --memory 320`"
         );
         assert!(room(python, 280).is_err());
+        assert!(room(1 << 63, 512).is_err() && room(u64::MAX, 512).is_err());
     }
 }
