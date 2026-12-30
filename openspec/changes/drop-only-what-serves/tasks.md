@@ -34,3 +34,4 @@ x86_64 only: AArch64 is frozen (#867).
 - [x] 5.2 The list of shared pages is asked for whole. Verify the in-kernel `a_list_of_shared_pages_is_asked_for` on 1 and 4 CPUs
 - [x] 5.3 What a cell counts for its queues drops nothing while a quarter of the reserve is left. Verify the in-kernel `a_queue_fills_with_a_quarter_of_the_reserve` on 1 and 4 CPUs
 - [x] 5.4 `cargo xtask bench --icount-only --check`: no metric is higher than on main by more than 0.2 %
+- [x] 5.5 Of what an operation sets aside, the cell's own part counts once (D8). Verify `cargo test -p rhizo-cell a_cells_own_part_is_promised_once` and the in-kernel `the_cells_own_part_counts_once` and `a_cells_own_part_is_promised_once` on 1 and 4 CPUs
