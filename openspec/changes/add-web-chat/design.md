@@ -38,34 +38,83 @@ form would change nothing: the cell writes that too.
 
 ## D2. What the page does
 
-Three columns, one at a time on a narrow screen: the tree, the conversation,
-the files. The tree shows each branch's cell number, state and first message.
-A fork starts with the conversation of its origin up to there. Ending asks
-once more. "New conversation" is there if `rhizo web` got `--llm` and
-`--model`; nobody can name another endpoint from the page.
+The owner's words: do not make the user fork, suspend and end. So the page
+has **tasks**. A task is one conversation, named by its first message. A new
+one is an empty box. The machine's words stay in the terminal, whose commands
+do not change.
 
-The server gives the page seven commands and no more: say, fork, suspend,
-resume, end, new, and end a session. Each names a branch of this session, and
-any other cell is refused. That bounds the page, not somebody who breaks the
-server's code.
+| The user | The session |
+|---|---|
+| writes in a new task | starts an agent's cell |
+| "Try several ideas", and writes 2 to 6 | forks the task's cell once per idea and gives each copy its own |
+| "Use this one" | the task goes on in that copy; the others are set aside |
+| "Bring back" | an idea set aside is a task again |
+| "Stop" | goes back to before the message (below) |
+| "Delete task", after a question | ends its cells, those set aside included |
+
+A green dot says that a task has an answer nobody has seen, and a ring that it
+works. "New task" is there if `rhizo web` got `--llm` and `--model`; nobody
+can name another endpoint from the page. A task whose cell was suspended from
+a terminal is resumed by its next message.
+
+**Stop.** A turn cannot be interrupted, so the way out of one is another cell.
+The session forks the cell before each message it gives it, and ends that copy
+when the turn ends. Stop ends the stuck cell instead, and the task goes on in
+the copy: its files and memory are those from before the message, which comes
+back to the box with those that waited. What the turn did outside the cell (a
+volume, the network, the model's quota) stays done, and the page says so.
+With no room for the copy the message goes all the same, and the page says
+that this answer can only be deleted. The copy opens its connection to the
+model and its Python module again, as every fork does. Task 4.2 measures the
+time and the memory; `rhizo chat` makes no copies.
+
+**Set aside** is only not shown: an idle cell waits for its input and shares
+its memory with its origin. At most 16 are kept; the oldest ends to make room
+for another, or when the kernel has no memory for a fork or a start, which is
+then tried once more. The page says before "Use this one" that they can go.
+
+**Considered: suspending tasks nobody uses.** The kernel already parks a cell
+that waits (`park-idle-cells`), and a snapshot copies its memory. It would add
+a state and a wait, and may take more memory than it gives back.
+
+**Two modes.** Comfortable shows one thing at a time with room around it;
+compact shows tasks, conversation and changes at once, with single-key
+shortcuts that never work while one types. Both are the same parts with other
+measures.
+
+**It must feel immediate.** The first state comes with the event stream's
+first line. A task's conversation is asked for when the pointer is over it,
+and kept. A shape of what comes shows only after 0.15 s. A message is drawn
+before the server has it, and says so with a way to send it again if it does
+not arrive. What an agent is doing is its real step and the seconds it takes,
+never an invented bar. Movement takes 0.12 to 0.22 s, and none where the
+system asks for less. A draft stays with its task.
+
+**Colour**: neutral greys, and one green for what deserves the eye: send,
+working, a new answer, an added line, links and the keyboard's focus. Ten
+colours are named, in light and dark; no other is in the page.
+
+The server gives the page eight commands and no more: new, say, ideas, use,
+bring back, stop, delete, and end a session. Each names a task of this
+session, and any other cell is refused. That bounds the page, not somebody who
+breaks the server's code.
 
 **Considered: a scope.** `rhizo scope` limits a client to one cell's subtree.
 A conversation is a root and its forks are its siblings, so there is no such
 subtree. A cell made to hold them all would change what `rhizo chat` makes.
 
-What was said is kept in memory: at most 1 MiB a branch and 64 MiB in all, the
+What was said is kept in memory: at most 1 MiB a task and 64 MiB in all, the
 oldest dropped first, and the page says so. It goes when `rhizo web` ends. The
 cells go on and the agent remembers, and `rhizo web N` talks to it again with
-an empty page. A file would hold everything people typed; the owner may ask for
-it (open question 2).
+an empty page. Keeping it on the disk is the next change.
 
 ## D3. HTTP
 
 HTTP/1.1, one request per connection, a thread for each, written here as the
-package proxy's is. The page is three files inside the executable. `GET
+package proxy's is. The page is a few files inside the executable (D10). `GET
 /events` sends the whole state and then each change, one JSON object a line;
-`GET /files` reads; `POST /enter` and `POST /do` are all that changes
-anything. A browser that reads too slowly is cut off and gets the whole state
+`GET /task` and `GET /files` read; `POST /enter` and `POST /do` are all that
+changes anything. A browser that reads too slowly is cut off and gets the whole state
 when it connects again.
 
 Bounds: a head of 16 KiB, a body of 128 KiB (a message of 64 KiB, escaped), 10
@@ -88,7 +137,7 @@ prints a new link. `rhizo web` does not open the browser itself: other users of
 the computer can read the arguments of its processes.
 
 `/enter` answers with **two** secrets, and every request but the page's own
-three files needs both:
+files needs both:
 
 - a cookie, `HttpOnly` and `SameSite=Strict`, which no script reads;
 - a token the script keeps in the page's storage and sends in a header.
@@ -141,12 +190,11 @@ have.
 warnings. Its key, on this host, could then sign any site for those devices.
 
 **Considered: a password the owner chooses.** Easier to remember; weaker,
-often used elsewhere, and kept on the disk (scrypt, already here). Open
-question 1.
+often used elsewhere, and kept on the disk (scrypt, already here).
 
 ## D6. Several people
 
-All who enter share the branches and see each other's messages, with the name
+All who enter share the tasks and see each other's messages, with the name
 each typed on entering. All may do everything the page does. The page lists the
 sessions (name, address, since when) and any can be ended. A session ends by
 itself after 12 hours without a page open, and all end with `rhizo web`. The
@@ -154,7 +202,7 @@ terminal prints each entry, refusal and end.
 
 What this **does not** protect from, said in the guide and `docs/security.md`:
 
-- Whoever enters can read every conversation and its files, end any branch and
+- Whoever enters can read every conversation and its files, delete any task and
   use up the model's quota.
 - A name is what somebody typed. The audit log says the host did it, not who.
 - Ending a session keeps nobody out who still has the password. Only a new
@@ -166,12 +214,14 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
 
 - The server writes out control characters and those that reorder text, with
   the function the terminal uses (`cli/src/screen.rs`), and sends JSON.
-- The script puts it in the page as text nodes only. No Markdown, no links made
-  from it.
+- React puts it in the page as text. No Markdown, no links made from it, and
+  `dangerouslySetInnerHTML` is refused by the linter.
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
   'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types
-  'none'`. With the last two the browser itself refuses `innerHTML`. Also
+  'none'`. With the last two the browser itself refuses `innerHTML`.
+  React, Base UI's dialog and menu and Tailwind's one style sheet were tried
+  under this policy in Chromium: no refusal. Also
   `nosniff`, `no-referrer`, `no-store`, and same-origin for resources and
   opener.
 - What `rhizo` says has its own place and look, where no cell's text goes.
@@ -219,20 +269,24 @@ the copies, and for a new conversation when the agent is ready:
 2. It reads the origin's files, which are what the copies began with, as the
    origin's next message waits until they are read. Nothing else waits.
 
+What was there belongs to the task: the copies Stop goes back to (D2) read
+nothing, and after a Stop the task is compared with what it was before.
+
 At most 1,000 files and 16 MiB: past that, or for a branch the page did not
 make, it lists the files and says that it cannot compare. A usual conversation
 has a few small files, one request each and one for each directory. The most is
-256 requests for the 16 MiB, or 1,000 for as many files. Task 5.2 measures how
+256 requests for the 16 MiB, or 1,000 for as many files. Task 6.2 measures how
 long the origin waits, for a usual conversation and at both bounds, and lowers
 the bounds if it is more than a second. Changed text files show their lines side
-by side; others, that they changed.
+by side; others, that they changed. A note on a line stays in the page until
+all are sent, as one message with each file's path, line and text.
 
-A suspended branch shows its files once resumed. Against a kernel of the
-version before, the page works without the column.
+A suspended task shows its files once resumed. Against a kernel of the
+version before, the page works without the changes.
 
 **A limit to know.** By default Python snippets run in a **module child**, a
 cell with files of its own, which a fork does not copy. What a snippet writes
-there is not among the branch's files; what the agent writes with `write_file`
+there is not among the task's files; what the agent writes with `write_file`
 is. The page says so where the files are.
 
 **Considered: no new request**, by `save`: fork the branch, suspend the copy,
@@ -254,6 +308,46 @@ address would not be WSL's. So on Windows 10, which has no other, the page is
 for that computer only, and the guide says so. **Not verified:** it needs a
 Windows machine, and the guide says so until somebody has tried.
 
+## D10. What the page is made of
+
+The page will grow for a long time, so what counts is how fast and how safely
+it changes. The owner chose this after comparing.
+
+| Part | What | Why |
+|---|---|---|
+| Language | TypeScript | a message changed on one side shows before the page opens |
+| Parts of the page | React 19 (MIT) | the largest choice of ready parts |
+| Menus, dialogs | Base UI (MIT) | keyboard, focus and screen readers solved, no look of its own |
+| Looks | Tailwind 4 (MIT) | the ten colours are its only ones: its own palette is removed |
+| Tools | Bun 1.5 (MIT) | one program installs, builds, checks types, lints, formats and runs the small tests |
+| Whole page | Playwright (Apache-2.0) | the same test again, in a real browser |
+
+Measured on one small page, a change saved until the browser shows it: Bun
+with React 10 ms, with Tailwind and Base UI added 30 ms, Vite with Preact 20
+ms, and in all three what was typed stays. Bun with Preact (135 ms) and with
+Solid 2 (140 ms) load the page again and lose it. The price is size: about 117
+kB of compressed script against 6 kB with Preact, sent over one computer or
+one local network.
+
+**Considered: files written by hand, with no build.** That was this design's
+first version. The mock-up already needed code of its own to keep a draft while
+an answer came in. **Next.js** and **Astro** bring a server or a way of working
+that this page has no use for: its server is `rhizo`.
+
+- **Whoever uses or builds `rhizo` needs none of it.** The built files are
+  committed in `cli/page/dist/` and taken into the executable. CI builds them
+  again and fails if a byte differs; two builds in a row gave the same bytes.
+- **Exact versions**, Bun's too, and a lock file with digests. No package's
+  install script runs. The notices of all that is in the built files are one
+  of them, linked from the page (rule 1 of `AGENTS.md`).
+- **A pretend server**, `cli/page/dev/`, plays recorded conversations: slow
+  answers, errors, twenty tasks. The page is worked on with it, with no VM, no
+  model and no Rust build. It is in no executable. A host test makes the same
+  events with the real server's code and compares them with the recordings, so
+  the two cannot part.
+- An agent working on the page may use any browser tool it likes; none is part
+  of the repository.
+
 ## Risks
 
 - **A hole in the server's own code.** No `unsafe` in it, few paths, everything
@@ -263,8 +357,12 @@ Windows machine, and the guide says so until somebody has tried.
 - **The certificate's warning teaches people to go on.** Hence the fingerprint
   in the terminal, and no plain HTTP on the network to fall back to.
 
-## Open questions, for the owner
+- **More code of others in the page**, in the browser of whoever holds the
+  cells. Exact versions, the lock file, no install scripts, built files that CI
+  reproduces, and a policy that lets the page talk to nobody but its server.
 
-1. The password: made at each start (proposed), or one they choose and keep.
-2. The conversation on the page: gone when `rhizo web` ends (proposed), or kept
-   in a file only their user can read.
+## Decided by the owner
+
+The tasks, both modes and all of the mock-up, by steps; the stack of D10; the
+page first, with the agent there is; the password made at each start; the
+conversation gone when `rhizo web` ends, until the change that keeps it.

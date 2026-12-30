@@ -16,29 +16,85 @@ the cells as they are.
 - **WHEN** the recorded conversation is held with `rhizo chat` after this change
 - **THEN** its output is the recorded one
 
-### Requirement: Branches as a tree
-The page SHALL show the branches as a tree by which was forked from which, with
-their states, and offer to fork, switch, suspend, resume and end them. A fork
-SHALL show the conversation of its origin up to the fork. A command for a cell
-that is no branch of the page SHALL be refused.
-
-#### Scenario: Two forks
-- **WHEN** a conversation is forked into two, and a message is sent to the first copy
-- **THEN** the tree shows both under their origin, and only the first copy has the message
+### Requirement: Tasks
+The page SHALL show conversations as a list of tasks, each named by its first
+message, with whether it works, has an answer not seen, or is ended. It SHALL
+offer to start one, and to delete one after asking. It SHALL NOT need its user
+to fork, suspend or resume. A command for a cell that is no task of the page
+SHALL be refused.
 
 #### Scenario: Another cell
-- **WHEN** a session asks to end a cell that `rhizo run` started
+- **WHEN** a session asks to delete a cell that `rhizo run` started
 - **THEN** it is refused and the cell runs on
 
-#### Scenario: Ended from a terminal
-- **WHEN** `rhizo kill` ends a branch
-- **THEN** the page shows it as ended
+#### Scenario: From a terminal
+- **WHEN** `rhizo kill` ends the cell of one task, and `rhizo suspend` suspends that of another, which then gets a message
+- **THEN** the page shows the first as ended, and the second answers
 
-### Requirement: The files of a branch
-The page SHALL list the files of a running branch, show their text, and tell
-which were added, changed or removed since the branch was forked, or since the
+### Requirement: Several ideas at once
+The page SHALL offer to try 2 to 6 ideas at once in copies of a task, to go on
+with one of them, and to bring back one set aside. A copy SHALL show the
+conversation of its origin up to the copy.
+
+#### Scenario: Two ideas
+- **WHEN** two ideas are given to a task
+- **THEN** two copies work at once, each with the conversation up to there and only its own idea
+
+#### Scenario: One is kept
+- **WHEN** the user goes on with the second idea, and later brings back the first
+- **THEN** the task went on with what the second had, and the first is a task again as it was left
+
+#### Scenario: No more room
+- **WHEN** 16 ideas are set aside and one more is
+- **THEN** the one set aside first is ended, and no task shown is
+
+### Requirement: Stop
+The page SHALL offer to stop a turn. The task SHALL then go on with the files
+and the conversation it had before the turn's message, which SHALL come back
+to its box. The page SHALL say that what the turn did outside its cell stays
+done. When going back is not possible, the message SHALL be sent all the same
+and the page SHALL say so.
+
+#### Scenario: A model that never answers
+- **WHEN** a message is sent, the model does not answer, and the user stops it and sends another
+- **THEN** the task answers the second and knows nothing of the first
+
+#### Scenario: Nothing left behind
+- **WHEN** a turn ends by itself
+- **THEN** no cell that the page made for going back is left
+
+### Requirement: What the user does shows at once
+A message SHALL be shown before the server has it, and marked with a way to
+send it again if it does not arrive. A draft SHALL stay with its task while
+the page is open. The page SHALL show the agent's step only as the agent
+printed it. It SHALL have a comfortable and a compact mode, with the same
+functions, and be usable by keyboard alone; single-key shortcuts SHALL do
+nothing while one types.
+
+#### Scenario: A message that does not arrive
+- **WHEN** the server cannot be reached and a message is sent
+- **THEN** it is shown as not sent, and sending it again works once the server is back
+
+#### Scenario: A draft
+- **WHEN** a message is half written in one task and an answer comes in another, which is opened and left
+- **THEN** the half message is still there
+
+### Requirement: Built files that anybody can check
+The page's built files SHALL be in the repository, and CI SHALL build them
+again and fail when they differ. Building and using `rhizo` SHALL need none of
+the page's tools. The page SHALL give the licence notices of the code of
+others in it.
+
+#### Scenario: A built file changed by hand
+- **WHEN** a pull request changes a built file and not its source
+- **THEN** CI fails
+
+### Requirement: The files of a task
+The page SHALL list the files of a running task, show their text, and tell
+which were added, changed or removed since its cell was forked, or since the
 agent was ready for one that was not. Where it cannot compare, it SHALL say so.
-Finding out what a branch held at its fork SHALL NOT delay its copies.
+Finding out what a branch held at its fork SHALL NOT delay its copies. Notes
+written on lines of a change SHALL be sent together, as one message.
 
 #### Scenario: A file changed in a copy
 - **WHEN** the agent writes a file, the branch is forked and the copy's agent writes the file again
@@ -114,7 +170,7 @@ without effect on the sessions there are.
 - **THEN** the sixth is refused, and somebody already inside goes on
 
 ### Requirement: Sessions shared and ended
-All sessions SHALL see the same branches and messages, each message with the
+All sessions SHALL see the same tasks and messages, each message with the
 name its sender gave, and have the same rights. The page SHALL list the
 sessions, and any SHALL be ended from it: its next request is refused and its
 stream closed. A session SHALL end after 12 hours without a page open, and all
