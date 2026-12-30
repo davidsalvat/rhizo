@@ -24,7 +24,7 @@ impl Tables {
 
     /// The number of `fd`'s description.
     pub(super) fn description(&self, fd: Fd) -> Result<u32> {
-        let slot = index::get(&self.fds, fd as usize).copied().flatten();
+        let slot = index::get(&self.own.fds, fd as usize).copied().flatten();
         Ok(slot.ok_or(Error::BadFd)?.0)
     }
 
@@ -65,16 +65,15 @@ impl Tables {
 
     pub(super) fn new_fd(&mut self, desc: u32, min: Fd, cloexec: bool) -> Result<Fd> {
         let free = match &mut self.opened {
-            Some(opened) => Some(free_slot(&mut opened.free_fds, self.fds.len())),
-            None => {
-                (min as usize..self.fd_limit).find(|&i| self.fds.get(i).is_none_or(Option::is_none))
-            }
+            Some(opened) => Some(free_slot(&mut opened.free_fds, self.own.fds.len())),
+            None => (min as usize..self.own.fd_limit)
+                .find(|&i| self.own.fds.get(i).is_none_or(Option::is_none)),
         };
         let fd = free.ok_or(Error::TooManyFiles)?;
-        if self.fds.len() <= fd {
-            self.fds.resize(fd + 1, None);
+        if self.own.fds.len() <= fd {
+            self.own.fds.resize(fd + 1, None);
         }
-        self.fds[fd] = Some((desc, cloexec));
+        self.own.fds[fd] = Some((desc, cloexec));
         Ok(fd as Fd)
     }
 
@@ -121,7 +120,7 @@ impl Tables {
         let gone = |fd: Fd| (first..=last).contains(&fd);
         self.may_close_all(gone)?;
         self.forget_interests(gone);
-        for fd in first..last.saturating_add(1).min(self.fds.len() as Fd) {
+        for fd in first..last.saturating_add(1).min(self.own.fds.len() as Fd) {
             if let Ok(d) = self.description(fd) {
                 self.drop_fd(fd, d);
             }
@@ -131,12 +130,12 @@ impl Tables {
 
     /// Whether a descriptor is marked close-on-exec.
     pub fn has_cloexec(&self) -> bool {
-        self.fds.iter().flatten().any(|&(_, cloexec)| cloexec)
+        self.own.fds.iter().flatten().any(|&(_, cloexec)| cloexec)
     }
 
     /// Descriptor `fd`, of description `d` and in no `epoll` list, is no more.
     pub(super) fn drop_fd(&mut self, fd: Fd, d: u32) {
-        self.fds[fd as usize] = None;
+        self.own.fds[fd as usize] = None;
         if let Some(opened) = &mut self.opened {
             opened.free_fds.push(fd);
         }
@@ -166,7 +165,7 @@ impl Tables {
     pub fn dup(&mut self, fd: Fd, min: Fd, exact: bool, cloexec: bool) -> Result<Fd> {
         let d = self.description(fd)?;
         if exact {
-            if min as usize >= self.fd_limit {
+            if min as usize >= self.own.fd_limit {
                 return Err(Error::BadFd);
             }
             if min == fd {
@@ -207,7 +206,7 @@ impl Tables {
 
     /// `fcntl(F_GETFD)` / `F_SETFD` (close-on-exec, kept only for `F_GETFD`).
     pub fn cloexec(&mut self, fd: Fd, set: Option<bool>) -> Result<bool> {
-        let slot = index::get_mut(&mut self.fds, fd as usize)
+        let slot = index::get_mut(&mut self.own.fds, fd as usize)
             .and_then(Option::as_mut)
             .ok_or(Error::BadFd)?;
         if let Some(v) = set {
@@ -219,7 +218,11 @@ impl Tables {
     /// `close_range` with `CLOSE_RANGE_CLOEXEC`: marks the descriptors open
     /// from `first` to `last` close-on-exec.
     pub fn mark_cloexec(&mut self, first: Fd, last: Fd) {
-        let all = self.fds.iter_mut().take((last as usize).saturating_add(1));
+        let all = self
+            .own
+            .fds
+            .iter_mut()
+            .take((last as usize).saturating_add(1));
         for slot in all.skip(first as usize).flatten() {
             slot.1 = true;
         }

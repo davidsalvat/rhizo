@@ -7,14 +7,14 @@ impl Tables {
     /// [`FD_MAX`]) and sockets (`ENFILE` past it). Descriptors already open
     /// stay open. Not encoded: the kernel sets them from the cell's quota.
     pub fn set_limits(&mut self, files: usize, sockets: usize) {
-        self.fd_limit = files.min(FD_MAX);
+        self.own.fd_limit = files.min(FD_MAX);
         self.socket_limit = sockets;
     }
 
     /// The limits [`set_limits`](Self::set_limits) set: descriptors and
     /// sockets ([`FD_MAX`] and [`SOCKETS_DEFAULT`] until set).
     pub fn limits(&self) -> (usize, usize) {
-        (self.fd_limit, self.socket_limit)
+        (self.own.fd_limit, self.socket_limit)
     }
 
     pub(super) fn inode(&self, ino: Ino) -> &Inode {
@@ -73,7 +73,7 @@ impl Tables {
     /// Whether a description is open on inode `ino`, or it is the program's
     /// file, held as if one were.
     pub(super) fn is_open(&self, ino: Ino) -> bool {
-        self.program == Some(ino) || self.has_open(ino)
+        self.own.program == Some(ino) || self.has_open(ino)
     }
 
     /// Whether a description is open on inode `ino`.
@@ -166,7 +166,7 @@ impl Tables {
 
     /// Descriptors open.
     pub fn descriptor_count(&self) -> usize {
-        self.fds.iter().flatten().count()
+        self.own.fds.iter().flatten().count()
     }
 
     /// Bytes of file data these tables dropped so far whose memory nobody

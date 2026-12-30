@@ -121,8 +121,8 @@ impl Tables {
 
     /// Whether `n` descriptors are free.
     pub(crate) fn fds_free(&self, n: usize) -> bool {
-        (0..self.fd_limit)
-            .filter(|&i| self.fds.get(i).is_none_or(Option::is_none))
+        (0..self.own.fd_limit)
+            .filter(|&i| self.own.fds.get(i).is_none_or(Option::is_none))
             .take(n)
             .count()
             == n
@@ -168,7 +168,7 @@ impl Tables {
         if self.input.is_some() {
             return Err(Error::Exists);
         }
-        if self.fds.first().copied().flatten().is_some() {
+        if self.own.fds.first().copied().flatten().is_some() {
             self.close(0)?;
         }
         let pipe = self.alloc_object(Object::Pipe {
@@ -177,8 +177,8 @@ impl Tables {
             writers: 1,
         });
         let desc = self.new_desc(Target::Pipe(pipe, false), Self::status(false, 0));
-        self.fds.resize(self.fds.len().max(1), None);
-        self.fds[0] = Some((desc, false));
+        self.own.fds.resize(self.own.fds.len().max(1), None);
+        self.own.fds[0] = Some((desc, false));
         self.input = Some(pipe);
         Ok(())
     }
