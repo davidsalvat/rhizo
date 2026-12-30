@@ -68,11 +68,15 @@ fn share_of_rank(rank: usize, n: usize) -> usize {
 /// last called: idle waits that ended by themselves, work there that no
 /// wake-up had announced) comes a line starting with [`NOTE`]. It fails
 /// nothing: a wake-up on its way counts now and then.
+///
+/// `after` is called with the name of each test that passed, and fails it by
+/// panicking.
 pub fn run(
     console: &mut impl Console,
     suites: &[&[TestCase]],
     shard: Option<(u16, u16)>,
     unannounced: impl Fn() -> u32,
+    after: impl Fn(&'static str),
 ) -> ExitStatus {
     let (i, n) = shard.map_or((0, 1), |(i, n)| (usize::from(i), usize::from(n)));
     let all = || suites.iter().flat_map(|s| s.iter()).enumerate();
@@ -87,6 +91,7 @@ pub fn run(
     for (_, case) in all().filter(mine) {
         let _ = write!(ConsoleWriter(console), "test {} ... ", case.name);
         (case.run)();
+        after(case.name);
         let _ = writeln!(ConsoleWriter(console), "ok");
         let n = unannounced();
         if n > 0 {
@@ -128,7 +133,7 @@ mod tests {
         let mut console = RecordingConsole::new();
         let cases = [ktest_case!(counted), ktest_case!(counted)];
 
-        let status = run(&mut console, &[&cases], None, || 0);
+        let status = run(&mut console, &[&cases], None, || 0, |_| ());
 
         assert_eq!(status, ExitStatus::Success);
         assert_eq!(CALLS.load(Ordering::SeqCst) - before, 2);
@@ -154,7 +159,7 @@ mod tests {
         for i in 0..3 {
             let mut console = RecordingConsole::new();
             assert_eq!(
-                run(&mut console, &[&first, &second], Some((i, 3)), || 0),
+                run(&mut console, &[&first, &second], Some((i, 3)), || 0, |_| ()),
                 ExitStatus::Success
             );
             let text = console.text();
@@ -191,7 +196,7 @@ mod tests {
         let mut loads = Vec::new();
         for i in 0..2 {
             let mut console = RecordingConsole::new();
-            run(&mut console, &[&cases], Some((i, 2)), || 0);
+            run(&mut console, &[&cases], Some((i, 2)), || 0, |_| ());
             let text = console.text();
             let ran: Vec<&str> = text
                 .lines()
@@ -211,7 +216,7 @@ mod tests {
         let cases = [ktest_case!(passing), ktest_case!(passing)];
         let counts = std::cell::Cell::new(3);
 
-        run(&mut console, &[&cases], None, || counts.replace(0));
+        run(&mut console, &[&cases], None, || counts.replace(0), |_| ());
 
         assert_eq!(
             console.text(),
@@ -226,7 +231,10 @@ mod tests {
     #[test]
     fn empty_suite_succeeds() {
         let mut console = RecordingConsole::new();
-        assert_eq!(run(&mut console, &[], None, || 0), ExitStatus::Success);
+        assert_eq!(
+            run(&mut console, &[], None, || 0, |_| ()),
+            ExitStatus::Success
+        );
         assert_eq!(
             console.text(),
             "running 0 tests\ntest result: ok. 0 passed\n"
@@ -239,7 +247,7 @@ mod tests {
         let cases = [ktest_case!(passing), ktest_case!(failing)];
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&mut console, &[&cases], None, || 0)
+            run(&mut console, &[&cases], None, || 0, |_| ())
         }));
 
         assert!(result.is_err(), "a failing case must not report success");

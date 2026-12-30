@@ -689,6 +689,60 @@ pub fn heap_took(count: usize) {
     }
 }
 
+/// The most frames the heap was past the kernel's reserve ([`look_past`]).
+#[cfg(feature = "ktest")]
+static PAST: AtomicU64 = AtomicU64::new(0);
+
+/// Looks how far the heap, which just grew, is past the kernel's reserve: how
+/// many of the frames promised to cells are no longer free, but for those a
+/// test [took by hand](take_by_hand).
+#[cfg(feature = "ktest")]
+pub fn look_past(f: &FrameAllocator<'_>) {
+    let there = f.free_frames() as u64 + BY_HAND.load(Ordering::Relaxed);
+    PAST.fetch_max(RESERVE.promised().saturating_sub(there), Ordering::Relaxed);
+}
+
+/// Takes the most the heap was past the kernel's reserve since the last call,
+/// and how many frames tests still have [by hand](take_by_hand).
+#[cfg(feature = "ktest")]
+pub fn take_past() -> (u64, u64) {
+    let past = PAST.swap(0, Ordering::Relaxed);
+    (past, BY_HAND.load(Ordering::Relaxed))
+}
+
+/// Frames that a test has taken by hand of the kernel's reserve and of those
+/// promised to cells.
+#[cfg(feature = "ktest")]
+static BY_HAND: AtomicU64 = AtomicU64::new(0);
+
+/// Takes a frame for a test that leaves the kernel short of memory, whoever
+/// it is set aside for, if more than `keep` are free. [`look_past`] then looks
+/// for what the kernel takes, not the test. One above the reserve is the
+/// test's as any cell's is.
+#[cfg(feature = "ktest")]
+pub fn take_by_hand(keep: usize) -> Option<u64> {
+    with_frames(|f| {
+        let frame = (f.free_frames() > keep).then(|| f.alloc()).flatten()?;
+        let there = f.free_frames() as u64 + BY_HAND.load(Ordering::Relaxed);
+        if there < reserve_frames(f) as u64 + RESERVE.promised() {
+            BY_HAND.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(frame)
+    })
+    .flatten()
+}
+
+/// Gives a frame of [`take_by_hand`] back, the last taken first: those of the
+/// reserve and of cells were.
+#[cfg(feature = "ktest")]
+pub fn give_by_hand(frame: u64) {
+    with_frames(|f| {
+        f.free_contiguous(frame, 1);
+        let taken = BY_HAND.load(Ordering::Relaxed);
+        BY_HAND.store(taken.saturating_sub(1), Ordering::Relaxed);
+    });
+}
+
 /// Allocates one frame kept for as long as the kernel runs or nearly (a
 /// published page, design D21 of `add-cell-hierarchy`), keeping the
 /// reserve and what is set aside for reserved domains: the highest free

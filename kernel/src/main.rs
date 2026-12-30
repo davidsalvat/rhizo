@@ -93,6 +93,7 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
         &[tests::chosen(&cmdline), arch::tests::ALL],
         options.shard,
         cell::take_unannounced,
+        tests::stayed_within_the_reserve,
     );
 
     #[cfg(feature = "bench-cell")]
