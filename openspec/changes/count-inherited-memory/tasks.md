@@ -25,6 +25,7 @@ reason the proposal gives; the pull request shows both results.
 - [x] 2.7 What copies share with a root's template is the host's also after it ended, and so are the files of a file-only module that was unloaded (D3). Verify the in-kernel `what_copies_share_of_a_template_stays_the_hosts` and `files_of_an_unloaded_module_stay_the_hosts`, on 1 and on 4 CPUs (done on x86_64; AArch64 is frozen, #867)
 - [x] 2.8 A copy of a published template that has not run copies its page tables and looks no page up (D6). Verify the in-kernel `only_a_published_template_lends_its_pages`, and `a_delta_keeps_its_pages_when_its_base_moves` for the pages lent to a delta file, on 1 and on 4 CPUs (done on x86_64; AArch64 is frozen, #867)
 - [x] 2.9 The counts of a run that starts on an odd frame go down a word at a time too, after the first (`count_down`, D6); verify the host test `runs_count_as_one_by_one`, and that `workload.warm_insns` stays the same when the kernel grows by a page
+- [x] 2.10 A cell's first limit counts what it changes from then on, wherever it runs (D2). Verify the in-kernel `a_first_limit_counts_what_a_copy_writes` and `a_first_limit_below_what_a_cell_holds` on 1 and 4 CPUs, and `rhizo policy --mem` and `rhizo fork --parent --mem` in the `control` step, on x86_64 (AArch64 is frozen, `freeze-aarch64`)
 
 ## 3. File data
 
