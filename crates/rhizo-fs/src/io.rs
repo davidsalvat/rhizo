@@ -52,10 +52,30 @@ impl Object {
 /// One entry of an `epoll` interest list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interest {
-    pub fd: Fd,
+    fd: u16,
+    /// The description `fd` named when it was listed, which another process
+    /// may name otherwise, or not at all.
+    pub(crate) desc: u16,
     /// Requested events and flags (`EPOLLONESHOT`, `EPOLLET`) as given.
     pub events: u32,
     pub data: u64,
+}
+
+impl Interest {
+    pub(crate) fn new(fd: Fd, desc: u32, events: u32, data: u64) -> Self {
+        let small = |n: u32| u16::try_from(n).expect("never so many are open");
+        Self {
+            fd: small(fd),
+            desc: small(desc),
+            events,
+            data,
+        }
+    }
+
+    /// The descriptor, as the process that listed it named it.
+    pub fn fd(&self) -> Fd {
+        self.fd.into()
+    }
 }
 
 /// What `epoll_ctl` does.
@@ -119,20 +139,39 @@ impl Tables {
         )
     }
 
-    /// Whether `n` descriptors are free.
-    pub(crate) fn fds_free(&self, n: usize) -> bool {
-        (0..self.own.fd_limit)
+    /// Refuses `n` descriptions more: with fewer descriptors free, or past
+    /// what the crew may have open ([`crew_full`](Self::crew_full)).
+    pub(crate) fn may_open(&self, n: usize) -> Result<()> {
+        let free = (0..self.own.fd_limit)
             .filter(|&i| self.own.fds.get(i).is_none_or(Option::is_none))
             .take(n)
-            .count()
-            == n
+            .count();
+        match free == n {
+            false => Err(Error::TooManyFiles),
+            true if self.crew_full(n) => Err(Error::TooManyOpen),
+            true => Ok(()),
+        }
+    }
+
+    /// Whether `n` more open descriptions are too many for a crew: the
+    /// number a cell may have, which bounds one process's descriptors, and
+    /// so what it has open.
+    fn crew_full(&self, n: usize) -> bool {
+        let open = |d: &&Desc| d.flags & PLACE == 0;
+        self.own.others && self.descs.iter().flatten().filter(open).count() + n > self.own.fd_limit
     }
 
     /// A new description of `target` and the lowest free descriptor for it.
-    fn open_target(&mut self, target: Target, flags: u32, cloexec: bool) -> Result<Fd> {
+    pub(crate) fn open_target(&mut self, target: Target, flags: u32, cloexec: bool) -> Result<Fd> {
         let desc = self.new_desc(target, flags);
-        self.new_fd(desc, 0, cloexec)
-            .inspect_err(|_| self.free_desc(desc))
+        let mut fd = self.new_fd(desc, 0, cloexec);
+        if let Ok(new) = fd
+            && self.crew_full(0)
+        {
+            self.own.fds[new as usize] = None;
+            fd = Err(Error::TooManyOpen);
+        }
+        fd.inspect_err(|_| self.free_desc(desc))
     }
 
     fn status(nonblock: bool, access: u32) -> u32 {
@@ -141,9 +180,7 @@ impl Tables {
 
     /// `pipe2`: the read end, then the write end.
     pub fn pipe(&mut self, nonblock: bool, cloexec: bool) -> Result<(Fd, Fd)> {
-        if !self.fds_free(2) {
-            return Err(Error::TooManyFiles);
-        }
+        self.may_open(2)?;
         let pipe = self.alloc_object(Object::Pipe {
             data: VecDeque::new(),
             readers: 1,
@@ -253,27 +290,21 @@ impl Tables {
         nonblock: bool,
         cloexec: bool,
     ) -> Result<Fd> {
-        if !self.fds_free(1) {
-            return Err(Error::TooManyFiles);
-        }
+        self.may_open(1)?;
         let event = self.alloc_object(Object::Event { count, semaphore });
         self.open_target(Target::Event(event), Self::status(nonblock, 2), cloexec)
     }
 
     /// `epoll_create1`.
     pub fn epoll_create(&mut self, cloexec: bool) -> Result<Fd> {
-        if !self.fds_free(1) {
-            return Err(Error::TooManyFiles);
-        }
+        self.may_open(1)?;
         let epoll = self.alloc_object(Object::Epoll(Vec::new()));
         self.open_target(Target::Epoll(epoll), 2, cloexec)
     }
 
     /// A descriptor of the cell handle entry `label`, opened with `O_PATH`.
     pub fn handle_fd(&mut self, label: &[u8], cloexec: bool) -> Result<Fd> {
-        if !self.fds_free(1) {
-            return Err(Error::TooManyFiles);
-        }
+        self.may_open(1)?;
         let handle = self.alloc_object(Object::Handle(label.to_vec()));
         self.open_target(Target::Handle(handle), O_PATH_FLAG, cloexec)
     }
@@ -618,14 +649,19 @@ impl Tables {
                     return 0;
                 };
                 let ready = nested
-                    && list.iter().any(|e| {
-                        self.desc(e.fd).is_ok_and(|d| {
-                            self.poll_target(d.target, socket, false) & (e.events | ERR | HUP) != 0
-                        })
-                    });
+                    && list
+                        .iter()
+                        .any(|e| self.poll_listed(e, socket, false) & (e.events | ERR | HUP) != 0);
                 if ready { IN } else { 0 }
             }
         }
+    }
+
+    /// The events of what `e`, an entry of a list, is of: whoever asks, it
+    /// is open. An `epoll` instance in it is looked into if `nested`.
+    pub fn poll_listed(&self, e: &Interest, socket: &dyn Fn(u32) -> u32, nested: bool) -> u32 {
+        let desc = self.descs[usize::from(e.desc)].as_ref();
+        self.poll_target(desc.expect("listed while open").target, socket, nested)
     }
 
     fn epoll_of(&self, fd: Fd) -> Result<u32> {
@@ -645,6 +681,7 @@ impl Tables {
         data: u64,
     ) -> Result<()> {
         let i = self.epoll_of(epfd)?;
+        let d = self.description(fd)?;
         let &Desc { target, flags, .. } = self.desc(fd)?;
         if flags & O_PATH_FLAG != 0 {
             return Err(Error::BadFd);
@@ -660,17 +697,18 @@ impl Tables {
         let Object::Epoll(list) = self.object_mut(i) else {
             unreachable!("epoll descriptions refer to epoll instances")
         };
-        let at = list.iter().position(|e| e.fd == fd);
+        let new = Interest::new(fd, d, events, data);
+        let at = (list.iter()).position(|e| (e.fd, e.desc) == (new.fd, new.desc));
         match (op, at) {
             (EpollOp::Add, Some(_)) => Err(Error::Exists),
             (EpollOp::Add, None) => {
-                list.push(Interest { fd, events, data });
+                list.push(new);
                 self.interests += 1;
                 Ok(())
             }
             (_, None) => Err(Error::NotFound),
             (EpollOp::Modify, Some(at)) => {
-                list[at] = Interest { fd, events, data };
+                list[at] = new;
                 Ok(())
             }
             (EpollOp::Delete, Some(at)) => {
@@ -701,12 +739,12 @@ impl Tables {
         Ok(())
     }
 
-    /// Keeps only the flags `keep` of `fd`'s entry in `epfd` (a one-shot
-    /// entry after it fired).
-    pub fn epoll_mask(&mut self, epfd: Fd, fd: Fd, keep: u32) -> Result<()> {
+    /// Keeps only the flags `keep` of `epfd`'s entry `of` (a one-shot entry
+    /// after it fired).
+    pub fn epoll_mask(&mut self, epfd: Fd, of: &Interest, keep: u32) -> Result<()> {
         let i = self.epoll_of(epfd)?;
         if let Object::Epoll(list) = self.object_mut(i)
-            && let Some(e) = list.iter_mut().find(|e| e.fd == fd)
+            && let Some(e) = list.iter_mut().find(|e| (e.fd, e.desc) == (of.fd, of.desc))
         {
             e.events &= keep;
         }
@@ -724,16 +762,37 @@ impl Tables {
         Ok(())
     }
 
-    /// Drops `fd` from every interest list (it was closed).
+    /// Which interests go as the process closes the descriptors `gone`: in a
+    /// crew those in descriptions that end so, as on Linux; in a cell of one
+    /// process all that name one of them.
+    pub(crate) fn interests_gone<G: Fn(Fd) -> bool>(
+        &self,
+        gone: G,
+    ) -> impl Fn(&Interest) -> bool + use<G> {
+        let mut left = Vec::new();
+        if self.own.crew != 0 && self.interests > 0 {
+            left.extend(self.descs.iter().map(|d| d.as_ref().map_or(0, |d| d.refs)));
+            let closed = (0..).zip(&self.own.fds).filter(|&(fd, _)| gone(fd));
+            closed
+                .filter_map(|(_, slot)| *slot)
+                .for_each(|(d, _)| left[d as usize] -= 1);
+        }
+        let alone = !self.own.others;
+        move |e| left.get(usize::from(e.desc)) == Some(&0) || alone && gone(e.fd())
+    }
+
+    /// Drops the interests of the descriptors `gone`, about to close, from
+    /// every list ([`interests_gone`](Self::interests_gone)).
     pub(crate) fn forget_interests(&mut self, gone: impl Fn(Fd) -> bool) {
+        let gone = self.interests_gone(gone);
         for i in 0..self.objects.len() {
             let listed = matches!(
                 self.objects[i].as_deref(),
-                Some(Object::Epoll(list)) if list.iter().any(|e| gone(e.fd))
+                Some(Object::Epoll(list)) if list.iter().any(&gone)
             );
             if listed && let Object::Epoll(list) = self.object_mut(i as u32) {
                 let before = list.len();
-                list.retain(|e| !gone(e.fd));
+                list.retain(|e| !gone(e));
                 let forgot = before - list.len();
                 trim(list);
                 self.interests -= forgot as u64;

@@ -666,7 +666,7 @@ impl Tables {
                     out.push(2);
                     out.extend_from_slice(&(list.len() as u32).to_le_bytes());
                     for e in list {
-                        out.extend_from_slice(&e.fd.to_le_bytes());
+                        out.extend_from_slice(&e.fd().to_le_bytes());
                         out.extend_from_slice(&e.events.to_le_bytes());
                         out.extend_from_slice(&e.data.to_le_bytes());
                     }
@@ -920,11 +920,14 @@ impl Tables {
                     }
                     let mut list = Vec::with_capacity(count);
                     for _ in 0..count {
-                        list.push(Interest {
-                            fd: r.u32()?,
-                            events: r.u32()?,
-                            data: r.u64()?,
-                        });
+                        // A closed descriptor is in no list.
+                        let fd = r.u32()?;
+                        let open = fds.get(fd as usize).copied().flatten();
+                        let (desc, _) = open.ok_or(DecodeError::Corrupt)?;
+                        if desc as usize >= descs.len() {
+                            return Err(DecodeError::Corrupt);
+                        }
+                        list.push(Interest::new(fd, desc, r.u32()?, r.u64()?));
                     }
                     Object::Epoll(list)
                 }
@@ -987,6 +990,8 @@ impl Tables {
                 cwd,
                 view_cwd: None,
                 program: None,
+                crew: 0,
+                others: false,
             },
             used,
             holes,
@@ -1164,11 +1169,10 @@ impl Tables {
                 Some(Object::Handle(label)) => held == [1, 0] && is_label(label),
                 Some(Object::Epoll(list)) => {
                     held == [1, 0]
-                        && list.iter().all(|e| (e.fd as usize) < FD_MAX)
                         && list
                             .iter()
                             .enumerate()
-                            .all(|(n, e)| list[..n].iter().all(|o| o.fd != e.fd))
+                            .all(|(n, e)| list[..n].iter().all(|o| o.fd() != e.fd()))
                 }
             };
             if !ok {

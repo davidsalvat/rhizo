@@ -666,7 +666,7 @@ pub(crate) struct Detached {
 pub(crate) struct Views {
     pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
-    open: Vec<Option<ViewFd>>,
+    pub(crate) open: Vec<Option<ViewFd>>,
     /// Live mount points decoded from a snapshot (format version 13), in
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
@@ -1135,9 +1135,7 @@ impl Tables {
             locked: false,
         };
         let slot = self.views.get_or_insert_default().add_open(file);
-        let desc = self.new_desc(Target::View(slot), access);
-        self.new_fd(desc, 0, false)
-            .inspect_err(|_| self.free_desc(desc))
+        self.open_target(Target::View(slot), access, false)
     }
 
     pub(crate) fn stat_view(
@@ -2106,9 +2104,9 @@ impl Tables {
             Some(_) => {}
             None => self.drop_snapshot(ino),
         }
+        self.revoke(|_, f| f.mount == m);
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
-        self.revoke(|_, f| f.mount == m);
         Ok(())
     }
 
@@ -2118,6 +2116,18 @@ impl Tables {
         let Some(views) = self.views.as_mut() else {
             return;
         };
+        if self.own.crew != 0 {
+            // A process that worked there does so at the mount point now.
+            let places = self.descs.iter_mut().flatten();
+            for desc in places.filter(|d| d.flags & PLACE != 0) {
+                if let Target::View(slot) = desc.target
+                    && let Some(file) = views.file(slot)
+                    && lost(slot, file)
+                {
+                    desc.target = Target::Inode(views.mount(file.mount).at);
+                }
+            }
+        }
         for (slot, file) in (0..).zip(&mut views.open) {
             // Dropped, it closes the volume's descriptor.
             file.take_if(|f| lost(slot, f));
@@ -2149,7 +2159,10 @@ impl Tables {
             if let Target::Inode(ino) = desc.target
                 && gone.contains(&ino)
             {
-                desc.target = Target::Revoked;
+                desc.target = match desc.flags & PLACE {
+                    0 => Target::Revoked,
+                    _ => Target::Inode(root),
+                };
             }
         }
         if gone.contains(&self.own.cwd) {

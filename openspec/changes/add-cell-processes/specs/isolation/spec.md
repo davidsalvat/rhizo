@@ -44,6 +44,16 @@ nothing more.)
 - **WHEN** a process holding 40 MiB in a crew of 64 MiB forks and both write every page
 - **THEN** the crew never holds more than 64 MiB, and the process refused a page ends as a cell at its limit does
 
+### Requirement: Open files of a crew
+The descriptors its lead may have SHALL bound the files a crew of several
+processes has open, however many descriptors name one: one more SHALL fail with
+`ENFILE`. They SHALL bound each process's descriptors too, past which it gets
+`EMFILE`. A cell of one process SHALL meet only the second.
+
+#### Scenario: Files of a crew
+- **WHEN** three processes of a crew that may have 16 descriptors open files until refused
+- **THEN** they have 16 open files between them and each gets `ENFILE`, each may still duplicate a descriptor, and a file one of them closes leaves room for another's
+
 ### Requirement: Hostile process calls
 Process calls with any flags, stacks and argument blocks, and `execve` of
 any file, SHALL return a value or an errno, and SHALL leave the kernel
