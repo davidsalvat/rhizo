@@ -84,6 +84,15 @@ the cell alone holds. A cell that never shared pages is not walked, nor is a
 copy of a template whose pages are the host's, so a module's start does not
 pay for this.
 
+What asks for the walk is a mark of its own, not the one that asks for the
+lock of shared tables: a cell whose tables are all its own takes no such lock,
+and may share pages all the same. The first count clears it.
+A resumed cell has the mark always, without a look at any page.
+
+A first limit where the cell is, is held against what it then counts: the pages
+it has, those still to come back, the page tables of both and its kernel
+memory; for a suspended cell what its snapshot alone holds.
+
 The count goes on beside other cells: no CPU runs the counted one, so what it
 alone holds stays its own, and what its copies do meanwhile only takes their
 references away. The walk does not skip what is below a table marked as the

@@ -228,7 +228,10 @@ impl Host {
         if parent == HOST && !self.admits_root(id, limits) {
             return Err(TreeError::Budget);
         }
-        let (own, theirs) = (self.usage(id), self.usage(parent));
+        let (mut own, theirs) = (self.usage(id), self.usage(parent));
+        if let Some(frames) = self.counts_at_first(id) {
+            own.memory = frames * FRAME_SIZE;
+        }
         let usage = |c: u32| if c == id { own } else { theirs };
         let set = |t: &mut Tree| t.set_limits(id, limits, by, &usage);
         if let Err(e) = self.set_narrowed(id, limits, set) {
