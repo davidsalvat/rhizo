@@ -43,14 +43,14 @@ pub fn bench(console: &mut impl Console) {
     // The Node.js kernel measures Node.js only (its VM has the memory).
     if cfg!(feature = "node") {
         let _ = match node(false) {
-            Some((cold, warm, _)) => writeln!(
+            Some((cold, warm, _, looked)) => writeln!(
                 rhizo_hal::ConsoleWriter(console),
-                "rhizo-node cold_ns={cold} warm_ns={warm}"
+                "rhizo-node cold_ns={cold} warm_ns={warm} advice_bytes={looked}"
             ),
             None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-node not packed"),
         };
         // With its JIT (change `node-jit`).
-        if let Some((cold, warm, flips)) = node(true) {
+        if let Some((cold, warm, flips, _)) = node(true) {
             let _ = writeln!(
                 rhizo_hal::ConsoleWriter(console),
                 "rhizo-node-jit cold_ns={cold} warm_ns={warm} flips={flips}"
@@ -438,6 +438,11 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-file make_ns={}",
         make_file()
+    );
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-thread end_ns={}",
+        thread_end()
     );
     // By the cell's own clock, so in timed runs only.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
