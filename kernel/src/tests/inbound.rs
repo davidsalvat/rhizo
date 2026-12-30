@@ -882,57 +882,57 @@ fn moving_its_bytes_is_a_cells_cpu_time() {
     assert!(host.kill(other));
 }
 
-/// A cell with a CPU cap of three slices a period sends without end, and
-/// another computes. A pass takes two slices, as if the way to the host were
-/// slow: with the passes charged, the first sends less, as they are part of
-/// its cap, and the other has no less time.
+/// Spec `published-ports`, "A capped cell that sends without end": a cell
+/// with a CPU cap of three slices a period sends without end, and another
+/// computes. A pass takes two slices, as if the way to the host were slow. The
+/// passes are part of the first cell's time and so of its cap, which leaves it
+/// that much less to send in, and the other gets as much time as the first
+/// with its passes. By what the scheduler charged, and the cap by the clock
+/// too, which a slow host only makes easier to keep.
 fn a_cell_that_sends_pays_from_its_cap() {
-    let run = |charged: bool| {
-        let (mut host, mut inbound) = (Host::new(), Inbound::new());
-        let spin = spawn(&mut host, "spin", &[]);
-        let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
-        let capped = Spec {
-            cpu_max: 300, // thousandths of a CPU
-            ..Spec::default()
-        };
-        host.place(cell, HOST, capped, 0).expect("a cap");
-        let client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
-        let mut sent = 0;
-        let before = host.charged_ns(spin).expect("by weight");
-        let end = now_ns() + 2_000_000_000;
-        while now_ns() < end {
-            let from = now_ns();
-            while let Some((_, piece)) = inbound.next(&mut host, cell, MAX_PIECE) {
-                sent += piece.data.len();
-            }
-            while now_ns() - from < 2 * rhizo_sched::SLICE_NS {
-                core::hint::spin_loop();
-            }
-            let took = now_ns() - from;
-            if charged {
-                host.charge_moved(cell, took);
-            }
-            let taken = Piece {
-                taken: sent as u32,
-                end: End::Open,
-                data: Vec::new(),
-            };
-            assert!(!inbound.receive(&mut host, client.number, &taken));
-            host.run(|_| inbound.is_ready(cell) || now_ns() > end);
-        }
-        let had = host.charged_ns(spin).expect("by weight") - before;
-        assert!(host.kill(spin));
-        assert!(host.kill(cell));
-        finish(host, inbound);
-        (sent, had)
+    const PASSES: usize = 40;
+    let (mut host, mut inbound) = (Host::new(), Inbound::new());
+    let spin = spawn(&mut host, "spin", &[]);
+    let cell = spawn(&mut host, "server", &[b"7320", b"flood"]);
+    let capped = Spec {
+        cpu_max: 300, // thousandths of a CPU
+        ..Spec::default()
     };
-    let ((free, beside), (paid, now)) = (run(false), run(true));
-    assert!(
-        paid > 0 && paid < free / 4 * 3,
-        "{paid} bytes sent, {free} not charged"
-    );
-    assert!(
-        now >= beside / 10 * 9,
-        "{now} ns beside it, {beside} not charged"
-    );
+    host.place(cell, HOST, capped, 0).expect("a cap");
+    let client = Client::new(&mut host, &mut inbound, 1, cell, 7320);
+    let charged = |host: &mut Host| [cell, spin].map(|id| host.charged_ns(id).expect("by weight"));
+    let (before, start) = (charged(&mut host), now_ns());
+    let (mut sent, mut moving) = (0, 0);
+    for _ in 0..PASSES {
+        let from = now_ns();
+        while let Some((_, piece)) = inbound.next(&mut host, cell, MAX_PIECE) {
+            sent += piece.data.len();
+        }
+        while now_ns() - from < 2 * rhizo_sched::SLICE_NS {
+            core::hint::spin_loop();
+        }
+        let took = now_ns() - from;
+        host.charge_moved(cell, took);
+        moving += took;
+        let taken = Piece {
+            taken: sent as u32,
+            end: End::Open,
+            data: Vec::new(),
+        };
+        assert!(!inbound.receive(&mut host, client.number, &taken));
+        host.run(|_| inbound.is_ready(cell));
+    }
+    let time = now_ns() - start;
+    let after = charged(&mut host);
+    let (paid, beside) = (after[0] - before[0], after[1] - before[1]);
+    // A pass and the slice after it may end past a budget or a turn.
+    let over = 2 * host.longest_slice_ns().expect("by weight");
+    assert!(sent > 0, "it sent");
+    assert!(paid > moving, "{paid} ns charged, {moving} ns moving");
+    let most = super::shares::budgets(start, time, 300) + over;
+    assert!(paid <= most, "{paid} ns charged in {time} ns, over {most}");
+    assert!(beside + over >= paid, "{beside} ns beside {paid}");
+    assert!(host.kill(spin));
+    assert!(host.kill(cell));
+    finish(host, inbound);
 }

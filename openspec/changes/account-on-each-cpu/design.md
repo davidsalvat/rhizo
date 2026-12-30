@@ -69,10 +69,8 @@ What its threads use on other CPUs is charged to that account.
 
 ## D6. What this does not say
 
-Queues are filled by the number of cells, not by their weights, and each CPU
-shares only what its own queue holds. The bound across CPUs is therefore loose:
-two fifths of what a cell is due, for domains of one weight with two to five
-cells each. Filling the queues by weight is a change of its own.
+Which queue a cell goes to. Each CPU shares only what its own queue holds, so the
+bound across CPUs is that of how the queues are filled: `spread-by-weight`.
 
 ## D7. Cost
 

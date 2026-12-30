@@ -3,7 +3,7 @@
 //! domain.
 
 use super::*;
-use crate::cell::{COPIED, COPIES_LEFT, Refused, kept_pages, test_image};
+use crate::cell::{COPIED, COPIES_LEFT, Refused, WALK_NS, kept_pages, test_image};
 use core::sync::atomic::Ordering;
 use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Spec};
 use rhizo_cell::MMAP_BASE;
@@ -17,9 +17,17 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(published_pages_come_back_after_a_shortage),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
+    ktest_case!(a_template_with_many_names_ends),
+    ktest_case!(a_template_with_unread_input_ends),
     ktest_case!(a_template_a_cell_copied_ends),
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
+    ktest_case!(promoted_cells_have_files_of_their_own),
+    ktest_case!(the_search_for_what_to_copy_stops),
+    ktest_case!(kept_copies_count_only_what_they_changed),
+    ktest_case!(kept_copies_that_changed_nothing_part_their_counts),
+    ktest_case!(promoted_cells_at_their_limit_are_kept),
+    ktest_case!(a_promoted_cell_is_written_beside_and_killed_half_way),
     ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
@@ -295,6 +303,117 @@ fn template_dropped_under_two_domains() {
     }
 }
 
+/// Its directories, and the tables they are in, stay as its files do (spec
+/// `isolation`, "Directories of a template that ended").
+fn a_template_with_many_names_ends() {
+    names_written(Shared::Published); // what the kernel keeps from then on
+    let before = memory_balance();
+    for how in [Shared::Published, Shared::Not, Shared::InOneDomain] {
+        let taken = names_written(how);
+        // A node of a directory has 11 names at most.
+        let copied = taken >= NAMES / 11;
+        assert_eq!(copied, how != Shared::InOneDomain, "{how:?}: {taken}");
+        assert_eq!(memory_balance(), before, "{how:?}: gone with its last copy");
+    }
+}
+
+const NAMES: usize = 2000;
+
+/// How many more blocks of the kernel's heap are in use once the last copy of
+/// a template that ended before made a file in a directory of [`NAMES`].
+fn names_written(how: Shared) -> usize {
+    let mut host = Host::new();
+    let template = spawn(&mut host, "idle", &[]);
+    for n in 0..NAMES {
+        assert!(host.write_file(template, alloc::format!("/d/{n}").as_bytes(), b""));
+    }
+    assert!(host.freeze(template));
+    if how == Shared::Published {
+        assert_eq!(host.publish(template, false), Ok(()));
+    }
+    let [a, b] = [0; 2].map(|_| {
+        let id = (host.spawn_from_template(template, true, true)).expect("copy");
+        match how {
+            Shared::InOneDomain => id,
+            _ => elsewhere(&mut host, id),
+        }
+    });
+    assert!(host.drop_template(template));
+    assert!(host.kill(b));
+    let live = crate::heap::stats().live;
+    assert!(host.write_file(a, b"/d/new", b""));
+    let taken = crate::heap::stats().live.saturating_sub(live);
+    let last = alloc::format!("/d/{}", NAMES - 1);
+    assert_eq!(host.read_file(a, last.as_bytes()), Some(Ok(Vec::new())));
+    assert!(host.kill(a));
+    taken
+}
+
+/// What it had open stays as its files do (spec `isolation`, "A pipe of a
+/// template that ended").
+fn a_template_with_unread_input_ends() {
+    let nothing = |_: &mut Host, _| {};
+    let writes = |host: &mut Host, id| {
+        assert_eq!(host.input(id, Some(b"x")), Some(Ok(())));
+    };
+    let ends = |host: &mut Host, id| assert!(host.kill(id));
+    input_copied(false, ends); // what the kernel keeps from then on
+    let before = memory_balance();
+    for full in [false, true] {
+        let seen = [nothing, writes, ends].map(|other| input_copied(full, other));
+        assert_eq!(seen, [seen[0]; 3], "at its limit {full}: the same for each");
+        // At its limit the copy counts what still fits.
+        assert_eq!(seen[0] > UNREAD as i64 / 2, !full, "{seen:?}");
+        assert_eq!(memory_balance(), before, "gone with its last copy");
+    }
+}
+
+const UNREAD: usize = 8 << 10;
+
+/// A cell whose input from the host holds [`UNREAD`] bytes.
+fn with_unread_input(host: &mut Host) -> u32 {
+    let mut files = rhizo_fs::Fs::new();
+    files.host_input().expect("standard input");
+    let id = host.spawn_with_files(test_image("idle"), &[b"idle"], files, true, false);
+    let id = id.expect("spawn");
+    assert_eq!(host.input(id, Some(&[7; UNREAD])), Some(Ok(())));
+    id
+}
+
+/// Bytes more the last copy of a template that ended before counts, `full` if
+/// it was at its limit, once the host wrote to its input. The `other` copy did
+/// something before.
+fn input_copied(full: bool, other: fn(&mut Host, u32)) -> i64 {
+    let mut host = Host::new();
+    let template = with_unread_input(&mut host);
+    assert!(host.freeze(template));
+    assert_eq!(host.publish(template, false), Ok(()));
+    let quota = |memory| Quota {
+        memory,
+        sockets: 0,
+        ..Quota::DEFAULT
+    };
+    let [a, b] = [0; 2].map(|_| {
+        let id = (host.spawn_from_template(template, true, true)).expect("copy");
+        elsewhere(&mut host, id);
+        assert!(host.set_limits(id, quota(4 * MIB), 0));
+        assert!(host.write_file(id, b"/new", b"x"), "tables of its own");
+        id
+    });
+    assert!(host.drop_template(template));
+    other(&mut host, b);
+    if full {
+        let used = host.charged_frames(a).expect("live");
+        assert!(host.set_limits(a, quota(used * FRAME_SIZE), 0));
+    }
+    let count = host.charged_heap(a).expect("live");
+    assert_eq!(host.input(a, Some(b"x")), Some(Ok(())));
+    let more = host.charged_heap(a).expect("live") as i64 - count as i64;
+    host.kill(b);
+    assert!(host.kill(a));
+    more
+}
+
 /// What a template and its copies are to each other: only `InOneDomain` are
 /// they not in two domains.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -469,6 +588,332 @@ fn promoted_copies_write(how: Promoted, with_parent: bool) -> u64 {
     assert!(host.write_file(a, b"/go", b""));
     host.run(|h| h.output(a) == Some(b"written\n"));
     free.saturating_sub(memory::free_bytes())
+}
+
+/// A cell and its fork, both promoted at their parent's end, at once or in
+/// parts, share no block of the file they shared, and write it in place: a
+/// template they came from that is gone holds none of it. What a template
+/// there holds, one frozen from another fork, neither copies until it writes.
+fn promoted_cells_have_files_of_their_own() {
+    own_files_written(true, Origin::Gone); // what the kernel keeps from then on
+    let before = memory_balance();
+    for by_parts in [false, true] {
+        for origin in [Origin::None, Origin::Gone, Origin::Fork] {
+            let copied = own_files_written(by_parts, origin);
+            let each = if origin == Origin::Fork { MIB } else { 0 };
+            assert!(
+                (copied.iter()).all(|c| (each..each + NOISE).contains(c)),
+                "by parts {by_parts}, template {origin:?}: writes copied {copied:?} bytes"
+            );
+            assert_eq!(memory_balance(), before);
+        }
+    }
+}
+
+/// The template whose blocks two cells about to be promoted have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Origin {
+    None,
+    /// The one they are copies of, dropped before.
+    Gone,
+    /// One made of a fork of them, which outlives the move.
+    Fork,
+}
+
+/// What the writes of two such cells to a file of 1 MiB copied.
+fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let parent = walks::root_for_many(&mut host);
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let mut a = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, a, b"ready\n");
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
+    if origin == Origin::Gone {
+        assert!(host.freeze(a));
+        let copy = host.spawn_from_template(a, true, true).expect("copy");
+        assert!(host.drop_template(a));
+        a = copy;
+    }
+    walks::place_kept(&mut host, a, parent, walks::limits(6, 0));
+    let b = host.fork(a, 1).expect("fork")[0];
+    let template = (origin == Origin::Fork).then(|| host.fork(a, 1).expect("fork")[0]);
+    if let Some(id) = template {
+        assert!(host.freeze(id));
+    }
+    let ns = WALK_NS.load(Ordering::Relaxed);
+    if by_parts {
+        walks::place_many(&mut host, parent);
+        WALK_NS.store(0, Ordering::Relaxed); // a block or a cell a part
+    }
+    assert!(host.kill(parent));
+    let places = places_stopped_at(&mut host);
+    WALK_NS.store(ns, Ordering::Relaxed);
+    assert!(
+        !by_parts || origin == Origin::Fork || places.len() >= 256,
+        "stopped at {places:?}"
+    );
+    assert_ne!(host.domain(a), host.domain(b));
+    if let Some(id) = template {
+        assert!(host.drop_template(id));
+    }
+    [a, b].map(|id| {
+        let free = memory::free_bytes();
+        assert!(host.write_file(id, b"/go", b""));
+        if origin != Origin::Gone {
+            host.wake(id); // a template's copy woke already
+        }
+        host.run(|h| {
+            assert!(h.finished(id).is_none(), "{:?}", ended(h, id));
+            h.output(id).is_some_and(|o| o.ends_with(b"written\n"))
+        });
+        free.saturating_sub(memory::free_bytes())
+    })
+}
+
+/// Goes on with the open walks to the end; the places in files its parts
+/// stopped at. The last stays once a cell is done, and counts once.
+fn places_stopped_at(host: &mut Host) -> Vec<(u32, usize)> {
+    let mut places = Vec::new();
+    while host.go_on_walks().is_some() {
+        host.step();
+        places.extend(host.copying_files());
+    }
+    places.dedup();
+    places
+}
+
+/// The search for what to copy stops too: among 512 blocks of a promoted
+/// cell's file that a template has, after 256 that nobody else has.
+fn the_search_for_what_to_copy_stops() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let parent = walks::root_for_many(&mut host);
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let a = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, a, b"ready\n");
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; 3 << 20]));
+    walks::place_kept(&mut host, a, parent, walks::limits(8, 0));
+    let template = host.fork(a, 1).expect("fork")[0];
+    assert!(host.freeze(template));
+    assert!(host.write_file(a, b"/go", b""));
+    host.wake(a);
+    until_asleep_with(&mut host, a, b"ready\nwritten\n");
+    walks::place_many(&mut host, parent);
+    let ns = WALK_NS.swap(0, Ordering::Relaxed);
+    assert!(host.kill(parent));
+    let places = places_stopped_at(&mut host);
+    WALK_NS.store(ns, Ordering::Relaxed);
+    let among = places.iter().filter(|p| p.0 == a && p.1 > 256).count();
+    assert!(among >= 8, "stopped at {places:?}");
+}
+
+/// Copies of a template that are kept at their parent's end count then what
+/// they did before: one that changed nothing, one that wrote over a file (its
+/// record and tables), and one that made another (its directory's names too).
+/// No other directory is copied. The template ends, and they read it all.
+fn kept_copies_count_only_what_they_changed() {
+    const DIRS: usize = 40;
+    let path = |dir: usize, n: usize| alloc::format!("/dir{dir}/a file {n}");
+    for (by_parts, below) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000)); // cells that stop wake nobody
+        let parent = walks::root_for_many(&mut host);
+        let template = with_unread_input(&mut host);
+        for (dir, n) in (0..DIRS).flat_map(|dir| (0..20).map(move |n| (dir, n))) {
+            assert!(host.write_file(template, path(dir, n).as_bytes(), b"template's"));
+        }
+        let spec = Spec {
+            limits: walks::limits(6, 0),
+            ..Spec::default()
+        };
+        if below {
+            host.place(template, parent, spec.clone(), 0)
+                .expect("placed");
+        }
+        assert!(host.freeze(template));
+        let copies = [0; 3].map(|_| {
+            let id = (host.spawn_from_template(template, true, true)).expect("copy");
+            let spec = Spec {
+                on_parent_end: OnParentEnd::Promote,
+                ..spec.clone()
+            };
+            host.place(id, parent, spec, 0).expect("placed");
+            id
+        });
+        let [_, wrote, made] = copies;
+        assert!(host.write_file(wrote, path(3, 3).as_bytes(), b"its own"));
+        assert!(host.write_file(made, b"/dir5/new", b"its own"));
+        let before = copies.map(|id| host.charged_heap(id).expect("live"));
+        assert!(before[0] < before[1] && before[1] < before[2], "{before:?}");
+        if by_parts {
+            walks::place_many(&mut host, parent);
+        }
+        assert!(host.kill(parent));
+        walks::go_on(&mut host, |_| false);
+        let after = copies.map(|id| host.charged_heap(id).expect("kept"));
+        assert_eq!(after, before, "by parts {by_parts}, below {below}");
+        assert_eq!(host.drop_template(template), !below);
+        for (at, &id) in copies.iter().enumerate() {
+            for (dir, n) in (0..DIRS).flat_map(|dir| (0..20).map(move |n| (dir, n))) {
+                let own = at == 1 && (dir, n) == (3, 3);
+                let text = if own { &b"its own"[..] } else { b"template's" };
+                let read = host.read_file(id, path(dir, n).as_bytes());
+                assert_eq!(read, Some(Ok(text.to_vec())), "copy {at}: {dir}, {n}");
+            }
+            // A directory it did not change counts when it does.
+            let names = (0..20).map(|n| path(9, n).len() as u64).sum::<u64>();
+            assert!(host.write_file(id, b"/dir9/new", b"x"));
+            let now = host.charged_heap(id).expect("live");
+            assert!(now > after[at] + names, "copy {at}: {now}");
+            assert!(host.kill(id), "the others have it all");
+        }
+    }
+}
+
+/// Two copies of a template with a limit, which changed nothing, share what is
+/// set aside for its blocks. Kept at their parent's end, in domains of their
+/// own, each has its part alone: what one writes takes nothing of the other's.
+fn kept_copies_that_changed_nothing_part_their_counts() {
+    const BLOCKS: u64 = 64;
+    for by_parts in [false, true] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000)); // cells that stop wake nobody
+        let parent = walks::root_for_many(&mut host);
+        let template = spawn(&mut host, "idle", &[]);
+        let data = alloc::vec![7; (BLOCKS * FRAME_SIZE) as usize];
+        assert!(host.write_file(template, b"/data", &data));
+        let spec = Spec {
+            limits: walks::limits(6, 0),
+            on_parent_end: OnParentEnd::Promote,
+            ..Spec::default()
+        };
+        host.place(template, parent, spec.clone(), 0)
+            .expect("placed");
+        assert!(host.freeze(template));
+        let copies = [0; 2].map(|_| {
+            let id = (host.spawn_from_template(template, true, true)).expect("copy");
+            host.place(id, parent, spec.clone(), 0).expect("placed");
+            id
+        });
+        let [a, b] = copies.map(|id| host.file_pot(id).expect("shares it"));
+        assert_eq!(a, b, "one for both");
+        let counted = copies.map(|id| host.counted_frames(id).expect("live"));
+        if by_parts {
+            walks::place_many(&mut host, parent);
+        }
+        assert!(host.kill(parent));
+        walks::go_on(&mut host, |_| false);
+        assert_ne!(host.domain(copies[0]), host.domain(copies[1]));
+        let [a, b] = copies.map(|id| host.file_pot(id).expect("the template's blocks"));
+        assert_ne!(a.0, b.0, "by parts {by_parts}: still one for both");
+        assert!(a.1 >= BLOCKS && a.1 == b.1, "{a:?} {b:?}");
+        let now = copies.map(|id| host.counted_frames(id).expect("kept"));
+        assert_eq!(now, counted, "by parts {by_parts}");
+        assert!(host.write_file(copies[0], b"/data", b"its own"));
+        let wrote = host.file_pot(copies[0]).map_or(0, |pot| pot.1);
+        assert!(wrote <= a.1 - BLOCKS, "{wrote} of {}", a.1);
+        assert_eq!(host.file_pot(copies[1]), Some(b), "by parts {by_parts}");
+        for id in copies {
+            assert!(host.kill(id));
+        }
+    }
+}
+
+/// A cell at its limit, and its fork, are kept at their parent's end. The fork
+/// counts its tables and their names then, which it had not, past its limit.
+fn promoted_cells_at_their_limit_are_kept() {
+    for by_parts in [false, true] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000)); // cells that stop wake nobody
+        let parent = walks::root_for_many(&mut host);
+        let a = spawn(&mut host, "idle", &[]);
+        assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
+        for n in 0..200 {
+            let path = alloc::format!("/a file with a long name, to count {n}");
+            assert!(host.write_file(a, path.as_bytes(), b""));
+        }
+        walks::place_kept(&mut host, a, parent, walks::limits(6, 0));
+        let b = host.fork(a, 1).expect("fork")[0];
+        for id in [a, b] {
+            let used = host.counted_frames(id).expect("live");
+            let quota = Quota {
+                memory: used * FRAME_SIZE,
+                sockets: 0,
+                ..Quota::DEFAULT
+            };
+            assert!(host.set_limits(id, quota, 0), "all it holds");
+        }
+        if by_parts {
+            walks::place_many(&mut host, parent);
+        }
+        crate::audit::forget();
+        let heap = host.charged_heap(b).expect("live");
+        let more = host.uncounted_files(b).expect("live");
+        assert!(more > 200 * 40, "{more}");
+        assert!(host.kill(parent));
+        walks::go_on(&mut host, |_| false);
+        assert_eq!(walks::told_unkept(), [], "by parts {by_parts}");
+        assert_ne!(host.domain(a), host.domain(b));
+        // But for the directories every cell starts with, which stay shared.
+        let new = spawn(&mut host, "idle", &[]);
+        let [left, new] = [b, new].map(|id| host.uncounted_files(id).expect("live"));
+        assert!(left > 0 && left < new, "{left} of {new}");
+        let now = host.charged_heap(b);
+        assert_eq!(now, Some(heap + more - left), "by parts {by_parts}");
+        for id in [a, b] {
+            assert!(host.finished(id).is_none() && host.kill(id));
+        }
+    }
+}
+
+/// Between two parts of the copies of a promoted cell's files, its fork
+/// writes the file: the cell keeps the bytes of before. Killed there, it
+/// gives back all it took.
+fn a_promoted_cell_is_written_beside_and_killed_half_way() {
+    half_way(true); // what the kernel keeps from then on
+    let before = memory_balance();
+    for killed in [false, true] {
+        half_way(killed);
+        assert_eq!(memory_balance(), before, "killed {killed}");
+    }
+}
+
+fn half_way(killed: bool) {
+    const SIZE: usize = 1 << 20;
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let parent = walks::root_for_many(&mut host);
+    let a = spawn(&mut host, "idle", &[]);
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; SIZE]));
+    walks::place_kept(&mut host, a, parent, walks::limits(6, 0));
+    let b = host.fork(a, 1).expect("fork")[0];
+    walks::place_many(&mut host, parent);
+    let ns = WALK_NS.swap(0, Ordering::Relaxed); // a block or a cell a part
+    assert!(host.kill(parent));
+    walks::go_on(&mut host, |h| {
+        h.copying_files().is_some_and(|(_, block)| block >= 100)
+    });
+    let (id, _) = host.copying_files().expect("half way");
+    let other = if id == a { b } else { a };
+    assert!(host.write_file(other, b"/data", &alloc::vec![9; SIZE]));
+    if killed {
+        assert!(host.kill(id));
+    }
+    walks::go_on(&mut host, |_| false);
+    WALK_NS.store(ns, Ordering::Relaxed);
+    let is = |h: &mut Host, id, byte| {
+        let file = h.read_file(id, b"/data").expect("live").expect("there");
+        file.len() == SIZE && file.iter().all(|&b| b == byte)
+    };
+    assert!(is(&mut host, other, 9), "what it wrote");
+    match killed {
+        true => assert!(host.finished(id).is_some()),
+        false => assert!(is(&mut host, id, 7), "as it was"),
+    }
+    for id in [a, b] {
+        assert!(host.finished(id).is_some() || host.kill(id));
+    }
 }
 
 /// Spec `isolation`, "A template with a limit ends": what is set aside and

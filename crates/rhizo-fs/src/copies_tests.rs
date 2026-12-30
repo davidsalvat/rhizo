@@ -640,3 +640,88 @@ fn held_files_stay_while_shared() {
     let (mut held, shared) = alone.leave_shared();
     assert_eq!((held.are_shared(), shared), (false, 0));
 }
+
+/// Held, the tables and directories that copies share with a cell that is
+/// gone stay as they were for the last copy too: it copies what it changes.
+#[test]
+fn held_directories_stay_while_shared() {
+    let make = |fs: &mut Fs, path: &[u8]| {
+        fs.own();
+        fs.unasked(|fs| fs.write_file(path, b"x").unwrap());
+    };
+    for changed_before in [false, true] {
+        let mut source = Fs::new();
+        source.write_file(b"/d/a", b"a").unwrap();
+        source.write_file(b"/e/b", b"b").unwrap();
+        let mut copies = [source.clone(), source.clone()];
+        if changed_before {
+            copies.iter_mut().for_each(|fs| make(fs, b"/d/new"));
+        }
+        let (tables, dir) = (Arc::downgrade(&source.tables), |fs: &Fs| {
+            let at = fs.lookup(None, b"/e").unwrap() as usize;
+            Arc::downgrade(fs.inodes[at].as_ref().unwrap())
+        });
+        let record = dir(&source);
+        let (mut held, _) = source.leave_shared();
+        assert!(held.are_shared());
+        assert_eq!(tables.strong_count() > 0, !changed_before, "all of it");
+        let [first, mut last] = copies;
+        drop(first);
+        assert!(held.are_shared());
+        make(&mut last, b"/e/new");
+        assert!(!dir(&last).ptr_eq(&record), "a copy of the directory");
+        assert!(record.strong_count() > 0, "which stays");
+        assert!(held.are_shared(), "other records are");
+        assert!(last.lookup(None, b"/d/a").is_ok() && last.lookup(None, b"/e/b").is_ok());
+        drop(last);
+        assert!(!held.are_shared());
+        assert_eq!((record.strong_count(), tables.strong_count()), (0, 0));
+    }
+}
+
+/// Held, what copies share of the pipes, counters and `epoll` instances of a
+/// cell that is gone stays for the last copy too: it copies what it changes.
+#[test]
+fn held_objects_stay_while_shared() {
+    for first_does in ["nothing", "changes", "ends"] {
+        let mut source = Fs::new();
+        let (_, pipe) = source.pipe(false, false).unwrap();
+        source.write_pipe(pipe, b"unread").unwrap();
+        let event = source.eventfd(1, false, false, false).unwrap();
+        let epoll = source.epoll_create(false).unwrap();
+        let change = |fs: &mut Fs| {
+            fs.unasked(|fs| {
+                fs.write_pipe(pipe, b"more").unwrap();
+                fs.write_event(event, 1).unwrap();
+                fs.epoll_ctl(epoll, EpollOp::Add, event, 1, 0).unwrap();
+            });
+        };
+        let mut copies = [source.clone(), source.clone()];
+        for fs in &mut copies {
+            fs.own();
+            fs.unasked(|fs| fs.write_file(b"/new", b"x").unwrap());
+        }
+        let objects = |fs: &Fs| -> Vec<_> {
+            let there = fs.objects.iter().flatten();
+            there.map(Arc::downgrade).collect()
+        };
+        let before = objects(&source);
+        assert_eq!(before.len(), 3);
+        let (mut held, _) = source.leave_shared();
+        let [mut first, mut last] = copies;
+        match first_does {
+            "changes" => change(&mut first),
+            "ends" => first = Fs::new(),
+            _ => {}
+        }
+        assert!(held.are_shared());
+        change(&mut last);
+        for (new, old) in objects(&last).iter().zip(&before) {
+            assert!(!new.ptr_eq(old), "{first_does}: a copy of it");
+            assert!(old.strong_count() > 0, "{first_does}: which stays");
+        }
+        drop((first, last));
+        assert!(!held.are_shared());
+        assert!(before.iter().all(|old| old.strong_count() == 0));
+    }
+}

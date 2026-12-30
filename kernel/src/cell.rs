@@ -61,6 +61,7 @@ mod host;
 mod image;
 #[cfg(any(feature = "ktest", feature = "control"))]
 mod inbound;
+mod leaving;
 mod live;
 mod load;
 mod modules;
