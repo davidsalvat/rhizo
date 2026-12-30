@@ -277,9 +277,10 @@ pub(super) fn python() -> Option<(u64, u64)> {
 /// `node-jit`): spawned cold from its files (`ld.so`, Node's start-up,
 /// warm-up, answer, exit), and forked from a template frozen after its
 /// warm-up. Medians over 7 rounds, after a first spawn that fills the page
-/// cache, and the changes of write-or-execute pages in one more cold run;
-/// `None` when Node.js was not packed.
-pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
+/// cache, the changes of write-or-execute pages in one more cold run, and
+/// the bytes read in one more fork to know whether they are zero already
+/// (change `mark-zero-pages`); `None` when Node.js was not packed.
+pub(super) fn node(jit: bool) -> Option<(u64, u64, u64, u64)> {
     const ROUNDS: usize = 7;
     let argv: &[&[u8]] = match jit {
         false => &[b"/usr/bin/node", b"--jitless", b"/app/demo.js", b"wait"],
@@ -321,8 +322,10 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
     assert!(host.freeze(template));
     // The pause (50 ms) ends before the first fork, as for a template made
     // long before: a fork's `epoll_pwait` has timed out, but libuv compares
-    // the timer's due time with the clock and would wait for the rest.
+    // the timer's due time with the clock and would wait for the rest. The
+    // host runs meanwhile, as one in service does.
     let end = now_ns() + 50_000_000;
+    host.run_until(end, |_| false);
     while now_ns() < end {}
     for _ in 0..ROUNDS {
         host.finished.clear();
@@ -334,9 +337,13 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
         warm.push(ns(t0, bench_clock()));
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
+    prof::start();
+    let id = host.spawn_from_template(template, true, false)?;
+    host.run(|h| h.finished(id).is_some());
+    let looked = prof::stop().count(Count::ZeroLooks) * FRAME_SIZE;
     cold.sort_unstable();
     warm.sort_unstable();
-    Some((cold[ROUNDS / 2], warm[ROUNDS / 2], flips))
+    Some((cold[ROUNDS / 2], warm[ROUNDS / 2], flips, looked))
 }
 
 /// CPython answering one tool call (`cells/python/agent_demo.py`, design D3
