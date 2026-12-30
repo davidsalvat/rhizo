@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_set_aside_is_given_once),
     ktest_case!(a_quarter_of_the_reserve_stays_whoever_asks),
     ktest_case!(memory_set_aside_within_a_copy),
+    ktest_case!(a_cells_own_part_is_promised_once),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(cells_due_together_run_together, 2),
@@ -170,7 +171,8 @@ fn timed_waits_last_as_long_on_every_cpu() {
 /// Every CPU idles while one cell sleeps 300 ms: the CPUs leave their
 /// waits a handful of times in all, not at every slice (spec `multi-core`,
 /// idle CPUs use no time: each idle CPU once looked again every 10 ms while
-/// a cell slept), and the sleeper still ends on time.
+/// a cell slept), and the sleeper still ends on time, but for the time that a
+/// wait that was over had not come back.
 fn idle_cpus_wake_only_for_deadlines() {
     use crate::prof::{self, Count};
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
@@ -178,15 +180,21 @@ fn idle_cpus_wake_only_for_deadlines() {
     host.wait_unwatched();
     let id = spawn(&mut host, "sleeper", &[b"300"]);
     let (w0, t0) = (prof::get(Count::IdleWakeups), now());
+    super::shares::note_waits();
     host.run(|h| h.finished(id).is_some());
     let (wakeups, took) = (prof::get(Count::IdleWakeups) - w0, now() - t0);
+    let late = super::shares::late_since(t0);
+    prof::WAITS.with(|w| *w = None);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "slept ok\n".into()));
     let cpus = crate::smp::count() as u64;
     assert!(
         wakeups <= 4 * cpus,
         "{cpus} CPUs left their waits {wakeups} times in 300 ms"
     );
-    assert!(took < 400_000_000, "the 300 ms sleeper took {took} ns");
+    assert!(
+        took - late < 400_000_000,
+        "the 300 ms sleeper took {took} ns, {late} taken off"
+    );
 }
 
 /// Spec `multi-core`, "Cells due together": three cells wake at the same

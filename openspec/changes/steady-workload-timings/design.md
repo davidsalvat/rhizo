@@ -141,3 +141,19 @@ part that carries the extra millisecond on a slow boot says where to
 look next: in the channel, Cloud Hypervisor's vsock device and the
 kernel's look at it; in the agent, the guest's CPU, its clock and
 timer, on that boot.
+
+## D6. What the numbers said
+
+From 140 runs of main, 51537708284 to 52710742317 (tables in issue #259).
+
+- Memory: no gate may be scaled, so the probe is removed. Only
+  `intel-xeon-6975p-c` has gates of its own, 54 metrics. Over its 27
+  runs the highest correlation with the latency is 0.52, over the last
+  ten 0.69, where D4 asks for 0.8. `workload.numpy_warm_us` is at -0.08
+  and `workload.node_warm_us` at 0.23. The latency itself stays between
+  47 and 52 ns there.
+- Cloud Hypervisor: the kernel's waits do not end late enough to be the
+  cause, so no wait is changed. In 110 of 280 phases the median boot had
+  a turn over 1 ms; the longest took 1.1 to 2.7 ms and the longest late
+  wait of the same phase at most 0.4 ms. In two of the 110 a single boot
+  had a wait 1.5 and 2.1 ms late.

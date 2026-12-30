@@ -91,6 +91,7 @@ impl Tables {
         match self.objects.iter().position(Option::is_none) {
             Some(i) => {
                 self.objects[i] = object;
+                self.is_new(copies::Held::Object(i as u32));
                 i as u32
             }
             None => {

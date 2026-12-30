@@ -526,15 +526,7 @@ timings are compared with baselines of the same class where it has some.
 `guest_pmu` (whether a guest had performance counters) and `tsc_mhz`.
 `tsc_mhz` is the TSC frequency in the host kernel's log, read with
 `dmesg` or `sudo -n dmesg`, and is `null` when neither works.
-`mem_latency_ns` is the host's memory latency, measured by `xtask` before
-the benchmarks, outside any guest (change `steady-workload-timings`):
-dependent loads that visit one cache line of every 4 KiB page of a
-256 MiB buffer in a fixed pseudo-random order, nanoseconds per load, the
-median of five passes of a million loads (about 0.7 s in all); `null`
-under `--icount-only`. It is recorded, not gated: on
-`intel-xeon-6975p-c` the large workloads' timings move together from one
-run to the next (issue #259), and the probe tells whether the machine
-moves them. `bench.yml` publishes `runner` as the `bench-runner`
+`bench.yml` publishes `runner` as the `bench-runner`
 annotation, and the printed table ends with a `runner:` line.
 
 The class is the model name, normalized (`class` in `runner`): lower case,
@@ -629,6 +621,11 @@ is a baseline change like any other.
 from the first 5, the later 3 passed, and a run with one metric made 10 %
 slower on every VMM failed (design of `bench-class-gates`).
 
+`workload.agent_fork_us` was raised by hand on this class by 2.8 %, what #632
+costs it. Another 2.4 % it lost before #632 has no commit named (issue #1027)
+and stays above the baseline on purpose, so the gate still goes red in some
+runs.
+
 Four of its metrics were changed by hand when the predictor barrier
 between domains arrived (change `contain-speculation`), which this CPU
 offers: `cell.switch_ns`, `cell.switch_untagged_ns`, `cell.run_us` and
@@ -642,6 +639,14 @@ five runs since #979 (52294823473, 52320374758, 52368114152, 52377318518 and
 52420423508). The gate of the last went from 6 to 11 %, twice the spread of
 those runs. The class got its own p99 values on Cloud Hypervisor then
 (`density.sched_p99_us`, `density.wake_p99_us`).
+
+Seven more were lowered by hand on this class alone, to the medians of its
+first five runs with #1124 (52630859459, 52654948514, 52674407548, 52678173738
+and 52710742317): `cell.suspend_diff_us`, `laptop.suspend_us`,
+`workload.python_warm_us`, `cell.crowded_move_us`, `module.add_us`,
+`module.add_numpy_us` and, but on `qemu-q35`, where it reads no less,
+`laptop.resume_turn_us`. The two of `module.add` had no gate of their own and
+got 13 and 11 %, twice the spread of those runs.
 
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first

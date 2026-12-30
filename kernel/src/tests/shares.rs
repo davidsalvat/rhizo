@@ -476,28 +476,39 @@ fn still_runs(time: u64, cpu_max: u32) -> u64 {
     time / (1000 + u64::from(cpu_max)) * u64::from(cpu_max)
 }
 
-/// Runs `host` until `ns` went by besides the time in which a CPU was still
-/// to come back from a wait that was over: a host that lets the VM stand makes
-/// a stopped cell go on that much later. Returns how long it ran and that
-/// time. That our own timers are not late,
-/// `timed_waits_last_as_long_on_every_cpu` checks.
+/// Notes the timed waits from now on, for [`late_since`].
+pub(super) fn note_waits() {
+    crate::prof::WAITS.with(|w| *w = Some(Vec::new()));
+}
+
+/// Of the time since `from`, when [`note_waits`] was called, that in which a
+/// CPU was still to come back from a wait that was over: a host that lets the
+/// VM stand makes a stopped cell go on, or a sleeper wake, that much later.
+/// That our own timers are not late, `timed_waits_last_as_long_on_every_cpu`
+/// checks.
+pub(super) fn late_since(from: u64) -> u64 {
+    let mut ended = crate::prof::WAITS.with(|w| w.clone()).unwrap_or_default();
+    ended.sort_unstable();
+    // Those of several CPUs at once count once.
+    let (mut late, mut to) = (0, from);
+    for (due, end) in ended {
+        late += end.saturating_sub(due.max(to));
+        to = to.max(end);
+    }
+    late
+}
+
+/// Runs `host` until `ns` went by besides the time that waits were late.
+/// Returns how long it ran and that time.
 fn run_on_time(host: &mut Host, ns: u64) -> (u64, u64) {
-    let waits = &crate::prof::WAITS;
     let from = now_ns();
-    waits.with(|w| *w = Some(Vec::new()));
+    note_waits();
     loop {
-        let mut ended = waits.with(|w| w.clone()).unwrap_or_default();
-        ended.sort_unstable();
-        // Those of several CPUs at once count once.
-        let (mut late, mut to) = (0, from);
-        for (due, end) in ended {
-            late += end.saturating_sub(due.max(to));
-            to = to.max(end);
-        }
+        let late = late_since(from);
         let time = now_ns() - from;
         let left = (ns + late).saturating_sub(time);
         if left == 0 {
-            waits.with(|w| *w = None);
+            crate::prof::WAITS.with(|w| *w = None);
             return (time, late);
         }
         assert!(time < 10 * ns, "waits ended late for {late} ns of {time}");

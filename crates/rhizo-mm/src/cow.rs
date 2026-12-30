@@ -209,6 +209,13 @@ pub trait Frames {
         let _ = bytes;
         true
     }
+    /// [`charge`](Self::charge) of `bytes` for which `own` frames of what the
+    /// quota leaves are held. Returns how many are no longer held as those,
+    /// but counted; `None`, counting nothing, past the quota.
+    fn charge_own(&mut self, bytes: u64, own: u64) -> Option<u64> {
+        let _ = own;
+        self.charge(bytes).then_some(0)
+    }
     /// Gives back `bytes` counted by [`charge`](Self::charge).
     fn credit(&mut self, bytes: u64) {
         let _ = bytes;

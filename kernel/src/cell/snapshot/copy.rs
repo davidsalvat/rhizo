@@ -13,11 +13,12 @@ impl Host {
     pub(super) fn keep_template(&mut self, live: Live) {
         let Live {
             cell,
-            fs,
+            mut fs,
             demand,
             mut frames,
             ..
         } = live;
+        fs.inherit();
         let root = self.is_root(cell.id);
         let mut keeps = frames.is_family() || frames.limit() < Quota::NONE.frames();
         if keeps {
@@ -660,7 +661,7 @@ impl Host {
         let bytes = copied - own + snapshot.heap_bytes() as u64;
         let done = copied == 0
             || memory::beside(|| {
-                let held = hold_beside(bytes, own);
+                let held = hold_beside(bytes, own, 0);
                 if held.is_some() {
                     snapshot.move_to(cell.domain, &DirectMap, &mut keep);
                 }
