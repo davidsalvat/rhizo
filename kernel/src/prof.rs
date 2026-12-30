@@ -8,6 +8,8 @@
 use crate::arch::timer::Counter;
 use crate::sync::Global;
 use alloc::boxed::Box;
+#[cfg(feature = "ktest")]
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rhizo_core::smp::MAX_CPUS;
 use rhizo_core::stats::Histogram;
@@ -207,6 +209,11 @@ static WAIT_LATE_MAX: AtomicU64 = AtomicU64::new(0);
 pub fn wait_late(late_ns: u64) {
     WAIT_LATE_MAX.fetch_max(late_ns, Ordering::Relaxed);
 }
+
+/// When timed waits were to end and when they did, on any CPU, while an
+/// in-kernel test has them noted.
+#[cfg(feature = "ktest")]
+pub static WAITS: Global<Option<Vec<(u64, u64)>>> = Global::new(None);
 
 /// The longest lateness of a timed wait since the last call, and restarts.
 #[cfg_attr(
