@@ -324,11 +324,13 @@ pub struct HeldFiles {
     tables: Option<Arc<Tables>>,
     /// Then the files and directories they share, by number.
     records: Vec<(Ino, Arc<Inode>)>,
+    /// And what they have open: pipes, counters, `epoll` instances.
+    objects: Vec<(u32, Arc<io::Object>)>,
 }
 
 impl HeldFiles {
-    /// What others share of `inodes`, let go of by a cell.
-    fn of(inodes: Vec<Option<Arc<Inode>>>) -> Self {
+    /// What others share of `inodes` and `objects`, let go of by a cell.
+    fn of(inodes: Vec<Option<Arc<Inode>>>, objects: Vec<Option<Arc<io::Object>>>) -> Self {
         let held = |(ino, record): (usize, Option<Arc<Inode>>)| {
             let mut record = record?;
             if Arc::strong_count(&record) == 1 {
@@ -342,9 +344,13 @@ impl HeldFiles {
             }
             Some((ino as Ino, record))
         };
+        let shared = |(i, object): (u32, Option<Arc<io::Object>>)| {
+            Some((i, object.filter(|o| Arc::strong_count(o) > 1)?))
+        };
         Self {
             tables: None,
             records: inodes.into_iter().enumerate().filter_map(held).collect(),
+            objects: (0..).zip(objects).filter_map(shared).collect(),
         }
     }
 
@@ -356,17 +362,28 @@ impl HeldFiles {
         at.ok().map(|at| &self.records[at].1)
     }
 
+    fn object(&self, i: usize) -> Option<&Arc<io::Object>> {
+        if let Some(tables) = &self.tables {
+            return tables.objects.get(i)?.as_ref();
+        }
+        let at = self.objects.binary_search_by_key(&i, |o| o.0 as usize);
+        at.ok().map(|at| &self.objects[at].1)
+    }
+
     /// Whether others still share something of them. It lets go of what it
     /// finds nobody does and goes on there the next time: what nobody shares
     /// is not shared again, so all its looks together are one at each block.
     pub fn are_shared(&mut self) -> bool {
         match self.tables.take().map(Arc::try_unwrap) {
             None => {}
-            Some(Ok(tables)) => *self = Self::of(tables.inodes),
+            Some(Ok(tables)) => *self = Self::of(tables.inodes, tables.objects),
             Some(Err(shared)) => {
                 self.tables = Some(shared);
                 return true;
             }
+        }
+        while (self.objects.last()).is_some_and(|(_, o)| Arc::strong_count(o) == 1) {
+            self.objects.pop();
         }
         while let Some((_, last)) = self.records.last_mut() {
             if Arc::strong_count(last) > 1 {
@@ -382,7 +399,7 @@ impl HeldFiles {
             }
             self.records.pop();
         }
-        false
+        !self.objects.is_empty()
     }
 }
 

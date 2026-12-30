@@ -18,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(a_template_with_many_names_ends),
+    ktest_case!(a_template_with_unread_input_ends),
     ktest_case!(a_template_a_cell_copied_ends),
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
@@ -348,6 +349,71 @@ fn names_written(how: Shared) -> usize {
     taken
 }
 
+/// What it had open stays as its files do (spec `isolation`, "A pipe of a
+/// template that ended").
+fn a_template_with_unread_input_ends() {
+    let nothing = |_: &mut Host, _| {};
+    let writes = |host: &mut Host, id| {
+        assert_eq!(host.input(id, Some(b"x")), Some(Ok(())));
+    };
+    let ends = |host: &mut Host, id| assert!(host.kill(id));
+    input_copied(false, ends); // what the kernel keeps from then on
+    let before = memory_balance();
+    for full in [false, true] {
+        let seen = [nothing, writes, ends].map(|other| input_copied(full, other));
+        assert_eq!(seen, [seen[0]; 3], "at its limit {full}: the same for each");
+        // At its limit the copy counts what still fits.
+        assert_eq!(seen[0] > UNREAD as i64 / 2, !full, "{seen:?}");
+        assert_eq!(memory_balance(), before, "gone with its last copy");
+    }
+}
+
+const UNREAD: usize = 8 << 10;
+
+/// A cell whose input from the host holds [`UNREAD`] bytes.
+fn with_unread_input(host: &mut Host) -> u32 {
+    let mut files = rhizo_fs::Fs::new();
+    files.host_input().expect("standard input");
+    let id = host.spawn_with_files(test_image("idle"), &[b"idle"], files, true, false);
+    let id = id.expect("spawn");
+    assert_eq!(host.input(id, Some(&[7; UNREAD])), Some(Ok(())));
+    id
+}
+
+/// Bytes more the last copy of a template that ended before counts, `full` if
+/// it was at its limit, once the host wrote to its input. The `other` copy did
+/// something before.
+fn input_copied(full: bool, other: fn(&mut Host, u32)) -> i64 {
+    let mut host = Host::new();
+    let template = with_unread_input(&mut host);
+    assert!(host.freeze(template));
+    assert_eq!(host.publish(template, false), Ok(()));
+    let quota = |memory| Quota {
+        memory,
+        sockets: 0,
+        ..Quota::DEFAULT
+    };
+    let [a, b] = [0; 2].map(|_| {
+        let id = (host.spawn_from_template(template, true, true)).expect("copy");
+        elsewhere(&mut host, id);
+        assert!(host.set_limits(id, quota(4 * MIB), 0));
+        assert!(host.write_file(id, b"/new", b"x"), "tables of its own");
+        id
+    });
+    assert!(host.drop_template(template));
+    other(&mut host, b);
+    if full {
+        let used = host.charged_frames(a).expect("live");
+        assert!(host.set_limits(a, quota(used * FRAME_SIZE), 0));
+    }
+    let count = host.charged_heap(a).expect("live");
+    assert_eq!(host.input(a, Some(b"x")), Some(Ok(())));
+    let more = host.charged_heap(a).expect("live") as i64 - count as i64;
+    host.kill(b);
+    assert!(host.kill(a));
+    more
+}
+
 /// What a template and its copies are to each other: only `InOneDomain` are
 /// they not in two domains.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -653,7 +719,7 @@ fn kept_copies_count_only_what_they_changed() {
         let mut host = Host::new();
         host.look_every(Some(1_000_000)); // cells that stop wake nobody
         let parent = walks::root_for_many(&mut host);
-        let template = spawn(&mut host, "idle", &[]);
+        let template = with_unread_input(&mut host);
         for (dir, n) in (0..DIRS).flat_map(|dir| (0..20).map(move |n| (dir, n))) {
             assert!(host.write_file(template, path(dir, n).as_bytes(), b"template's"));
         }
