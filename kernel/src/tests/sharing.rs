@@ -635,6 +635,9 @@ fn a_template_a_cell_copied_ends() {
     let copy = copy.expect("a copy").id();
     assert_ne!(host.domain(copy), host.domain(template));
     assert!(host.drop_template(template));
+    // The asker's other children: once the copy wrote it all, the next cell
+    // to end gives the template's file back.
+    host.run(|h| h.tree().children(asker).all(|c| c == copy));
     let free = memory::free_bytes();
     assert!(host.write_file(copy, b"/go", b""));
     host.run(|h| h.output(copy) == Some(b"written\n"));
