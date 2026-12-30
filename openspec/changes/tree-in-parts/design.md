@@ -1040,7 +1040,7 @@ for each cell.
 A cell's share is its part of its domain's time by the weights on the way
 from its root (D23 of `add-cell-hierarchy`). Today every change of the tree
 computes all of them. They come to be computed by what a change touches, in
-four steps, each right alone.
+five steps, each right alone.
 
 **Shares beside each other, not of a whole (3.2c1).** Nothing in the
 scheduler needs the shares of a domain to add up to a fixed number: a queue
@@ -1072,12 +1072,24 @@ A cell that is not queued changes no queue's order: when it comes, goes or
 weighs otherwise, no queued cell is looked at.
 
 **The host tells what changed (3.2c2).** A change of the tree gives the
-scheduler the cells whose row of the table above it is, with the room for
-them, and not the whole tree. The tree counts the cells that are not plain
-roots, so that whether round robin does is one test. The scheduler keeps each
-cell's parent, weight and the sum of its children's weights by place, so that
-it finds a share with at most 16 steps. While a root has an exclusive CPU set
-everything is computed as today: only the host gives those.
+scheduler the cells whose row of the table above it is, and not the whole
+tree. The scheduler keeps by place each cell's parent, weight and the sum of
+its children's weights, so that it finds a share with at most 16 steps, and
+counts the cells that are not plain roots, so that whether round robin does is
+one test. A walk that ends cells tells of each part as it ends it. A change
+takes the room for everything it changes before it changes anything: a cell
+that moves under one with a CPU cap has room for that cap too.
+
+The scheduler still learns the whole tree at the first change that needs
+weights, after a walk that promoted cells and at the changes made while it is
+open, when it tries again after an end without memory, and at every change
+while a root has an exclusive CPU set, which only the host gives.
+
+**Sets and promotions by what changes (3.2c5, before 3.2c3).** A cell that
+comes to a domain with an exclusive CPU set, or leaves it, enters or leaves
+the table of sets alone, with the room taken before; only the host's change of
+a set looks at that domain's cells. A walk that promotes cells tells of each
+as it moves it, its cells being stopped.
 
 **Below another parent, on use (3.2c3).** There the shares of a whole subtree
 change at once. The parent notes the change's number; a cell whose number is
