@@ -5,6 +5,7 @@ use super::*;
 use proptest::prelude::*;
 use std::collections::BTreeMap as Map;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 impl CrewLock for Mutex<Crew> {
     fn with<R>(&self, f: impl FnOnce(&mut Crew) -> R) -> R {
@@ -26,6 +27,12 @@ type Member = Process<Mutex<Crew>>;
 
 fn lead(fs: Fs) -> Member {
     Process::first(fs, Mutex::new)
+}
+
+/// A child, with a number no other has.
+fn fork(p: &mut Member) -> Member {
+    static NEXT: AtomicU32 = AtomicU32::new(2);
+    p.fork(NEXT.fetch_add(1, Relaxed)).unwrap()
 }
 
 fn read(p: &mut Member, fd: Fd, n: usize) -> Result<Vec<u8>> {
@@ -57,7 +64,7 @@ fn a_fork_reads_and_writes_on_at_one_offset() {
     let mut a = lead(Fs::new());
     let fd = a.on(|fs| fs.open(None, b"/out", CREATE, 2)).unwrap();
     a.on(|fs| fs.write(fd, b"a", None)).unwrap();
-    let mut b = a.fork();
+    let mut b = fork(&mut a);
     b.on(|fs| fs.write(fd, b"b", None)).unwrap();
     a.on(|fs| fs.write(fd, b"c", None)).unwrap();
     b.on(|fs| fs.seek(fd, 0, Whence::Set)).unwrap();
@@ -69,7 +76,7 @@ fn a_fork_reads_and_writes_on_at_one_offset() {
 fn a_pipe_ends_when_the_last_process_closes_it() {
     let mut a = lead(Fs::new());
     let (r, w) = a.on(|fs| fs.pipe(false, false)).unwrap();
-    let mut b = a.fork();
+    let mut b = fork(&mut a);
     a.on(|fs| fs.close(w)).unwrap();
     b.on(|fs| fs.write_pipe(w, b"hi")).unwrap();
     assert_eq!(read_pipe(&mut a, r).unwrap(), b"hi");
@@ -84,7 +91,7 @@ fn a_pipe_ends_when_the_last_process_closes_it() {
 fn each_has_its_own_half_back() {
     let mut a = lead(Fs::new());
     a.on(|fs| fs.mkdir(None, b"/a")).unwrap();
-    let mut b = a.fork();
+    let mut b = fork(&mut a);
     a.on(|fs| fs.chdir(b"/a")).unwrap();
     let fd = a.on(|fs| fs.open(None, b"f", CREATE, 2)).unwrap();
     let state = |p: &mut Member| p.on(|fs| (fs.getcwd().unwrap(), fs.kind(fd)));
@@ -120,12 +127,12 @@ fn a_fork_works_in_the_view_its_parent_does() {
     fs.mount_live(b"/v", &volume, true).unwrap();
     fs.chdir(b"/v/in").unwrap();
     let mut a = lead(fs);
-    let mut b = a.fork();
+    let mut b = fork(&mut a);
     a.on(|fs| fs.chdir(b"/")).unwrap();
     let f = b.on(|fs| fs.open(None, b"f", CREATE, 2)).unwrap();
     b.on(|fs| fs.write(f, b"hi", None)).unwrap();
     assert_eq!(b.on(|fs| fs.getcwd()).unwrap(), b"/v/in");
-    let mut c = b.fork();
+    let mut c = fork(&mut b);
     assert!(ends(b).is_none());
     assert_eq!(c.on(|fs| fs.getcwd()).unwrap(), b"/v/in");
     assert_eq!(c.on(|fs| fs.stat(None, b"f")).unwrap().size, 2);
@@ -359,7 +366,7 @@ proptest! {
                     m.procs[p].as_mut().unwrap().retain(|_, (_, marked)| !*marked);
                 }
                 Op::Fork if there.len() < 4 => {
-                    let child = me.fork();
+                    let child = fork(me);
                     procs.push(Some(child));
                     let same = m.procs[p].clone();
                     m.procs.push(same);
@@ -385,7 +392,8 @@ proptest! {
             want.sort();
             if let Some(any) = procs.iter_mut().flatten().next() {
                 let mut have = any.on(|fs| {
-                    fs.descs.iter().flatten().map(|d| d.refs).collect::<Vec<_>>()
+                    let named = fs.descs.iter().flatten().filter(|d| d.flags & PLACE == 0);
+                    named.map(|d| d.refs).collect::<Vec<_>>()
                 });
                 have.sort();
                 prop_assert_eq!(have, want);
@@ -398,12 +406,423 @@ proptest! {
 fn of_two_that_leave_at_once_one_is_the_last() {
     for _ in 0..200 {
         let mut a = lead(Fs::new());
-        let b = a.fork();
+        let b = fork(&mut a);
         let last = std::thread::scope(|s| {
             let b = s.spawn(|| ends(b).is_some());
             let a = ends(a).is_some();
             (a, b.join().unwrap())
         });
         assert!(last.0 != last.1, "{last:?}");
+    }
+}
+
+fn no_socket(_: u32) -> u32 {
+    unreachable!("no sockets here")
+}
+
+/// The readable entries of `epfd`, by their data.
+fn ready(p: &mut Member, epfd: Fd) -> Vec<u64> {
+    p.on(|fs| {
+        let list = fs.epoll_interests(epfd).unwrap().iter();
+        let ready = list.filter(|e| fs.poll_listed(e, &no_socket, true) & 1 != 0);
+        ready.map(|e| e.data).collect()
+    })
+}
+
+/// An `epoll` instance and an event counter that is ready, listed in it.
+fn listed(p: &mut Member) -> (Fd, Fd) {
+    p.on(|fs| {
+        let epfd = fs.epoll_create(false).unwrap();
+        let event = fs.eventfd(1, false, false, false).unwrap();
+        fs.epoll_ctl(epfd, EpollOp::Add, event, 1, 7).unwrap();
+        (epfd, event)
+    })
+}
+
+/// What one process of a crew closes is still in the list for the others,
+/// and for itself; the entry goes with the description. A number that is
+/// used again for another file is another entry.
+#[test]
+fn a_close_leaves_anothers_interest() {
+    for how in 0..3 {
+        let mut a = lead(Fs::new());
+        let (epfd, event) = listed(&mut a);
+        let mut b = fork(&mut a);
+        b.on(|fs| match how {
+            0 => fs.close(event),
+            1 => fs.close_range(event, event),
+            _ => {
+                let other = fs.epoll_create(false).unwrap();
+                fs.dup(other, event, true, false).map(|_| ())
+            }
+        })
+        .unwrap();
+        assert_eq!(ready(&mut a, epfd), [7], "{how}");
+        assert_eq!(ready(&mut b, epfd), [7], "{how}");
+        let ctl = |p: &mut Member, op, data| p.on(|fs| fs.epoll_ctl(epfd, op, event, 1, data));
+        if how < 2 {
+            assert_eq!(b.on(|fs| fs.eventfd(1, false, false, false)), Ok(event));
+            assert_eq!(ctl(&mut b, EpollOp::Modify, 8), Err(Error::NotFound));
+            assert_eq!(ctl(&mut b, EpollOp::Add, 8), Ok(()));
+            assert_eq!(ctl(&mut a, EpollOp::Add, 9), Err(Error::Exists));
+            assert_eq!(ready(&mut a, epfd), [7, 8]);
+            b.on(|fs| fs.close(event)).unwrap();
+        }
+        a.on(|fs| fs.close(event)).unwrap();
+        assert_eq!(ready(&mut b, epfd), [0; 0], "{how}: nobody has it open");
+        assert_eq!(a.on(|fs| fs.interests), 0);
+    }
+}
+
+/// Alone, a process that closes a number takes its interest away though it
+/// has the description under another one, before a second process came and
+/// after it went; with the second one there, it does not.
+#[test]
+fn an_epoll_list_of_one_then_two_then_one() {
+    let mut a = lead(Fs::new());
+    let again = |a: &mut Member| {
+        let (epfd, event) = listed(a);
+        a.on(|fs| fs.dup(event, 0, false, false)).unwrap();
+        a.on(|fs| fs.close(event)).unwrap();
+        ready(a, epfd).len()
+    };
+    assert_eq!(again(&mut a), 0, "alone");
+    let b = fork(&mut a);
+    assert_eq!(again(&mut a), 1, "of two");
+    // The end of the other takes nothing of what stays open away.
+    let (epfd, event) = listed(&mut a);
+    let c = fork(&mut a);
+    assert!(ends(b).is_none() && ends(c).is_none());
+    assert_eq!(ready(&mut a, epfd), [7]);
+    a.on(|fs| fs.dup(event, 0, false, false)).unwrap();
+    a.on(|fs| fs.close(event)).unwrap();
+    assert_eq!(ready(&mut a, epfd), [0; 0], "alone again");
+    assert_eq!(again(&mut a), 0, "alone again");
+}
+
+const WHOLE: Range = Range {
+    first: 0,
+    last: LAST,
+    exclusive: true,
+};
+
+/// Its working directory is removed under a process as on Linux: nothing is
+/// found or made there, and it goes once the process works elsewhere.
+#[test]
+fn a_directory_another_works_in() {
+    for renamed in [false, true] {
+        let mut a = lead(Fs::new());
+        a.on(|fs| fs.mkdir(None, b"/d")).unwrap();
+        a.on(|fs| fs.mkdir(None, b"/e")).unwrap();
+        let mut b = fork(&mut a);
+        b.on(|fs| fs.chdir(b"/d")).unwrap();
+        let had = a.on(|fs| fs.inodes.iter().flatten().count());
+        assert_eq!(
+            b.on(|fs| fs.unlink(None, b"/d", true)),
+            Err(Error::Busy),
+            "its own, as today"
+        );
+        a.on(|fs| match renamed {
+            true => fs.rename(None, b"/e", None, b"/d"),
+            false => fs.unlink(None, b"/d", true),
+        })
+        .unwrap();
+        // Whatever is made meanwhile does not take its place.
+        a.on(|fs| fs.mkdir(None, b"/new")).unwrap();
+        assert_eq!(b.on(|fs| fs.getcwd()), Err(Error::NotFound));
+        assert!(b.on(|fs| fs.open(None, b"f", CREATE, 2)).is_err());
+        assert!(b.on(|fs| fs.mkdir(None, b"in")).is_err());
+        let here = b.on(|fs| fs.open(None, b".", RDONLY, 0)).unwrap();
+        let mut names = 0;
+        b.on(|fs| {
+            fs.read_dir(here, |_| {
+                names += 1;
+                true
+            })
+        })
+        .unwrap();
+        assert!(names <= 2, "nothing is in it");
+        b.on(|fs| fs.close(here)).unwrap();
+        assert_eq!(b.on(|fs| fs.getcwd()), Err(Error::NotFound));
+        b.on(|fs| fs.chdir(b"/new")).unwrap();
+        assert_eq!(b.on(|fs| fs.getcwd()).unwrap(), b"/new");
+        let left = a.on(|fs| fs.inodes.iter().flatten().count());
+        assert_eq!(left, had, "the removed one went, a new one came");
+    }
+}
+
+/// A view that comes over the directory another process works in, or goes
+/// from under it, takes that process along.
+#[test]
+fn a_view_comes_and_goes_where_another_works() {
+    let mut a = lead(Fs::new());
+    a.on(|fs| fs.mkdir(None, b"/d")).unwrap();
+    a.on(|fs| fs.mkdir(None, b"/d/in")).unwrap();
+    let mut b = fork(&mut a);
+    b.on(|fs| fs.chdir(b"/d/in")).unwrap();
+    a.on(|fs| fs.chdir(b"/d")).unwrap();
+    let volume = a.on(|fs| fs.share(b"/d", view_tests::lock)).unwrap();
+    for (p, at) in [(&mut a, &b"/d"[..]), (&mut b, b"/d/in")] {
+        assert_eq!(p.on(|fs| fs.getcwd()).unwrap(), at);
+        p.on(|fs| fs.open(None, b"f", CREATE, 2)).unwrap();
+    }
+    assert!(a.on(|fs| fs.stat(None, b"/d/in/f")).is_ok(), "one tree");
+
+    a.on(|fs| fs.mount_live(b"/v", &volume, true)).unwrap();
+    b.on(|fs| fs.chdir(b"/v/in")).unwrap();
+    a.on(|fs| fs.unmount(b"/v")).unwrap();
+    for name in [b"/x", b"/y"] {
+        a.on(|fs| fs.open(None, name, CREATE, 2)).unwrap();
+    }
+    assert_eq!(b.on(|fs| fs.getcwd()).unwrap(), b"/v");
+    assert!(ends(b).is_none());
+    let left = ends(a).expect("the last");
+    assert_eq!(left.descs.iter().flatten().count(), 0);
+    let open = &left.views().unwrap().open;
+    assert!(open.iter().all(Option::is_none), "no place left behind");
+}
+
+/// So does one that loses what it had open there, with the locks on the
+/// directory or as the cell is parked.
+#[test]
+fn a_place_in_a_view_is_never_lost() {
+    let ways: [fn(&mut Tables); 2] = [|fs| fs.lose_locks(None), |fs| drop(fs.park())];
+    for lost in ways {
+        let mut owner = Fs::new();
+        owner.mkdir(None, b"/work").unwrap();
+        owner.mkdir(None, b"/work/d").unwrap();
+        let volume = owner.share(b"/work", view_tests::lock).unwrap();
+        let mut fs = Fs::new();
+        fs.mount_live(b"/v", &volume, true).unwrap();
+        let mut a = lead(fs);
+        let mut b = fork(&mut a);
+        b.on(|fs| fs.chdir(b"/v/d")).unwrap();
+        let dir = a.on(|fs| fs.open(None, b"/v/d", OpenFlags::default(), 0));
+        let dir = dir.unwrap();
+        let mut range = WHOLE;
+        range.exclusive = false;
+        a.on(|fs| fs.lock(dir, Holder::Process, range, (5, false)))
+            .unwrap();
+        a.on(lost);
+        assert_eq!(a.on(|fs| fs.fstat(dir)).err(), Some(Error::Io));
+        assert_eq!(b.on(|fs| fs.getcwd()).unwrap(), b"/v");
+        assert_eq!(a.on(|fs| fs.getcwd()).unwrap(), b"/");
+        assert!(ends(b).is_none());
+        ends(a).expect("the last");
+    }
+}
+
+/// The file another process runs cannot be written or emptied, and stays
+/// without its name, until that process runs another or ends.
+#[test]
+fn a_program_another_runs_is_not_written() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/prog", b"PROGRAM").unwrap();
+    fs.put_file(b"/other", b"OTHER").unwrap();
+    for exec in [true, false] {
+        let mut a = lead({
+            let mut own = fs.clone();
+            own.own();
+            own.room = u64::MAX;
+            own
+        });
+        let mut b = fork(&mut a);
+        b.on(|fs| {
+            let file = fs.held_file(None, b"/prog").unwrap();
+            fs.exec(&file)
+        })
+        .unwrap();
+        let write = |p: &mut Member| p.on(|fs| fs.open(None, b"/prog", CREATE, 2));
+        assert_eq!(write(&mut a), Err(Error::TextBusy));
+        let named = a.on(|fs| fs.data_bytes());
+        a.on(|fs| fs.unlink(None, b"/prog", false)).unwrap();
+        a.on(|fs| fs.put_file(b"/prog", b"new")).unwrap();
+        assert!(write(&mut a).is_ok(), "another file");
+        assert_eq!(a.on(|fs| fs.data_bytes()), named + BLOCK as u64);
+        let fd = b.on(|fs| fs.open_program(0)).unwrap();
+        assert_eq!(read(&mut b, fd, 9).unwrap(), b"PROGRAM");
+        b.on(|fs| fs.close(fd)).unwrap();
+        if exec {
+            b.on(|fs| {
+                let file = fs.held_file(None, b"/other").unwrap();
+                fs.exec(&file)
+            })
+            .unwrap();
+        } else {
+            assert!(ends(b).is_none());
+        }
+        assert_eq!(a.on(|fs| fs.data_bytes()), named, "it went");
+    }
+}
+
+/// A record lock is one process's: a child does not have its parent's, and
+/// neither the close of a file nor the end of one lets go of another's. On
+/// the cell's own files and in a volume.
+#[test]
+fn a_record_lock_is_one_processes() {
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    let volume = owner.share(b"/work", view_tests::lock).unwrap();
+    for path in [&b"/f"[..], b"/v/f"] {
+        let mut fs = Fs::new();
+        fs.mount_live(b"/v", &volume, true).unwrap();
+        let mut a = lead(fs);
+        let fd = a.on(|fs| fs.open(None, path, CREATE, 2)).unwrap();
+        let lock = |p: &mut Member| p.on(|fs| fs.lock(fd, Holder::Process, WHOLE, (5, false)));
+        assert_eq!(lock(&mut a), Ok(()), "alone");
+        let mut b = fork(&mut a);
+        assert_eq!(lock(&mut b), Err(Error::Again), "not the child's");
+        assert_eq!(lock(&mut a), Ok(()), "still the parent's");
+        let held = b
+            .on(|fs| fs.lock_on(fd, Holder::Process, WHOLE, 5))
+            .unwrap();
+        assert_eq!(
+            held.map(|h| (h.holder, h.elsewhere)),
+            Some((Holder::Process, false))
+        );
+        b.on(|fs| fs.unlock(fd, Holder::Process, WHOLE, true, 5))
+            .unwrap();
+        let mut c = fork(&mut b);
+        c.on(|fs| fs.close(fd)).unwrap();
+        assert!(ends(c).is_none());
+        assert_eq!(lock(&mut b), Err(Error::Again), "a has it");
+        a.on(|fs| fs.close(fd)).unwrap();
+        assert_eq!(lock(&mut b), Ok(()), "a's close let it go");
+        let fd2 = a.on(|fs| fs.open(None, path, CREATE, 2)).unwrap();
+        assert_eq!(fd2, fd);
+        assert_eq!(lock(&mut a), Err(Error::Again), "b has it");
+        assert!(ends(b).is_none());
+        assert_eq!(lock(&mut a), Ok(()), "b's end let it go");
+        assert!(ends(a).is_some());
+    }
+}
+
+/// However its processes share them out, a crew has no more files open than
+/// a cell of one; more numbers for the same ones it may have.
+#[test]
+fn a_crew_holds_the_files_of_one_cell() {
+    let mut fs = Fs::new();
+    fs.set_limits(16, 16);
+    fs.close_range(0, 2).unwrap();
+    let mut a = lead(fs);
+    let file = |p: &mut Member| p.on(|fs| fs.open(None, b"/f", CREATE, 2));
+    for _ in 0..10 {
+        file(&mut a).unwrap();
+    }
+    let mut b = fork(&mut a);
+    let mut c = fork(&mut a);
+    assert!(a.on(|fs| fs.dup(0, 0, false, false)).is_ok());
+    for _ in 0..3 {
+        file(&mut b).unwrap();
+        file(&mut c).unwrap();
+    }
+    for p in [&mut a, &mut b, &mut c] {
+        let before = p.on(|fs| (fs.descs.iter().flatten().count(), fs.objects.len()));
+        assert_eq!(file(p), Err(Error::TooManyOpen));
+        assert_eq!(p.on(|fs| fs.pipe(false, false)), Err(Error::TooManyOpen));
+        assert_eq!(p.on(|fs| fs.epoll_create(false)), Err(Error::TooManyOpen));
+        assert_eq!(
+            p.on(|fs| fs.open(None, b"/", RDONLY, 0)),
+            Err(Error::TooManyOpen)
+        );
+        assert!(
+            p.on(|fs| fs.dup(0, 0, false, false)).is_ok(),
+            "no file more"
+        );
+        let after = p.on(|fs| (fs.descs.iter().flatten().count(), fs.objects.len()));
+        assert_eq!(after, before, "nothing left of what was refused");
+    }
+    assert_eq!(Error::TooManyOpen.errno(), 23);
+    b.on(|fs| fs.close(10)).unwrap();
+    file(&mut a).unwrap();
+    assert!(ends(b).is_none() && ends(c).is_none());
+    for _ in 0..3 {
+        file(&mut a).unwrap();
+    }
+    assert_eq!(file(&mut a), Err(Error::TooManyFiles), "alone, its numbers");
+}
+
+/// A process waits for what another does, is told of it once, and misses no
+/// change between its look and its wait.
+#[test]
+fn a_change_wakes_those_that_wait() {
+    let mut a = lead(Fs::new());
+    let (r, w) = a.on(|fs| fs.pipe(true, false)).unwrap();
+    let mut b = a.fork(2).unwrap();
+    let mut c = a.fork(3).unwrap();
+    let look = |p: &mut Member| p.on(|fs| (fs.changes(), fs.poll(r, &no_socket).unwrap() & 1));
+    let woken = |p: &mut Member| {
+        let some = p.take_woken();
+        some.into_iter().filter(|&n| n != 0).collect::<Vec<_>>()
+    };
+    let (seen, 0) = look(&mut b) else { panic!() };
+    a.on(|fs| fs.write_pipe(w, b"x")).unwrap();
+    assert!(!b.wait(seen), "it looks again");
+    assert_eq!(read_pipe(&mut b, r).unwrap(), b"x");
+    let seen = look(&mut b).0;
+    assert!(b.wait(seen) && b.wait(seen) && c.wait(seen));
+    assert_eq!(woken(&mut a), [0; 0]);
+    a.on(|fs| fs.stat(None, b"/")).unwrap();
+    assert_eq!(woken(&mut a), [0; 0], "nothing changed");
+    a.on(|fs| fs.write_pipe(w, b"y")).unwrap();
+    assert_eq!(woken(&mut a), [2, 3], "each once");
+    a.on(|fs| fs.write_pipe(w, b"z")).unwrap();
+    assert_eq!(woken(&mut a), [0; 0], "they do not wait");
+    let seen = look(&mut b).0;
+    assert!(b.wait(seen));
+    assert!(ends(b).is_none());
+    a.on(|fs| fs.write_pipe(w, b"z")).unwrap();
+    assert_eq!(woken(&mut a), [0; 0], "one that ended waits no more");
+    let seen = look(&mut c).0;
+    assert!(c.wait(seen));
+    assert!(ends(a).is_none(), "its end closes the pipe");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    /// One process is refused a file only for want of a number, whatever it
+    /// has open and wherever the host puts its limit, also below that; and
+    /// it never has more files open than descriptors.
+    #[test]
+    fn one_process_never_meets_the_crews_bound(
+        ops in prop::collection::vec((0..7usize, 0..12 as Fd, 0..12usize), 1..60),
+        in_a_crew in any::<bool>(),
+    ) {
+        let mut a = lead(Fs::new());
+        if in_a_crew {
+            let b = fork(&mut a);
+            ends(b);
+        }
+        let mut limit = FD_MAX;
+        for (op, fd, n) in ops {
+            let used: Vec<bool> = a.on(|fs| {
+                (0..FD_MAX as Fd).map(|fd| fs.description(fd).is_ok()).collect()
+            });
+            let free = used[..limit].iter().filter(|&&used| !used).count();
+            let (got, takes) = match op {
+                0 => (a.on(|fs| fs.open(None, b"/f", CREATE, 2)).map(|_| ()), 1),
+                1 => (a.on(|fs| fs.pipe(false, false)).map(|_| ()), 2),
+                2 => (a.on(|fs| fs.handle_fd(b"h", false)).map(|_| ()), 1),
+                3 => (a.on(|fs| fs.open(None, b"/", RDONLY, 0)).map(|_| ()), 1),
+                4 if used[fd as usize] => (a.on(|fs| fs.dup(fd, 0, false, false)).map(|_| ()), 1),
+                5 => {
+                    limit = n + 4;
+                    a.on(|fs| fs.set_limits(limit, 16));
+                    (Ok(()), 0)
+                }
+                _ => {
+                    let _ = a.on(|fs| fs.close(fd));
+                    (Ok(()), 0)
+                }
+            };
+            let want = if takes <= free { Ok(()) } else { Err(Error::TooManyFiles) };
+            prop_assert_eq!(got, want);
+            let (open, named) = a.on(|fs| {
+                let open = fs.descs.iter().flatten().filter(|d| d.flags & PLACE == 0);
+                (open.count(), fs.own.fds.iter().flatten().count())
+            });
+            prop_assert!(open <= named, "{} open, {} numbers", open, named);
+        }
     }
 }
