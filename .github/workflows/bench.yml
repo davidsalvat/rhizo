@@ -8,7 +8,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: a:48de1cb8529cf8d189c7dfefeb3b17f4397d289c b:d941fd0bc9217a32893a953f91064d9f36fa59fd ap:48de1cb8529cf8d189c7dfefeb3b17f4397d289c bm:d941fd0bc9217a32893a953f91064d9f36fa59fd
+  BUILDS: a:48de1cb8529cf8d189c7dfefeb3b17f4397d289c b:d941fd0bc9217a32893a953f91064d9f36fa59fd al:48de1cb8529cf8d189c7dfefeb3b17f4397d289c bl:d941fd0bc9217a32893a953f91064d9f36fa59fd bo:d941fd0bc9217a32893a953f91064d9f36fa59fd
 
 jobs:
   times:
@@ -36,11 +36,11 @@ jobs:
             name="${b%%:*}"
             git worktree add -q "../$name" "${b#*:}"
             if [ -d target/cpython ]; then mkdir -p "../$name/target"; cp -r target/cpython "../$name/target/"; fi
-            (cd "../$name" && python3 "$here/probe/nofill.py" && python3 "$here/probe/mean.py")
-            case "$name" in *w) (cd "../$name" && python3 "$here/probe/weigh.py");; *p) (cd "../$name" && python3 "$here/probe/pad.py");; *m) (cd "../$name" && python3 "$here/probe/last.py");; esac
+            (cd "../$name" && python3 "$here/probe/nofill.py" && python3 "$here/probe/quant.py")
+            case "$name" in *w) (cd "../$name" && python3 "$here/probe/weigh.py");; *p) (cd "../$name" && python3 "$here/probe/pad.py");; *o) (cd "../$name" && python3 "$here/probe/push.py");; *m) (cd "../$name" && python3 "$here/probe/last.py");; esac
           done
           order=($BUILDS)
-          for round in 1 2 3 4; do
+          for round in 1 2 3 4 5 6; do
             for b in "${order[@]}"; do
               name="${b%%:*}"
               cd "$here/../$name"
@@ -48,9 +48,10 @@ jobs:
                 *l) export CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="-C relocation-model=static -C llvm-args=--align-all-functions=6" ;;
                 *) unset CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS ;;
               esac
-              for what in "--cells-only" "--workload server --cells 4000" "--workload server --cells 4000"; do
+              for what in "--runs 3 --workload server --cells 4000"; do
                 # shellcheck disable=SC2086 # options
                 cargo xtask --arch x86_64 bench --vmm qemu-microvm --env local $what --output r.json > r.log 2>&1 || { echo "$name $round failed: $what"; tail -5 r.log; continue; }
+                awk -v n="$name" -v r="$round" '/^rhizo-server-quantiles/ { for (i = 2; i <= NF; i++) print "T", n, r, "quantile." (i - 1) * 25, $i } /^rhizo-server-breakdown/ { for (i = 2; i <= NF; i++) { split($i, p, "="); v[p[1]] = p[2] } print "T", n, r, "take.sched_ns_per_run", v["sched_ns"] / v["runs"]; print "T", n, r, "take.runs", v["runs"]; print "T", n, r, "take.syscall_ns", v["syscall_ns"] / v["syscalls"] }' r.log | tee -a "$out/all.txt"
                 jq -r '.metrics[] | "\(.name) \(.median)"' r.json | grep -E 'pipe_rtt|chat\.|density\.(sched|wake|ops)|switch|wake|socket_rtt|fork_ns|spawn_ns' | sed "s/^/T $name $round /" | tee -a "$out/all.txt"
               done
             done
