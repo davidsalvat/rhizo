@@ -8,7 +8,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: a:48de1cb8529cf8d189c7dfefeb3b17f4397d289c b:c09c871c2d6630abff84e3a59829dd660ccc51fb aw:48de1cb8529cf8d189c7dfefeb3b17f4397d289c bw:c09c871c2d6630abff84e3a59829dd660ccc51fb
+  BUILDS: a:48de1cb8529cf8d189c7dfefeb3b17f4397d289c b:d941fd0bc9217a32893a953f91064d9f36fa59fd al:48de1cb8529cf8d189c7dfefeb3b17f4397d289c bl:d941fd0bc9217a32893a953f91064d9f36fa59fd
 
 jobs:
   times:
@@ -44,6 +44,10 @@ jobs:
             for b in "${order[@]}"; do
               name="${b%%:*}"
               cd "$here/../$name"
+              case "$name" in
+                *l) export CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="-C relocation-model=static -C llvm-args=--align-all-functions=6" ;;
+                *) unset CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS ;;
+              esac
               for what in "--cells-only" "--workload control" "--workload server --cells 4000"; do
                 # shellcheck disable=SC2086 # options
                 cargo xtask --arch x86_64 bench --vmm qemu-microvm --env local $what --output r.json > r.log 2>&1 || { echo "$name $round failed: $what"; tail -5 r.log; continue; }
