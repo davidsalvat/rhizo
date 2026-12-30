@@ -6,11 +6,16 @@ use super::lock;
 use crate::keys;
 use sha2::{Digest as _, Sha256};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 type Digest = [u8; 32];
 
-/// Most sessions at once.
+/// Most sessions at once: one more ends the one that has had no request open
+/// for longest.
 pub const MAX_SESSIONS: usize = 64;
+/// How long a session lasts with no request open. An open page has one, its
+/// stream of events.
+pub const UNUSED: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// What a browser that got in shows with each request.
 #[derive(Debug)]
@@ -23,8 +28,37 @@ pub struct Keys {
 pub struct Door {
     /// The secret of the last link, until it is used.
     link: Mutex<Option<Digest>>,
-    /// The cookie and the token of each session.
-    sessions: Mutex<Vec<(Digest, Digest)>>,
+    sessions: Mutex<Vec<Session>>,
+}
+
+struct Session {
+    cookie: Digest,
+    token: Digest,
+    /// Its requests open, and when there last was one.
+    open: usize,
+    last: Instant,
+}
+
+impl Session {
+    fn lasts(&self, now: Instant) -> bool {
+        self.open > 0 || now.saturating_duration_since(self.last) < UNUSED
+    }
+}
+
+/// A request of a session, which does not end while there is one.
+pub struct Visit<'a> {
+    door: &'a Door,
+    cookie: Digest,
+}
+
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        let mut sessions = lock(&self.door.sessions);
+        if let Some(session) = sessions.iter_mut().find(|s| s.cookie == self.cookie) {
+            session.open -= 1;
+            session.last = Instant::now();
+        }
+    }
 }
 
 /// 128 random bits.
@@ -46,34 +80,49 @@ impl Door {
 
     /// A new session for who has the link's `secret`, which is used up;
     /// `None` for another secret, an error if there is no place.
-    pub fn enter(&self, secret: &str) -> Result<Option<Keys>, ()> {
+    pub fn enter(&self, secret: &str, now: Instant) -> Result<Option<Keys>, ()> {
         let mut link = lock(&self.link);
         if *link != Some(digest(secret)) {
             return Ok(None);
         }
         let mut sessions = lock(&self.sessions);
+        sessions.retain(|s| s.lasts(now));
         if sessions.len() == MAX_SESSIONS {
-            return Err(());
+            let unused = sessions.iter().enumerate().filter(|(_, s)| s.open == 0);
+            let oldest = unused.min_by_key(|(_, s)| s.last).ok_or(())?.0;
+            sessions.remove(oldest);
         }
         let new = || self::secret().map_err(|_| ());
         let keys = Keys {
             cookie: new()?,
             token: new()?,
         };
-        sessions.push((digest(&keys.cookie), digest(&keys.token)));
+        sessions.push(Session {
+            cookie: digest(&keys.cookie),
+            token: digest(&keys.token),
+            open: 0,
+            last: now,
+        });
         *link = None;
         Ok(Some(keys))
     }
 
-    /// Whether a request with this `Cookie` header and this token is of a
-    /// session: both of the same one. Another server of this address may
-    /// have set a cookie `name` too, so each of them counts.
-    pub fn knows(&self, name: &str, cookies: &str, token: &str) -> bool {
+    /// The visit of a request with this `Cookie` header and this token, if
+    /// they are of a session: both of the same one. Another server of this
+    /// address may have set a cookie `name` too, so each of them counts.
+    pub fn visit(&self, name: &str, cookies: &str, token: &str, now: Instant) -> Option<Visit<'_>> {
         let token = digest(token);
-        let sessions = lock(&self.sessions);
-        cookies
+        let mut sessions = lock(&self.sessions);
+        let cookie = cookies
             .split(';')
             .filter_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
-            .any(|cookie| sessions.contains(&(digest(cookie), token)))
+            .map(digest)
+            .find_map(|cookie| {
+                let of = |s: &&mut Session| (s.cookie, s.token) == (cookie, token);
+                let session = sessions.iter_mut().find(of).filter(|s| s.lasts(now))?;
+                session.open += 1;
+                Some(cookie)
+            })?;
+        Some(Visit { door: self, cookie })
     }
 }

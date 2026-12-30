@@ -5,17 +5,23 @@
 
 mod door;
 mod http;
+mod tasks;
 
+use crate::chat::session::Session;
+use crate::client::Client;
 use crate::floor::Floor;
 use crate::proxy::Until;
-use door::Door;
+use crate::state::Dir;
+use crate::{args, screen};
+use door::{Door, Visit};
 use http::{Head, Reply, body};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tasks::{Give, Tasks};
 use xtask::vmm::Vmm;
 
 /// How long a request may take to come, and each part of its reply to go.
@@ -96,23 +102,24 @@ struct Open {
 struct Place<'a> {
     open: &'a Mutex<Open>,
     id: u64,
-    guest: bool,
+    /// The visit of a session it is, once inside.
+    guest: Option<Visit<'a>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Place<'_> {
+impl<'a> Place<'a> {
     /// Its request showed a session; whether there is a place inside.
-    fn enter(&mut self) -> bool {
+    fn enter(&mut self, visit: Visit<'a>) -> bool {
         let mut open = lock(self.open);
         if open.guests == MAX_GUESTS {
             return false;
         }
         open.strangers.retain(|(id, _)| *id != self.id);
         open.guests += 1;
-        self.guest = true;
+        self.guest = Some(visit);
         true
     }
 }
@@ -121,8 +128,8 @@ impl Drop for Place<'_> {
     fn drop(&mut self) {
         let mut open = lock(self.open);
         match self.guest {
-            true => open.guests -= 1,
-            false => open.strangers.retain(|(id, _)| *id != self.id),
+            Some(_) => open.guests -= 1,
+            None => open.strangers.retain(|(id, _)| *id != self.id),
         }
     }
 }
@@ -171,7 +178,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
                 let mut place = Place {
                     open: &server.open,
                     id,
-                    guest: false,
+                    guest: None,
                 };
                 let by = Instant::now() + server.limit;
                 let mut from = BufReader::new(Until(&stream, by));
@@ -205,7 +212,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
     /// The reply to the request that comes `from` a connection, `None` if it
     /// did not come whole. What refuses it is looked at in this order, and
     /// nothing after it: `Host`, `Origin`, the session, the command.
-    fn answer(&self, from: &mut impl BufRead, place: &mut Place) -> Option<Reply> {
+    fn answer<'a>(&'a self, from: &mut impl BufRead, place: &mut Place<'a>) -> Option<Reply> {
         let head = match Head::read(from).ok()? {
             Some(head) => head,
             None => return Some(Reply::status(431)),
@@ -231,10 +238,11 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         }
         let cookies = head.header("cookie").unwrap_or_default();
         let token = head.header("x-rhizo-token").unwrap_or_default();
-        if !self.door.knows(&self.cookie, cookies, token) {
+        let now = Instant::now();
+        let Some(visit) = self.door.visit(&self.cookie, cookies, token, now) else {
             return Some(Reply::status(403));
-        }
-        if !place.enter() {
+        };
+        if !place.enter(visit) {
             return Some(Reply::status(503));
         }
         let asked = match (method, path) {
@@ -253,7 +261,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 
     /// Lets in who has the link's `secret`.
     fn enter(&self, secret: &str) -> Reply {
-        match self.door.enter(secret) {
+        match self.door.enter(secret, Instant::now()) {
             Ok(Some(keys)) => {
                 let token = json!({ "token": keys.token }).to_string();
                 let cookie = format!(
@@ -266,6 +274,226 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             Err(()) => Reply::status(503),
         }
     }
+}
+
+/// How often an open stream says something, if only an empty line: a browser
+/// that went is noticed by writing to it, and its place is free then.
+const PULSE: Duration = Duration::from_secs(1);
+
+/// The tasks, and who waits for them to change.
+#[derive(Default)]
+struct Board {
+    tasks: Mutex<Tasks>,
+    changed: Condvar,
+}
+
+impl Board {
+    fn with<T>(&self, change: impl FnOnce(&mut Tasks) -> T) -> T {
+        let result = change(&mut lock(&self.tasks));
+        self.changed.notify_all();
+        result
+    }
+
+    /// The whole state, then the changes as they come. A browser too far
+    /// behind gets no more, and the whole state when it asks again. Nothing
+    /// is held between two lines but how far it is.
+    fn events(self: Arc<Self>) -> impl Iterator<Item = String> + Send {
+        let mut seen = None;
+        std::iter::from_fn(move || {
+            let mut tasks = lock(&self.tasks);
+            let Some(before) = seen else {
+                let (whole, count) = tasks.whole(Instant::now());
+                seen = Some(count);
+                return Some(whole);
+            };
+            if tasks.count() == before {
+                let waited = self.changed.wait_timeout(tasks, PULSE);
+                tasks = waited.unwrap_or_else(|e| e.into_inner()).0;
+            }
+            seen = Some(tasks.count());
+            tasks.changes(before)
+        })
+    }
+}
+
+/// The side of the page's server that speaks to the kernel.
+struct Work {
+    dir: Dir,
+    board: Arc<Board>,
+    /// The model and the agent of a new task, if the page can start one.
+    agent: Option<(String, String, bool)>,
+    /// Held while an agent starts: the first one loads module `python`.
+    starting: Mutex<()>,
+}
+
+impl Work {
+    /// Does what a browser inside asks.
+    fn answer(self: &Arc<Self>, asked: &Asked) -> Reply {
+        let done = match asked {
+            Asked::Events => return Reply::Lines(Box::new(Arc::clone(&self.board).events())),
+            Asked::Task(query) => {
+                let id = query.strip_prefix("id=").and_then(|id| id.parse().ok());
+                let tasks = lock(&self.board.tasks);
+                return match id.filter(|&id| tasks.has(id)) {
+                    Some(id) => json_reply(200, tasks.conversation(id)),
+                    None => Reply::status(404),
+                };
+            }
+            Asked::Files(_) => return Reply::status(404),
+            Asked::Do(command) => {
+                let text = command["text"].as_str().unwrap_or_default();
+                let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
+                match (command["do"].as_str(), task) {
+                    (Some("new"), _) => self.new_task(text),
+                    (Some("say"), Some(id)) if lock(&self.board.tasks).has(id) => {
+                        self.say(id, text)
+                    }
+                    (Some("say"), _) => return Reply::status(404),
+                    _ => return Reply::status(400),
+                }
+            }
+        };
+        match done {
+            Ok(done) => json_reply(200, done.to_string()),
+            Err(why) => json_reply(409, json!({ "why": why }).to_string()),
+        }
+    }
+
+    fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
+        let Some((llm, model, python)) = self.agent.clone() else {
+            return Err("started with no model: `rhizo web --llm URL --model NAME`".into());
+        };
+        let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
+        self.listen(id, move |work, client| {
+            let one = lock(&work.starting);
+            let cell = Session::new(client).start(&llm, &model, python, screen::say)?;
+            drop(one);
+            work.board.with(|t| t.started(id, cell));
+            Ok(())
+        });
+        Ok(json!({ "task": id }))
+    }
+
+    fn say(&self, id: u32, text: &str) -> Result<Value, String> {
+        let (n, give) = self.board.with(|t| t.say(id, text, Instant::now()))?;
+        if let Some(give) = give {
+            match Client::connect(&self.dir) {
+                Ok(mut client) => self.give(&mut client, give),
+                Err(why) => _ = self.board.with(|t| t.refused(&give, &why, Instant::now())),
+            }
+        }
+        Ok(json!({ "n": n }))
+    }
+
+    /// Gives `give` to its cell, or while it is refused the next that waits.
+    fn give(&self, client: &mut Client, give: Give) {
+        let mut next = Some(give);
+        while let Some(give) = next {
+            let asked = client.call(&rhizo_control::Request::Input {
+                cell: give.cell,
+                // The agent reads a message up to its first newline.
+                data: format!("{}\n", give.text.replace('\n', "\r")).into_bytes(),
+            });
+            next = match asked {
+                Ok(_) => None,
+                Err(why) => (self.board).with(|t| t.refused(&give, &why, Instant::now())),
+            };
+        }
+    }
+
+    /// Hears the cell of task `id` until it ends, on a connection and a
+    /// thread of its own, once `begin` has made it speak there.
+    fn listen(
+        self: &Arc<Self>,
+        id: u32,
+        begin: impl FnOnce(&Self, &mut Client) -> Result<(), String> + Send + 'static,
+    ) {
+        let work = Arc::clone(self);
+        let hear = move || {
+            let mut client = Client::connect(&work.dir)?;
+            begin(&work, &mut client)?;
+            loop {
+                let (_, message) = client.next()?;
+                let ended = matches!(message, rhizo_control::Message::Ended { .. });
+                let give = (work.board).with(|t| t.hear(id, message, Instant::now()));
+                if ended {
+                    return Ok(());
+                }
+                if let Some(give) = give {
+                    work.give(&mut client, give);
+                }
+            }
+        };
+        let work = Arc::clone(self);
+        std::thread::spawn(move || {
+            let ended: Result<(), String> = hear();
+            if let Err(why) = ended {
+                work.board.with(|t| t.ended(id, &why, Instant::now()));
+            }
+        });
+    }
+}
+
+fn json_reply(status: u16, body: String) -> Reply {
+    Reply::whole(status, "application/json", body.into_bytes())
+}
+
+/// `rhizo web`: serves the page until it is ended.
+pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
+    let mut client = Client::connect(dir)?;
+    let floor = client.info.floor.as_ref();
+    let floor = floor.ok_or("the VM's server does not say which of its ports cells reach")?;
+    unreached(floor, Vmm::parse(&client.info.vmm)?, web.port)?;
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
+    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
+
+    let board = Arc::new(Board::default());
+    let mut work = Work {
+        dir: dir.clone(),
+        board: Arc::clone(&board),
+        agent: None,
+        starting: Mutex::default(),
+    };
+    let mut joined = None;
+    match web.chat {
+        args::Chat::New { llm, model, python } => {
+            work.agent = Some((llm, model, python));
+            board.with(|t| t.fresh = true);
+        }
+        args::Chat::Cell(cell) => {
+            // Refused here if there is nothing to talk to.
+            Session::new(&mut client).wake(cell)?;
+            joined = Some((board.with(|t| t.join(cell, Instant::now()))?, cell));
+        }
+    }
+    drop(client);
+    let work = Arc::new(work);
+    if let Some((id, cell)) = joined {
+        work.listen(id, move |_, client| {
+            Session::new(client).join(cell).map(|_| ())
+        });
+    }
+    let server = Arc::new(Server::new(at, PAGE, LIMIT, move |asked| {
+        work.answer(&asked)
+    }));
+
+    let link = {
+        let server = Arc::clone(&server);
+        move || match server.door.link() {
+            Ok(secret) => screen::say(&format!(
+                "open http://{at}/#{secret} (it works once; Enter for another, Ctrl-C to end)"
+            )),
+            Err(e) => screen::fail(&e),
+        }
+    };
+    link();
+    std::thread::spawn(move || {
+        for _ in std::io::stdin().lines().map_while(Result::ok) {
+            link();
+        }
+    });
+    server.serve(&listener);
+    Ok(())
 }
 
 #[cfg(test)]
