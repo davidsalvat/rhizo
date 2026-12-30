@@ -580,16 +580,42 @@ pub fn cmd(opts: &Options) -> Result {
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         report::text(&format!("results written to {}", path.display()));
     }
-    if opts.update_baseline {
+    let sound = no_panics(&results);
+    if opts.update_baseline && sound.is_ok() {
         update_baseline(&opts.env, opts.class.as_deref(), &results)?;
     }
-    if opts.readme {
+    if opts.readme && sound.is_ok() {
         update_readme(&results)?;
     }
-    if opts.check {
-        check_baseline(&opts.env, &results)?;
+    let gate = match opts.check {
+        true => check_baseline(&opts.env, &results),
+        false => Ok(()),
+    };
+    match (sound, gate) {
+        (Err(panics), Err(gate)) => Err(format!("{panics}\n{gate}")),
+        (sound, gate) => sound.and(gate),
     }
-    Ok(())
+}
+
+/// Fails if a step was skipped because its guest panicked: that is the
+/// kernel's failure, whatever the gate says of the figures it lost.
+fn no_panics(results: &Results) -> Result {
+    let panics: Vec<String> = results
+        .skipped
+        .iter()
+        .filter_map(|(what, console)| {
+            let (at, why) = match report::panic_location(console) {
+                Some(found) => found,
+                None => report::exception_location(console).map(|(why, at)| (at, why))?,
+            };
+            let failure = Failure::new("bench", format!("the guest panicked: {what}"));
+            Some(failure.location(at).actual(why).into_error())
+        })
+        .collect();
+    match panics.is_empty() {
+        true => Ok(()),
+        false => Err(panics.join("\n")),
+    }
 }
 
 fn load_results(path: &std::path::Path) -> Result<Results> {
@@ -3953,6 +3979,21 @@ mod tests {
             missing(&baseline, "ci", &results),
             ["cell.fork_us/rhizo/qemu-microvm"]
         );
+    }
+
+    #[test]
+    fn a_panic_of_the_guest_is_a_failure() {
+        let skipped = |why: &str| Results {
+            skipped: vec![("cells/qemu-microvm".into(), why.into())],
+            ..results(Vec::new())
+        };
+        assert_eq!(no_panics(&skipped("no KVM clock")), Ok(()));
+        let console = "no `rhizo-cell` line (Failed); output:\nPANIC at kernel/src/a.rs:4:2: x\n";
+        let why = no_panics(&skipped(console)).unwrap_err();
+        assert!(why.contains("cells/qemu-microvm"), "{why}");
+        assert!(why.contains("kernel/src/a.rs:4:2"), "{why}");
+        let console = "the run failed; output:\nEXCEPTION: page fault (vector 14) at rip 0xf00\n";
+        assert!(no_panics(&skipped(console)).unwrap_err().contains("0xf00"));
     }
 
     #[test]
