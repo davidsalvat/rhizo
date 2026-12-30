@@ -116,8 +116,8 @@ rhizo down
 ## Talk to an agent
 
 `rhizo chat` puts you in a conversation with an agent running in a cell:
-by default the static agent `cells/c/chat.c` (a C program of about
-800 KiB), with `--agent python` CPython with `cells/python/agent_chat.py`;
+by default the static agent `cells/chat` (a Rust program of about
+470 KiB), with `--agent python` CPython with `cells/python/agent_chat.py`;
 both hold the same conversation. The agent keeps the whole conversation
 in the cell and gives the model four tools that run inside it: a Python
 snippet (its output capped at 4000 characters, stopped after
