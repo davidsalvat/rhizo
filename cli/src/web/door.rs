@@ -32,6 +32,8 @@ pub struct Door {
 }
 
 struct Session {
+    /// The name of this server its browser knows.
+    host: String,
     cookie: Digest,
     token: Digest,
     /// Its requests open, and when there last was one.
@@ -78,9 +80,10 @@ impl Door {
         Ok(secret)
     }
 
-    /// A new session for who has the link's `secret`, which is used up;
-    /// `None` for another secret, an error if there is no place.
-    pub fn enter(&self, secret: &str, now: Instant) -> Result<Option<Keys>, ()> {
+    /// A new session, by the name `host`, for who has the link's `secret`,
+    /// which is used up; `None` for another secret, an error if there is no
+    /// place.
+    pub fn enter(&self, host: &str, secret: &str, now: Instant) -> Result<Option<Keys>, ()> {
         let mut link = lock(&self.link);
         if *link != Some(digest(secret)) {
             return Ok(None);
@@ -98,6 +101,7 @@ impl Door {
             token: new()?,
         };
         sessions.push(Session {
+            host: host.into(),
             cookie: digest(&keys.cookie),
             token: digest(&keys.token),
             open: 0,
@@ -107,10 +111,18 @@ impl Door {
         Ok(Some(keys))
     }
 
-    /// The visit of a request with this `Cookie` header and this token, if
-    /// they are of a session: both of the same one. Another server of this
-    /// address may have set a cookie `name` too, so each of them counts.
-    pub fn visit(&self, name: &str, cookies: &str, token: &str, now: Instant) -> Option<Visit<'_>> {
+    /// The visit of a request to `host` with this `Cookie` header and this
+    /// token, if they are of a session: both of the same one, by that name.
+    /// Another server of this address may have set a cookie `name` too, so
+    /// each of them counts.
+    pub fn visit(
+        &self,
+        host: &str,
+        name: &str,
+        cookies: &str,
+        token: &str,
+        now: Instant,
+    ) -> Option<Visit<'_>> {
         let token = digest(token);
         let mut sessions = lock(&self.sessions);
         let cookie = cookies
@@ -118,7 +130,8 @@ impl Door {
             .filter_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
             .map(digest)
             .find_map(|cookie| {
-                let of = |s: &&mut Session| (s.cookie, s.token) == (cookie, token);
+                let of =
+                    |s: &&mut Session| s.host == host && (s.cookie, s.token) == (cookie, token);
                 let session = sessions.iter_mut().find(of).filter(|s| s.lasts(now))?;
                 session.open += 1;
                 Some(cookie)

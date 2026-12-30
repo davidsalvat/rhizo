@@ -75,6 +75,11 @@ impl Site {
     fn session(&self) -> (String, String) {
         let reply = self.enter(&self.server.door.link().unwrap());
         assert_eq!(status(&reply), 200, "{reply}");
+        Self::keys(&reply)
+    }
+
+    /// The headers that prove the session that `reply` gives.
+    fn keys(reply: &str) -> (String, String) {
         let set = reply.split("Set-Cookie: ").nth(1).unwrap();
         let cookie = set.split(';').next().unwrap();
         let body: Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -89,7 +94,8 @@ impl Site {
     /// one could miss on a busy machine.
     fn session_at_the_door(&self) -> String {
         let door = &self.server.door;
-        let keys = door.enter(&door.link().unwrap(), Instant::now());
+        let host = &self.server.hosts[0];
+        let keys = door.enter(host, &door.link().unwrap(), Instant::now());
         let keys = keys.unwrap().unwrap();
         format!(
             "Cookie: {}={}\r\nX-Rhizo-Token: {}\r\n",
@@ -167,32 +173,94 @@ fn another_host_or_origin_is_refused() {
     let (at, port) = (site.at.to_string(), site.at.port());
     let good = site.request("POST /do", &format!("{cookie}{token}"), "{}");
     let host = format!("Host: {at}\r\n");
+    let refused = |request: &str| {
+        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{request}");
+    };
     for other in [
         String::new(),
-        format!("Host: localhost:{port}\r\n"),
         "Host: 127.0.0.1\r\n".into(),
+        "Host: localhost\r\n".into(),
+        format!("Host: localhost:{}\r\n", port ^ 1),
+        format!("Host: localhost:{port}.example\r\n"),
+        format!("Host: localhost.example:{port}\r\n"),
+        format!("Host: evil-localhost:{port}\r\n"),
         format!("Host: evil.example:{port}\r\n"),
         format!("{host}{host}"),
+        format!("{host}Host: localhost:{port}\r\n"),
     ] {
-        let request = good.replace(&host, &other);
-        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{other}");
-        let page = format!("GET / HTTP/1.1\r\n{other}\r\n");
-        assert_eq!(status(&site.raw(page.as_bytes())), 403, "{other}");
+        refused(&good.replace(&host, &other));
+        refused(&format!("GET / HTTP/1.1\r\n{other}\r\n"));
     }
     let origin = format!("Origin: http://{at}\r\n");
+    let named = format!("Origin: http://localhost:{port}\r\n");
     for other in [
         String::new(),
         "Origin: null\r\n".into(),
         format!("Origin: https://{at}\r\n"),
         format!("Origin: http://127.0.0.1:{}\r\n", port ^ 1),
+        format!("Origin: http://localhost:{}\r\n", port ^ 1),
+        named,
     ] {
         let request = good.replace(&origin, &other);
-        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{other}");
-        let enter = request.replace("/do", "/enter");
-        assert_eq!(status(&site.raw(enter.as_bytes())), 403, "{other}");
+        refused(&request);
+        refused(&request.replace("/do", "/enter"));
     }
+    // The other way round.
+    let by_name = good.replace(&host, &format!("Host: localhost:{port}\r\n"));
+    refused(&by_name);
+    refused(&by_name.replace("/do", "/enter"));
     assert!(site.asked.try_recv().is_err(), "something got inside");
     assert_eq!(status(&site.raw(good.as_bytes())), 200);
+}
+
+/// The server is also `localhost`, for the browser of a Windows with WSL2. A
+/// session is by one of the names, and a link lets in by one of them.
+#[test]
+fn a_session_is_by_the_name_it_began_with() {
+    let site = site();
+    let (at, port) = (site.at.to_string(), site.at.port());
+    let named = |request: String| request.replace(&at, &format!("localhost:{port}"));
+    let link = site.server.door.link().unwrap();
+    let body = json!({ "secret": link }).to_string();
+    let enter = site.request("POST /enter", "", &body);
+    let reply = site.raw(named(enter.clone()).as_bytes());
+    assert_eq!(status(&reply), 200, "{reply}");
+    assert_eq!(
+        status(&site.raw(enter.as_bytes())),
+        403,
+        "a link used twice"
+    );
+
+    let by_name = Site::keys(&reply);
+    let by_address = site.session();
+    for ((cookie, token), name) in [(by_name, true), (by_address, false)] {
+        for line in ["GET /events", "POST /do"] {
+            let request = site.request(line, &format!("{cookie}{token}"), "{}");
+            let (own, other) = match name {
+                true => (named(request.clone()), request),
+                false => (request.clone(), named(request)),
+            };
+            assert_eq!(status(&site.raw(other.as_bytes())), 403, "{other}");
+            assert!(site.asked.try_recv().is_err(), "something got inside");
+            assert_eq!(status(&site.raw(own.as_bytes())), 200, "{own}");
+            site.asked.try_recv().unwrap();
+        }
+    }
+}
+
+/// The link is by name only where Windows needs it so.
+#[test]
+fn the_link_is_by_name_in_wsl() {
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7446);
+    for release in [
+        "6.6.87.2-microsoft-standard-WSL2\n",
+        "4.4.0-19041-Microsoft",
+    ] {
+        assert_eq!(shown(at, release), "localhost:7446");
+    }
+    for release in ["6.8.0-49-generic\n", ""] {
+        assert_eq!(shown(at, release), "127.0.0.1:7446");
+    }
 }
 
 /// No `GET` changes anything.
@@ -405,9 +473,9 @@ fn a_slow_reader_is_cut_off() {
 fn sessions_are_bounded() {
     let door = Door::default();
     let now = Instant::now();
-    let enter = |after| door.enter(&door.link().unwrap(), now + Duration::from_secs(after));
+    let enter = |after| door.enter("h", &door.link().unwrap(), now + Duration::from_secs(after));
     let visit =
-        |keys: &door::Keys| door.visit("c", &format!("c={}", keys.cookie), &keys.token, now);
+        |keys: &door::Keys| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
     let keys: Vec<_> = (0..door::MAX_SESSIONS as u64)
         .map(|n| enter(n).unwrap().unwrap())
         .collect();
@@ -426,8 +494,11 @@ fn sessions_are_bounded() {
 fn an_unused_session_ends() {
     let door = Door::default();
     let now = Instant::now();
-    let keys = door.enter(&door.link().unwrap(), now).unwrap().unwrap();
-    let visit = |now| door.visit("c", &format!("c={}", keys.cookie), &keys.token, now);
+    let keys = door
+        .enter("h", &door.link().unwrap(), now)
+        .unwrap()
+        .unwrap();
+    let visit = |now| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
     let late = now + door::UNUSED;
     let page = visit(late - Duration::from_secs(1));
     assert!(page.is_some());
