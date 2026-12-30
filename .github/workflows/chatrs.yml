@@ -1,0 +1,46 @@
+name: pairs-chatrs
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/chatrs]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: |
+          set -o pipefail
+          mkdir pairs; grep -m1 "model name" /proc/cpuinfo | tee pairs/host.txt
+          for t in base head; do
+            case $t in base) c=ad20f2291fdc2d338de8134b7cd8b9e96c4f1746 ;; *) c=19506c9188cab238e6159ed57941c6b2444f6e39 ;; esac
+            git worktree add --quiet --detach "../$t" "$c"
+            mkdir "../$t/target"; cp -R target/cpython target/tools "../$t/target/" 2>/dev/null || true
+          done
+          rustup target list --installed --toolchain 1.97.0 | tee -a pairs/host.txt
+          ( cd ../head; { time rustup target add --toolchain 1.97.0 x86_64-unknown-linux-musl aarch64-unknown-linux-musl; } 2>&1 | tee -a ../rhizo/pairs/host.txt )
+          for i in 1 2 3 4 5; do
+            case $((i % 2)) in 1) order="base head" ;; *) order="head base" ;; esac
+            for t in $order; do
+              (cd "../$t" && cargo xtask --arch x86_64 bench --env ci --workload control --output r.json 2>&1 | tail -40)
+              mv "../$t/r.json" "pairs/$t-$i.json"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chatrs-${{ matrix.n }}
+          path: pairs
+          retention-days: 7
