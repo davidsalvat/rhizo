@@ -1,0 +1,75 @@
+diff --git a/crates/rhizo-mm/src/frames.rs b/crates/rhizo-mm/src/frames.rs
+index 060ac23..b731640 100644
+--- a/crates/rhizo-mm/src/frames.rs
++++ b/crates/rhizo-mm/src/frames.rs
+@@ -302,6 +302,13 @@ impl<'a> FrameAllocator<'a> {
+         self.free -= changed;
+     }
+ 
++    /// Hands out the frames from the first 2 MiB block that starts at or after
++    /// `addr` before those below it, so that where the kernel ends within a
++    /// block does not decide where its cells' memory lies in one.
++    pub fn start_after(&mut self, addr: u64) {
++        self.hint = (align_up(addr, crate::LARGE_PAGE_SIZE) / FRAME_SIZE) as usize;
++    }
++
+     /// Allocates one frame and returns its physical address.
+     pub fn alloc(&mut self) -> Option<u64> {
+         if self.free == 0 {
+@@ -913,6 +920,44 @@ mod tests {
+         assert_eq!(fa.alloc_contiguous(2), Some(130 * FRAME_SIZE));
+     }
+ 
++    #[test]
++    fn frames_before_the_first_whole_block_come_last() {
++        let mut bits = [0u64; 32]; // 8 MiB
++        let mut fa = allocator(&mut bits, 2048);
++        fa.add_free_region(MIB, 8 * MIB);
++        let kernel_end = 3 * MIB + 5 * FRAME_SIZE;
++        fa.reserve(MIB, kernel_end);
++        let free = fa.free_frames();
++        assert_eq!(free as u64, (8 * MIB - kernel_end) / FRAME_SIZE);
++        fa.start_after(kernel_end);
++        assert_eq!(fa.free_frames(), free);
++        let large = fa.alloc_large();
++        assert_eq!(large, Some(4 * MIB), "the block found without it");
++        fa.free_contiguous(4 * MIB, 512);
++
++        let all: Vec<_> = std::iter::from_fn(|| fa.alloc()).collect();
++        let whole = (4 * MIB..8 * MIB).step_by(FRAME_SIZE as usize);
++        let before = (kernel_end..4 * MIB).step_by(FRAME_SIZE as usize);
++        assert!(all.iter().copied().eq(whole.chain(before)));
++        assert_eq!(fa.free_frames(), 0);
++    }
++
++    #[test]
++    fn memory_that_ends_before_a_whole_block_is_handed_out() {
++        let mut bits = [0u64; 32];
++        let mut fa = allocator(&mut bits, 2048);
++        // Below the first boundary after the kernel, and frames managed.
++        for end in [4 * MIB - FRAME_SIZE, 8 * MIB] {
++            fa.add_free_region(3 * MIB, 3 * MIB + 8 * FRAME_SIZE);
++            fa.start_after(end);
++            assert_eq!(fa.alloc_contiguous(2), Some(3 * MIB));
++            fa.start_after(end);
++            let rest: Vec<_> = std::iter::from_fn(|| fa.alloc()).collect();
++            assert!((2..8).map(|i| 3 * MIB + i * FRAME_SIZE).eq(rest));
++            fa.free_contiguous(3 * MIB, 8);
++        }
++    }
++
+     #[test]
+     fn freed_frames_are_reused_before_untouched_ones() {
+         let mut bits = [0u64; 8];
+diff --git a/kernel/src/memory.rs b/kernel/src/memory.rs
+index 6574e44..697c81c 100644
+--- a/kernel/src/memory.rs
++++ b/kernel/src/memory.rs
+@@ -209,6 +209,7 @@ pub fn init() -> Summary {
+     let (kernel_start, kernel_end) = layout::kernel_phys();
+     frames.reserve(kernel_start, kernel_end);
+     platform::for_each_reserved(|start, end| frames.reserve(start, end));
++    frames.start_after(kernel_end);
+     let usable = frames.usable_frames() as u64 * FRAME_SIZE;
+ 
+     let before = frames.free_frames();

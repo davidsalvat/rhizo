@@ -26,19 +26,31 @@ jobs:
           s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
           P
           }
-          for c in e778f30; do for o in main base end784 end2m files804 files2m; do
+          for c in fe02826; do for o in main main-nolinks main-churn mend mend-nolinks mend-churn; do
             (cd ../T && git checkout -q -f $c && git clean -qfd); fix
             python3 - $o <<'P'
           import sys
-          N=803720; M=2<<20
-          links,post={'main':(None,0),'base':(0,0),'end784':(0,784<<10),'end2m':(0,M),'files804':(N,M-N),'files2m':(M,0)}[sys.argv[1]]
+          o=sys.argv[1]
           def sub(p,a,b):
               s=open(p).read(); assert s.count(a)==1,(p,a); open(p,'w').write(s.replace(a,b))
-          if links is not None:
-              sub('../T/kernel/build.rs','            Some(_) if name == "chat" && !control => Vec::new(),\n','            Some(_) if name == "links" => vec![0u8; %d],\n            Some(_) if name == "chat" && !control => Vec::new(),\n'%links)
-          if post:
-              sub('../T/kernel/linker.ld','        *(.rodata .rodata.*)\n','        *(.rodata .rodata.*)\n        . += %d;\n'%post)
+          if 'nolinks' in o:
+              sub('../T/kernel/build.rs','            Some(_) if name == "chat" && !control => Vec::new(),\n','            Some(_) if name == "links" => Vec::new(),\n            Some(_) if name == "chat" && !control => Vec::new(),\n')
+          if 'churn' in o:
+              sub('../T/kernel/src/workloads.rs','    let idle_ms = opts.secs.unwrap_or(2) as u64 * 1000;\n    let start = memory::free_bytes();\n    let ip = ','''    let mut live: Vec<u32> = Vec::new();
+              for i in 0..400usize {
+                  live.push(host.spawn(test_image("idle"), &[b"idle"], true, false).expect("spawn"));
+                  for _ in 0..4 { host.step(); }
+                  if live.len() > 24 {
+                      let id = live.swap_remove(i * 7 % 24);
+                      assert!(host.kill(id));
+                  }
+              }
+              for id in live { assert!(host.kill(id)); }
+              let idle_ms = opts.secs.unwrap_or(2) as u64 * 1000;
+              let start = memory::free_bytes();
+              let ip = ''')
           P
+            case $o in mend*) (cd ../T && git apply "$GITHUB_WORKSPACE/probe/mend.diff");; esac
             (cd ../T && CARGO_TARGET_DIR=$PWD/target cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
             cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$c.$o"; echo "$c.$o $(sha256sum "out/$c.$o" | cut -c1-12) $SECONDS"; readelf -SW "out/$c.$o" | grep -E " .(rodata|data|bss) "; nm "out/$c.$o" | grep -E "__(kernel_phys_end|bss_end|rodata_start)"
           done; done
