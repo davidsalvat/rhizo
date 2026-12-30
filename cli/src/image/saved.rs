@@ -17,25 +17,25 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Most bytes of a saved image's file.
-const FILE_MAX: u64 = 1 << 30;
+pub(super) const FILE_MAX: u64 = 1 << 30;
 /// Most entries in it: a few for each layer.
 const ENTRIES_MAX: usize = 4096;
 /// Most bytes of an index, a manifest or a configuration.
-const JSON_MAX: u64 = 4 << 20;
+pub(super) const JSON_MAX: u64 = 4 << 20;
 /// Most indexes on the way to a manifest: the file's, and one of an image
 /// for several architectures.
-const INDEXES_MAX: usize = 3;
+pub(super) const INDEXES_MAX: usize = 3;
 
 /// A SHA-256, as images name what they hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sum(pub [u8; 32]);
 
 impl Sum {
-    fn of(bytes: &[u8]) -> Self {
+    pub(super) fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
     }
 
-    fn parse(text: &str) -> Result<Self, String> {
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
         let bad = || format!("no SHA-256 digest: {}", start(text));
         let hex = text.strip_prefix("sha256:").ok_or_else(bad)?;
         let digits = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
@@ -61,11 +61,11 @@ impl std::fmt::Display for Sum {
 /// What an index or a manifest says of another part of the image.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Part {
+pub(super) struct Part {
     #[serde(default)]
-    media_type: String,
-    digest: String,
-    size: u64,
+    pub media_type: String,
+    pub digest: String,
+    pub size: u64,
     platform: Option<Platform>,
 }
 
@@ -77,11 +77,48 @@ struct Platform {
 
 /// An index has `manifests`; a manifest `config` and `layers`.
 #[derive(Deserialize)]
-struct Document {
+pub(super) struct Document {
     manifests: Option<Vec<Part>>,
     config: Option<Part>,
     #[serde(default)]
     layers: Vec<Part>,
+}
+
+/// What a document of an image is.
+pub(super) enum Holds {
+    /// An index: its parts.
+    Images(Vec<Part>),
+    /// A manifest: its configuration and layers.
+    Image(Part, Vec<Part>),
+}
+
+impl Document {
+    /// `digest` is its own.
+    pub fn holds(self, digest: Sum) -> Result<Holds, String> {
+        match (self.config, self.manifests) {
+            (Some(config), None) => Ok(Holds::Image(config, self.layers)),
+            (None, Some(manifests)) => Ok(Holds::Images(manifests)),
+            // One digest for two images, as two readers see it.
+            _ => Err(format!("{digest}: is no manifest and no index")),
+        }
+    }
+}
+
+/// The one of an index's `parts` for `arch`. `others`: what those looked at
+/// so far are for.
+pub(super) fn for_arch(
+    parts: Vec<Part>,
+    arch: &str,
+    others: &mut Vec<String>,
+) -> Result<Part, String> {
+    // An index without a part for `arch` has none.
+    let fits = |p: &Part| {
+        let of = p.platform.as_ref();
+        of.is_none_or(|of| of.os == "linux" && of.architecture == arch)
+    };
+    others.extend((parts.iter()).filter_map(|p| Some(p.platform.as_ref()?.name())));
+    let part = parts.into_iter().find(fits);
+    part.ok_or_else(|| no_variant(arch, others))
 }
 
 /// One image in the `manifest.json` of a `docker save` older than layouts.
@@ -150,7 +187,7 @@ pub struct Saved {
 }
 
 /// The files of an image's archive.
-struct Names<'a> {
+pub(super) struct Names<'a> {
     file: &'a File,
     at: HashMap<Vec<u8>, Span>,
 }
@@ -266,7 +303,7 @@ impl<'a> Names<'a> {
     }
 
     /// Where the part `digest` is.
-    fn blob(digest: Sum) -> String {
+    pub(super) fn blob(digest: Sum) -> String {
         digest.to_string().replacen("sha256:", "blobs/sha256/", 1)
     }
 
@@ -289,27 +326,17 @@ impl<'a> Names<'a> {
         }
         let mut others = Vec::new();
         for _ in 0..INDEXES_MAX {
-            // An index without a part for `arch` has none.
-            let fits = |p: &Part| {
-                let of = p.platform.as_ref();
-                of.is_none_or(|of| of.os == "linux" && of.architecture == arch)
-            };
-            others.extend((parts.iter()).filter_map(|p| Some(p.platform.as_ref()?.name())));
-            let Some(part) = parts.into_iter().find(fits) else {
-                return Err(no_variant(arch, &others));
-            };
+            let part = for_arch(parts, arch, &mut others)?;
             let (digest, document): (_, Document) = self.part(&part)?;
-            let config = match (document.config, document.manifests) {
-                (Some(config), None) => config,
-                (None, Some(manifests)) => {
+            let (config, layers) = match document.holds(digest)? {
+                Holds::Image(config, layers) => (config, layers),
+                Holds::Images(manifests) => {
                     parts = manifests;
                     continue;
                 }
-                // One digest for two images, as two readers see it.
-                _ => return Err(format!("{digest}: is no manifest and no index")),
             };
             let (_, config): (_, Config) = self.part(&config)?;
-            let layers = document.layers.iter().map(|l| {
+            let layers = layers.iter().map(|l| {
                 let packed = Sum::parse(&l.digest)?;
                 let at = self.span(&Self::blob(packed))?;
                 if at.len != l.size {
@@ -401,7 +428,7 @@ fn no_variant(arch: &str, others: &[String]) -> String {
 }
 
 /// Whether a layer of this media type is compressed.
-fn gzip(media_type: &str) -> Result<bool, String> {
+pub(super) fn gzip(media_type: &str) -> Result<bool, String> {
     match media_type {
         "application/vnd.oci.image.layer.v1.tar"
         | "application/vnd.docker.image.rootfs.diff.tar" => Ok(false),
@@ -414,13 +441,13 @@ fn gzip(media_type: &str) -> Result<bool, String> {
     }
 }
 
-fn json<T: DeserializeOwned>(name: &str, bytes: &[u8]) -> Result<T, String> {
+pub(super) fn json<T: DeserializeOwned>(name: &str, bytes: &[u8]) -> Result<T, String> {
     // Its error quotes what it read.
     serde_json::from_slice(bytes).map_err(|e| format!("{}: {}", start(name), start(&e.to_string())))
 }
 
 /// The first characters of a stranger's text, for an error.
-fn start(text: &str) -> String {
+pub(super) fn start(text: &str) -> String {
     shown(text.chars().take(120).collect::<String>().as_bytes())
 }
 
@@ -442,20 +469,20 @@ impl Read for At<'_> {
 }
 
 /// A reader that hashes what is read through it.
-struct Hashed<R> {
+pub(super) struct Hashed<R> {
     from: R,
     hash: Sha256,
 }
 
 impl<R: Read> Hashed<R> {
-    fn new(from: R) -> Self {
+    pub(super) fn new(from: R) -> Self {
         Self {
             from,
             hash: Sha256::new(),
         }
     }
 
-    fn sum(self) -> Sum {
+    pub(super) fn sum(self) -> Sum {
         Sum(self.hash.finalize().into())
     }
 }
