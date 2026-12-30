@@ -108,6 +108,15 @@ pub struct Host {
     /// When to compute again the shares an end found no memory for, and how
     /// long that is after the last try.
     pub(super) late: Option<(u64, u64)>,
+    /// While cells share by weight and round robin would give each the same:
+    /// when it is round robin again, if that still holds.
+    pub(super) even_at: Option<u64>,
+    /// How long the scheduler took to learn the tree as cells came to share
+    /// by weight, the last time.
+    pub(super) learnt_in: u64,
+    /// How often that was (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub(super) learnt: u32,
     /// Cells that may enter before the scheduler's queues need more room:
     /// this many at least.
     pub(super) room_left: usize,
@@ -281,6 +290,10 @@ impl Host {
             by_weight: false,
             with_sets: false,
             late: None,
+            even_at: None,
+            learnt_in: 0,
+            #[cfg(feature = "ktest")]
+            learnt: 0,
             room_left: 0,
             until: None,
             tree: TreeCell::new(),
