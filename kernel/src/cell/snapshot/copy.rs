@@ -636,9 +636,12 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell, room: u64) -> bool {
+        let Some(mut public) = self.public_frames(Needs::Open) else {
+            self.leave_restored(cell, snapshot.origin());
+            return false;
+        };
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
-        let mut public = self.public_frames();
         // One a save reads as well is shared with no cell for that.
         let others = u32::from(self.lent.is_some());
         let mut keep = |phys, size| !frames::has_more(phys, size, others) || public(phys);

@@ -49,7 +49,7 @@ fit in the buffer there is pays for it.
 - A cell without a limit asks and holds in one step (`set_aside`, as in
   `ask-before-queues-grow` D1).
 - A cell with one does not ask: D1 set it aside. It is refused only where the growth would leave
-  less than half of the kernel's reserve, so that what cells hold beyond their
+  less than a quarter of the kernel's reserve, so that what cells hold beyond their
   counts never ends in an allocation that cannot fail. By D1 that does not
   happen; it is counted, and the tests check it stays at zero.
 - The buffers of a connection on the card are asked for or held the same way,

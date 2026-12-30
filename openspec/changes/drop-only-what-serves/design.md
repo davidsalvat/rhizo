@@ -102,3 +102,22 @@ allocations and at least 16 went. A cell refused in a loop has it look once.
 This is so for a heap below 1 MiB. A larger one is trimmed as cells end, once
 half its allocations went or its pages doubled (`trim_if_due`); until then a
 refusal leaves what it keeps idle.
+
+## D7. Lists as long as what cells hold
+
+A list whose size grows with what cells hold is asked for whole before it is
+filled, and the request is refused without room for it. The kernel makes one
+such list: the pages that copies into another domain share, of the published
+templates and the executables kept loaded. A copy that maps public pages only
+needs none.
+
+The pages are counted first, then the list is asked for, by D5 if a cell with a
+limit asks and by D4 if not, and then it is filled. A cell that is promoted as
+its parent ends did not ask and would end without the list: for it the rest of
+the reserve may go too, after what is kept loaded. If another CPU loads a
+program in between, it is counted again. A template that is let go of and still
+waits for its last copy needs only the pages of the executables: without room
+for those it waits until another cell ends.
+
+What a cell counts for its queues is its own, as a page is (D5). So the check
+beside it is the same quarter of the reserve, where it was half.
