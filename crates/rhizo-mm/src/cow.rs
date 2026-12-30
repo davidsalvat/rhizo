@@ -142,6 +142,11 @@ pub trait Frames {
             _ => self.alloc_large(),
         }
     }
+    /// Whether a 2 MiB page may be copied into 512 frames of
+    /// [`alloc_copy`](Self::alloc_copy) once that gave no 2 MiB block.
+    fn copies_parts(&self) -> bool {
+        true
+    }
     /// [`free`](Self::free) of the page or table at `phys`, which a copy
     /// from [`alloc_copy`](Self::alloc_copy) replaced.
     #[inline(always)]
@@ -1063,9 +1068,9 @@ impl<F: EntryFormat> PageTable<F> {
                     mem.copy(page, copy, size.bytes());
                     F::with_address(writable, copy)
                 }
-                None if size == PageSize::Large => F::table(copy_as_small_pages::<F, _>(
-                    mem, frames, page, writable, true,
-                )?),
+                None if size == PageSize::Large && frames.copies_parts() => F::table(
+                    copy_as_small_pages::<F, _>(mem, frames, page, writable, true)?,
+                ),
                 None => return Err(MapError::OutOfFrames),
             };
             mem.write_u64(slot, 0);

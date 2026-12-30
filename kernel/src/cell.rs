@@ -128,7 +128,7 @@ use cpu::seen;
 pub use crews::{a_crew_forks_and_ends_on_every_cpu, a_crew_pays_for_its_copies};
 use fault::*;
 #[cfg(feature = "ktest")]
-pub use fault::{groups_stop_at_the_low_mark, meter_balances_through_splits};
+pub use fault::{counts_follow_writes, groups_stop_at_the_low_mark, meter_balances_through_splits};
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]
