@@ -1,7 +1,7 @@
 use std::path::Path;
 
 /// Cells built only when their source is given, or by `xtask` only.
-const OPTIONAL: [&str; 7] = [
+const OPTIONAL: [&str; 9] = [
     "micropython",
     "cpython",
     "cpython-files",
@@ -9,12 +9,14 @@ const OPTIONAL: [&str; 7] = [
     "distro-files",
     "packages-files",
     "node-files",
+    "bun-files",
+    "bun-jit-files",
 ];
 /// Cells embedded in test kernels only (`ktest`; `peers` in the control
 /// kernel too): elsewhere they read as not built, and take no memory from
 /// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
 /// benchmark needs most of it). The C cells here are those no benchmark
-/// runs, but for `signals`.
+/// runs, but for `signals` and `thread_ends`.
 const TEST_ONLY: [&str; 25] = [
     "big",
     "cpuview",
@@ -114,22 +116,29 @@ fn embed_cells() {
     let node = std::env::var_os("CARGO_FEATURE_NODE").is_some();
     // The packages' CPython (65 MiB) likewise (change `add-pip-packages`).
     let packages = std::env::var_os("CARGO_FEATURE_PACKAGES").is_some();
+    // Bun likewise (change `add-bun-workload`): the compiled demo, and in
+    // its test kernel the 152 MiB of the build with the JIT.
+    let bun = std::env::var_os("CARGO_FEATURE_BUN").is_some();
     for name in &names {
         let data = match &from {
             // `peers` also in the control kernel, whose `control` step
             // signals it from the host (task 3.2 of `add-signals`), and
-            // `signals` in the benchmarks (task 5.1).
+            // `signals` in the benchmarks (task 5.1), as `thread_ends`
+            // (change `mark-zero-pages`).
             Some(_)
                 if TEST_ONLY.contains(&name.as_str())
                     && !ktest
                     && !(control && name == "peers")
-                    && !(bench && matches!(name.as_str(), "replace" | "signals")) =>
+                    && !(bench
+                        && matches!(name.as_str(), "replace" | "signals" | "thread_ends")) =>
             {
                 Vec::new()
             }
             Some(_) if name == "chat" && !control => Vec::new(),
             Some(_) if name == "node-files" && !node => Vec::new(),
             Some(_) if name == "packages-files" && !packages => Vec::new(),
+            Some(_) if name == "bun-files" && !bun => Vec::new(),
+            Some(_) if name == "bun-jit-files" && !(bun && ktest) => Vec::new(),
             Some(dir) => {
                 let path = Path::new(dir).join(name);
                 match std::fs::read(&path) {

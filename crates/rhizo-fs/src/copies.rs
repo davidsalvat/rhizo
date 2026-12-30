@@ -881,10 +881,11 @@ impl Tables {
     /// Asks for the copies of the `epoll` lists that hold a descriptor that
     /// is `gone`, and of the pipes `ends` says.
     fn ask_ends(&mut self, gone: impl Fn(Fd) -> bool, ends: impl Fn(usize) -> bool) -> Result<()> {
+        let gone = self.interests_gone(gone);
         let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
             let o = o.as_ref().filter(|o| holders(o) != Holders::Us)?;
             let changes = match &**o {
-                io::Object::Epoll(list) => list.iter().any(|e| gone(e.fd)),
+                io::Object::Epoll(list) => list.iter().any(&gone),
                 _ => ends(i),
             };
             changes.then_some(i as u32)

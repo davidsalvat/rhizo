@@ -22,3 +22,9 @@ test("a link lets one browser in, which then hears what happens", async () => {
   await events.return(undefined);
   await expect(new Server(at, storage()).enter("pretend")).rejects.toBeInstanceOf(Outside);
 });
+
+test("a server with no place has not used the link up", async () => {
+  using full = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 503 }) });
+  const entering = new Server(full.url.origin, storage()).enter("pretend");
+  await expect(entering).rejects.not.toBeInstanceOf(Outside);
+});

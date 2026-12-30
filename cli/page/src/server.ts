@@ -48,7 +48,8 @@ export class Server {
       method: "POST",
       body: JSON.stringify({ secret }),
     });
-    if (!reply.ok) throw new Outside();
+    if (reply.status === 403) throw new Outside();
+    if (!reply.ok) throw new Error(`status ${reply.status}`);
     const { token } = (await reply.json()) as { token: string };
     this.storage.setItem("token", token);
   }

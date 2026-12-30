@@ -11,14 +11,19 @@
 //! - `node-files`: when `RHIZO_NODE` is set, the official Node.js build
 //!   for the cells' architecture (`tools::node`) with
 //!   `cells/node/demo.js`, embedded only in the kernels built with the
-//!   `node` feature (change `add-node-workload`).
+//!   `node` feature (change `add-node-workload`);
+//! - `bun-files` and `bun-jit-files`: when `RHIZO_BUN` is set, on x86_64,
+//!   the same script compiled by the official Bun build (`tools::bun`), and
+//!   that build with the script and `cells/bun/serve.js`, embedded only in
+//!   the kernels built with the `bun` feature (change `add-bun-workload`).
 //!
 //! The interpreter, libraries and programs are the build host's (glibc:
 //! LGPL-2.1-or-later; coreutils: GPL-3.0-or-later; libselinux: public
 //! domain; PCRE2: BSD-3-Clause; OpenSSL: Apache-2.0; zlib: Zlib; expat:
 //! MIT; CPython: PSF-2.0; libstdc++ and libgcc_s: GPL-3.0-or-later with the
 //! GCC Runtime Library Exception; Node.js: MIT, with the licenses of its
-//! bundled dependencies in the release's `LICENSE`), copied at build time as
+//! bundled dependencies in the release's `LICENSE`; Bun: MIT, linking
+//! JavaScriptCore, LGPL-2), copied at build time as
 //! test inputs and run unmodified. Nothing of them is copied into the
 //! repository.
 
@@ -47,13 +52,19 @@ const PROGRAMS: [(&str, &str); 3] = [
 pub const NODE: &str = "usr/bin/node";
 pub const NODE_SCRIPT: &str = "app/demo.js";
 
+/// Where Bun, its compiled demo and its scripts are in the cell's files.
+const BUN: &str = "usr/bin/bun";
+const BUN_COMPILED: &str = "app/demo";
+const BUN_SERVE: &str = "app/serve.js";
+
 /// The trees the cells' files are made from, as directories on the host:
-/// the dynamic `hello`, the distribution's programs, Node.js.
-pub fn roots() -> [PathBuf; 3] {
+/// the dynamic `hello`, the distribution's programs, Node.js, the demo
+/// compiled by Bun, Bun with its scripts.
+pub fn roots() -> [PathBuf; 5] {
     let dir = crate::target_dir()
         .join("dynamic")
         .join(crate::arch::current().id());
-    [dir.join("dynamic"), dir.join("distro"), dir.join("node")]
+    ["dynamic", "distro", "node", "bun", "bun-jit"].map(|tree| dir.join(tree))
 }
 
 /// GNU triple of the cells' architecture (the distribution's library
@@ -64,29 +75,43 @@ fn triple() -> String {
 
 /// Builds the trees ([`roots`]) and writes them, encoded as cell file
 /// systems, to `out/dynamic-files` and (natively) `out/distro-files` and,
-/// with `RHIZO_NODE`, `out/node-files`.
+/// with `RHIZO_NODE`, `out/node-files`, and with `RHIZO_BUN`,
+/// `out/bun-files` and `out/bun-jit-files`.
 pub fn build(out: &Path) -> Result {
-    let [hello, distro, node] = roots();
+    let [hello, distro, node, bun, bun_jit] = roots();
     let native = crate::differential::unavailable_reason().is_none();
     fresh(&hello, "usr/bin")?;
     for program in ["hello", "self"] {
         compile(program, &hello.join("usr/bin").join(program))?;
     }
     pack(&hello, native, &out.join("dynamic-files"))?;
+    let demo = crate::workspace_root().join("cells/node/demo.js");
     let node_files = out.join("node-files");
     if std::env::var_os("RHIZO_NODE").is_some() {
-        // Linked, not copied, where it can be: it is over 100 MiB.
-        let (from, to) = (crate::tools::node()?, node.join(NODE));
         fresh(&node, "usr/bin")?;
-        std::fs::hard_link(&from, &to).or_else(|_| copy(&from, &to))?;
-        copy(
-            &crate::workspace_root().join("cells/node/demo.js"),
-            &node.join(NODE_SCRIPT),
-        )?;
+        link(&crate::tools::node()?, &node.join(NODE))?;
+        copy(&demo, &node.join(NODE_SCRIPT))?;
         pack(&node, native, &node_files)?;
     } else {
         let _ = std::fs::remove_dir_all(&node);
         let _ = std::fs::remove_file(&node_files);
+    }
+    let (bun_files, jit_files) = (out.join("bun-files"), out.join("bun-jit-files"));
+    if crate::bun_unavailable_reason().is_none() {
+        fresh(&bun, "app")?;
+        link(&crate::tools::bun_compiled(&demo)?, &bun.join(BUN_COMPILED))?;
+        pack(&bun, native, &bun_files)?;
+        fresh(&bun_jit, "usr/bin")?;
+        link(&crate::tools::bun()?, &bun_jit.join(BUN))?;
+        copy(&demo, &bun_jit.join(NODE_SCRIPT))?;
+        let serve = crate::workspace_root().join("cells/bun/serve.js");
+        copy(&serve, &bun_jit.join(BUN_SERVE))?;
+        pack(&bun_jit, native, &jit_files)?;
+    } else {
+        for (root, files) in [(&bun, &bun_files), (&bun_jit, &jit_files)] {
+            let _ = std::fs::remove_dir_all(root);
+            let _ = std::fs::remove_file(files);
+        }
     }
     let files = out.join("distro-files");
     if !native {
@@ -133,6 +158,11 @@ pub(crate) fn pack(root: &Path, native: bool, file: &Path) -> Result {
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);
     crate::cpython::write_if_changed(file, &bytes)
+}
+
+/// `from` at `to`, linked where it can be: a runtime is over 100 MiB.
+fn link(from: &Path, to: &Path) -> Result {
+    std::fs::hard_link(from, to).or_else(|_| copy(from, to))
 }
 
 fn copy(from: &Path, to: &Path) -> Result {
