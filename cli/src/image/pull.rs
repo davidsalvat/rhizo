@@ -73,8 +73,9 @@ pub fn pull(
 ) -> Result<(Pin, Option<Pin>), String> {
     let images = ask::images(dir)?;
     sweep(&images);
-    let mut registry = Registry::new(agent, name);
-    let found = registry.find(arch)?;
+    let login = super::login::of(dir, &name.registry)?;
+    let mut registry = Registry::new(agent, &name.registry, &name.path, login);
+    let found = registry.find(&name.at, arch)?;
     let digest = found.digest.to_string();
     let at = file(dir, found.digest);
     if !at.is_file() {
@@ -165,7 +166,7 @@ fn table(pins: &Pins) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::image::saved::Saved;
     use crate::image::saved_tests::tar;
@@ -196,7 +197,7 @@ mod tests {
     }
 
     /// [`serve_tls`] whose answers are told its port.
-    fn serve(answer: impl Fn(u16, &str) -> Answer + Send + Sync + 'static) -> u16 {
+    pub fn serve(answer: impl Fn(u16, &str) -> Answer + Send + Sync + 'static) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         serve_tls(listener, move |head| answer(port, head))
@@ -431,7 +432,7 @@ mod tests {
         );
         assert_eq!(
             refused(&dir, move |_| wants("Basic realm=\"x\"")),
-            "is not for everybody"
+            "is not for everybody: `rhizo registry login`"
         );
         assert_eq!(refused(&dir, |_| (404, vec![], vec![])), "is not there");
         assert_eq!(
