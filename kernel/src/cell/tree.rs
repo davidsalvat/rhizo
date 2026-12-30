@@ -444,8 +444,8 @@ impl Host {
     /// room of as many channels as `more` says. It is called while the cell
     /// does not run, which so takes back no room of a channel that ends
     /// before that room is counted for it; not at all if the cell ended.
-    fn sync_with(&mut self, id: u32, more: Option<&mut dyn FnMut() -> u32>) -> i64 {
-        let rooms = || more.map_or(0, |more| u64::from(more()) * rhizo_cap::ROOM);
+    fn sync_with(&mut self, id: u32, mut more: Option<&mut dyn FnMut() -> u32>) -> i64 {
+        let mut rooms = || (more.as_mut()).map_or(0, |more| u64::from(more()) * rhizo_cap::ROOM);
         let tree = self.tree.get();
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             return 0;
@@ -502,53 +502,61 @@ impl Host {
                 _ => moved,
             };
         }
-        let (bundling, n_root) = (self.bundling, n.is_root());
-        if own.memory / FRAME_SIZE < Quota::NONE.frames() && !n_root {
-            self.count_first(id); // a root's admission did
+        let bundling = self.bundling;
+        // The first limit of a root was counted as it was admitted.
+        let mut counted = n.is_root() || own.memory / FRAME_SIZE >= Quota::NONE.frames();
+        loop {
+            let more = self.with_live(id, |live| {
+                if !counted && live.counts_first() {
+                    return None;
+                }
+                if !bundling
+                    && live.cell.domain != domain
+                    && let Some(s) = live.cell.signals.as_deref_mut()
+                {
+                    signals::moved(s, &[(live.cell.pid, pid)]);
+                }
+                apply(&mut live.cell);
+                let q = live.cell.quota;
+                let limited = |frames: u64| frames < Quota::NONE.frames();
+                if let Some(lazy) = &mut live.demand.lazy
+                    && limited(q.frames())
+                    && !limited(live.frames.limit())
+                {
+                    // Its first limit counts the pages not restored yet.
+                    lazy.count_in(&live.frames);
+                }
+                // A parked cell's tables are free: a limit sets them aside.
+                let counted = park::counted_tables(live);
+                if limited(q.frames()) && !limited(live.frames.limit()) {
+                    live.frames
+                        .set_used(live.frames.used().saturating_sub(counted));
+                    live.frames.expect_tables(park::tables(live));
+                }
+                let mut more =
+                    live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
+                if counted == 0 {
+                    // Its limit went: as if it had been parked without one.
+                    live.frames
+                        .set_used(live.frames.used() + park::counted_tables(live));
+                }
+                match rooms() {
+                    0 => {}
+                    bytes => more += live.frames.take_on(bytes),
+                }
+                live.fs.set_limits(q.files() as usize, q.sockets as usize);
+                if has_policies() {
+                    let left = live.fs.sockets_left();
+                    with_net(|net| net.limit_closing_of(id, left));
+                }
+                Some(more)
+            });
+            match more {
+                Some(None) => self.count_first(id),
+                more => return more.flatten().unwrap_or(0),
+            }
+            counted = true;
         }
-        self.with_live(id, |live| {
-            if !bundling
-                && live.cell.domain != domain
-                && let Some(s) = live.cell.signals.as_deref_mut()
-            {
-                signals::moved(s, &[(live.cell.pid, pid)]);
-            }
-            apply(&mut live.cell);
-            let q = live.cell.quota;
-            let limited = |frames: u64| frames < Quota::NONE.frames();
-            if let Some(lazy) = &mut live.demand.lazy
-                && limited(q.frames())
-                && !limited(live.frames.limit())
-            {
-                // Its first limit counts the pages not restored yet.
-                lazy.count_in(&live.frames);
-            }
-            // A parked cell's tables are free: a limit sets them aside.
-            let counted = park::counted_tables(live);
-            if limited(q.frames()) && !limited(live.frames.limit()) {
-                live.frames
-                    .set_used(live.frames.used().saturating_sub(counted));
-                live.frames.expect_tables(park::tables(live));
-            }
-            let mut more =
-                live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
-            if counted == 0 {
-                // Its limit went: as if it had been parked without one.
-                live.frames
-                    .set_used(live.frames.used() + park::counted_tables(live));
-            }
-            match rooms() {
-                0 => {}
-                bytes => more += live.frames.take_on(bytes),
-            }
-            live.fs.set_limits(q.files() as usize, q.sockets as usize);
-            if has_policies() {
-                let left = live.fs.sockets_left();
-                with_net(|net| net.limit_closing_of(id, left));
-            }
-            more
-        })
-        .unwrap_or(0)
     }
 
     /// [`sync`](Self::sync) for cell `id` and each of its ancestors.
