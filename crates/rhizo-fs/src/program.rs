@@ -96,6 +96,13 @@ impl Tables {
         Ok(())
     }
 
+    /// The process runs its program no more.
+    pub(crate) fn leave_program(&mut self) {
+        if let Some(old) = self.own.program.take() {
+            self.maybe_free(old);
+        }
+    }
+
     /// Opens the program's file, to read. `flags` is [`O_PATH_FLAG`] or 0.
     pub fn open_program(&mut self, flags: u32) -> Result<Fd> {
         let ino = self.own.program.ok_or(Error::NotFound)?;

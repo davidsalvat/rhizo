@@ -331,7 +331,10 @@ and changing one `Tables`. A process of a crew keeps its `Own` beside the lock:
 taking the lock swaps it into the shared tables, and letting go swaps it back, a few
 words each way and nothing allocated. The tables behind the lock are reached only
 through a function that is given the piece of the call to make (as a volume's are),
-so there is one way out:
+so there is one way out. A process is of a type of its own (`rhizo_fs::Process`), not
+an `Fs`: between two pieces nothing can read it as a cell without files, for there is
+no `Fs` to read.
+
 
 - A piece never ends the process: it returns what is to happen, and the process
   ends after its own half is back with it.
@@ -379,18 +382,62 @@ received). So nothing may take the sockets' lock while it holds the files': sock
 whose last descriptor closed, and processes to wake, are handed on after it is let
 go. The rules of this one:
 
-- **Nothing is allocated or charged while it is held**, neither a frame nor heap
-  memory, so nobody waits in it for what a limit set aside (#399). An operation
+- **Nothing is charged while it is held, nothing waits for room, and no file block is
+  allocated**, so nobody waits in it for what a limit set aside (#399). An operation
   that needs blocks says so and changes nothing (`Error::NoMemory` with what it
   needs, `bound-file-copies` D1). The caller charges and allocates outside, and
   makes the operation again with the blocks in hand. If the need grew meanwhile,
-  it goes round again.
-- **No path holds it over 5 ms.** Reads and writes go by pieces of 64 KiB. A
-  truncated or removed file's blocks leave the table in one step and are freed
-  after the lock. A directory read ends at the caller's buffer, at most 64 KiB
-  at a time. A snapshot takes the table by reference and copies outside.
+  it goes round again. Small tables may grow under it, as under a volume's lock: a
+  name in a directory, a longer list, counted beforehand. The heap's lock and the
+  frames' are taken under it, never the other way.
+- **No path holds it over 5 ms**, and most hold it a few microseconds. The longest:
+
+  | Under the lock | At most | Takes |
+  |---|---|---|
+  | A list that grows is copied | 65,536 slots, a file of 256 MiB | 66,442 instructions |
+  | The table of files grows | 16,384 slots | 17,004 instructions |
+  | `read` or `write`, one piece | 64 KiB | 2 µs |
+  | `getdents`, one buffer | 64 KiB | 9 µs |
+  | `getdents` after a seek into the middle | 16,384 names walked | 0.35 ms |
+  | `getcwd`, the whole call | 16,384 names walked | 36 µs |
+  | A path resolved | 4,095 bytes, and 16 KiB of links' targets followed | 0.45 ms |
+
+  The first two are of the release kernel, counted under `-icount`; the others are of
+  a release build on a loaded host. `getcwd` looks through each directory of the path
+  for the name of the next one, but a cell has at most 16,384 names in all, so many
+  directories cannot each be full. A path is one hold, so no directory moves while it
+  is resolved; a call with two paths holds the lock for both, under 1 ms. What takes longer goes after the lock: the blocks
+  of a file that was truncated or removed leave the table in one step, and freeing
+  250 MiB of them takes 10 ms. A snapshot takes the table by reference and copies
+  outside.
 - **It is held for one piece of one call, never across a wait** or a return to
   the scheduler.
+
+**A call of several pieces keeps its turn.** On Linux a `read` or `write` at the
+offset of a description excludes the others there for the whole call, and so do two
+writes to one file. A piece ends after 64 KiB, or because a page has to be brought
+in, so without more a parent and its child could cut each other's lines in one log.
+
+The shared half has a list of **turns**: the description, for a call that uses its
+offset, the file, for one that changes it (`write`, `pwrite`, an append, a
+truncation), and the process and thread. It is empty but for calls under way:
+
+- A call done in one hold looks whether the list is empty, and adds nothing to it.
+- One that moved something and is not done enters its turn before it lets go of the
+  lock, both parts at once. One that moved nothing yet, as its first page was
+  missing, enters none: it looks up the end of the file again.
+- A call that meets another's turn moves nothing and waits, as for a pipe. The end of
+  a turn wakes those that wait. Who has a turn never waits for one, so no two wait
+  for each other: it waits for a page, a disk or the CPU.
+- The turn goes with the call: done, failed, or its process killed (`leave` drops all
+  of a process). A signal waits for the end of the call, as it does today
+  (`bound-long-calls`). A snapshot has no list: the count of bytes moved is in the
+  thread's record, and a crew is loaded with the turns those records say.
+- A `readv` or `writev` is one call and one turn. `pread` takes none, and reads do
+  not wait for writes at another description, as on Linux's usual file systems.
+
+What stays different: another cell that writes to the same file of a shared volume
+knows nothing of the turn, as today: a record of several pieces may be cut by its.
 
 **A process that ends in the middle of a call** leaves the pieces it finished,
 as on Linux a `write` cut by a signal does. A cell ends between two pieces, so

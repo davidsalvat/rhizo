@@ -1071,6 +1071,13 @@ impl Tables {
         drop(file); // closes the volume's descriptor, outside its lock
     }
 
+    /// Opens again what is open at `slot`, for another process of the crew.
+    pub(crate) fn copy_view_slot(&mut self, slot: u32) -> u32 {
+        let views = self.views.as_mut().expect("a live view");
+        let file = views.file(slot).expect("open").clone();
+        views.add_open(file)
+    }
+
     /// Refuses an `openat` of `path` in a read-only view that would change
     /// it: `Exists` for a new file where there is one, and `ReadOnly` for
     /// any other change.
