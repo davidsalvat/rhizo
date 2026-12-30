@@ -220,8 +220,10 @@ impl Host {
     /// shares, and then of its files (change `copy-files-on-move`), before the
     /// subtree moves into another domain (design D21), at the cost
     /// of `by`, who asked. Refused before anything is copied if one of them,
-    /// or memory, cannot hold its copies, or if `ready`, asked only if there
-    /// is something to copy, refuses (design D6 of `count-inherited-memory`).
+    /// or memory, cannot hold the pages, or if `ready` refuses (design D6 of
+    /// `count-inherited-memory`). `ready` is asked only if there are pages to
+    /// copy: files alone are copied before the caller asks it. Files that do
+    /// not fit refuse it too, with what was copied by then left as it is.
     pub(super) fn unshare_subtree(
         &mut self,
         id: u32,

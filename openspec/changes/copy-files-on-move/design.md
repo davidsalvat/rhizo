@@ -66,9 +66,12 @@ audit says so, as for pages.
 
 The host's placement of a cell, a move of a subtree (`reparent`) and a cell's
 own request to promote a child copy files where they copy pages: whole, and at
-the cost of whoever asked. A walk does it in parts later (D5). The move is
-checked before anything is copied. Files come after the pages of the whole
-subtree.
+the cost of whoever asked. A walk does it in parts later (D5). Files come after
+the pages of the whole subtree.
+
+The move is checked before a page is copied, and again before the cell takes its
+place. If only files are to be copied, that second time is the first: a move can
+then be refused after them.
 
 A cell with a limit has the memory for its blocks set aside. For one without,
 the kernel counts the blocks first and refuses the move if they do not all fit.
