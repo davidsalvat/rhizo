@@ -28,6 +28,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kept_copies_that_changed_nothing_part_their_counts),
     ktest_case!(promoted_cells_at_their_limit_are_kept),
     ktest_case!(a_promoted_cell_is_written_beside_and_killed_half_way),
+    ktest_case!(moved_cells_have_files_of_their_own),
+    ktest_case!(a_copy_that_changed_no_file_is_placed_as_it_is),
+    ktest_case!(a_placed_copy_outlives_its_template),
+    ktest_case!(a_cell_whose_files_do_not_fit_stays_where_it_is),
+    ktest_case!(a_subtree_refused_at_its_second_cell_stays_whole),
     ktest_case!(a_moved_template_keeps_its_pages),
     ktest_case!(promotion_unshares),
     ktest_case!(files_count_after_a_promotion),
@@ -640,6 +645,7 @@ fn own_files_written(by_parts: bool, origin: Origin) -> [u64; 2] {
     let template = (origin == Origin::Fork).then(|| host.fork(a, 1).expect("fork")[0]);
     if let Some(id) = template {
         assert!(host.freeze(id));
+        assert!(host.write_file(a, b"/own", b"x")); // or it has nothing to look at
     }
     let ns = WALK_NS.load(Ordering::Relaxed);
     if by_parts {
@@ -914,6 +920,247 @@ fn half_way(killed: bool) {
     for id in [a, b] {
         assert!(host.finished(id).is_some() || host.kill(id));
     }
+}
+
+/// How a fork comes to another domain than its source's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Move {
+    /// The host places it, just made.
+    Placed,
+    /// The host moves it and a cell below it.
+    Moved,
+    /// Its parent, which is its source's too, makes it a root.
+    Promoted,
+}
+
+/// A fork in another domain than its source shares no block with it: neither
+/// copies what it writes.
+fn moved_cells_have_files_of_their_own() {
+    moved_files_written(Move::Moved); // what the kernel keeps from then on
+    let before = memory_balance();
+    for way in [Move::Placed, Move::Moved, Move::Promoted] {
+        let copied = moved_files_written(way);
+        assert!(
+            copied.iter().all(|&c| c < NOISE),
+            "{way:?}: writes copied {copied:?} bytes"
+        );
+        assert_eq!(memory_balance(), before, "{way:?}");
+    }
+}
+
+/// What the writes of a cell and of its fork, in another domain by now, to a
+/// file of 1 MiB copied.
+fn moved_files_written(way: Move) -> [u64; 2] {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let args: &[&[u8]] = &[b"write", b"1", b"/data", b"wait"];
+    let a = spawn(&mut host, "scoped", args);
+    until_asleep_with(&mut host, a, b"ready\n");
+    assert!(host.write_file(a, b"/data", &alloc::vec![7; 1 << 20]));
+    let spec = |mib, cells| Spec {
+        limits: walks::limits(mib, cells),
+        ..Spec::default()
+    };
+    let [here, there] = [0; 2].map(|_| spawn(&mut host, "idle", &[]));
+    for id in [here, there] {
+        host.place(id, HOST, spec(36, 8), 0).expect("placed");
+    }
+    let b = if way == Move::Placed {
+        host.fork(a, 1).expect("fork")[0]
+    } else {
+        host.adopt(a, here, spec(16, 2), Actor::Host)
+            .expect("placed");
+        host.fork(a, 1).expect("fork")[0]
+    };
+    match way {
+        Move::Placed => host.place(b, there, spec(6, 0), 0).expect("placed"),
+        Move::Moved => {
+            let below = spawn(&mut host, "idle", &[]);
+            host.adopt(below, b, spec(2, 0), Actor::Host)
+                .expect("placed");
+            host.reparent(b, there, Actor::Host).expect("moved");
+        }
+        Move::Promoted => {
+            let by = host.tree().get(b).expect("there").parent();
+            host.reparent(b, HOST, Actor::Cell(by)).expect("promoted");
+        }
+    }
+    assert_ne!(host.domain(a), host.domain(b));
+    [a, b].map(|id| {
+        let free = memory::free_bytes();
+        assert!(host.write_file(id, b"/go", b""));
+        host.wake(id);
+        host.run(|h| {
+            assert!(h.finished(id).is_none(), "{:?}", ended(h, id));
+            (h.output(id)).is_some_and(|o| o.ends_with(b"written\n"))
+        });
+        free.saturating_sub(memory::free_bytes())
+    })
+}
+
+/// A new cell, and a copy of a template, that changed no file copy nothing of
+/// them in another domain, and count no more for them.
+fn a_copy_that_changed_no_file_is_placed_as_it_is() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let template = spawn(&mut host, "idle", &[]);
+    for n in 0..100 {
+        assert!(host.write_file(template, alloc::format!("/{n}").as_bytes(), b"x"));
+    }
+    assert!(host.freeze(template));
+    let copy = host
+        .spawn_from_template(template, true, true)
+        .expect("copy");
+    let new = spawn(&mut host, "idle", &[]);
+    for id in [new, copy] {
+        let heap = host.charged_heap(id);
+        host.place(id, HOST, Spec::default(), 0).expect("placed");
+        assert_eq!(host.charged_heap(id), heap);
+        assert_eq!(host.files_shared(id), Some(true));
+    }
+}
+
+/// Such a copy, placed in another domain before its template ends or after,
+/// reads every file and directory as the template had them.
+fn a_placed_copy_outlives_its_template() {
+    for ended in [false, true] {
+        let mut host = Host::new();
+        let template = spawn(&mut host, "idle", &[]);
+        let path = |n: u32| alloc::format!("/{}/{n}", n % 7);
+        let text = |n: u32| alloc::vec![n as u8; 50 * n as usize];
+        for n in 0..100 {
+            assert!(host.write_file(template, path(n).as_bytes(), &text(n)));
+        }
+        assert!(host.freeze(template));
+        assert_eq!(host.publish(template, false), Ok(()));
+        let [stays, id] =
+            [0; 2].map(|_| (host.spawn_from_template(template, true, true)).expect("copy"));
+        assert!(!ended || host.drop_template(template));
+        let heap = host.charged_heap(id);
+        host.place(id, HOST, Spec::default(), 0).expect("placed");
+        assert_eq!(host.charged_heap(id), heap, "ended {ended}: it copied");
+        assert!(ended || host.drop_template(template));
+        assert!(host.write_file(stays, path(1).as_bytes(), b"another's"));
+        assert!(host.kill(stays));
+        for n in 0..100 {
+            let read = host.read_file(id, path(n).as_bytes());
+            assert_eq!(read, Some(Ok(text(n))), "ended {ended}: {n}");
+        }
+        assert!(host.write_file(id, b"/1/new", b"x"));
+        assert_eq!(host.read_file(id, path(8).as_bytes()), Some(Ok(text(8))));
+    }
+}
+
+/// A fork without a limit whose files have no room for copies is refused its
+/// new place before one is made, and is what it was.
+fn a_cell_whose_files_do_not_fit_stays_where_it_is() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let [a, hog] = [0; 2].map(|_| spawn(&mut host, "idle", &[]));
+    for path in [b"/a", b"/b", b"/c"] {
+        assert!(host.write_file(a, path, &alloc::vec![7; 8 << 20]));
+    }
+    let b = host.fork(a, 1).expect("fork")[0];
+    let quota = Quota {
+        memory: memory::free_for_cells() * FRAME_SIZE - 12 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(hog, quota, 0));
+    let (domain, free) = (host.domain(b), memory::free_bytes());
+    let placed = host.place(b, HOST, Spec::default(), 0);
+    assert_eq!(placed, Err(rhizo_cap::Error::NoMemory));
+    assert_eq!(host.domain(b), domain);
+    let copied = free.saturating_sub(memory::free_bytes());
+    assert!(copied < MIB, "copied {copied} bytes");
+    assert!(host.kill(hog));
+    host.place(b, HOST, Spec::default(), 0).expect("placed");
+    let file = host.read_file(b, b"/c").expect("live").expect("there");
+    assert!(file.len() == 8 << 20 && file.iter().all(|&b| b == 7));
+}
+
+/// A subtree whose top has copies of its files by the time the cell below it
+/// finds no memory for a directory's stays where it is, with its limits; the
+/// copies count for the top, and go with it. With memory it moves.
+fn a_subtree_refused_at_its_second_cell_stays_whole() {
+    refused_at_the_second(true); // what the kernel keeps from then on
+    let before = memory_balance();
+    for moves in [false, true] {
+        refused_at_the_second(moves);
+        assert_eq!(memory_balance(), before, "moved then: {moves}");
+    }
+}
+
+fn refused_at_the_second(moves: bool) {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let spec = |mib, cells| Spec {
+        limits: walks::limits(mib, cells),
+        ..Spec::default()
+    };
+    let [here, there, top, below, hog] = [0; 5].map(|_| spawn(&mut host, "idle", &[]));
+    host.place(here, HOST, spec(50, 8), 0).expect("placed");
+    host.place(there, HOST, spec(24, 4), 0).expect("placed");
+    assert!(host.write_file(top, b"/data", &alloc::vec![7; 1 << 20]));
+    for n in 0..8000 {
+        let path = alloc::format!("/a name long enough to take memory in a directory {n}");
+        assert!(host.write_file(below, path.as_bytes(), b""));
+    }
+    host.adopt(top, here, spec(20, 2), Actor::Host)
+        .expect("placed");
+    // Its fork stays behind, and that of the cell below it goes along.
+    host.fork(top, 1).expect("fork");
+    host.adopt(below, top, spec(8, 0), Actor::Host)
+        .expect("placed");
+    let fork = host.fork(below, 1).expect("fork")[0];
+    // Room for their pages' tables only: the kernel's memory is to hold the
+    // copy of a directory.
+    for id in [below, fork] {
+        let quota = Quota {
+            memory: (host.counted_frames(id).expect("live") + 8) * FRAME_SIZE,
+            sockets: 0,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(id, quota, 0));
+    }
+    let shape = |h: &Host| -> Vec<_> {
+        let of = |id| {
+            let n = h.tree().get(id).expect("there");
+            (n.parent(), n.limits(), h.domain(id))
+        };
+        [here, top, below].map(of).to_vec()
+    };
+    let was = shape(&host);
+    let counted = host.counted_frames(top).expect("live");
+    crate::cell::drop_images(); // free memory with no image kept loaded
+    let quota = Quota {
+        memory: (memory::free_for_cells() - 48) * FRAME_SIZE,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(hog, quota, 0));
+    let shared = |h: &mut Host, id| h.files_shared(id).expect("live");
+    assert!(shared(&mut host, top) && shared(&mut host, below));
+    let moved = host.reparent(top, there, Actor::Host);
+    assert_eq!(moved, Err(rhizo_cap::Error::NoMemory));
+    assert!(!shared(&mut host, top), "the first has its own");
+    assert!(shared(&mut host, below), "the second was refused");
+    assert_eq!(shape(&host), was);
+    // Its file counted already; its tables' names do now, as at a write.
+    let counts = host.counted_frames(top).expect("live");
+    assert!(
+        (counted..counted + 8).contains(&counts),
+        "{counted}, {counts}"
+    );
+    if moves {
+        assert!(host.kill(hog));
+        host.reparent(top, there, Actor::Host).expect("moved");
+        assert_eq!(host.domain(top), host.domain(there));
+        assert_eq!(host.domain(top), host.domain(below));
+    }
+    for id in [top, there, here] {
+        assert!(host.kill(id));
+    }
+    assert!(moves || host.kill(hog));
+    assert!(host.tree().is_empty());
 }
 
 /// Spec `isolation`, "A template with a limit ends": what is set aside and

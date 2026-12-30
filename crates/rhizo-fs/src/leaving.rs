@@ -141,6 +141,33 @@ impl Fs {
     }
 }
 
+impl Fs {
+    /// How many blocks the cell is to copy in all, with `templates` as for
+    /// [`next_shared`](Self::next_shared), its tables being its own.
+    pub fn blocks_to_copy(&self, templates: &mut Templates<'_>) -> u64 {
+        let mut all = 0;
+        for (ino, slot) in self.inodes.iter().enumerate() {
+            let Some(record) = slot else { continue };
+            let Node::File(f) = &record.node else {
+                continue;
+            };
+            templates.turn_to(ino);
+            if f.public || templates.have_record(record) {
+                continue;
+            }
+            // Of a record others hold they hold every block.
+            let whole = copies::is_held(record);
+            let copied = |&(b, slot): &(usize, &Option<Shared>)| {
+                slot.as_ref().is_some_and(|block| {
+                    (whole || held_elsewhere(block)) && !templates.have_block(b, block)
+                })
+            };
+            all += f.blocks.iter().enumerate().filter(copied).count() as u64;
+        }
+        all
+    }
+}
+
 /// [`Fs::next_shared`] in `record`, that of the inode `at` is at.
 fn shared_of(
     record: &Arc<Inode>,
