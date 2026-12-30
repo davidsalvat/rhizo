@@ -526,15 +526,7 @@ timings are compared with baselines of the same class where it has some.
 `guest_pmu` (whether a guest had performance counters) and `tsc_mhz`.
 `tsc_mhz` is the TSC frequency in the host kernel's log, read with
 `dmesg` or `sudo -n dmesg`, and is `null` when neither works.
-`mem_latency_ns` is the host's memory latency, measured by `xtask` before
-the benchmarks, outside any guest (change `steady-workload-timings`):
-dependent loads that visit one cache line of every 4 KiB page of a
-256 MiB buffer in a fixed pseudo-random order, nanoseconds per load, the
-median of five passes of a million loads (about 0.7 s in all); `null`
-under `--icount-only`. It is recorded, not gated: on
-`intel-xeon-6975p-c` the large workloads' timings move together from one
-run to the next (issue #259), and the probe tells whether the machine
-moves them. `bench.yml` publishes `runner` as the `bench-runner`
+`bench.yml` publishes `runner` as the `bench-runner`
 annotation, and the printed table ends with a `runner:` line.
 
 The class is the model name, normalized (`class` in `runner`): lower case,
