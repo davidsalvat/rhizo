@@ -1,0 +1,50 @@
+name: upc
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/upc]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"; echo go=1 >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        if: env.go
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: env.go
+        with:
+          name: upo-out
+          run-id: 52674837221
+          github-token: ${{ github.token }}
+          path: out
+      - if: env.go
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T ba20de4; mkdir res
+          grep -m1 'model name' /proc/cpuinfo > host.txt; all=(old.0 new.0 old.1 new.1 old.2 new.2 old.3 new.3 old.4 new.4)
+          for i in $(seq 40); do for j in $(seq 0 9); do
+              k=${all[$(( (j * (i % 2 ? 1 : 9) + i * 3) % 10 ))]}
+              [ $SECONDS -gt 3000 ] && continue
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --cells-only --vmm qemu-microvm --accel kvm --output "$GITHUB_WORKSPACE/res/$k-$i.json") > one.log 2>&1 || { echo "$k $i"; tail -5 one.log; }
+          done; echo "$i $SECONDS"; done
+          ls res | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always() && env.go
+        with:
+          name: upc-${{ matrix.n }}
+          path: |
+            host.txt
+            res
+            one.log
+          retention-days: 7

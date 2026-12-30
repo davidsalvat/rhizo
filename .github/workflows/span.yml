@@ -24,9 +24,10 @@ jobs:
           mkdir out; git worktree add -f ../T 6f2de8f; mkdir -p ../T/target; cp -r target/cpython target/tools ../T/target/ 2>/dev/null || true
           (cd ../T && git checkout -q -f 6f2de8f && git clean -qfd); python3 probe/xt.py ../T x; (cd ../T && cargo build -q -p xtask); cp ../T/target/debug/xtask out/xtB
           for k in $(cat probe/points); do
-            (cd ../T && git checkout -q -f "${k%-low}" && git clean -qfd)
+            (cd ../T && git checkout -q -f "${k%%[-.]*}" && git clean -qfd)
             case $k in *-low) sed -i 's/alloc_contiguous_high(/alloc_contiguous(/' ../T/kernel/src/heap.rs; (cd ../T && ! git diff --quiet kernel/src/heap.rs);; esac
             python3 probe/order.py ../T only; python3 probe/xt.py ../T
+            case $k in *.0) ;; *.*) python3 probe/shuffle.py ../T "${k#*.}";; esac
             (cd ../T && cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
             cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$k"; echo "$k $(sha256sum "out/$k" | cut -c1-12) $SECONDS"
           done
