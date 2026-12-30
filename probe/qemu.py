@@ -13,7 +13,7 @@ def waited(pid):
         except OSError: pass
     return n // 1_000_000
 
-p = subprocess.Popen(["qemu-system-x86_64", *sys.argv[1:]], stdout=subprocess.PIPE)
+p = subprocess.Popen([*os.environ.get("BEFORE", "").split(), "qemu-system-x86_64", *sys.argv[1:]], stdout=subprocess.PIPE)
 last = [steal(), 0]
 with open(os.environ["LENGTHS_OUT"], "a") as out:
     for line in p.stdout:
