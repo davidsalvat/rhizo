@@ -58,8 +58,9 @@
 //!   carries, prints `sent`, waits for a line, reads their answers and
 //!   prints `whole N`, how many came whole;
 //! - `flood LABEL`: sends turns, each for another number of tokens than the
-//!   last, until its descriptor takes no more for 300 ms, prints `sent N`
-//!   and waits for a line; reads an answer for each, those of a failure
+//!   last, [`FULL`] of them however long the broker takes to answer, and
+//!   then until its descriptor takes no more for 300 ms, prints `sent N` and
+//!   waits for a line; reads an answer for each, those of a failure
 //!   after the others, takes one more turn, and prints `answered N failed
 //!   N`;
 //! - `stuck LABEL`: prints `open` and sends turns, reading no answer, until
@@ -504,6 +505,10 @@ fn asked(i: usize) -> u32 {
     1 + i as u32 % 7
 }
 
+/// Turns that a session takes of a cell that reads no answer: before them, a
+/// descriptor that takes no more waits for the broker.
+const FULL: usize = 128;
+
 fn flood(label: &[u8]) {
     let fd = open(label);
     check(fd >= 0, "open a session");
@@ -523,8 +528,11 @@ fn flood(label: &[u8]) {
         // `struct pollfd`: POLLOUT.
         let poll = [fd as u32, 4];
         let wait: [usize; 2] = [0, 300_000_000];
-        let (poll, wait) = (poll.as_ptr() as usize, wait.as_ptr() as usize);
-        if syscall(PPOLL, [poll, 1, wait, 0, 8, 0]) == 0 {
+        let wait = match sent < FULL {
+            true => 0, // No time limit.
+            false => wait.as_ptr() as usize,
+        };
+        if syscall(PPOLL, [poll.as_ptr() as usize, 1, wait, 0, 8, 0]) == 0 {
             break;
         }
     }

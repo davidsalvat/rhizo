@@ -131,26 +131,39 @@ fn kernel_globals_are_safe_across_cpus() {
 /// A 20 ms wait on each CPU's own timer lasts 20 ms by the counter, on
 /// the secondary CPUs as on the boot CPU (spec `multi-core`: x86_64
 /// secondary CPUs once kept the local APIC timer's reset divider, and
-/// such a wait ended after 1.3 ms on QEMU). The longest of three tries, as
-/// another interrupt may end a wait early.
+/// such a wait ended after 1.3 ms on QEMU). One of the first three lasts so
+/// long at least, as another interrupt may end a wait early; and one of many
+/// lasts just that, as a slow host may end some late, but a timer programmed
+/// for a later time ends them all so.
 fn timed_waits_last_as_long_on_every_cpu() {
     const WAIT_NS: u64 = 20_000_000;
+    const TRIES: u32 = 100;
+    let off = |took: u64| took.abs_diff(WAIT_NS);
     for cpu in 0..crate::smp::count() {
-        let took = (0..3)
-            .map(|_| {
-                if cpu == 0 {
-                    crate::cell::timed_wait(WAIT_NS)
-                } else {
-                    crate::smp::post(cpu, crate::cell::timed_wait, WAIT_NS);
-                    crate::smp::join(cpu)
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            (WAIT_NS * 9 / 10..WAIT_NS * 10).contains(&took),
-            "CPU {cpu}: a {WAIT_NS} ns wait took {took} ns"
-        );
+        let (mut closest, mut longest) = (u64::MAX, 0);
+        for tries in 1..=TRIES {
+            let took = if cpu == 0 {
+                crate::cell::timed_wait(WAIT_NS)
+            } else {
+                crate::smp::post(cpu, crate::cell::timed_wait, WAIT_NS);
+                crate::smp::join(cpu)
+            };
+            longest = took.max(longest);
+            if off(took) < off(closest) {
+                closest = took;
+            }
+            if off(closest) <= WAIT_NS / 10 {
+                break;
+            }
+            assert!(
+                tries != 3 || longest >= WAIT_NS * 9 / 10,
+                "CPU {cpu}: the longest of {tries} waits of {WAIT_NS} ns took {longest} ns"
+            );
+            assert!(
+                tries < TRIES,
+                "CPU {cpu}: the closest of {tries} waits of {WAIT_NS} ns took {closest} ns"
+            );
+        }
     }
 }
 

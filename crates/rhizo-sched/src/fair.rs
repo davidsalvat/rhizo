@@ -1495,6 +1495,11 @@ impl Fair {
         self.dirty = true;
     }
 
+    /// Whether any node has a cap here.
+    pub fn has_caps(&self) -> bool {
+        !self.caps.is_empty()
+    }
+
     /// Sets or removes the CPU cap of `node`: at most `cap_ns` of CPU time
     /// per [`PERIOD_NS`] for the cells that name it. What it owes at `now`
     /// stays, unless the cap goes; [`Scheduler::unhold`] follows.

@@ -986,6 +986,8 @@ pub(super) fn idle_until(wake: u64) {
         // `steady-workload-timings`): nothing on other kernels' idle path.
         #[cfg(feature = "bench-cell")]
         prof::wait_late(now_ns().saturating_sub(wake));
+        #[cfg(feature = "ktest")]
+        prof::WAITS.with(|w| w.iter_mut().for_each(|w| w.push((wake, now_ns()))));
     } else {
         while now_ns() < wake {
             core::hint::spin_loop();
