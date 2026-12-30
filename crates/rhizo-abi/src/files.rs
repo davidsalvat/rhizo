@@ -192,6 +192,9 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     offset: Option<u64>,
 ) -> i64 {
     let len = len.min(MAX_COUNT);
+    if offset.is_none() && cx.fs.alone().is_none() {
+        return read_in_turn(cx, thread, cell, fd, addr, len);
+    }
     let mut done = u64::from(core::mem::take(&mut thread.done));
     let start = match cx.fs.look(|t| t.read_position(fd, offset)) {
         // The offset has passed what was moved before a wait.
@@ -249,6 +252,75 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
         return result;
     }
     done as i64
+}
+
+/// [`read_file`] at the descriptor's offset in a crew: what a piece reads and
+/// how far it moves the offset go in one hold, and more than one piece is a
+/// turn (design D5 of `add-cell-processes`).
+#[inline(never)]
+fn read_in_turn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    cell: u32,
+    fd: u32,
+    addr: u64,
+    len: u64,
+) -> i64 {
+    let mut done = u64::from(core::mem::take(&mut thread.done));
+    let mut faults = 0;
+    loop {
+        let from = done;
+        let end = len.min(from + LOOK);
+        let (pt, mem) = (&cx.pt, &mut *cx.mem);
+        let spot = |t: &rhizo_fs::Tables| t.spot(fd, true, false);
+        let piece = cx.fs.turn(thread.tid, spot, |t| {
+            let mut pieces = || {
+                while done < end {
+                    let start = t.read_position(fd, None)?;
+                    let at = addr.wrapping_add(done);
+                    let got = t.read_with(fd, start, piece(at, end - done), |src| {
+                        memory::copy_to(pt, mem, at, src).is_ok()
+                    })?;
+                    match got {
+                        Some(0) => return Ok(true),
+                        Some(n) => {
+                            t.set_offset(fd, start + n as u64)?;
+                            done += n as u64;
+                        }
+                        None => return Ok(false),
+                    }
+                }
+                t.read_position(fd, None).map(|_| done == len)
+            };
+            let over = pieces();
+            let goes_on = matches!(over, Ok(false) | Err(Error::Wait));
+            (over, goes_on && done != 0)
+        });
+        if done != from {
+            faults = 0;
+        }
+        match piece.flatten() {
+            Ok(true) => return done as i64,
+            // Whole, or the page to go on in is missing.
+            Ok(false) if done == end => {}
+            Ok(false) => {
+                let at = addr.wrapping_add(done);
+                if faults == FAULTS_MAX || cx.pager.page_in(pt, mem, at, true) != Paged::Done {
+                    return if done == 0 { -EFAULT } else { done as i64 };
+                }
+                faults += 1;
+            }
+            Err(Error::Wait) => {
+                thread.done = done as u32; // at most `MAX_COUNT`
+                return VOLUME;
+            }
+            Err(e) => return short(done, e),
+        }
+        if done == end && cx.services.wanted(cell) {
+            thread.done = done as u32;
+            return OWN_PIECE;
+        }
+    }
 }
 
 /// `write`/`pwrite64` (with `offset`) to the console or a file.
@@ -327,6 +399,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
     // One copy per block of the file, so that others see it whole (spec
     // `files`): from two pages of the cell, unless the second is missing.
     let (mut stops, mut faults, mut look) = (None, 0, done + LOOK);
+    let crew = cx.fs.alone().is_none();
     let mut whole = true;
     while done < len {
         if done >= look {
@@ -362,32 +435,50 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
             break;
         }
         let mut missing = at;
-        let crew = cx.fs.alone().is_none();
         let mut again = false;
         let wrote = cx.copying(|cx| {
             let (pt, mem) = (&cx.pt, &mut *cx.mem);
             if most > 0 || copies {
                 cx.fs.spare(1);
             }
-            cx.fs.on(|t| {
-                // Another process may have changed the file since the look.
+            let spot = |t: &rhizo_fs::Tables| t.spot(fd, offset.is_none(), true);
+            let wrote = cx.fs.turn(thread.tid, spot, |t| {
+                let to = start.wrapping_add(done);
+                // Another process may have changed the file since the look, or
+                // moved the offset.
                 again = crew && {
-                    let cost = t.write_cost(fd, start.wrapping_add(done));
-                    cost != (0, false) && cost != (most, copies)
+                    let cost = t.write_cost(fd, to);
+                    let moved = offset.is_none() && t.write_position(fd, None) != Ok(to);
+                    moved || cost != (0, false) && cost != (most, copies)
                 };
                 if again {
-                    return Ok(None);
+                    return (Ok(None), done != 0);
                 }
-                t.write_with(fd, start.wrapping_add(done), n, |dst| {
+                let wrote = t.write_with(fd, to, n, |dst| {
                     let copied = memory::copy_whole(pt, mem, at, dst);
                     copied.map_err(|fault| missing = fault.0).is_ok()
-                })
-            })
+                });
+                let end = match wrote {
+                    Ok(Some(n)) => done + n as u64,
+                    _ => done,
+                };
+                if crew && end != done && offset.is_none() {
+                    let _ = t.set_offset(fd, start.wrapping_add(end));
+                }
+                (wrote, end != 0 && end < len)
+            });
+            wrote.flatten()
         });
         cx.end_copy(copy);
         cx.settle(most, before);
         if again {
-            look = done;
+            if offset.is_none() {
+                match cx.fs.look(|t| t.write_position(fd, None)) {
+                    Ok(at) => start = at.wrapping_sub(done),
+                    Err(e) => return short(done, e),
+                }
+            }
+            look = done; // it stops there if its slice is over
             continue;
         }
         match wrote {
@@ -420,7 +511,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
             Err(_) => break,
         }
     }
-    if offset.is_none() {
+    if offset.is_none() && !crew {
         let _ = cx.fs.on(|t| t.set_offset(fd, start.wrapping_add(done)));
     }
     if let Some(result) = stops {
@@ -559,7 +650,14 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
             return Err(-ENOSPC);
         }
         let kept = (flags & (O_ACCMODE | O_APPEND | O_SYNC | O_PATH)) as u32;
-        let opened = cx.copying(|cx| cx.fs.on(|t| t.open(dir, &name, how, kept)));
+        let spot = |t: &rhizo_fs::Tables| match how.truncate {
+            true => t.spot_at(dir, &name),
+            false => rhizo_fs::Spot::NONE,
+        };
+        let opened = cx.copying(|cx| {
+            let open = |t: &mut rhizo_fs::Tables| (t.open(dir, &name, how, kept), false);
+            cx.fs.turn(0, spot, open).flatten()
+        });
         cx.settle(most, before);
         let fd = match opened {
             Ok(fd) => fd,
@@ -710,7 +808,9 @@ pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         Ok(kind @ (Kind::File | Kind::Dir)) => {
             // A directory's place may go.
             let before = (kind == Kind::Dir).then(|| cx.held());
-            let at = cx.fs.on(|t| t.seek(fd as u32, offset as i64, whence));
+            let spot = |t: &rhizo_fs::Tables| t.spot(fd as u32, true, false);
+            let seek = |t: &mut rhizo_fs::Tables| t.seek(fd as u32, offset as i64, whence);
+            let at = cx.fs.turn(0, spot, |t| (seek(t), false)).flatten();
             if let Some(before) = before {
                 cx.settle(0, before);
             }
@@ -728,6 +828,7 @@ pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
 
 pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
     fd: u64,
     len: u64,
 ) -> i64 {
@@ -736,7 +837,6 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
         Ok(Kind::File) if (len as i64) >= 0 => {
             let cost = |fs: &rhizo_fs::Tables| fs.truncate_cost(fd as u32, len);
             let crew = cx.fs.alone().is_none();
-            let mut rounds = 0;
             let cut = loop {
                 let (most, copies) = cx.fs.look(cost);
                 let copy = cx.start_copy(|fs| cost(fs).1);
@@ -754,25 +854,28 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
                     if most > 0 || copies {
                         cx.fs.spare(1);
                     }
-                    cx.fs.on(|t| {
+                    let spot = |t: &rhizo_fs::Tables| t.spot(fd as u32, false, true);
+                    let cut = cx.fs.turn(0, spot, |t| {
                         // Another process may have changed it since the look.
                         again = crew && {
                             let cost = cost(t);
                             cost != (0, false) && cost != (most, copies)
                         };
-                        if again {
-                            return Ok(());
-                        }
-                        t.truncate(fd as u32, len)
-                    })
+                        let cut = match again {
+                            true => Ok(()),
+                            false => t.truncate(fd as u32, len),
+                        };
+                        (cut, false)
+                    });
+                    cut.flatten()
                 });
                 cx.end_copy(copy);
                 cx.settle(most, before);
-                rounds += 1;
-                match again {
-                    false => break cut,
-                    true if rounds < 16 => {}
-                    true => return -ENOSPC,
+                if !again {
+                    break cut;
+                }
+                if cx.services.wanted(cell) {
+                    return PIECE; // made again
                 }
             };
             match cut {
@@ -1192,14 +1295,20 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     // files, still reads what needs no place.
     let before = cx.held();
     let counted = if cx.store(PLACE_MAX) { PLACE_MAX } else { 0 };
-    let (was, read) = cx.fs.on(|t| {
+    // The place is its turn until the entries are with the cell.
+    let spot = |t: &rhizo_fs::Tables| t.spot(fd as u32, true, false);
+    let read = cx.fs.turn(0, spot, |t| {
         let was = t.dir_place(fd as u32);
         let read = match counted {
             0 => t.read_dir_to_end(fd as u32, emit),
             _ => t.read_dir(fd as u32, emit).map(Some),
         };
-        (was, read)
+        ((was, read), true)
     });
+    let (was, read) = match read {
+        Ok(read) => read,
+        Err(e) => (Err(e), Err(e)),
+    };
     let done = match read {
         Err(e) => err(e),
         Ok(None) => -ENOMEM,

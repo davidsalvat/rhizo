@@ -11,6 +11,8 @@ use rhizo_cell::testing::{CountingFrames, LOCKED};
 use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
 use rhizo_mm::paging::{Aarch64, PageSize, X86_64};
 
+mod turns;
+
 /// Services that take whatever a cell gives and count it.
 #[derive(Default)]
 struct Quiet {
@@ -19,6 +21,8 @@ struct Quiet {
     clock: u64,
     /// Bytes cells may still take.
     room: u64,
+    /// Whether a long call is to give up the CPU.
+    wanted: bool,
 }
 
 impl Console for Quiet {
@@ -54,6 +58,9 @@ impl Services for Quiet {
         bytes <= self.room
     }
     fn release(&mut self) {}
+    fn wanted(&mut self, _: u32) -> bool {
+        self.wanted
+    }
 }
 
 /// Kernel addresses: the start of the direct map (a 4 KiB page of kernel
@@ -84,6 +91,17 @@ impl KernelFrames {
         Some(frame)
     }
 }
+
+type Member = rhizo_fs::Process<Crew>;
+/// What a call of a [`Machine`] is given, its files `T`.
+type Given<'a, F, T> = Context<
+    'a,
+    F,
+    FakePhysicalMemory,
+    RecordingTlb,
+    CountingFrames,
+    (Quiet, rhizo_net::Net, Ranges, PageCache, T),
+>;
 
 /// The lock of a crew's files.
 struct Crew(std::sync::Mutex<rhizo_fs::Crew>);
@@ -357,7 +375,26 @@ impl<F: EntryFormat> Machine<F> {
 
     /// The call in the registers, on `files`.
     fn handle(&mut self, files: &mut impl Files) -> Outcome {
-        let mut cx: Context<_, _, _, _, (_, _, _, _, _)> = Context {
+        self.on_files(files, |abi, cell, cx| abi.handle(cell, cx))
+    }
+
+    /// Runs `f` with the files of the process it is.
+    fn with<R>(
+        &mut self,
+        f: impl FnOnce(&mut Abi, &mut Cell, &mut Given<'_, F, Member>) -> R,
+    ) -> R {
+        let mut process = self.process.take().unwrap();
+        let done = self.on_files(&mut process, f);
+        self.process = Some(process);
+        done
+    }
+
+    fn on_files<T: Files, R>(
+        &mut self,
+        files: &mut T,
+        f: impl FnOnce(&mut Abi, &mut Cell, &mut Given<'_, F, T>) -> R,
+    ) -> R {
+        let mut cx = Context {
             pt: PageTable::<F>::from_root(self.cell.root),
             mem: &mut self.mem,
             tlb: &mut self.tlb,
@@ -369,7 +406,7 @@ impl<F: EntryFormat> Machine<F> {
             pager: &mut self.pager,
             pages: &mut self.pages,
         };
-        self.abi.handle(&mut self.cell, &mut cx)
+        f(&mut self.abi, &mut self.cell, &mut cx)
     }
 
     /// The cell is the first process of a crew from now on.
@@ -882,6 +919,30 @@ fn a_cut_copies_what_it_asked_for() {
     }
 }
 
+/// The last close of a file of a volume that has no name frees its blocks,
+/// after the hold.
+#[test]
+fn a_file_of_a_volume_goes_after_the_hold() {
+    let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+    m.becomes_a_crew();
+    let fs = m.process.as_mut().unwrap();
+    let volume = fs.on(|t| {
+        t.mkdir(None, b"/w").unwrap();
+        t.share(b"/w", locked).unwrap()
+    });
+    let how = rhizo_fs::OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    let fd = fs.on(|t| t.open(None, b"/w/f", how, 1)).unwrap();
+    fs.spare(1);
+    fs.on(|t| t.write(fd, b"bytes", None)).unwrap();
+    fs.on(|t| t.unlink(None, b"/w/f", false)).unwrap();
+    fs.on(|t| t.close(fd)).unwrap();
+    drop(volume);
+}
+
 /// A socket that another process binds first refuses the name made for it:
 /// the name goes, and what was counted for it. Another file that a process
 /// put there meanwhile stays.
@@ -1392,16 +1453,36 @@ fn buffer_lengths_that_overflow_their_sum_are_harmless() {
     m.end();
 }
 
-/// A pager that keeps write-or-execute ranges and pages nothing in.
+/// A pager that keeps write-or-execute ranges and brings in the pages it was
+/// given.
 #[derive(Default)]
-struct Ranges(WxRanges);
+struct Ranges {
+    wx: WxRanges,
+    /// Pages it brings in, each with its frame.
+    missing: Vec<(u64, u64)>,
+}
 
 impl<F: EntryFormat> Pager<F, FakePhysicalMemory> for Ranges {
-    fn page_in(&mut self, _: &PageTable<F>, _: &mut FakePhysicalMemory, _: u64, _: bool) -> Paged {
-        Paged::Nothing
+    fn page_in(
+        &mut self,
+        pt: &PageTable<F>,
+        mem: &mut FakePhysicalMemory,
+        addr: u64,
+        _: bool,
+    ) -> Paged {
+        assert!(!LOCKED.get(), "a page brought in under a lock");
+        let page = addr & !(FRAME_SIZE - 1);
+        let Some(i) = self.missing.iter().position(|m| m.0 == page) else {
+            return Paged::Nothing;
+        };
+        let (_, phys) = self.missing.swap_remove(i);
+        let flags = PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::WRITABLE;
+        pt.map(mem, &mut || None, page, phys, PageSize::Small, flags)
+            .unwrap();
+        Paged::Done
     }
 
     fn wx(&mut self) -> Option<&mut WxRanges> {
-        Some(&mut self.0)
+        Some(&mut self.wx)
     }
 }

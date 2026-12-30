@@ -9,11 +9,16 @@ use super::*;
 #[derive(Debug, Default)]
 pub(super) struct Aside {
     pub(super) spare: Vec<Shared>,
-    /// Those it copied.
-    old: Vec<Shared>,
-    blocks: Vec<Shared>,
-    records: Vec<Arc<Inode>>,
-    files: Vec<view::ViewFd>,
+    /// While the change is to a volume: whether the cell owns it. The cell
+    /// counts what is let go of its own files and of the volumes it owns
+    /// ([`Tables::kept`]), and what is copied of its own files only
+    /// ([`Tables::copied`]).
+    pub(super) volume: Option<bool>,
+    /// Those it copied, each with whether the cell counts it.
+    old: Vec<(Shared, bool)>,
+    blocks: Vec<(Shared, bool)>,
+    /// Each with whose blocks of it the cell counts.
+    records: Vec<(Arc<Inode>, Option<Account>)>,
 }
 
 /// Another process's is its own.
@@ -40,13 +45,22 @@ fn put<T>(list: &mut Vec<T>, one: T) -> Option<T> {
 }
 
 impl Aside {
-    /// Lets go of `block`; whether others still hold it, which one put aside
-    /// tells later ([`let_go`](Self::let_go)).
+    /// Whether the cell counts what is let go of now.
+    fn counts(&self) -> bool {
+        self.volume != Some(false)
+    }
+
+    /// Lets go of `block`, which these tables count if `counted`; whether
+    /// others still hold it, which one put aside tells later
+    /// ([`let_go`](Self::let_go)).
     #[inline]
-    pub(super) fn block(aside: &mut Option<Box<Self>>, block: Shared) -> bool {
+    pub(super) fn block(aside: &mut Option<Box<Self>>, block: Shared, counted: bool) -> bool {
         match aside {
             None => leave(block),
-            Some(aside) => put(&mut aside.blocks, block).is_some_and(leave),
+            Some(aside) => {
+                let one = (block, counted && aside.counts());
+                put(&mut aside.blocks, one).is_some_and(|b| leave(b.0))
+            }
         }
     }
 
@@ -60,27 +74,21 @@ impl Aside {
     ) -> u64 {
         match aside {
             None => leave_record(record, account),
-            Some(aside) => put(&mut aside.records, record).map_or(0, |r| leave_record(r, account)),
+            Some(aside) => {
+                let one = (record, aside.counts().then_some(account));
+                put(&mut aside.records, one).map_or(0, |r| leave_record(r.0, account))
+            }
         }
     }
 
-    /// Closes `file`, if there is one.
-    #[inline]
-    pub(super) fn file(aside: &mut Option<Box<Self>>, file: Option<view::ViewFd>) {
-        match (aside, file) {
-            (Some(aside), Some(file)) => drop(put(&mut aside.files, file)),
-            (_, file) => drop(file),
-        }
-    }
-
-    /// Frees all that is here, without the lock; how many blocks `account`
+    /// Frees all that is here, without the lock; how many blocks the cell
     /// counts and others still hold, of those let go of and of those copied.
-    pub(super) fn let_go(&mut self, account: Account) -> (u64, u64) {
-        let leave = |b: Shared| u64::from(b.account() == account) & u64::from(leave(b));
+    pub(super) fn let_go(&mut self) -> (u64, u64) {
+        let leave = |(b, counted): (Shared, bool)| u64::from(leave(b) && counted);
         self.spare.clear();
-        self.files.clear();
         let blocks = self.blocks.drain(..).map(leave);
-        let records = (self.records.drain(..)).map(|r| leave_record(r, account));
+        let records = (self.records.drain(..))
+            .filter_map(|(r, account)| account.map(|account| leave_record(r, account)));
         let kept = blocks.sum::<u64>() + records.sum::<u64>();
         let old = self.old.drain(..).map(leave);
         (kept, old.sum())
@@ -109,7 +117,11 @@ impl Tables {
             }
             Some(aside) => {
                 aside.spare.extend(changing.spare);
-                aside.old.extend(changing.old);
+                let ours = |b: &Shared| b.account() == self.account && aside.volume.is_none();
+                aside.old.extend(changing.old.map(|b| {
+                    let counted = ours(&b);
+                    (b, counted)
+                }));
             }
         }
     }

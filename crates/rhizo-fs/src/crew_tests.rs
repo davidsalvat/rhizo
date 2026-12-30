@@ -930,3 +930,76 @@ fn a_crew_counts_the_blocks_it_takes_over() {
     let old = tests::read_all(&mut source, b"/f");
     assert_eq!(old, Ok(vec![1; 4 * BLOCK]), "the source's is as it was");
 }
+
+/// A volume shared from the crew's own files bears its account. What the
+/// crew changes there counts for it as for a cell of one process.
+#[test]
+fn a_crew_counts_a_volume_as_a_cell_does() {
+    let start = || {
+        let mut fs = Fs::new();
+        fs.mkdir(None, b"/d").unwrap();
+        let fd = fs.open(None, b"/d/f", CREATE, 1).unwrap();
+        fs.write(fd, &[1; 3 * BLOCK], None).unwrap();
+        let source = fs.clone(); // holds the blocks too
+        fs.own();
+        (fs, source, fd)
+    };
+    fn change(p: &mut impl Files, fd: Fd) -> Vec<[u64; 3]> {
+        let volume = p.on(|fs| fs.unasked(|fs| fs.share(b"/d", view_tests::lock)));
+        let _volume = volume.unwrap();
+        let mut all = Vec::new();
+        for step in 0..4 {
+            let (was, copied) = (p.sums(), p.copied());
+            p.spare(1);
+            p.on(|fs| {
+                fs.unasked(|fs| match step {
+                    0 => fs.write(fd, b"x", Some(0)).map(|_| ()),
+                    1 => fs.truncate(fd, BLOCK as u64),
+                    2 => fs.unlink(None, b"/d/f", false),
+                    _ => fs.close(fd),
+                })
+            })
+            .unwrap();
+            let is = p.sums();
+            all.push([
+                is.charged.wrapping_sub(was.charged),
+                is.kept.wrapping_sub(was.kept),
+                p.copied().wrapping_sub(copied),
+            ]);
+        }
+        all
+    }
+    let (mut alone, _held, fd) = start();
+    let as_a_cell = change(&mut alone, fd);
+    let (fs, mut source, fd) = start();
+    assert_eq!(change(&mut lead(fs), fd), as_a_cell);
+    let old = tests::read_all(&mut source, b"/d/f");
+    assert_eq!(old, Ok(vec![1; 3 * BLOCK]), "the copy has them");
+}
+
+/// A block set aside that a write filled in part, and gave up, is not what the
+/// next one of the same hold gets.
+#[test]
+fn a_block_filled_in_part_is_not_used_again() {
+    let mut a = lead(Fs::new());
+    let fd = a.on(|fs| fs.open(None, b"/f", CREATE, 2)).unwrap();
+    a.spare(1);
+    let wrote = a.on(|fs| {
+        let half = fs.write_with(fd, 0, BLOCK, |to| {
+            to[..100].fill(7);
+            false
+        });
+        assert_eq!(half, Ok(None));
+        fs.write_with(fd, BLOCK as u64 - 1, 1, |to| {
+            to.fill(1);
+            true
+        })
+    });
+    assert_eq!(wrote, Ok(Some(1)));
+    let mut all = vec![9; BLOCK];
+    a.on(|fs| fs.read(fd, &mut all, Some(0))).unwrap();
+    assert!(
+        all[..BLOCK - 1].iter().all(|&b| b == 0),
+        "bytes nobody wrote"
+    );
+}

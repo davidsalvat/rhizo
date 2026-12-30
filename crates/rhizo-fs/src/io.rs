@@ -541,6 +541,15 @@ impl Tables {
         Ok(n)
     }
 
+    /// The bytes waiting in the pipe `fd` reads.
+    pub fn pipe_bytes(&self, fd: Fd) -> Result<usize> {
+        let (i, write) = self.pipe_of(fd)?;
+        match self.object(i) {
+            Object::Pipe { data, .. } if !write => Ok(data.len()),
+            _ => Err(Error::BadFd),
+        }
+    }
+
     /// Bytes a write to pipe `fd` has room for; `Pipe` once every read end
     /// is closed.
     pub fn pipe_room(&self, fd: Fd) -> Result<usize> {
