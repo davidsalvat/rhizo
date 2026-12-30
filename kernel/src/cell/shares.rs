@@ -14,6 +14,12 @@ use rhizo_cap::{Error as TreeError, HOST, Node, Tree};
 use rhizo_sched::fair::{self, DEPTH, Forest, PERIOD_NS, Room, Told, with_room};
 use rhizo_sched::{Sets, Share as _};
 
+/// How long nothing must have needed weights before cells share round robin
+/// again, and how many times what the scheduler took to learn the tree, if
+/// that is longer: what needs weights now and then has it learnt once.
+const EVEN_NS: u64 = 10_000_000_000;
+const EVEN_TIMES: u64 = 1_000;
+
 /// How many cells may enter before the queues' room is looked at again.
 const AHEAD: usize = 64;
 
@@ -156,6 +162,8 @@ pub(super) struct Ready {
     sets: Vec<(u32, u64)>,
     /// The weights, if cells do not share by them yet.
     fair: Option<Fair>,
+    /// When this began.
+    since: u64,
 }
 
 /// Takes the room `walk` asks for, which the kernel keeps: first measured,
@@ -304,6 +312,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn ready_shares(&mut self, joins: Joins) -> Result<Box<Ready>, TreeError> {
+        let since = now_ns();
         let whole = joins.set || self.learns_all();
         let tree = self.tree.get();
         let (mut caps, mut sets) = (joins.capped, 0);
@@ -392,6 +401,7 @@ impl Host {
             lists,
             sets,
             fair,
+            since,
         }))
     }
 
@@ -484,9 +494,6 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn reshare_without(&mut self) {
-        if self.tree.get().iter().all(plain) {
-            return self.share_evenly();
-        }
         // Tried again later: nothing kept loaded is dropped for it.
         let joins = Joins {
             within: true,
@@ -515,7 +522,7 @@ impl Host {
     /// less and less often down to once per [`RETRY_NS`].
     #[inline(always)]
     pub(super) fn reshare_late(&mut self) {
-        if self.late.is_some() {
+        if self.late.is_some() || self.even_at.is_some() {
             self.reshare_due();
         }
     }
@@ -523,6 +530,14 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn reshare_due(&mut self) {
+        if self.even_at.is_some_and(|at| at <= now_ns()) {
+            debug_assert!(self.tree.get().iter().all(even), "nothing needs weights");
+            if self.with_sets {
+                self.even_at = None;
+                return self.admit(unweighed);
+            }
+            return self.share_evenly();
+        }
         if self.late.is_some_and(|(at, _)| at <= now_ns()) {
             self.reshare_without();
         }
@@ -530,7 +545,8 @@ impl Host {
 
     /// Round robin over every CPU: takes no memory.
     fn share_evenly(&mut self) {
-        (self.by_weight, self.with_sets, self.late) = (false, false, None);
+        (self.by_weight, self.with_sets) = (false, false);
+        (self.late, self.even_at) = (None, None);
         self.admit(|s| {
             if s.sched.sets().is_some() {
                 s.sched.set_sets(None);
@@ -615,25 +631,38 @@ impl Host {
         self.shared_as_told();
     }
 
-    /// The scheduler was told: round robin, if it gives every cell the same.
+    /// The scheduler was told: round robin after a while, if it goes on
+    /// giving every cell the same.
     fn shared_as_told(&mut self) {
-        if self.locked(|s| s.sched.shares().as_ref().is_some_and(Fair::is_even)) {
-            self.share_evenly();
-        }
+        let even = self.locked(|s| s.sched.shares().as_ref().is_some_and(Fair::is_even));
+        self.even_after(even);
         #[cfg(feature = "ktest")]
         self.check_shares();
+    }
+
+    /// Whether round robin would give each cell the same after a change. It
+    /// comes back only once it did for a while ([`EVEN_NS`]), whatever cells
+    /// ended meanwhile.
+    fn even_after(&mut self, even: bool) {
+        let wait = EVEN_NS.max(EVEN_TIMES.saturating_mul(self.learnt_in));
+        self.even_at = match even {
+            true => self.even_at.or(Some(now_ns().saturating_add(wait))),
+            false => None,
+        };
     }
 
     #[cold]
     #[inline(never)]
     fn reshare_all(&mut self, ready: Box<Ready>) {
-        if self.tree.get().iter().all(plain) {
+        let new = ready.fair.is_some();
+        if new && self.tree.get().iter().all(plain) {
             return self.share_evenly();
         }
         let Ready {
             mut lists,
             sets,
             mut fair,
+            since,
             ..
         } = *ready;
         let sets = self.sets(sets);
@@ -643,9 +672,9 @@ impl Host {
                 s.sched.set_sets(sets);
             }
         });
-        if self.tree.get().iter().all(even) {
-            self.admit(unweighed);
-            return;
+        let even = self.tree.get().iter().all(even);
+        if even && new {
+            return; // only the sets
         }
         let now = now_ns();
         let mut learn = |tree: &Tree, f: &mut Fair| {
@@ -662,6 +691,14 @@ impl Host {
             }
             s.sched.unhold();
         });
+        if new {
+            self.learnt_in = now_ns() - since;
+            #[cfg(feature = "ktest")]
+            {
+                self.learnt += 1;
+            }
+        }
+        self.even_after(even);
         #[cfg(feature = "ktest")]
         self.check_shares();
     }
@@ -721,6 +758,21 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn cap_holds(&mut self, id: u32) -> bool {
         self.locked(|s| s.sched.held(id))
+    }
+
+    /// How often cells came to share by weight, the scheduler learning the
+    /// tree for it, and how long the last time took (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub fn shares_learnt(&self) -> (u32, u64) {
+        (self.learnt, self.learnt_in)
+    }
+
+    /// Brings the return to round robin `ns` nearer, as if that time had
+    /// gone by, and looks whether it is due (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub fn even_sooner(&mut self, ns: u64) {
+        self.even_at = self.even_at.map(|at| at.saturating_sub(ns));
+        self.reshare_late();
     }
 
     /// Whether an end left the shares for later (in-kernel tests).
