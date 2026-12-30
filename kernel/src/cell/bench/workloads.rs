@@ -66,7 +66,7 @@ pub(super) fn numpy() -> Option<(u64, u64)> {
 pub(super) fn dynamic() -> Option<(u64, u64)> {
     const RUNS: usize = 25;
     const PATH: &[u8] = b"/usr/bin/hello";
-    let bytes = test_image("dynamic-files");
+    let bytes = program!("dynamic-files");
     if bytes.is_empty() {
         return None;
     }
@@ -120,7 +120,7 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
 /// nothing stays.
 pub(super) fn image_runs() -> Option<[u64; 2]> {
     const RUNS: usize = 25;
-    let bytes = test_image("dynamic-files");
+    let bytes = program!("dynamic-files");
     if bytes.is_empty() {
         return None;
     }
@@ -128,7 +128,7 @@ pub(super) fn image_runs() -> Option<[u64; 2]> {
     rhizo_files(&mut files);
     let mut host = Host::new();
     let image = host
-        .spawn_with_files(test_image("idle"), &[b"idle"], files, false, false)
+        .spawn_with_files(program!("idle"), &[b"idle"], files, false, false)
         .expect("spawn");
     host.run(|h| h.asleep(image));
     assert!(host.freeze(image));
@@ -166,7 +166,7 @@ pub(super) fn image_runs() -> Option<[u64; 2]> {
 /// cold from its executable (warm-up included), and forked from a template
 /// frozen after its warm-up. Medians over 7 rounds.
 pub(super) fn workload() -> (u64, u64) {
-    cold_and_warm("libc_warm", &[], b"warm")
+    cold_and_warm(program!("libc_warm"), b"libc_warm", &[], b"warm")
 }
 
 /// A WebAssembly tool run by `wasmi` (`wasm`, change `add-wasm-cell`):
@@ -175,27 +175,29 @@ pub(super) fn workload() -> (u64, u64) {
 /// frozen once the module was instantiated (`wasm wait`). Medians over 7
 /// rounds.
 pub(super) fn wasm() -> (u64, u64) {
-    cold_and_warm("wasm", &[b"wait"], b"ready")
+    cold_and_warm(program!("wasm"), b"wasm", &[b"wait"], b"ready")
 }
 
-/// Test cell `name` run cold to its exit, and copies of a template of it
+/// Test cell `image` run cold to its exit, and copies of a template of it
 /// (started with `template_args`) frozen at the end of the slice that
 /// printed `line`, each run to its exit. Medians over 7 rounds.
-fn cold_and_warm(name: &str, template_args: &[&[u8]], line: &[u8]) -> (u64, u64) {
+fn cold_and_warm(
+    image: &'static [u8],
+    name: &[u8],
+    template_args: &[&[u8]],
+    line: &[u8],
+) -> (u64, u64) {
     const ROUNDS: usize = 7;
-    let image = test_image(name);
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
     let (mut cold, mut warm) = (Vec::new(), Vec::new());
     for _ in 0..ROUNDS {
         let t0 = bench_clock();
-        let id = host
-            .spawn(image, &[name.as_bytes()], true, false)
-            .expect("spawn");
+        let id = host.spawn(image, &[name], true, false).expect("spawn");
         host.run(|h| h.finished(id).is_some());
         cold.push(ns(t0, bench_clock()));
     }
-    let mut argv = alloc::vec![name.as_bytes()];
+    let mut argv = alloc::vec![name];
     argv.extend_from_slice(template_args);
     let template = host.spawn(image, &argv, true, false).expect("spawn");
     host.run_to_pause(template, line, Pause::Slice)
@@ -223,7 +225,7 @@ pub(super) fn python() -> Option<(u64, u64)> {
     const ROUNDS: usize = 7;
     const COMMAND: &[u8] =
         b"import sys; sys.path.insert(0, 'lib'); import rhizo_demo; rhizo_demo.main()";
-    let image = test_image("micropython");
+    let image = program!("micropython");
     if image.is_empty() {
         return None;
     }
@@ -354,7 +356,7 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64, u64)> {
 pub(super) fn cpython() -> Option<(u64, u64)> {
     const ROUNDS: usize = 7;
     const ARGV: [&[u8]; 2] = [b"/usr/bin/python3", b"/app/agent_demo.py"];
-    let image = test_image("cpython");
+    let image = program!("cpython");
     let files = cpython_files()?;
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
@@ -442,7 +444,7 @@ pub(super) fn agent_figures() -> Result<[u64; 4], alloc::string::String> {
 /// (design D3 of `add-memory-accounting`).
 pub(super) fn density() -> (u64, u64) {
     const N: usize = 1000;
-    let image = test_image("idle");
+    let image = program!("idle");
     let round = || {
         let mut host = Host::new();
         let template = host.spawn(image, &[b"idle"], true, false).expect("spawn");
@@ -489,7 +491,7 @@ pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<Returned> {
     if !crate::balloon::present() {
         return None;
     }
-    let image = test_image("idle");
+    let image = program!("idle");
     let mut host = Host::new();
     let template = host.spawn(image, &[b"idle"], true, false).expect("spawn");
     while host.output(template) != Some(b"idle\n") {
@@ -548,14 +550,14 @@ pub(super) fn busy_backed(out: &mut impl core::fmt::Write) -> Option<()> {
     let mut host = Host::new();
     let busy = host
         .spawn(
-            test_image("ballast"),
+            program!("ballast"),
             &[b"ballast", b"churn", b"8"],
             true,
             false,
         )
         .expect("spawn");
     let template = host
-        .spawn(test_image("idle"), &[b"idle"], true, false)
+        .spawn(program!("idle"), &[b"idle"], true, false)
         .expect("spawn");
     while host.output(template) != Some(b"idle\n") {
         host.step();

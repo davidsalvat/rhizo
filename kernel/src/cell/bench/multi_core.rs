@@ -10,8 +10,7 @@ use super::*;
 pub(super) fn multi_core() -> (u64, u64, u64, u64, u64) {
     const ROUNDS: usize = 3;
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
-    let batch = |argv: &[&[u8]], parallel: bool| {
-        let image = test_image(core::str::from_utf8(argv[0]).unwrap_or("spin"));
+    let batch = |image: &'static [u8], argv: &[&[u8]], parallel: bool| {
         let mut host = Host::new();
         let ids: Vec<u32> = (0..4 * crate::smp::count())
             .map(|_| host.spawn(image, argv, false, false).expect("spawn"))
@@ -28,17 +27,20 @@ pub(super) fn multi_core() -> (u64, u64, u64, u64, u64) {
         }
         ns(t0, t1)
     };
-    let median = |argv: &[&[u8]], parallel: bool| {
-        let mut t: Vec<u64> = (0..ROUNDS).map(|_| batch(argv, parallel)).collect();
+    let median = |image: &'static [u8], argv: &[&[u8]], parallel: bool| {
+        let mut t: Vec<u64> = (0..ROUNDS).map(|_| batch(image, argv, parallel)).collect();
         t.sort_unstable();
         t[ROUNDS / 2]
     };
     let spin: [&[u8]; 2] = [b"spin", b"5"];
-    let (serial, parallel) = (median(&spin, false), median(&spin, true));
+    let image = program!("spin");
+    let (serial, parallel) = (median(image, &spin, false), median(image, &spin, true));
     // System calls of different cells (design D3 of `split-sockets-lock`):
     // each `piper` writes and reads a byte through its pipe 20,000 times.
     let piper: [&[u8]; 2] = [b"piper", b"20000"];
-    let (calls_serial, calls_parallel) = (median(&piper, false), median(&piper, true));
+    let image = program!("piper");
+    let (calls_serial, calls_parallel) =
+        (median(image, &piper, false), median(image, &piper, true));
     fn nothing(x: u64) -> u64 {
         x
     }
@@ -81,12 +83,7 @@ pub(super) fn host_op_stall() -> (u64, u64) {
     // The boot CPU looks often even while the others run every cell.
     host.look_every(Some(1_000_000));
     let progress = host
-        .spawn(
-            test_image("progress"),
-            &[b"progress".as_slice()],
-            true,
-            false,
-        )
+        .spawn(program!("progress"), &[b"progress".as_slice()], true, false)
         .expect("spawn progress");
     host.run(|h| h.output(progress).is_some_and(|o| o.ends_with(b"\n")));
     let addr = host
@@ -97,7 +94,7 @@ pub(super) fn host_op_stall() -> (u64, u64) {
     let watched = host.watch(progress, addr, 2).expect("its own page");
     let (count, gap) = (watched.word(0), watched.word(1));
     let mut spinner = host
-        .spawn(test_image("spin"), &[b"spin".as_slice()], false, false)
+        .spawn(program!("spin"), &[b"spin".as_slice()], false, false)
         .expect("spawn spin");
     let median = |gaps: &mut Vec<u64>| {
         gaps.sort_unstable();
@@ -144,28 +141,25 @@ pub(super) fn host_op_stall() -> (u64, u64) {
 pub(super) fn parallel_threads() -> (u64, u64, u64) {
     const ROUNDS: usize = 3;
     // Both print the figure last: `ns <n>`, `shootdown_ns=<n>`.
-    let run = |argv: &[&[u8]]| -> u64 {
-        let name = core::str::from_utf8(argv[0]).unwrap_or("");
+    let run = |image: &'static [u8], argv: &[&[u8]]| -> u64 {
         let mut host = Host::new();
-        let id = host
-            .spawn(test_image(name), argv, true, false)
-            .expect("spawn");
+        let id = host.spawn(image, argv, true, false).expect("spawn");
         host.run(|h| h.finished(id).is_some());
         let done = host.finished(id).expect("ended");
-        assert_eq!(done.ending, Ending::Exit(0), "{name}");
+        assert_eq!(done.ending, Ending::Exit(0), "{argv:?}");
         let text = core::str::from_utf8(&done.output).unwrap_or("");
         let last = text.trim_end().rsplit([' ', '=']).next();
         last.and_then(|v| v.parse().ok()).unwrap_or(0)
     };
     let median = |threads: &[u8]| {
         let mut ns: Vec<u64> = (0..ROUNDS)
-            .map(|_| run(&[b"parsum", threads, b"24", b"time"]))
+            .map(|_| run(program!("parsum"), &[b"parsum", threads, b"24", b"time"]))
             .collect();
         ns.sort_unstable();
         ns[ROUNDS / 2]
     };
     let (one, four) = (median(b"1"), median(b"4"));
-    let shootdown = run(&[b"shootdown", b"bench", b"200"]);
+    let shootdown = run(program!("shootdown"), &[b"shootdown", b"bench", b"200"]);
     (one, four, shootdown)
 }
 
@@ -176,7 +170,7 @@ pub(super) fn parallel_threads() -> (u64, u64, u64) {
 /// the others on CPUs 0 and 1; median over 3 rounds.
 pub(super) fn parallel_sets() -> u64 {
     const ROUNDS: usize = 3;
-    let image = test_image("spin");
+    let image = program!("spin");
     let argv: [&[u8]; 2] = [b"spin", b"5"];
     let cpus = crate::smp::count();
     let mut t: Vec<u64> = (0..ROUNDS)
@@ -216,7 +210,7 @@ pub(super) fn due_together() -> u64 {
     let mut host = Host::new();
     let argv: [&[u8]; 3] = [b"sleeper", b"2", b"together"];
     let ids = [(); 4].map(|()| {
-        host.spawn(test_image("sleeper"), &argv, true, false)
+        host.spawn(program!("sleeper"), &argv, true, false)
             .expect("spawn")
     });
     host.run(|_| false);
@@ -247,7 +241,7 @@ const COVERT_BITS: u64 = 100;
 /// receiver's errors without and with sets (0 with sets on fewer than
 /// four CPUs, where two sets of one CPU do not fit).
 pub(super) fn covert() -> (u64, u64, u64, u64) {
-    let image = test_image("colluder");
+    let image = program!("colluder");
     let round = |sets: bool| -> u64 {
         let mut host = Host::new();
         let start = alloc::format!("{}", now_ns() + 100_000_000);

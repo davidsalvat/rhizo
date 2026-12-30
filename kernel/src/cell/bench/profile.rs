@@ -24,7 +24,7 @@ pub(super) fn profiled(console: &mut impl Console) {
 fn ballast_template(host: &mut Host, mib: &[u8]) -> u32 {
     let big = host
         .spawn(
-            test_image("ballast"),
+            program!("ballast"),
             &[b"ballast", b"write", mib],
             true,
             false,
@@ -134,7 +134,7 @@ fn breakdowns(console: &mut impl Console) {
         let mut host = Host::new();
         let argv: [&[u8]; 3] = [b"yielder", b"getpid", b"20000"];
         let id = host
-            .spawn(test_image("yielder"), &argv, false, false)
+            .spawn(program!("yielder"), &argv, false, false)
             .expect("spawn yielder");
         cost::start(cost::ALL);
         host.run(|h| h.finished(id).is_some());
@@ -144,7 +144,7 @@ fn breakdowns(console: &mut impl Console) {
     breakdown(console, "cell_loop", "hello", per_trap, || {
         for _ in 0..101 {
             let id = host
-                .spawn(test_image("hello"), &[b"hello"], true, false)
+                .spawn(program!("hello"), &[b"hello"], true, false)
                 .expect("spawn");
             host.run(|h| h.finished(id).is_some());
         }
@@ -161,7 +161,7 @@ fn breakdowns(console: &mut impl Console) {
         breakdown(console, "cpython_cold", "cpython", per_trap, || {
             for _ in 0..SAMPLED_ROUNDS {
                 let id = host
-                    .spawn_with_files(test_image("cpython"), &ARGV, files.clone(), true, false)
+                    .spawn_with_files(program!("cpython"), &ARGV, files.clone(), true, false)
                     .expect("spawn");
                 host.run(|h| h.finished(id).is_some());
             }
@@ -187,7 +187,7 @@ fn parallel_breakdown(console: &mut impl Console) {
     let mut host = Host::new();
     let ids: Vec<u32> = (0..4 * crate::smp::count())
         .map(|_| {
-            host.spawn(test_image("spin"), &[b"spin", b"5"], false, false)
+            host.spawn(program!("spin"), &[b"spin", b"5"], false, false)
                 .expect("spawn")
         })
         .collect();

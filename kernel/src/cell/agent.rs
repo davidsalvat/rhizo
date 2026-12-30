@@ -79,7 +79,7 @@ pub fn agent(
         None => format!("not done in {limit_s} s"),
     };
     let mut id = host
-        .spawn_with_files(test_image("cpython"), &argv, files, true, false)
+        .spawn_with_files(program!("cpython"), &argv, files, true, false)
         .map_err(|e| format!("cannot spawn CPython: {e:?}"))?;
     // Egress `model`, explicitly (design D7 of `add-cell-hierarchy`): its
     // branches and resumes keep it.

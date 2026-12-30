@@ -13,7 +13,7 @@ pub(super) fn child_spawn() -> u64 {
     const RUNS: usize = 5 * ROUNDS;
     let mut host = Host::new();
     let parent = host
-        .spawn(test_image("asker"), &[b"asker", b"child"], false, false)
+        .spawn(program!("asker"), &[b"asker", b"child"], false, false)
         .expect("spawn");
     let budget = Quota {
         memory: 32 << 20,

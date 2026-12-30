@@ -14,7 +14,7 @@ const MIB: usize = 1 << 20;
 /// view, then from its own files. Then [`view_end`].
 pub(super) fn views() -> [u64; 4] {
     const RUNS: usize = 5 * ROUNDS;
-    let idle = test_image("idle");
+    let idle = program!("idle");
     let mut host = Host::new();
     let owner = host.spawn(idle, &[b"idle"], false, false).expect("spawn");
     let data = alloc::vec![7u8; MIB];
@@ -38,7 +38,7 @@ pub(super) fn views() -> [u64; 4] {
         for _ in 0..RUNS {
             host.finished.clear();
             let id = host
-                .spawn(test_image("viewer"), &[b"viewer", b"read"], true, false)
+                .spawn(program!("viewer"), &[b"viewer", b"read"], true, false)
                 .expect("spawn");
             if live {
                 host.grant_view(view, id, b"/v", false, b"bench")
@@ -70,7 +70,7 @@ pub(super) fn views() -> [u64; 4] {
 /// has 100 forks, each of them left with its own copy of a directory of
 /// 1,000 files; the median of [`ROUNDS`] rounds.
 fn view_end() -> u64 {
-    let idle = test_image("idle");
+    let idle = program!("idle");
     let mut samples = Vec::with_capacity(ROUNDS);
     for _ in 0..ROUNDS {
         let mut host = Host::new();

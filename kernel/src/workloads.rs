@@ -10,7 +10,7 @@
 )]
 
 use crate::arch::timer::{self, Counter};
-use crate::cell::{Ending, Finished, Host, Resume, test_image};
+use crate::cell::{Ending, Finished, Host, Resume, program};
 use crate::memory;
 use crate::prof::{self, Count};
 use alloc::format;
@@ -137,7 +137,7 @@ fn laptop(console: &mut impl Console) {
     let port = format!("{port}");
     let argv: [&[u8]; 3] = [b"agent", ip.as_bytes(), port.as_bytes()];
     let template = host
-        .spawn_with_files(test_image("agent"), &argv, shared_folder(), true, false)
+        .spawn_with_files(program!("agent"), &argv, shared_folder(), true, false)
         .expect("spawn the agent");
     // Egress `model`, as agent templates ask (design D7 of
     // `add-cell-hierarchy`); every agent opened from it inherits it.
@@ -183,7 +183,7 @@ fn laptop(console: &mut impl Console) {
     let ms = format!("{idle_ms}");
     let timer = host
         .spawn(
-            test_image("sleeper"),
+            program!("sleeper"),
             &[b"sleeper", ms.as_bytes()],
             true,
             false,
@@ -290,7 +290,7 @@ fn server(console: &mut impl Console) {
         .map(|mode| {
             let argv: [&[u8]; 4] = [b"worker", mode, period.as_bytes(), secs_arg.as_bytes()];
             let id = host
-                .spawn(test_image("worker"), &argv, true, false)
+                .spawn(program!("worker"), &argv, true, false)
                 .expect("spawn a worker");
             wait_for(&mut host, id, b"ready\n", 1);
             // Frozen only once in its hour's sleep, which its forks find
@@ -542,7 +542,7 @@ pub fn fill_memory() -> Oom {
     let mut host = Host::new();
     // As before parking (change `park-idle-cells`): `density.oom_cells`.
     host.park_under_pressure(false);
-    let idle = test_image("idle");
+    let idle = program!("idle");
     let template = host.spawn(idle, &[b"idle"], true, false).expect("spawn");
     wait_for(&mut host, template, b"idle\n", 1);
     let small = host.spawn(idle, &[b"idle"], true, false).expect("spawn");
@@ -563,7 +563,7 @@ pub fn fill_memory() -> Oom {
         host.kill(id);
     }
     let hog = host
-        .spawn(test_image("hog"), &[b"hog"], true, false)
+        .spawn(program!("hog"), &[b"hog"], true, false)
         .expect("room for hog");
     host.run(|h| h.finished(hog).is_some());
     let hog_enomem = host

@@ -643,6 +643,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         };
         refused(&["suspend", "99999"])?;
         refused(&["run", "no-such-program"])?;
+        // Test programs the kernel does not hold; `idle`, below, it does.
+        for program in "big cpuview devices distro-files exec exec_wc faults libc_alloc \
+             libc_deep_stack libc_files libc_float libc_hwcap libc_hello libc_jit libc_net \
+             libc_threads locks perfcount replace rhizo-mod signals thread_ends waits writes"
+            .split_whitespace()
+        {
+            refused(&["run", program])?;
+        }
         let out = ok(&["run", "idle", "--detach"])?;
         let idle = out
             .split("cell ")

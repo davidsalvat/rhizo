@@ -10,12 +10,10 @@ const OPTIONAL: [&str; 7] = [
     "packages-files",
     "node-files",
 ];
-/// Cells embedded in test kernels only (`ktest`; `peers` in the control
-/// kernel too): elsewhere they read as not built, and take no memory from
-/// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
-/// benchmark needs most of it). The C cells here are those no benchmark
-/// runs, but for `signals` and `thread_ends`.
-const TEST_ONLY: [&str; 25] = [
+/// Cells the control kernel does not know (`rhizo run` names its image when
+/// it runs): they read as not built there. `peers` it does, whose `control`
+/// step signals it from the host (task 3.2 of `add-signals`).
+const NOT_IN_CONTROL: [&str; 24] = [
     "big",
     "cpuview",
     "devices",
@@ -33,7 +31,6 @@ const TEST_ONLY: [&str; 25] = [
     "libc_net",
     "libc_threads",
     "locks",
-    "peers",
     "perfcount",
     "replace",
     "rhizo-mod",
@@ -56,10 +53,13 @@ fn main() {
 }
 
 /// Copies the test cells built by `cargo xtask` (`RHIZO_CELLS_DIR`) next to
-/// the build output and generates `cells.rs`, a `test_image(name)` lookup
-/// with one `include_bytes!` per program in `cells/src/bin`. Without
-/// `RHIZO_CELLS_DIR` (a plain `cargo clippy`), empty files stand in and
-/// spawning them fails with `NotElf`, which the in-kernel tests report.
+/// the build output and generates `cells.rs`: a `static` with one
+/// `include_bytes!` per program in `cells/src/bin`, the macro
+/// `program!("name")` for it, which no other name compiles with, and a
+/// lookup by name for the kernels that get names when they run. A kernel
+/// holds the programs its code names. Without `RHIZO_CELLS_DIR` (a plain
+/// `cargo clippy`), empty files stand in and spawning them fails with
+/// `NotElf`, which the in-kernel tests report.
 fn embed_cells() {
     println!("cargo:rerun-if-env-changed=RHIZO_CELLS_DIR");
     // An optional cell that is not built is not watched (cargo would run
@@ -97,18 +97,10 @@ fn embed_cells() {
     let out = Path::new(&out_dir).join("cells");
     std::fs::create_dir_all(&out).expect("create OUT_DIR/cells");
     let from = std::env::var("RHIZO_CELLS_DIR").ok();
-    let mut lookup = String::from(
-        "/// The test cells built by `cargo xtask` and embedded at build time.\n\
-         pub fn test_image(name: &str) -> &'static [u8] {\n    \
-         find_image(name.as_bytes()).unwrap_or_else(|| panic!(\"no test cell named {name}\"))\n}\n\n\
-         /// The embedded cell named `name`, if any (empty: not built).\n\
-         pub fn find_image(name: &[u8]) -> Option<&'static [u8]> {\n    Some(match name {\n",
-    );
-    let ktest = std::env::var_os("CARGO_FEATURE_KTEST").is_some();
+    let (mut statics, mut arms, mut lookup) = (String::new(), String::new(), String::new());
     // The static chat agent (800 KiB) only in the control kernel, which
     // `rhizo chat` starts it in (change `add-cell-modules`).
     let control = std::env::var_os("CARGO_FEATURE_CONTROL").is_some();
-    let bench = std::env::var_os("CARGO_FEATURE_BENCH_CELL").is_some();
     // Node.js (over 100 MiB) only in the kernels built to run it, whose VMs
     // get the memory it needs (change `add-node-workload`).
     let node = std::env::var_os("CARGO_FEATURE_NODE").is_some();
@@ -116,19 +108,7 @@ fn embed_cells() {
     let packages = std::env::var_os("CARGO_FEATURE_PACKAGES").is_some();
     for name in &names {
         let data = match &from {
-            // `peers` also in the control kernel, whose `control` step
-            // signals it from the host (task 3.2 of `add-signals`), and
-            // `signals` in the benchmarks (task 5.1), as `thread_ends`
-            // (change `mark-zero-pages`).
-            Some(_)
-                if TEST_ONLY.contains(&name.as_str())
-                    && !ktest
-                    && !(control && name == "peers")
-                    && !(bench
-                        && matches!(name.as_str(), "replace" | "signals" | "thread_ends")) =>
-            {
-                Vec::new()
-            }
+            Some(_) if control && NOT_IN_CONTROL.contains(&name.as_str()) => Vec::new(),
             Some(_) if name == "chat" && !control => Vec::new(),
             Some(_) if name == "node-files" && !node => Vec::new(),
             Some(_) if name == "packages-files" && !packages => Vec::new(),
@@ -146,10 +126,33 @@ fn embed_cells() {
             None => Vec::new(),
         };
         std::fs::write(out.join(name), data).expect("write embedded cell");
-        lookup += &format!(
-            "        b{name:?} => include_bytes!(concat!(env!(\"OUT_DIR\"), \"/cells/{name}\")) as &[u8],\n"
+        let id = name.to_uppercase().replace('-', "_");
+        statics += &format!(
+            "    pub static {id}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/cells/{name}\"));\n"
         );
+        arms += &format!("    ({name:?}) => {{ $crate::cell::programs::{id} }};\n");
+        lookup += &format!("        b{name:?} => programs::{id},\n");
     }
-    lookup += "        _ => return None,\n    })\n}\n";
-    std::fs::write(Path::new(&out_dir).join("cells.rs"), lookup).expect("write cells.rs");
+    let generated = format!(
+        "/// The test cells built by `cargo xtask`: those the code names are\n\
+         /// in the kernel (empty: not built).\n\
+         #[allow(dead_code, reason = \"each kernel names some\")]\n\
+         pub mod programs {{\n{statics}}}\n\n\
+         /// The test cell of that name, known at build time.\n\
+         #[allow(unused_macros, reason = \"used by benchmarks\")]\n\
+         macro_rules! program {{\n{arms}}}\n\
+         #[allow(unused_imports, reason = \"used by benchmarks\")]\n\
+         pub(crate) use program;\n\n\
+         /// The cell named `name`, if any (empty: not built). For names known\n\
+         /// when the kernel runs only, as it takes every cell in.\n\
+         #[cfg(any(feature = \"ktest\", feature = \"control\"))]\n\
+         pub fn find_image(name: &[u8]) -> Option<&'static [u8]> {{\n    \
+         Some(match name {{\n{lookup}        _ => return None,\n    }})\n}}\n\n\
+         /// The cell named `name`, for in-kernel tests: they run every cell,\n\
+         /// many by a name in a table.\n\
+         #[cfg(feature = \"ktest\")]\n\
+         pub fn test_image(name: &str) -> &'static [u8] {{\n    \
+         find_image(name.as_bytes()).unwrap_or_else(|| panic!(\"no test cell named {{name}}\"))\n}}\n"
+    );
+    std::fs::write(Path::new(&out_dir).join("cells.rs"), generated).expect("write cells.rs");
 }

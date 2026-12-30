@@ -26,12 +26,7 @@ pub(super) fn accel_figures() -> Result<(u64, u64), alloc::string::String> {
     host.register_accel(1, &[FAKE_MODEL], budget)
         .map_err(|e| alloc::format!("register the fake: {e:?}"))?;
     let id = host
-        .spawn(
-            test_image("accel"),
-            &[b"accel", b"bench", b"m"],
-            true,
-            false,
-        )
+        .spawn(program!("accel"), &[b"accel", b"bench", b"m"], true, false)
         .expect("spawn");
     let terms = AccelTerms { models: 1, budget };
     if let Err(e) = host.grant_accel(id, 1, Rights::INFER, terms, b"m") {
@@ -101,7 +96,7 @@ pub(super) fn api_cache_writes() -> Result<u64, alloc::string::String> {
     files.host_input().map_err(|e| alloc::format!("{e:?}"))?;
     let source = host
         .spawn_with_files(
-            test_image("accel"),
+            program!("accel"),
             &[b"accel", b"hosted", b"m"],
             files,
             true,
@@ -207,7 +202,7 @@ pub(super) fn accel_sessions() -> Result<SessionFigures, alloc::string::String> 
     files.host_input().map_err(|e| format!("{e:?}"))?;
     let argv: [&[u8]; 3] = [b"accel", b"long", b"m"];
     let id = host
-        .spawn_with_files(test_image("accel"), &argv, files, true, false)
+        .spawn_with_files(program!("accel"), &argv, files, true, false)
         .expect("spawn");
     let mut cells = alloc::vec![id];
     let result = (|| {
@@ -314,7 +309,7 @@ pub(super) fn kv_shared() -> Result<(u64, u64), alloc::string::String> {
     files.host_input().map_err(|e| format!("{e:?}"))?;
     let argv: [&[u8]; 3] = [b"accel", b"long", b"m"];
     let id = host
-        .spawn_with_files(test_image("accel"), &argv, files, true, false)
+        .spawn_with_files(program!("accel"), &argv, files, true, false)
         .expect("spawn");
     let mut cells = alloc::vec![id];
     let mut snapshots = Vec::new();

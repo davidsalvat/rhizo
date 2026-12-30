@@ -13,7 +13,7 @@ pub(super) fn fork_and_templates() -> [u64; 4] {
     let mut host = Host::new();
     let big = host
         .spawn(
-            test_image("ballast"),
+            program!("ballast"),
             &[b"ballast", b"write", b"50"],
             true,
             false,
@@ -43,7 +43,7 @@ pub(super) fn fork_and_templates() -> [u64; 4] {
     drop(host);
     let mut host = Host::new();
     let hello = host
-        .spawn(test_image("hello"), &[b"hello"], true, false)
+        .spawn(program!("hello"), &[b"hello"], true, false)
         .expect("spawn");
     assert!(host.freeze(hello));
     let mut template = Vec::new();
@@ -76,7 +76,7 @@ pub(super) fn large_write_bytes() -> u64 {
     let mut host = Host::new();
     let template = host
         .spawn(
-            test_image("ballast"),
+            program!("ballast"),
             &[b"ballast", b"first", b"8"],
             true,
             false,
@@ -108,7 +108,7 @@ pub(super) fn large_write_bytes() -> u64 {
 pub(super) fn threads() -> (u64, u64) {
     let mut host = Host::new();
     let id = host
-        .spawn(test_image("threads"), &[b"threads", b"bench"], true, false)
+        .spawn(program!("threads"), &[b"threads", b"bench"], true, false)
         .expect("spawn threads");
     host.run(|h| h.finished(id).is_some());
     let done = host.finished(id).expect("ended");
@@ -152,7 +152,7 @@ pub(super) fn timer_error() -> u64 {
 /// template) that holds a 16 MiB file.
 pub(super) fn files() -> (u64, u64) {
     const RUNS: usize = 5 * ROUNDS;
-    let image = test_image("filer");
+    let image = program!("filer");
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
     let mut write_read = Vec::with_capacity(RUNS);
@@ -191,7 +191,7 @@ pub(super) fn copy_rewrites_files() -> u64 {
     const RUNS: usize = 3 * ROUNDS;
     let mut host = Host::new();
     let source = host
-        .spawn(test_image("hog"), &[b"hog", b"rewrites", b"4"], true, false)
+        .spawn(program!("hog"), &[b"hog", b"rewrites", b"4"], true, false)
         .expect("spawn");
     let quota = Quota {
         memory: 8 << 20,
@@ -250,7 +250,7 @@ pub(super) fn thread_end() -> u64 {
     let mut files = Fs::new();
     files.host_input().expect("standard input");
     let argv: &[&[u8]] = &[b"thread_ends", b"8"];
-    let image = test_image("thread_ends");
+    let image = program!("thread_ends");
     let id = host.spawn_with_files(image, argv, files, false, false);
     let id = id.expect("spawn");
     host.run(|h| h.waits(id));
@@ -286,13 +286,13 @@ pub(super) fn net() -> (u64, u64, u64) {
     for _ in 0..RUNS {
         let t0 = bench_clock();
         let id = host
-            .spawn(test_image("piper"), &[b"piper", trips], true, false)
+            .spawn(program!("piper"), &[b"piper", trips], true, false)
             .expect("spawn piper");
         host.run(|h| h.finished(id).is_some());
         pipe.push(ns(t0, bench_clock()) / PIPE_TRIPS);
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
-    let image = test_image("loopback");
+    let image = program!("loopback");
     let mut loopback = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         host.finished.clear();
@@ -494,7 +494,7 @@ fn wire_rtt(
     let ip = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
     let port = alloc::format!("{port}");
     let argv: [&[u8]; 5] = [b"loopback", b"ping", port.as_bytes(), b"100", ip.as_bytes()];
-    let image = test_image("loopback");
+    let image = program!("loopback");
     let mut samples = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         host.finished.clear();
@@ -550,7 +550,7 @@ fn wire_rtt(
 /// slower for it.
 pub(super) fn suspend_resume() -> [u64; 9] {
     const ROUNDS: usize = 7;
-    let image = test_image("ballast");
+    let image = program!("ballast");
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut samples: [Vec<u64>; 6] = Default::default();
     let mut bytes = 0;
@@ -722,12 +722,7 @@ fn track_fault() -> u64 {
 fn ballast_after_resume(host: &mut Host, mode: &[u8], tracked: bool) -> u64 {
     let crc = crate::arch::mem::crc32c;
     let id = host
-        .spawn(
-            test_image("ballast"),
-            &[b"ballast", mode, b"1"],
-            true,
-            false,
-        )
+        .spawn(program!("ballast"), &[b"ballast", mode, b"1"], true, false)
         .expect("spawn ballast");
     while host.output(id) != Some(b"filled\n") {
         host.step();
@@ -754,7 +749,7 @@ fn ballast_after_resume(host: &mut Host, mode: &[u8], tracked: bool) -> u64 {
 /// times (see [`robust`]), and its page-table frames.
 pub(super) fn hello_runs() -> (u64, u64, usize) {
     const RUNS: usize = 101;
-    let image = test_image("hello");
+    let image = program!("hello");
     let mut spawn_ns = Vec::with_capacity(RUNS);
     let mut run_ns = Vec::with_capacity(RUNS);
     let mut tables = 0;
@@ -797,7 +792,7 @@ pub(super) fn switch_same_pointer_ns() -> u64 {
 /// second a fork of the first with `same_domain`.
 fn yields_ns(mut host: Host, args: &[&[u8]], same_domain: bool) -> u64 {
     const YIELDS: u64 = 2000;
-    let image = test_image("yielder");
+    let image = program!("yielder");
     let mut rounds = [0u64; 5];
     for round in &mut rounds {
         let a = host
@@ -852,11 +847,13 @@ pub(super) fn switch_domains_ns() -> u64 {
     let mut host = Host::new();
     let mut rounds = [0u64; 5];
     for round in &mut rounds {
-        let mut spawn = |name: &'static str| {
-            host.spawn(test_image(name), &[name.as_bytes()], false, false)
-                .expect("spawn")
-        };
-        let (a, b, idle) = (spawn("yielder"), spawn("yielder"), spawn("idle"));
+        let mut spawn =
+            |image, name: &[u8]| host.spawn(image, &[name], false, false).expect("spawn");
+        let (a, b, idle) = (
+            spawn(program!("yielder"), b"yielder"),
+            spawn(program!("yielder"), b"yielder"),
+            spawn(program!("idle"), b"idle"),
+        );
         let quota = Quota {
             memory: 20 << 20,
             ..Quota::DEFAULT
@@ -886,12 +883,12 @@ pub(super) fn switch_1k_domains_ns() -> u64 {
     const DOMAINS: u32 = 1000;
     const TURNS: u32 = 4 * DOMAINS;
     let mut host = Host::new();
-    let mut spawn = |name: &'static str| {
-        host.spawn(test_image(name), &[name.as_bytes()], false, false)
-            .expect("spawn")
-    };
-    let (first, idle) = (spawn("yielder"), spawn("idle"));
-    (1..DOMAINS).for_each(|_| _ = spawn("yielder"));
+    let mut spawn = |image, name: &[u8]| host.spawn(image, &[name], false, false).expect("spawn");
+    let (first, idle) = (
+        spawn(program!("yielder"), b"yielder"),
+        spawn(program!("idle"), b"idle"),
+    );
+    (1..DOMAINS).for_each(|_| _ = spawn(program!("yielder"), b"yielder"));
     bounded(&mut host, first, 1);
     host.adopt(idle, first, child_spec(), rhizo_cap::Actor::Host)
         .expect("placed");
@@ -916,7 +913,7 @@ pub(super) fn switch_1k_domains_ns() -> u64 {
 pub(super) fn domain_share_pct() -> u64 {
     let mut host = Host::new();
     let spin = |host: &mut Host| {
-        host.spawn(test_image("spin"), &[b"spin"], false, false)
+        host.spawn(program!("spin"), &[b"spin"], false, false)
             .expect("spawn spin")
     };
     let root = spin(&mut host);
@@ -949,7 +946,7 @@ pub(super) fn domain_share_pct() -> u64 {
 /// exit, minus the same run with no yields, over the 4000 switches.
 pub(super) fn switch_fp_ns() -> u64 {
     const YIELDS: u64 = 2000;
-    let image = test_image("fp_regs");
+    let image = program!("fp_regs");
     let mut host = Host::new();
     let mut pair = |rounds: &[u8]| {
         let a = host
@@ -985,7 +982,7 @@ pub(super) fn syscall_ticks() -> u64 {
     let mut run = |n: &[u8]| {
         let argv: [&[u8]; 3] = [b"yielder", b"getpid", n];
         let id = host
-            .spawn(test_image("yielder"), &argv, false, false)
+            .spawn(program!("yielder"), &argv, false, false)
             .expect("spawn yielder");
         let t0 = bench_clock();
         host.run(|h| h.finished(id).is_some());
@@ -1046,14 +1043,14 @@ fn round_trips(
     input: bool,
 ) -> u64 {
     const RUNS: usize = 3 * ROUNDS;
-    let image = test_image("handles");
+    let image = program!("handles");
     let mut host = Host::new();
     // A cell that sends anywhere and holds everything, connected to
     // nothing: the tree has policies, so the check walks, and it finds
     // nothing (design D10 of `park-idle-cells`, the fast path).
     let policed = policed.then(|| {
         let c = host
-            .spawn(test_image("idle"), &[b"idle"], false, false)
+            .spawn(program!("idle"), &[b"idle"], false, false)
             .expect("spawn");
         let full = rhizo_cap::Egress::Full;
         host.set_policy(c, full.clone(), full, rhizo_cap::Actor::Host)
@@ -1066,7 +1063,7 @@ fn round_trips(
     });
     let mut asleep = Vec::new();
     if input {
-        let one = host.spawn(test_image("idle"), &[b"idle"], false, false);
+        let one = host.spawn(program!("idle"), &[b"idle"], false, false);
         asleep.push(one.expect("spawn"));
         while !host.asleep(asleep[0]) {
             host.step();
@@ -1121,7 +1118,7 @@ fn fill_input(host: &mut Host, id: u32) {
     let full = alloc::vec![b'x'; rhizo_fs::PIPE_CAP];
     assert!(matches!(host.input(id, Some(&full)), Some(Ok(()))));
     let argv: [&[u8]; 4] = [b"handles", b"input", b"full", b"more"];
-    let sender = host.spawn(test_image("handles"), &argv, true, false);
+    let sender = host.spawn(program!("handles"), &argv, true, false);
     let sender = sender.expect("spawn");
     let by = rhizo_cap::Actor::Host;
     host.grant(by, sender, id, rhizo_cap::Rights::INPUT, b"full")
@@ -1138,7 +1135,7 @@ fn fill_input(host: &mut Host, id: u32) {
 /// cells.
 pub(super) fn signals() -> [u64; 2] {
     let mut host = Host::new();
-    let image = test_image("signals");
+    let image = program!("signals");
     let mut raise = Vec::with_capacity(3 * ROUNDS);
     let mut rtt = Vec::with_capacity(3 * ROUNDS);
     for _ in 0..3 * ROUNDS {
@@ -1174,7 +1171,7 @@ pub(super) fn signals() -> [u64; 2] {
 /// translate the program anew, and the whole kernel has 60 s).
 pub(super) fn execs() -> u64 {
     let mut host = Host::new();
-    let image = test_image("replace");
+    let image = program!("replace");
     let mut run = |times: &[u8]| {
         host.finished.clear();
         let mut files = Fs::new();
@@ -1217,7 +1214,7 @@ fn signalled(host: &mut Host, cells: &[u32], sig: u8) -> u64 {
 pub(super) fn alarm_late() -> u64 {
     let mut host = Host::new();
     let args: &[&[u8]] = &[b"signals", b"bench-alarm"];
-    let id = host.spawn(test_image("signals"), args, true, false);
+    let id = host.spawn(program!("signals"), args, true, false);
     let id = id.expect("spawn");
     host.run(|h| h.finished(id).is_some());
     let output = &host.finished(id).expect("ended").output;
@@ -1290,7 +1287,7 @@ fn handle_passes(policed: bool) -> u64 {
 /// channel after it passed that end 100 times to another cell, which
 /// keeps the 100 grants derived from it; the median of [`ROUNDS`] rounds.
 fn revoke() -> u64 {
-    let image = test_image("handles");
+    let image = program!("handles");
     let mut host = Host::new();
     let mut samples = Vec::with_capacity(ROUNDS);
     for _ in 0..ROUNDS {
@@ -1332,7 +1329,7 @@ fn revoke() -> u64 {
 fn grant() -> u64 {
     const GRANTS: usize = 20 * ROUNDS;
     const KIDS: usize = 63;
-    let image = test_image("idle");
+    let image = program!("idle");
     let mut host = Host::new();
     let spawn = |host: &mut Host| host.spawn(image, &[b"idle"], false, false).expect("spawn");
     let root = spawn(&mut host);
@@ -1493,7 +1490,7 @@ pub(super) fn crowd() -> [u64; 6] {
     let mut host = Host::new();
     let idle = |host: &mut Host| {
         let id = host
-            .spawn(test_image("idle"), &[b"idle"], false, false)
+            .spawn(program!("idle"), &[b"idle"], false, false)
             .expect("spawn idle");
         while !host.waits(id) {
             host.step();
@@ -1610,7 +1607,7 @@ pub(super) fn promote_files() -> u64 {
     for _ in 0..ROUNDS {
         let mut host = Host::new();
         let mut idle = || {
-            host.spawn(test_image("idle"), &[b"idle"], true, false)
+            host.spawn(program!("idle"), &[b"idle"], true, false)
                 .expect("spawn")
         };
         let (parent, id) = (idle(), idle());

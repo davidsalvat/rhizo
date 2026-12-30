@@ -64,7 +64,7 @@ fn decoded_files(snapshot: &Snapshot) -> (Fs, u64) {
 )]
 pub fn cpython_files() -> Option<Fs> {
     static FILES: Global<Option<Fs>> = Global::new(None);
-    let bytes = test_image("cpython-files");
+    let bytes = program!("cpython-files");
     if bytes.is_empty() {
         return None;
     }
@@ -97,7 +97,7 @@ pub(super) fn published(bytes: &[u8]) -> Fs {
 )]
 pub fn dynamic_files() -> Option<Fs> {
     static FILES: Global<Option<Fs>> = Global::new(None);
-    decoded(&FILES, "dynamic-files")
+    decoded(&FILES, program!("dynamic-files"))
 }
 
 /// The files of the distribution's programs (`distro-files`: `ls`, `sort`,
@@ -111,7 +111,7 @@ pub fn dynamic_files() -> Option<Fs> {
     allow(dead_code, reason = "used by in-kernel tests")
 )]
 pub fn distro_files() -> Option<Fs> {
-    let bytes = test_image("distro-files");
+    let bytes = program!("distro-files");
     (!bytes.is_empty()).then(|| {
         let mut fs = Fs::decode(bytes).expect("xtask packs a valid file system");
         rhizo_files(&mut fs);
@@ -129,7 +129,7 @@ pub fn distro_files() -> Option<Fs> {
 )]
 pub fn packages_files() -> Option<Fs> {
     static FILES: Global<Option<Fs>> = Global::new(None);
-    decoded(&FILES, "packages-files")
+    decoded(&FILES, program!("packages-files"))
 }
 
 /// The files of Node.js (`node-files`: the official build, its interpreter
@@ -141,17 +141,16 @@ pub fn packages_files() -> Option<Fs> {
 )]
 pub fn node_files() -> Option<Fs> {
     static FILES: Global<Option<Fs>> = Global::new(None);
-    decoded(&FILES, "node-files")
+    decoded(&FILES, program!("node-files"))
 }
 
-/// The file system packed as test image `name`, decoded into `slot` the
+/// The file system packed as test image `bytes`, decoded into `slot` the
 /// first time; `None` when it was not packed.
 #[cfg_attr(
     not(any(feature = "ktest", feature = "bench-cell")),
     allow(dead_code, reason = "used by in-kernel tests and benchmarks")
 )]
-fn decoded(slot: &Global<Option<Fs>>, name: &str) -> Option<Fs> {
-    let bytes = test_image(name);
+fn decoded(slot: &Global<Option<Fs>>, bytes: &'static [u8]) -> Option<Fs> {
     if bytes.is_empty() {
         return None;
     }

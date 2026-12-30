@@ -26,7 +26,7 @@ pub(super) fn saves() -> Option<Holds> {
     let files = cpython_files()?;
     let mut host = Host::new();
     let id = host
-        .spawn_with_files(test_image("cpython"), &ARGV, files, true, false)
+        .spawn_with_files(program!("cpython"), &ARGV, files, true, false)
         .expect("spawn");
     host.run_to_pause(id, b"warm", Pause::Waits)
         .unwrap_or_else(|why| panic!("{why}"));

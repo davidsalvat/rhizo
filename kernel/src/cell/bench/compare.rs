@@ -166,10 +166,10 @@ pub(super) fn agent(host: &mut Host, argv: &[&[u8]], ready: &str) -> u32 {
 fn started(host: &mut Host, python: bool, argv: &[&[u8]], ready: &str) -> u32 {
     let (image, mut files) = match python {
         true => (
-            test_image("cpython"),
+            program!("cpython"),
             cpython_files().expect("CPython built (RHIZO_CPYTHON_SRC)"),
         ),
-        false => (test_image("agent_state"), no_files()),
+        false => (program!("agent_state"), no_files()),
     };
     files.host_input().expect("host input");
     let id = host

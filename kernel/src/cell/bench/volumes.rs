@@ -18,7 +18,7 @@ const CROWD: usize = 2 * COPIES;
 /// Runs a sleeping cell until `stop`: the host's run loop polls the disk.
 pub(super) fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
     let sleeper = host
-        .spawn(test_image("sleeper"), &[b"sleeper", b"20000"], false, false)
+        .spawn(program!("sleeper"), &[b"sleeper", b"20000"], false, false)
         .expect("spawn");
     host.run(stop);
     assert!(host.kill(sleeper), "over while the cell sleeps");
@@ -42,7 +42,7 @@ pub(super) fn grant(host: &mut Host, name: &[u8], id: u32, write: bool) -> u32 {
 
 /// Spawns a `volume` cell in the mode `argv` says.
 pub(super) fn volume_cell(host: &mut Host, argv: &[&[u8]]) -> u32 {
-    host.spawn(test_image("volume"), argv, true, false)
+    host.spawn(program!("volume"), argv, true, false)
         .expect("spawn")
 }
 
@@ -124,7 +124,7 @@ pub(super) fn volumes() -> Option<[u64; 4]> {
         .iter()
         .map(|name| {
             let id = host
-                .spawn(test_image("idle"), &[b"idle"], false, false)
+                .spawn(program!("idle"), &[b"idle"], false, false)
                 .expect("spawn");
             grant(&mut host, name, id, false);
             id
@@ -165,7 +165,7 @@ pub(super) fn fsync_busy() -> Option<u64> {
     grant(&mut host, b"bench0", cell, true);
     run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
     let beside = host
-        .spawn(test_image("spin"), &[b"spin"], false, false)
+        .spawn(program!("spin"), &[b"spin"], false, false)
         .expect("spawn");
     let t0 = bench_clock();
     host.run(|h| h.finished(cell).is_some());
