@@ -336,6 +336,13 @@ impl Meter {
         self.files.is_some()
     }
 
+    /// The pot of that data, for checks: which it is, and the frames in it.
+    pub fn file_pot(&self) -> Option<(usize, u64)> {
+        let pot = self.files.as_ref()?;
+        let frames = pot.0.load(Ordering::Relaxed) % FilePot::COPYING;
+        Some((Arc::as_ptr(pot) as usize, frames))
+    }
+
     /// Counts `blocks` of file data fewer, which the cell gave up and others
     /// still hold: as many as the pot has.
     pub fn gave_up_files(&self, blocks: u64) {
@@ -368,6 +375,16 @@ impl Meter {
     /// The cell goes on as `to`, whose files then are the cell's.
     pub fn hand_files(&mut self, to: &mut Self) {
         to.files = self.files.take();
+    }
+
+    /// The cell has copies of its own of what it shared with other cells, and
+    /// `blocks` that a template holds: it goes on with what the pot has for
+    /// those, and shares it with no cell.
+    pub fn part_files(&mut self, blocks: u64) {
+        if let Some(pot) = self.files.take() {
+            let kept = pot.take(blocks);
+            self.files = (kept > 0).then(|| Arc::new(FilePot(kept.into())));
+        }
     }
 
     /// The cell's files are gone, and others hold `blocks` of them: what the pot

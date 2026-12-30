@@ -977,6 +977,7 @@ fn measure_cells(
         let (mut switch_same_domain, mut switch_barrier) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
+        let mut promote_files = Vec::new();
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
         let (mut image_run, mut image_published) = (Vec::new(), Vec::new());
@@ -1194,6 +1195,9 @@ fn measure_cells(
                             v.push(ns as f64 / 1000.0);
                         }
                     }
+                    if let Some(ns) = field("rhizo-promote", "files_ns") {
+                        promote_files.push(ns as f64 / 1000.0);
+                    }
                     for (v, key) in viewed.iter_mut().zip(VIEW_KEYS) {
                         if let Some(ns) = field("rhizo-view", key) {
                             v.push(ns as f64 / 1000.0);
@@ -1346,6 +1350,7 @@ fn measure_cells(
             ("cell.crowded_resume_us", "us", crowd_resume),
             ("cell.crowded_end_us", "us", crowd_end),
             ("cell.crowded_move_us", "us", crowd_move),
+            ("cell.promote_files_us", "us", &mut promote_files),
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
