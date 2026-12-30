@@ -678,3 +678,50 @@ fn held_directories_stay_while_shared() {
         assert_eq!((record.strong_count(), tables.strong_count()), (0, 0));
     }
 }
+
+/// Held, what copies share of the pipes, counters and `epoll` instances of a
+/// cell that is gone stays for the last copy too: it copies what it changes.
+#[test]
+fn held_objects_stay_while_shared() {
+    for first_does in ["nothing", "changes", "ends"] {
+        let mut source = Fs::new();
+        let (_, pipe) = source.pipe(false, false).unwrap();
+        source.write_pipe(pipe, b"unread").unwrap();
+        let event = source.eventfd(1, false, false, false).unwrap();
+        let epoll = source.epoll_create(false).unwrap();
+        let change = |fs: &mut Fs| {
+            fs.unasked(|fs| {
+                fs.write_pipe(pipe, b"more").unwrap();
+                fs.write_event(event, 1).unwrap();
+                fs.epoll_ctl(epoll, EpollOp::Add, event, 1, 0).unwrap();
+            });
+        };
+        let mut copies = [source.clone(), source.clone()];
+        for fs in &mut copies {
+            fs.own();
+            fs.unasked(|fs| fs.write_file(b"/new", b"x").unwrap());
+        }
+        let objects = |fs: &Fs| -> Vec<_> {
+            let there = fs.objects.iter().flatten();
+            there.map(Arc::downgrade).collect()
+        };
+        let before = objects(&source);
+        assert_eq!(before.len(), 3);
+        let (mut held, _) = source.leave_shared();
+        let [mut first, mut last] = copies;
+        match first_does {
+            "changes" => change(&mut first),
+            "ends" => first = Fs::new(),
+            _ => {}
+        }
+        assert!(held.are_shared());
+        change(&mut last);
+        for (new, old) in objects(&last).iter().zip(&before) {
+            assert!(!new.ptr_eq(old), "{first_does}: a copy of it");
+            assert!(old.strong_count() > 0, "{first_does}: which stays");
+        }
+        drop((first, last));
+        assert!(!held.are_shared());
+        assert!(before.iter().all(|old| old.strong_count() == 0));
+    }
+}
