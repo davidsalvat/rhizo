@@ -58,8 +58,9 @@ fn talk(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
     (lines.collect::<Vec<_>>().join("\n"), seen)
 }
 
-/// An agent with `tools` talks with `input` to a server that takes one connection per script:
-/// what the agent printed and the requests of each connection.
+/// An agent with `tools` talks with `input` to a server that takes one
+/// connection per script: what the agent printed and the requests of each
+/// connection.
 fn talk_raw(
     input: &str,
     tools: &'static [Tool],
@@ -274,7 +275,7 @@ fn tools_run_and_their_errors_are_results() {
 /// `text` as a JSON string.
 fn rhizo_text(text: &str) -> String {
     let mut out = Vec::new();
-    rhizo_chat::json::write_text(&mut out, text.as_bytes());
+    write_text(&mut out, text.as_bytes());
     String::from_utf8(out).expect("ASCII")
 }
 
@@ -392,7 +393,7 @@ fn without_tools_the_model_is_told_of_none() {
     let answers = vec![
         say(r#""hello""#),
         call(r#""list_dir""#, r#""{\"path\": \"/\"}""#),
-        say(&json_text(inline)),
+        say(&rhizo_text(inline)),
     ];
     let (out, seen) = talk_raw("one\ntwo\n", &[], vec![answers]);
     let shown: Vec<_> = out.lines().filter(|l| !l.starts_with('\x1e')).collect();
@@ -409,11 +410,4 @@ fn without_tools_the_model_is_told_of_none() {
         let system = String::from_utf8_lossy(system.expect("a system prompt")).into_owned();
         assert!(system.contains("no tools"), "{system}");
     }
-}
-
-/// `text` as a JSON string.
-fn json_text(text: &str) -> String {
-    let mut out = Vec::new();
-    write_text(&mut out, text.as_bytes());
-    String::from_utf8(out).expect("ASCII")
 }

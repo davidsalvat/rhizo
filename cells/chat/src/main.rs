@@ -1,5 +1,5 @@
-//! `chat URL MODEL [no-tools]`: the agent on its standard input and output. It ends
-//! at the end of its input.
+//! `chat URL MODEL [no-tools]`: the agent on its standard input and output.
+//! It ends at the end of its input.
 
 #![forbid(unsafe_code)]
 

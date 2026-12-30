@@ -289,8 +289,8 @@ fn take(of: &mut Json, name: &str) -> Option<Json> {
 }
 
 /// The call a model wrote into its text instead of `tool_calls`: the first
-/// JSON object that names one of `offered` and has an object for arguments. Each `{`
-/// may start one, so what the search reads in all is bounded.
+/// JSON object that names one of `offered` and has an object for arguments.
+/// Each `{` may start one, so what the search reads in all is bounded.
 fn text_call(text: &[u8], offered: &[Tool]) -> Option<Json> {
     if offered.is_empty() {
         return None;
