@@ -40,21 +40,25 @@ pub fn bench(console: &mut impl Console) {
     use core::fmt::Write;
     #[cfg(feature = "profile")]
     return profiled(console);
-    // The Node.js kernel measures Node.js only (its VM has the memory).
-    if cfg!(feature = "node") {
-        let _ = match node(false) {
-            Some((cold, warm, _)) => writeln!(
-                rhizo_hal::ConsoleWriter(console),
-                "rhizo-node cold_ns={cold} warm_ns={warm}"
-            ),
-            None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-node not packed"),
+    // The Node.js kernel measures Node.js only (its VM has the memory), with
+    // `--jitless`, then with its JIT (change `node-jit`), and Bun's the
+    // program it compiled.
+    if cfg!(any(feature = "node", feature = "bun")) {
+        let runtimes: &[(&str, Measure)] = match cfg!(feature = "bun") {
+            true => &[("bun", bun)],
+            false => &[("node", || node(false)), ("node-jit", || node(true))],
         };
-        // With its JIT (change `node-jit`).
-        if let Some((cold, warm, flips)) = node(true) {
-            let _ = writeln!(
-                rhizo_hal::ConsoleWriter(console),
-                "rhizo-node-jit cold_ns={cold} warm_ns={warm} flips={flips}"
-            );
+        for (name, measure) in runtimes {
+            let mut out = rhizo_hal::ConsoleWriter(&mut *console);
+            let _ = match measure() {
+                Some(m) => writeln!(
+                    out,
+                    "rhizo-{name} cold_ns={} warm_ns={} flips={} advice_bytes={} \
+                     cell_bytes={} copies_bytes={}",
+                    m.cold, m.warm, m.flips, m.looked, m.cell, m.copies
+                ),
+                None => writeln!(out, "rhizo-{name} not packed"),
+            };
         }
         return;
     }
@@ -438,6 +442,11 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-file make_ns={}",
         make_file()
+    );
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-thread end_ns={}",
+        thread_end()
     );
     // By the cell's own clock, so in timed runs only.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {

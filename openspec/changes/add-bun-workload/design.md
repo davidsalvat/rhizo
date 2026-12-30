@@ -94,14 +94,18 @@ not stand in for it: a cell could run memory it never asked to execute.
 
 ## D5. Builds
 
-npm's `@oven/bun-linux-x64` and `@oven/bun-linux-aarch64` 1.5.0, pinned by
-hash. The normal x86_64 build runs although cells have no AVX.
+npm's `@oven/bun-linux-x64` 1.5.0, pinned by hash. The normal build runs
+although cells have no AVX. AArch64 is frozen (`freeze-aarch64`): its build is
+not pinned, and there the step says that it did not run.
 
-`bun compile` refuses to build for another platform. `xtask` compiles the
-demo only where the host has the cells' architecture, as it packs the
-distribution's programs: CI's AArch64 runners build their own, and elsewhere
-the compiled program's tests say that they did not run. The build with a JIT
-is packed on any host.
+`bun compile` refuses to build for another platform, so `xtask` compiles the
+demo only on an x86_64 Linux host. No two builds of one script are the same
+bytes (each has a build id), so `xtask` keeps the first one of each text of the
+script: otherwise every run would build the kernels again.
+
+The test kernel holds the compiled program and Bun itself, the benchmark
+kernel the compiled program only. No other kernel holds either: outside tests a
+runtime is an image (`rhizo run --image`), not part of the kernel.
 
 ## D6. Part of a 2 MiB page
 
@@ -230,7 +234,9 @@ holds more. That comes with backing on first touch (D4). The price is time:
 the call writes the whole range, or reads it, where Linux only frees the pages
 in use. Each thread that ends on glibc's default stack pays it, for 8 MiB: an
 estimated half a millisecond on a real CPU (writing 8 MiB took 0.41 ms and
-reading it 0.50 ms on the development machine, outside the kernel). A program
+reading it 0.50 ms on the development machine, outside the kernel). On the
+benchmarks' machines a warm turn of Node.js, which ends five threads, took 1.4
+to 2.1 ms more, 27 to 35 %; `mark-zero-pages` takes most of it back. A program
 that reads old bytes where Linux gives zeros is wrong, and that is not kept for
 this cost. Backing on first touch (D4) takes it away, and brings the metric
 that shows it.

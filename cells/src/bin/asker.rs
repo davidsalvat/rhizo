@@ -698,6 +698,130 @@ fn programs() -> i32 {
     }
 }
 
+/// Asks for child `label` with `mib` MiB and as many sockets that runs this
+/// program, `/asker`, in `role`, and prints the error.
+fn asker_in(k: usize, role: &[u8], label: &[u8], mib: u64) {
+    let mut p = Payload::new();
+    p.u8(2).bytes(b"/asker").u32(2).bytes(b"asker").bytes(role);
+    child(&mut p, label, mib, 0, false, false, false);
+    line(b"program", ask(k, SPAWN, p.get(), &[]).0);
+}
+
+fn write_data() {
+    static DATA: [u8; 4096] = [7; 4096];
+    let path = c"/data".as_ptr() as usize;
+    let fd = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR | 0x40, 0o600, 0, 0]);
+    check(fd >= 0, "make a file");
+    for _ in 0..512 {
+        let wrote = write(fd as usize, &DATA);
+        check(wrote == DATA.len() as isize, "room for it");
+    }
+    syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+}
+
+fn unlink_data() -> isize {
+    let path = c"/data".as_ptr() as usize;
+    syscall(UNLINKAT, [AT_FDCWD, path, 0, 0, 0, 0])
+}
+
+/// As often as its second argument says: writes 2 MiB to `/data`, asks for a
+/// child with the MiB its first says, in the role its third names, and
+/// deletes the file, unless a fourth has it kept.
+fn rounds() -> i32 {
+    let number = |n: usize| arg(n).map_or(0, rhizo_cells::number);
+    let k = kernel_now();
+    for n in 0..number(3) as u8 {
+        write_data();
+        asker_in(
+            k,
+            arg(4).unwrap_or(b"stays"),
+            &[b'p', b'0' + n],
+            number(2) as u64,
+        );
+        if arg(5).is_none() {
+            check(unlink_data() == 0, "delete it");
+        }
+    }
+    print(b"rounds over\n");
+    stays()
+}
+
+fn stays() -> ! {
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+}
+
+/// Deletes `/data` once the host gave it a file `/go`.
+fn drops() -> ! {
+    let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
+    while syscall(nr::OPENAT, go) < 0 {
+        rhizo_cells::sleep_ns(1_000_000);
+    }
+    check(unlink_data() == 0, "delete it");
+    print(b"dropped\n");
+    stays()
+}
+
+/// Writes 2 MiB to `/data`, then asks for a child that runs this program each
+/// time it is woken: three times as it should be, three times each with more
+/// descendants than it may have, with rights it does not hold on a channel, and
+/// with two things under one label, and then as it should be again.
+fn late() -> ! {
+    let k = kernel_now();
+    let (_, ends, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+    write_data();
+    print(b"wrote\n");
+    for n in 0.. {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let (cells, pass, up) = match n / 3 {
+            1 => (99, None, false),
+            2 => (0, Some(!0), false),
+            3 => (0, Some(SEND), true),
+            _ => (0, None, false),
+        };
+        let mut p = Payload::new();
+        p.u8(2)
+            .bytes(b"/asker")
+            .u32(2)
+            .bytes(b"asker")
+            .bytes(b"stays");
+        p.bytes(b"late")
+            .u64(4 << 20)
+            .u64(u64::MAX)
+            .u32(4)
+            .u32(cells);
+        // As `child` has them, to the handles passed.
+        p.u8(0).u8(0).u8(0).u8(0).u32(pass.is_some() as u32);
+        if let Some(rights) = pass {
+            p.u8(0).u8(0).u16(rights).bytes(b"one");
+        }
+        match up {
+            true => p.u8(1).u16(SEND | RECEIVE).bytes(b"one"),
+            false => p.u8(0),
+        };
+        let fds = &ends[..pass.is_some() as usize];
+        line(b"program", ask(k, SPAWN, p.get(), fds).0);
+    }
+    stays()
+}
+
+/// Asks for two children of its own, once it has a kernel endpoint: one with
+/// less memory than `/data` takes, and one with more.
+fn parents() -> ! {
+    let path = c"/run/rhizo/kernel".as_ptr() as usize;
+    let k = loop {
+        match syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR, 0, 0, 0]) {
+            k if k >= 0 => break k as usize,
+            _ => rhizo_cells::sleep_ns(1_000_000),
+        }
+    };
+    asker_in(k, b"stays", b"small", 1);
+    asker_in(k, b"stays", b"large", 3);
+    print(b"parent\n");
+    stays()
+}
+
 /// Full of memory, asks for a child each time it is woken.
 fn retry() -> i32 {
     let k = kernel_now();
@@ -1974,6 +2098,11 @@ fn main() -> i32 {
         Some(b"once") => once(),
         Some(b"root") => root(),
         Some(b"programs") => programs(),
+        Some(b"rounds") => rounds(),
+        Some(b"stays") => stays(),
+        Some(b"drops") => drops(),
+        Some(b"late") => late(),
+        Some(b"parents") => parents(),
         Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
         Some(b"busy") => busy(),

@@ -153,8 +153,8 @@ impl Tables {
         access: u32,
     ) -> Result<Fd> {
         // As on Linux, nothing is made or emptied without a descriptor for it.
-        if (flags.create || flags.truncate) && !self.fds_free(1) {
-            return Err(Error::TooManyFiles);
+        if flags.create || flags.truncate {
+            self.may_open(1)?;
         }
         let path = &*self.plain(dirfd, path, flags.follow(path))?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
@@ -215,7 +215,7 @@ impl Tables {
         if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
-        if (flags.write || flags.truncate) && self.own.program == Some(ino) {
+        if (flags.write || flags.truncate) && self.runs(ino) {
             return Err(Error::TextBusy);
         }
         if flags.truncate && flags.write {
@@ -238,9 +238,7 @@ impl Tables {
                 _ => {}
             }
         }
-        let desc = self.new_desc(Target::Inode(ino), access);
-        self.new_fd(desc, 0, false)
-            .inspect_err(|_| self.free_desc(desc))
+        self.open_target(Target::Inode(ino), access, false)
     }
 
     /// Opens, read only, a new file holding `data`
@@ -253,12 +251,9 @@ impl Tables {
             links: 0,
             node: Node::File(File::default()),
         })?;
-        let desc = self.new_desc(Target::Inode(ino), flags);
-        let Ok(fd) = self.new_fd(desc, 0, false) else {
-            self.free_desc(desc);
-            self.maybe_free(ino);
-            return Err(Error::TooManyFiles);
-        };
+        let fd = self
+            .open_target(Target::Inode(ino), flags, false)
+            .inspect_err(|_| self.maybe_free(ino))?;
         for (i, block) in data.chunks(BLOCK).enumerate() {
             let written = self.write_with(fd, (i * BLOCK) as u64, block.len(), |dst| {
                 dst.copy_from_slice(block);
@@ -581,7 +576,11 @@ impl Tables {
     /// `getcwd`: the absolute path of the working directory; `NameTooLong`
     /// if it takes [`PATH_MAX`] bytes or more, the zero byte at its end
     /// counted.
+    /// `NotFound` if another process removed it.
     pub fn getcwd(&self) -> Result<Vec<u8>> {
+        if self.inode(self.own.cwd).links == 0 {
+            return Err(Error::NotFound);
+        }
         let mut path = self.path_of(self.own.cwd)?;
         match self.view_cwd().transpose()? {
             Some(inside) if inside != b"/" && path == b"/" => return Ok(inside),

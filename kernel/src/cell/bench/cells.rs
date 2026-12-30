@@ -242,6 +242,29 @@ pub(super) fn make_file() -> u64 {
     bench_ns(made).unwrap_or(0) / 16
 }
 
+/// `cell.thread_end`: a thread made, run and ended in a copy of a template,
+/// with the advice glibc gives on its stack as it ends, the mean of 8 (change
+/// `mark-zero-pages`). The host runs until it has marked the template.
+pub(super) fn thread_end() -> u64 {
+    let mut host = Host::new();
+    let mut files = Fs::new();
+    files.host_input().expect("standard input");
+    let argv: &[&[u8]] = &[b"thread_ends", b"8"];
+    let image = test_image("thread_ends");
+    let id = host.spawn_with_files(image, argv, files, false, false);
+    let id = id.expect("spawn");
+    host.run(|h| h.waits(id));
+    assert!(host.freeze(id));
+    host.run(|h| h.zeros_marked());
+    let copy = host.spawn_from_template(id, false, false).expect("copy");
+    assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+    let t0 = bench_clock();
+    host.run(|h| h.finished(copy).is_some());
+    let took = bench_clock() - t0;
+    assert_eq!(host.finished[0].ending, Ending::Exit(0), "every thread ran");
+    bench_ns(took).unwrap_or(0) / 8
+}
+
 /// Robust figures (see [`robust`]) of the time per round trip: `piper`
 /// writing one byte into a pipe and reading it back, and the two threads
 /// of a `loopback pair` cell exchanging a 64-byte message over TCP on
