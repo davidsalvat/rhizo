@@ -7,6 +7,7 @@ pub(super) const MAP_PRIVATE: u64 = 0x02;
 pub(super) const MAP_FIXED: u64 = 0x10;
 
 pub(super) const MAP_ANONYMOUS: u64 = 0x20;
+pub(super) const MADV_DONTNEED: u64 = 4;
 
 pub(super) const PROT_WRITE: u64 = 2;
 
@@ -438,6 +439,7 @@ pub(super) fn cut_ends<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: 
         for at in [addr, end] {
             let inside = if at == addr { at } else { at - 1 };
             if !at.is_multiple_of(LARGE_PAGE_SIZE)
+                && cx.pager.is_pending(inside)
                 && let Paged::NoMemory(PageSize::Large) =
                     cx.pager.page_in(&cx.pt, cx.mem, inside, false)
             {
@@ -531,7 +533,55 @@ pub(super) fn take_away<
     }
 }
 
-/// `madvise`: advice is taken and ignored, except `MADV_WIPEONFORK` and
+/// `madvise(MADV_DONTNEED)` (design D8 of `add-bun-workload`): the pages of
+/// anonymous memory in `addr..addr + len` read as zero afterwards. The first
+/// page of a file is the answer (`EINVAL`), as is one there is no memory to
+/// replace (`ENOMEM`): both keep their bytes. Addresses with no page stay so.
+pub(super) fn dontneed<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    [addr, len, ..]: [u64; 6],
+    before: Option<u64>,
+) -> Turn {
+    let end = addr.checked_add(len).map(|e| align_up(e, FRAME_SIZE));
+    let Some(end) = end.filter(|_| addr.is_multiple_of(FRAME_SIZE)) else {
+        return Turn::Done(-EINVAL);
+    };
+    if len == 0 {
+        return Turn::Done(0);
+    }
+    if addr < USER_START || end > USER_END {
+        return Turn::Done(-ENOMEM);
+    }
+    let mut at = part_start(addr, before.unwrap_or(0));
+    // Also when it goes on, as in `unmap_parts`.
+    if cut_ends(cx, at, end.saturating_sub(at)).is_err() {
+        return Turn::Done(-ENOMEM);
+    }
+    while at < end {
+        let to = part_end(at, end);
+        while at < to {
+            if cx.pager.is_pending(at)
+                && let Paged::NoMemory(_) = cx.pager.page_in(&cx.pt, cx.mem, at, false)
+            {
+                return Turn::Done(-ENOMEM);
+            }
+            at = match cx.pt.zero_page(cx.mem, cx.frames, cx.tlb, at) {
+                Ok(Some(size)) => at + size.bytes(),
+                Ok(None) if cx.pt.is_file(cx.mem, at) => return Turn::Done(-EINVAL),
+                Ok(None) if cx.pager.has_pending() => at + FRAME_SIZE,
+                Ok(None) => cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE),
+                Err(_) => return Turn::Done(-ENOMEM),
+            };
+        }
+        if at < end && cx.services.wanted(cell.id) {
+            return Turn::Cut(parts_from(addr, at));
+        }
+    }
+    Turn::Done(0)
+}
+
+/// `madvise`: other advice is taken and ignored, except `MADV_WIPEONFORK` and
 /// `MADV_KEEPONFORK` (design D22 of `add-cell-hierarchy`), which add the
 /// cell's memory in `addr..addr + len` to its wipe ranges, which read as
 /// zero in every copy of the cell, or take it out. Below a cell's first

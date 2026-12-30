@@ -483,6 +483,11 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         self.pending.is_some()
     }
 
+    fn is_pending(&self, addr: u64) -> bool {
+        let owed = |(virt, size, _): (u64, PageSize, u64)| virt..virt + size.bytes();
+        self.pending.is_some_and(|page| owed(page).contains(&addr))
+    }
+
     fn wx(&mut self) -> Option<&mut WxRanges> {
         Some(&mut self.wx)
     }
@@ -2696,6 +2701,159 @@ fn madvise_tells_that_the_lowest_pages_are_unmapped() {
     assert_eq!(w.call(MADVISE, &[0, 0, MADV_NORMAL]).0, 0, "no pages");
 }
 
+/// `MADV_DONTNEED` (spec `linux-abi`, change `add-bun-workload`): the pages
+/// of the range read zero, with their permissions and frames, also in the
+/// middle of 2 MiB pages, and those beside it keep their bytes.
+#[test]
+fn madvise_dontneed_gives_zeros() {
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    let len = 4 << 20;
+    let at = w.call(MMAP, &[0, len, 3, anon, u64::MAX, 0]).0 as u64;
+    let end = at + len;
+    let fill = |w: &mut World| {
+        for page in (at..end).step_by(FRAME_SIZE as usize) {
+            w.poke(page, b"full");
+        }
+    };
+    fill(&mut w);
+    let ro = at + 3 * FRAME_SIZE;
+    assert_eq!(w.call(226, &[ro, FRAME_SIZE, 1]).0, 0);
+    let (first, inner) = (at + FRAME_SIZE, len - 2 * FRAME_SIZE);
+    let held = {
+        // Its two ends split the 2 MiB pages: no more frames after that.
+        assert_eq!(w.call(MADVISE, &[first, inner, MADV_DONTNEED]).0, 0);
+        w.frames.outstanding()
+    };
+    for round in 0..2 {
+        for page in (at..end).step_by(FRAME_SIZE as usize) {
+            let full = page == at || page == end - FRAME_SIZE;
+            let expected = if full { b"full" } else { &[0; 4] };
+            assert_eq!(w.peek(page, 4), expected, "{page:#x}, round {round}");
+            let flags = w.pt().translate(&w.mem, page).unwrap().flags;
+            assert_eq!(flags.is_writable(), page != ro, "{page:#x}");
+            if page != ro {
+                w.poke(page, b"full");
+            }
+        }
+        // Part of a page counts whole, as on Linux.
+        let r = w.call(MADVISE, &[first, inner - 1, MADV_DONTNEED]).0;
+        assert_eq!(r, 0);
+        assert_eq!(w.frames.outstanding(), held, "no memory taken");
+    }
+}
+
+/// The ranges `MADV_DONTNEED` refuses, and the addresses without a page it
+/// passes over. A file's page keeps its bytes, copied on write or not.
+#[test]
+fn madvise_dontneed_refuses_files_and_skips_holes() {
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    w.fs.put_file(b"/f", &[b'F'; 8192]).unwrap();
+    let read = rhizo_fs::OpenFlags {
+        read: true,
+        ..Default::default()
+    };
+    let fd = u64::from(w.fs.open(None, b"/f", read, 0).unwrap());
+    let file = w.call(MMAP, &[0, 8192, 3, MAP_PRIVATE, fd, 0]).0 as u64;
+    w.poke(file, b"mine");
+    for page in [file, file + FRAME_SIZE] {
+        let r = w.call(MADVISE, &[page, FRAME_SIZE, MADV_DONTNEED]).0;
+        assert_eq!(r, -EINVAL);
+    }
+    assert_eq!(w.peek(file, 5), b"mineF");
+    assert_eq!(w.peek(file + FRAME_SIZE, 2), b"FF");
+
+    // A page, a gigabyte with nothing in it, a page.
+    let hole = 1 << 30;
+    let at = w.call(MMAP, &[0, hole, 0, anon, u64::MAX, 0]).0 as u64;
+    let last = at + hole - FRAME_SIZE;
+    for page in [at, last] {
+        assert_eq!(w.call(226, &[page, FRAME_SIZE, 3]).0, 0);
+        w.poke(page, b"full");
+    }
+    assert_eq!(w.call(MADVISE, &[at, hole, MADV_DONTNEED]).0, 0);
+    assert_eq!((w.peek(at, 4), w.peek(last, 4)), (vec![0; 4], vec![0; 4]));
+    assert!(w.pt().translate(&w.mem, at + FRAME_SIZE).is_none());
+
+    // A write-or-execute page: zeros, and writing again.
+    let code = w.call(MMAP, &[0, 8192, 3, anon, u64::MAX, 0]).0 as u64;
+    w.poke(code, b"code");
+    assert_eq!(w.call(226, &[code, 8192, 7]).0, 0);
+    let run = w.pt().resolve_exec(&mut w.mem, &mut w.frames, code);
+    assert_eq!(run, Ok(true));
+    assert_eq!(w.call(MADVISE, &[code, 8192, MADV_DONTNEED]).0, 0);
+    let t = w.pt().translate(&w.mem, code).unwrap();
+    assert!(t.flags.contains(space::WX_WRITING) && !t.flags.is_executable());
+    assert_eq!(w.peek(code, 4), [0; 4]);
+
+    let refused = [
+        (at + 8, FRAME_SIZE, -EINVAL),
+        (at, u64::MAX - 8, -EINVAL),
+        (0, FRAME_SIZE, -ENOMEM),
+        (USER_END, FRAME_SIZE, -ENOMEM),
+        (0xffff_8000_0000_0000, FRAME_SIZE, -ENOMEM),
+        (at, 0, 0),
+    ];
+    for (addr, len, expected) in refused {
+        let r = w.call(MADVISE, &[addr, len, MADV_DONTNEED]).0;
+        assert_eq!(r, expected, "{addr:#x} {len:#x}");
+    }
+}
+
+/// A page still in a lazily resumed cell's snapshot is brought in and zeroed,
+/// or keeps its bytes where there is no memory for it. What was never there,
+/// of a write-or-execute range too, stays out of memory.
+#[test]
+fn madvise_dontneed_of_a_page_still_to_restore() {
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    let len = 4 * FRAME_SIZE;
+    let at = w.call(MMAP, &[0, len, 7, anon, u64::MAX, 0]).0 as u64;
+    let (page, frame) = (at + FRAME_SIZE, 5 << 30);
+    w.pager.backing = true;
+    w.pager.pending = Some((page, PageSize::Small, frame));
+    w.pager.short = 1;
+    w.mem.write_u64(frame, 7);
+    assert_eq!(w.call(MADVISE, &[at, len, MADV_DONTNEED]).0, -ENOMEM);
+    assert!(w.pager.pending.is_some());
+    assert_eq!(w.call(MADVISE, &[at, len, MADV_DONTNEED]).0, 0);
+    assert_eq!(w.mem.read_u64(frame), 0);
+    for i in 0..4 {
+        let there = w.translate(at + i * FRAME_SIZE).is_some();
+        assert_eq!(there, i == 1, "page {i}");
+    }
+}
+
+/// A fork's `MADV_DONTNEED` is the fork's alone (spec `linux-abi`), with 4 KiB
+/// and 2 MiB pages; without memory for a page of its own it is refused, and
+/// the fork still reads what was there.
+#[test]
+fn madvise_dontneed_leaves_a_fork_its_bytes() {
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    let len = LARGE_PAGE_SIZE + FRAME_SIZE;
+    let at = w.call(MMAP, &[0, len, 3, anon, u64::MAX, 0]).0 as u64;
+    let pages = || (at..at + len).step_by(FRAME_SIZE as usize);
+    pages().for_each(|page| w.poke(page, b"full"));
+    let child = w.pt().fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    let held = w.frames.outstanding();
+    let limit = core::mem::replace(&mut w.frames.limit, held);
+    let r = w.call(MADVISE, &[at, len, MADV_DONTNEED]).0;
+    assert_eq!(r, -ENOMEM);
+    assert!(pages().all(|page| w.peek(page, 4) == b"full"));
+    w.frames.limit = limit;
+    assert_eq!(w.call(MADVISE, &[at, len, MADV_DONTNEED]).0, 0);
+    for page in pages() {
+        assert_eq!(w.peek(page, 4), [0; 4], "{page:#x}");
+        let mut other = [0; 4];
+        memory::copy_from(&child, &w.mem, page, &mut other).unwrap();
+        assert_eq!(&other, b"full", "the fork's {page:#x}");
+        w.poke(page, b"mine");
+    }
+    space::destroy(child, &mut w.mem, &mut w.frames);
+}
+
 /// `MADV_WIPEONFORK` marks mapped memory and `MADV_KEEPONFORK` unmarks it
 /// (design D22 of `add-cell-hierarchy`); `munmap` and `MAP_FIXED` take
 /// their part out, `mprotect` keeps it. Addresses not mapped are refused
@@ -2706,7 +2864,7 @@ fn wipeonfork_marks_and_keeponfork_unmarks() {
     let mut w = World::new(Arch::Aarch64);
     let anon = MAP_ANONYMOUS | MAP_PRIVATE;
     let at = w.call(MMAP, &[0, 4 * FRAME_SIZE, 3, anon, u64::MAX, 0]).0 as u64;
-    assert_eq!(w.call(MADVISE, &[at, 4 * FRAME_SIZE, 4]).0, 0, "DONTNEED");
+    assert_eq!(w.call(MADVISE, &[at, 4 * FRAME_SIZE, 0]).0, 0, "NORMAL");
     assert_eq!(w.pager.wx.wiped(), &[]);
     assert_eq!(w.call(MADVISE, &[at, 100, MADV_WIPEONFORK]).0, 0);
     assert_eq!(w.pager.wx.wiped(), &[(at, at + FRAME_SIZE)], "whole pages");

@@ -262,6 +262,13 @@ impl<F: EntryFormat> World<F> {
         true
     }
 
+    /// Zeros the page at `virt`; whether there was one to zero.
+    fn zero(&mut self, pt: &PageTable<F>, virt: u64) -> Result<bool, MapError> {
+        let tlb = &mut RecordingTlb::default();
+        pt.zero_page(&mut self.mem, &mut self.frames, tlb, virt)
+            .map(|size| size.is_some())
+    }
+
     /// The page `virt` lies in.
     fn page(&self, pt: &PageTable<F>, virt: u64) -> u64 {
         let t = pt.translate(&self.mem, virt).unwrap();
@@ -1288,6 +1295,84 @@ fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
     assert_eq!(mem.read_u64(page.phys), 77, "its write was kept");
 }
 
+/// A 2 MiB page zeroed by one of its two holders (design D8 of
+/// `add-bun-workload`): by a new whole one, by 4 KiB parts when none is
+/// free, or not at all without memory, and the other reads what it did.
+fn a_shared_large_page_zeroed<F: EntryFormat>() {
+    let ends = [LARGE, LARGE + 0x1f_f000];
+    for no_large in [false, true] {
+        let mut w = World::<F>::new();
+        let parent = w.table();
+        w.map(&parent, LARGE, PageSize::Large, RW);
+        assert!(ends.iter().all(|&at| w.write(&parent, at, at)));
+        let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+        w.frames.no_large = no_large;
+        if no_large {
+            for budget in 0..4 {
+                w.frames.budget = Some(budget);
+                if w.zero(&child, LARGE).is_ok() {
+                    assert!(budget > 0);
+                    break;
+                }
+                assert!(ends.iter().all(|&at| w.read(&child, at) == at), "{budget}");
+            }
+            w.frames.budget = None;
+        }
+        for i in 0..512 {
+            assert_eq!(w.zero(&child, LARGE + i * 0x1000), Ok(true));
+        }
+        for at in ends {
+            let size = child.translate(&w.mem, at).unwrap().size;
+            assert_eq!(size == PageSize::Small, no_large);
+            assert_eq!((w.read(&child, at), w.read(&parent, at)), (0, at));
+            assert!(w.write(&child, at, 7));
+        }
+        for pt in [parent, child] {
+            pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+        }
+        assert_eq!(w.frames.live(), 0);
+    }
+}
+
+/// Zeroed, a clean page is no longer clean, a kept one no longer kept but
+/// still read-only, and a running write-or-execute page is writing, flushed;
+/// alone they keep their frames.
+fn zeroed_pages_lose_their_marks<F: EntryFormat>() {
+    const KEPT: PageFlags = PageFlags::USER
+        .union(PageFlags::NO_EXECUTE)
+        .union(PageFlags::KEPT);
+    let mut w = World::<F>::new();
+    let pt = w.table();
+    let [clean, kept, code] = [0x40_0000, 0x40_1000, 0x40_2000];
+    w.map(&pt, clean, PageSize::Small, CLEAN);
+    w.map(&pt, kept, PageSize::Small, KEPT);
+    w.map(&pt, code, PageSize::Small, WX);
+    assert!(w.write(&pt, code, 7) && w.fetch(&pt, code));
+    for at in [clean, kept, code] {
+        let page = w.page(&pt, at);
+        w.mem.write_u64(page + 8, 7);
+        let mut tlb = RecordingTlb::default();
+        let size = pt.zero_page(&mut w.mem, &mut w.frames, &mut tlb, at + 8);
+        assert_eq!(size, Ok(Some(PageSize::Small)));
+        assert_eq!((w.page(&pt, at), w.mem.read_u64(page + 8)), (page, 0));
+        assert_eq!(!tlb.flushed.is_empty(), at == code, "{at:#x}");
+        let entry = w.mem.read_u64(w.slot(&pt, at));
+        assert!(!F::is_clean(entry) && !F::is_kept(entry));
+        assert_eq!(w.flags(&pt, at).is_writable(), at != kept);
+        assert!(!w.flags(&pt, at).is_executable());
+    }
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
+}
+
+#[test]
+fn zeroed_pages_in_both_formats() {
+    a_shared_large_page_zeroed::<Aarch64>();
+    a_shared_large_page_zeroed::<X86_64>();
+    zeroed_pages_lose_their_marks::<Aarch64>();
+    zeroed_pages_lose_their_marks::<X86_64>();
+}
+
 /// A split page of a file, one part of it replaced by anonymous memory,
 /// is never made whole again, however many parts are written: a whole page
 /// has one mark. The part stays unmarked, and the others marked. So do the
@@ -2144,6 +2229,8 @@ enum Op {
     /// Fetches an instruction from a page.
     Fetch(usize, usize),
     Write(usize, usize, u64),
+    /// Zeros a page ([`PageTable::zero_page`]), unless it is a file's.
+    Zero(usize, usize),
     Unmap(usize, usize),
     /// Maps a 2 MiB page at [`LARGE`] (design D1 of `cow-small-pages`).
     MapLarge(usize),
@@ -2184,6 +2271,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
         (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::MapWx(c, a)),
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Fetch(c, a)),
         (0..4usize, 0..ADDRS.len(), 1..1000u64).prop_map(|(c, a, v)| Op::Write(c, a, v)),
+        (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Zero(c, a)),
         (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Unmap(c, a)),
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Protect(c, a)),
         (0..4usize).prop_map(Op::Fork),
@@ -2262,6 +2350,14 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
                 assert!(w.write(&pt, ADDRS[a], v));
                 cells[c].1.insert(ADDRS[a], v);
+            }
+            Op::Zero(c, a) if c < n => {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                let there = cells[c].1.contains_key(&ADDRS[a]) && !of_file(ADDRS[a]);
+                assert_eq!(w.zero(&pt, ADDRS[a]), Ok(there), "{op:?}");
+                if there {
+                    cells[c].1.insert(ADDRS[a], 0);
+                }
             }
             Op::Unmap(c, a) if c < n && cells[c].1.contains_key(&ADDRS[a]) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
