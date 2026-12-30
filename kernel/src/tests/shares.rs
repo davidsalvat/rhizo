@@ -11,43 +11,8 @@ use rhizo_sched::SLICE_NS;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(domains_share_by_weight, 45),
-    ktest_case!(root_weights_share_a_cpu, 25),
-    ktest_case!(children_a_cell_asks_for_share_its_part, 50),
-    ktest_case!(children_that_come_and_go_have_the_tree_learnt_once, 50),
-    ktest_case!(a_first_child_without_memory_changes_nothing, 50),
-    ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
-    ktest_case!(cells_that_come_and_go_get_no_more, 25),
-    ktest_case!(every_cell_of_every_domain_runs, 25),
-    ktest_case!(a_cell_run_to_its_pause_is_charged_once),
-    ktest_case!(a_cell_already_at_its_pause_waits_for_no_step),
-    ktest_case!(cpu_cap_holds, 25),
-    ktest_case!(cpu_cap_holds_a_gang, 25),
-    ktest_case!(a_cap_holds_over_time, 45),
-    ktest_case!(a_suspended_cell_keeps_its_debt),
-    ktest_case!(a_stopped_cell_ends_at_once),
-    ktest_case!(short_slices_are_charged_whole),
-    ktest_case!(what_comes_before_a_slice_weighs_little),
-    ktest_case!(timers_no_thread_runs_for_are_charged),
-    ktest_case!(an_ended_cell_is_charged),
-    ktest_case!(a_count_is_the_time_cells_ran),
-    ktest_case!(a_count_adds_the_cpus_of_a_cell),
-    ktest_case!(a_count_sees_what_the_kernel_does_for_a_cell),
-    ktest_case!(cpu_time_children_used_is_spent, 25),
-    ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
-    ktest_case!(a_moved_cell_pays_where_it_ran, 25),
-    ktest_case!(time_used_is_paid_once_all_the_way_round, 25),
-    ktest_case!(exclusive_sets_hold, 25),
-    ktest_case!(idle_cpus_outside_a_set_wait, 25),
-    ktest_case!(deadlines_in_a_set_are_met, 25),
-    ktest_case!(reparented_root_takes_its_set, 25),
-    ktest_case!(an_end_in_a_set_leaves_the_shares_of_the_rest, 25),
-    ktest_case!(a_set_given_while_suspended_holds, 25),
-    ktest_case!(cells_kept_stay_within_the_cap, 25),
-    ktest_case!(promoted_copies_weigh_no_more, 25),
-    ktest_case!(stopped_cells_keep_their_part_of_a_cap),
-    ktest_case!(a_run_waits_for_every_set),
-    ktest_case!(shares_without_memory_are_refused, 25),
+    ktest_case!(lengths_of_two, 60),
+    ktest_case!(children_a_cell_asks_for_share_its_part, 500),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -287,6 +252,7 @@ fn children_a_cell_asks_for_share_its_part() {
         let now = all(&mut host);
         let (a, rest) = (now.0 - before.0, now.1 - before.1);
         let even = (a + rest) / (2 * cpus as u64);
+        lengths(name);
         assert!(
             a * 100 <= even * 120 && a * 100 >= even * 80,
             "{name} {n}: {a} of {even}"
@@ -2435,4 +2401,45 @@ fn a_parent_ends_beside_a_full_machine() {
     assert!(!others || cpus & 0b10 != 0, "it ran on CPU 1: {cpus:b}");
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);
+}
+
+/// Prints the lengths counted since the last call.
+fn lengths(name: &str) {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    let n = rhizo_sched::fair::LENGTHS
+        .each_ref()
+        .map(|n| n.swap(0, Relaxed));
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole),
+        "\nLENGTHS {name} all {} past20 {} past20.97 {} past22 {} past25 {} past40 {} longest_us {}",
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6] / 1000
+    );
+}
+
+fn lengths_of_two() {
+    for cells in [2, 8] {
+        for _ in 0..5 {
+            let mut host = Host::new();
+            let ids: Vec<u32> = (0..cells).map(|_| spawn(&mut host, "spin", &[])).collect();
+            let spec = Spec {
+                weight: 200,
+                ..host.tree().spec(ids[0]).expect("in the tree")
+            };
+            host.place(ids[0], HOST, spec, 0).expect("weighted");
+            lengths("start");
+            let from = now_ns();
+            host.run_until(from + 4_000_000_000, |_| false);
+            lengths(if cells == 2 { "two" } else { "eight" });
+            for id in ids {
+                assert!(host.kill(id));
+            }
+        }
+    }
 }

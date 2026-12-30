@@ -1,0 +1,33 @@
+name: tick-lengths
+on:
+  push:
+    branches: [probe-tick-lengths]
+permissions:
+  contents: read
+jobs:
+  lengths:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    env:
+      RHIZO_NODE_OFF: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "false"
+      - shell: bash {0}
+        run: |
+          ls -l /dev/kvm; chmod +x probe/qemu.py
+          export RHIZO_JOBS=1 RHIZO_QEMU=$PWD/probe/qemu.py
+          for step in ktest ktest-smp; do
+            export LENGTHS_OUT=$PWD/$step.txt; : > "$LENGTHS_OUT"
+            timeout 900 cargo xtask --arch x86_64 test --only $step > log.txt 2>&1
+            echo "RESULT $step exit $?"; grep -a 'PANIC\|^error\|FAILED' log.txt | head -5
+            grep -v ' start ' "$LENGTHS_OUT" | sed "s/^/RESULT $step /"
+          done
+          echo "RESULT cpu$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
