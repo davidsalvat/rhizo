@@ -392,6 +392,26 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
         assert_eq!(account.frames(), (LIMIT, LIMIT), "past the limit");
         other.credit(took.get());
         as_before("names refused");
+        // Between the look and the change it is the other that is refused.
+        let mut had = None;
+        let made = change_with(
+            live,
+            memory::set_aside,
+            |_| Adds::Names(bytes),
+            |l| {
+                had = Some(other.charge(bytes));
+                l.fs.unasked(|t| t.mkdir(None, dir))
+            },
+        );
+        assert_eq!((made, had), (Ok(()), Some(false)), "counted by then");
+        let removed = change_with(
+            live,
+            memory::set_aside,
+            |_| Adds::Unasked,
+            |l| l.fs.unasked(|t| t.unlink(None, dir, true)),
+        );
+        assert_eq!(removed, Ok(()));
+        as_before("names");
 
         // What a cell holds as it leaves its files to a template.
         let bytes = 4 * FRAME_SIZE;

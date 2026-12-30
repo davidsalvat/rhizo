@@ -33,6 +33,11 @@ pub(super) fn take_copy(
             ((c.names, 0), 0, 0, holds)
         }
     };
+    // Nobody else takes from another cell's limit while it is held.
+    let list = match live.frames.account() {
+        Some(_) => list,
+        None => 0,
+    };
     let held = bytes == 0 || aside(bytes - own - kept, own, kept, holds);
     let charged = || match own.div_ceil(FRAME_SIZE) {
         0 => live.frames.charge(counted + list),
@@ -70,23 +75,52 @@ pub(super) fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64, u64) -> bool,
     adds: impl Fn(&Fs) -> Adds,
-    mut op: impl FnMut(&mut Live) -> Result<R>,
+    op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
         let (lent, list) = take_copy(live, live.fs.own_copies(), &aside).ok_or(Error::NoMemory)?;
         live.fs.own_lent(lent);
-        live.frames.credit(list);
+        if list > 0 {
+            live.frames.credit(list);
+        }
         memory::release_aside();
     }
-    let more = adds(&live.fs);
+    match adds(&live.fs) {
+        // Only a crew's other processes take between a look and the change.
+        Adds::Names(most) if live.frames.account().is_some() => {
+            change_in_crew(live, aside, most, op)
+        }
+        Adds::Names(most) if !has_room(live, most) => Err(Error::NoMemory),
+        Adds::Names(_) => change_adding(live, aside, Adds::Unasked, op),
+        more => change_adding(live, aside, more, op),
+    }
+}
+
+/// [`change_adding`] `most` bytes of names, out of the way of other cells.
+#[cold]
+#[inline(never)]
+fn change_in_crew<R>(
+    live: &mut Live,
+    aside: impl Fn(u64, u64, u64, u64) -> bool,
+    most: u64,
+    op: impl FnMut(&mut Live) -> Result<R>,
+) -> Result<R> {
+    change_adding(live, aside, Adds::Names(most), op)
+}
+
+/// [`change_with`] for a cell with tables of its own, which adds `more`.
+#[inline(always)]
+fn change_adding<R>(
+    live: &mut Live,
+    aside: impl Fn(u64, u64, u64, u64) -> bool,
+    more: Adds,
+    mut op: impl FnMut(&mut Live) -> Result<R>,
+) -> Result<R> {
     let (bytes, counted) = match more {
         // What others hold is not given back by writing over it.
         Adds::Files((bytes, _)) if !limited(live) => (bytes, bytes),
         Adds::Files(more) => more,
-        // Only a crew's other processes take between a look and the change.
-        Adds::Names(most) if live.frames.account().is_some() => (0, most),
-        Adds::Names(most) if !has_room(live, most) => return Err(Error::NoMemory),
-        Adds::Names(_) => (0, 0),
+        Adds::Names(most) => (0, most),
         Adds::Unasked => (0, 0),
     };
     let mut copies: Option<Copies> = None;
