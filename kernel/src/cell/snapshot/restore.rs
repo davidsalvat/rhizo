@@ -300,6 +300,10 @@ impl Host {
         if limit / FRAME_SIZE < Quota::NONE.frames() {
             lazy.count_in(&live.frames);
         }
+        if heap != 0 {
+            // Before its limit, which then never leaves what they take.
+            live.frames.bring_queues(heap, queues);
+        }
         if limit != u64::MAX || back && !self.held_aside.is_empty() {
             self.limit_resumed(&mut live, limit, if back { origin } else { id });
         }
@@ -312,11 +316,8 @@ impl Host {
             // Its limit refuses none of them: it held them before.
             let _ = lazy.finish(&pt, &live.frames);
         }
-        if heap != 0 {
-            live.frames.bring_queues(heap, queues);
-            if back {
-                accel::credits_follow(origin, id);
-            }
+        if heap != 0 && back {
+            accel::credits_follow(origin, id);
         }
         if back && any_handles() {
             self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
@@ -358,7 +359,11 @@ impl Host {
             }
             lazy.snapshot_mut().forget_sections();
             live.demand.lazy = Some(lazy);
+        } else {
+            drop(lazy);
         }
+        // Its files are held once from here on.
+        crate::memory::own_is_back();
         live.demand.wx = wx;
         live.deadlines = deadlines;
         if let Some(state) = signals {
