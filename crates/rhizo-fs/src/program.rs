@@ -25,15 +25,12 @@ impl Fs {
     /// no longer as it was held. Without memory for what closing copies,
     /// nothing changes. Copies no table others share if none is marked.
     pub fn exec(&mut self, file: &HeldFile) -> Result<()> {
-        let now = self.inodes.get(file.1 as usize).and_then(Option::as_ref);
-        let ino = now
-            .is_some_and(|i| Arc::ptr_eq(i, &file.0))
-            .then_some(file.1);
         if self.is_shared() && !self.has_cloexec() {
+            let ino = self.still(file);
             self.hold_program(ino.filter(|&ino| !self.is_written(ino)));
             return Ok(());
         }
-        Arc::make_mut(&mut self.tables).exec(ino)
+        Arc::make_mut(&mut self.tables).exec(file)
     }
 
     /// The number of the program's file while it has a name: what an
@@ -65,14 +62,36 @@ impl Fs {
 }
 
 impl Tables {
+    /// Whether `ino` is the file of the cell's program, or of another
+    /// process's of its crew.
+    #[inline]
+    pub(crate) fn runs(&self, ino: Ino) -> bool {
+        self.own.program == Some(ino) || self.own.others && self.others_run(ino)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn others_run(&self, ino: Ino) -> bool {
+        let run = |d: &Desc| d.flags & PLACE != 0 && d.target == Target::Inode(ino);
+        self.descs.iter().flatten().any(run)
+    }
+
     /// Whether a descriptor may write to `ino`.
     fn is_written(&self, ino: Ino) -> bool {
         let writes = |d: &Desc| d.target == Target::Inode(ino) && d.flags & 3 != 0;
         self.descs.iter().flatten().any(writes)
     }
 
+    /// The number of `file` if it is still as it was held.
+    fn still(&self, file: &HeldFile) -> Option<Ino> {
+        let now = self.inodes.get(file.1 as usize).and_then(Option::as_ref);
+        now.is_some_and(|i| Arc::ptr_eq(i, &file.0))
+            .then_some(file.1)
+    }
+
     /// See [`Fs::exec`].
-    fn exec(&mut self, ino: Option<Ino>) -> Result<()> {
+    pub fn exec(&mut self, file: &HeldFile) -> Result<()> {
+        let ino = self.still(file);
         let marked: Vec<Fd> = (0..self.own.fds.len() as Fd)
             .filter(|&fd| matches!(self.own.fds[fd as usize], Some((_, true))))
             .collect();
@@ -106,9 +125,7 @@ impl Tables {
     /// Opens the program's file, to read. `flags` is [`O_PATH_FLAG`] or 0.
     pub fn open_program(&mut self, flags: u32) -> Result<Fd> {
         let ino = self.own.program.ok_or(Error::NotFound)?;
-        let desc = self.new_desc(Target::Inode(ino), flags);
-        self.new_fd(desc, 0, false)
-            .inspect_err(|_| self.free_desc(desc))
+        self.open_target(Target::Inode(ino), flags, false)
     }
 }
 

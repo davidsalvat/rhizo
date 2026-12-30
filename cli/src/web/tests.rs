@@ -84,6 +84,17 @@ impl Site {
             format!("X-Rhizo-Token: {token}\r\n"),
         )
     }
+
+    /// [`session`](Self::session) with no request, for a server whose limit
+    /// one could miss on a busy machine.
+    fn session_at_the_door(&self) -> String {
+        let door = &self.server.door;
+        let keys = door.enter(&door.link().unwrap()).unwrap().unwrap();
+        format!(
+            "Cookie: {}={}\r\nX-Rhizo-Token: {}\r\n",
+            self.server.cookie, keys.cookie, keys.token
+        )
+    }
 }
 
 fn status(reply: &str) -> u16 {
@@ -318,8 +329,7 @@ fn silent_strangers_take_nobodys_place() {
 fn a_request_has_its_time() {
     let limit = Duration::from_millis(100);
     let site = site_with(limit, || Reply::status(200));
-    let (cookie, token) = site.session();
-    let half = site.request("POST /do", &format!("{cookie}{token}"), "{}");
+    let half = site.request("POST /do", &site.session_at_the_door(), "{}");
     let half = half.strip_suffix('}').unwrap();
     for sent in ["", "GET / HT", half] {
         let start = Instant::now();
@@ -369,12 +379,11 @@ fn places_inside_are_bounded() {
 fn a_slow_reader_is_cut_off() {
     let (line, lines) = channel::<String>();
     let lines = Mutex::new(Some(lines));
-    let site = site_with(Duration::from_millis(100), move || {
+    let site = site_with(Duration::from_secs(1), move || {
         Reply::Lines(Box::new(lock(&lines).take().unwrap().into_iter()))
     });
-    let (cookie, token) = site.session();
     let mut stream = site.connect();
-    let events = site.request("GET /events", &format!("{cookie}{token}"), "");
+    let events = site.request("GET /events", &site.session_at_the_door(), "");
     stream.write_all(events.as_bytes()).unwrap();
     line.send("{\"n\":1}".into()).unwrap();
     let mut from = BufReader::new(stream);
