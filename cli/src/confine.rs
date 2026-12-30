@@ -118,6 +118,10 @@ const REFUSED: &[(c_long, When)] = &[
             ],
         ),
     ),
+    // Memory that is not counted as this process's to write ([`MEMORY`]).
+    (libc::SYS_memfd_create, Always),
+    (libc::SYS_memfd_secret, Always),
+    (libc::SYS_mmap, Has(3, libc::MAP_SHARED as u32)),
     // They take another process's number.
     (libc::SYS_prlimit64, IsNot(0, 0)),
     (libc::SYS_sched_setaffinity, Always),
@@ -197,56 +201,37 @@ const REFUSED: &[(c_long, When)] = &[
     (libc::SYS_syslog, Always),
 ];
 
-/// Every call that finds a file by its path, for a process that needs none.
-const PATHS: &[(c_long, When)] = &[
-    (libc::SYS_openat, Always),
-    (libc::SYS_openat2, Always),
-    (libc::SYS_open_by_handle_at, Always),
-    (libc::SYS_name_to_handle_at, Always),
-    (libc::SYS_statx, Always),
-    (libc::SYS_newfstatat, Always),
-    (libc::SYS_statfs, Always),
-    (libc::SYS_faccessat, Always),
-    (libc::SYS_faccessat2, Always),
-    (libc::SYS_readlinkat, Always),
-    (libc::SYS_getxattr, Always),
-    (libc::SYS_lgetxattr, Always),
-    (libc::SYS_listxattr, Always),
-    (libc::SYS_llistxattr, Always),
-    (libc::SYS_unlinkat, Always),
-    (libc::SYS_renameat, Always),
-    (libc::SYS_renameat2, Always),
-    (libc::SYS_mkdirat, Always),
-    (libc::SYS_mknodat, Always),
-    (libc::SYS_linkat, Always),
-    (libc::SYS_symlinkat, Always),
-    (libc::SYS_chdir, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_open, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_creat, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_stat, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_lstat, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_access, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_readlink, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_unlink, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_rmdir, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_rename, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_mkdir, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_mknod, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_link, Always),
-    #[cfg(target_arch = "x86_64")]
-    (libc::SYS_symlink, Always),
+/// The only calls of a process that needs no more than what it has open
+/// ([`alone`]), where [`REFUSED`] has nothing against them: a list, as a new
+/// call is then refused. Those of the C library and of Rust's: memory, the end
+/// of the process, and a lock found taken.
+const ALONE: &[c_long] = &[
+    libc::SYS_read,
+    libc::SYS_pread64,
+    libc::SYS_recvfrom,
+    libc::SYS_write,
+    libc::SYS_sendto,
+    libc::SYS_close,
+    libc::SYS_mmap,
+    libc::SYS_munmap,
+    libc::SYS_mremap,
+    libc::SYS_mprotect,
+    libc::SYS_madvise,
+    libc::SYS_brk,
+    libc::SYS_futex,
+    libc::SYS_sched_yield,
+    libc::SYS_getrandom,
+    libc::SYS_clock_gettime,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_restart_syscall,
+    libc::SYS_sigaltstack,
+    libc::SYS_getpid,
+    libc::SYS_gettid,
+    libc::SYS_tgkill,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
 ];
 
 /// The flags of `clone` that make a namespace.
@@ -263,8 +248,9 @@ const ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 const ARCH: u32 = 0xc000_00b7;
 
-/// The filter of `refused`, whose calls answer error `errno`.
-fn filter(refused: &[(c_long, When)], errno: u32) -> Vec<sock_filter> {
+/// The filter that refuses the calls of [`REFUSED`] and, if `alone`, all but
+/// those of [`ALONE`], with error `errno`.
+fn filter(alone: bool, errno: u32) -> Vec<sock_filter> {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
     let op = |code: u32, k: u32, jt: u8, jf: u8| sock_filter {
         code: code as u16,
@@ -294,7 +280,7 @@ fn filter(refused: &[(c_long, When)], errno: u32) -> Vec<sock_filter> {
         jump(BPF_JEQ, libc::SYS_clone3 as u32, 0, 1),
         refuse(libc::ENOSYS as u32),
     ];
-    for &(nr, when) in refused {
+    for &(nr, when) in REFUSED {
         // Each ends where the next instruction refuses, or skips it.
         let test = match when {
             Always => vec![],
@@ -321,6 +307,15 @@ fn filter(refused: &[(c_long, When)], errno: u32) -> Vec<sock_filter> {
         out.push(jump(BPF_JEQ, nr as u32, 0, test.len() as u8 + 1));
         out.extend(test);
         out.push(refuse(errno));
+    }
+    if alone {
+        out.push(load(call));
+        for &nr in ALONE {
+            out.push(jump(BPF_JEQ, nr as u32, 0, 1));
+            out.push(ret(libc::SECCOMP_RET_ALLOW));
+        }
+        out.push(refuse(errno));
+        return out;
     }
     out.push(ret(libc::SECCOMP_RET_ALLOW));
     out
@@ -429,26 +424,17 @@ pub fn keep_only(given: &[RawFd]) -> io::Result<()> {
 /// Confines this process: the files under `dir` only, if given, and none of
 /// the calls of [`REFUSED`].
 pub fn confine(dir: Option<&Path>) -> Result<(), String> {
-    confine_with(dir, REFUSED, MEMORY, libc::EPERM as u32)
+    confine_with(dir, false, MEMORY, libc::EPERM as u32)
 }
 
 /// Confines this process to what it has open, with `memory` bytes to write:
-/// none of the calls of [`REFUSED`] nor of [`PATHS`], which needs no
+/// the calls of [`ALONE`] and no other. None takes a path, so it needs no
 /// Landlock.
 pub fn alone(memory: u64) -> Result<(), String> {
-    confine_with(None, &all(), memory, libc::EPERM as u32)
+    confine_with(None, true, memory, libc::EPERM as u32)
 }
 
-fn all() -> Vec<(c_long, When)> {
-    [REFUSED, PATHS].concat()
-}
-
-fn confine_with(
-    dir: Option<&Path>,
-    refused: &[(c_long, When)],
-    memory: u64,
-    errno: u32,
-) -> Result<(), String> {
+fn confine_with(dir: Option<&Path>, alone: bool, memory: u64, errno: u32) -> Result<(), String> {
     prctl("no new rights", libc::PR_SET_NO_NEW_PRIVS, 1)?;
     if let Some(dir) = dir {
         keep_files(dir)?;
@@ -473,7 +459,7 @@ fn confine_with(
         }
     }
     prctl("not to be read", libc::PR_SET_DUMPABLE, 0)?;
-    let mut filter = filter(refused, errno);
+    let mut filter = filter(alone, errno);
     let program = sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
@@ -523,6 +509,17 @@ pub mod tests {
             (libc::SYS_kill, [-1, 0, 0, 0, 0, 0]),
             (libc::SYS_kill, [0, 0, 0, 0, 0, 0]),
             (libc::SYS_tgkill, [parent, parent, 0, 0, 0, 0]),
+            (
+                libc::SYS_mmap,
+                [
+                    0,
+                    4096,
+                    libc::PROT_WRITE.into(),
+                    (libc::MAP_SHARED | libc::MAP_ANONYMOUS).into(),
+                    -1,
+                    0,
+                ],
+            ),
             own(libc::F_SETOWN),
             own(F_SETOWN_EX),
             own(F_SETSIG),
@@ -592,17 +589,19 @@ pub mod tests {
         // SAFETY: it takes and reads no memory.
         let parent = unsafe { libc::getppid() };
         if mode != "free" {
-            let refused = match mode.as_str() {
-                "alone" => all(),
-                _ => REFUSED.to_vec(),
-            };
-            let dir_kept = (mode == "whole").then_some(dir);
-            confine_with(dir_kept, &refused, MEMORY, MARK as u32).unwrap();
-            wrong.extend(table(&refused, parent.into()));
+            let (alone, dir) = (mode == "alone", (mode == "whole").then_some(dir));
+            confine_with(dir, alone, MEMORY, MARK as u32).unwrap();
+            wrong.extend(table(parent.into()));
+            if alone {
+                wrong.extend(others());
+            }
             if call(libc::SYS_clone3, [0; 6]) != libc::ENOSYS {
                 wrong.push("clone3 is there".into());
             }
-            wrong.extend(needed(&mut kept, dir, mode == "whole"));
+            wrong.extend(match alone {
+                true => needed_alone(&mut kept),
+                false => needed(&mut kept, dir),
+            });
         }
         for (what, got) in reach(parent, outside) {
             let refused = matches!(got, Err(e) if e.raw_os_error() == Some(MARK)
@@ -613,10 +612,35 @@ pub mod tests {
         std::process::exit(0);
     }
 
-    /// Tries every entry of the table `refused`.
-    fn table(refused: &[(c_long, When)], parent: c_long) -> Vec<String> {
+    /// Every call not of [`ALONE`], those to come among them, that is not
+    /// refused.
+    fn others() -> Vec<String> {
+        // `uretprobe` and `uprobe` of x86_64, which the kernel answers before
+        // any filter: a process that calls them itself ends.
+        let probe = |nr| cfg!(target_arch = "x86_64") && matches!(nr, 335 | 336);
+        let others = (0..1000).filter(|nr| !ALONE.contains(nr) && *nr != libc::SYS_clone3);
+        let others = others.filter(|&nr| !probe(nr));
+        let done = others.filter(|&nr| call(nr, [0; 6]) != MARK);
+        done.map(|nr| format!("call {nr} is not refused")).collect()
+    }
+
+    /// What the reader of an image needs besides.
+    fn needed_alone(kept: &mut UnixStream) -> Vec<String> {
+        use std::io::Write;
+        let holds = |n: usize| Vec::<u8>::new().try_reserve_exact(n).is_ok();
+        let checks = [
+            ("write to its socket", kept.write_all(b"x").is_ok()),
+            ("hold memory", holds(64 << 20) && !holds(600 << 20)),
+        ];
+        let failed = checks.into_iter().filter(|(_, ok)| !ok);
+        let failed = failed.map(|(what, _)| format!("it cannot {what}"));
+        failed.collect()
+    }
+
+    /// Tries every entry of the table.
+    fn table(parent: c_long) -> Vec<String> {
         let mut wrong = Vec::new();
-        for &(nr, when) in refused {
+        for &(nr, when) in REFUSED {
             let mut untried = match when {
                 Is(_, values) => values.to_vec(),
                 _ => vec![0],
@@ -642,18 +666,19 @@ pub mod tests {
     }
 
     /// What the proxy needs and the rules must leave.
-    fn needed(kept: &mut UnixStream, dir: &Path, files: bool) -> Vec<String> {
+    fn needed(kept: &mut UnixStream, dir: Option<&Path>) -> Vec<String> {
         use std::io::Write;
         let me = c_long::from(std::process::id());
         let mut limit = [0u64; 2];
         let at = limit.as_mut_ptr() as c_long;
         let memory = c_long::from(libc::RLIMIT_DATA);
-        let file = dir.join("file");
-        let moved = dir.join("moved");
-        let kept_in_cache = std::fs::write(&file, "1")
-            .and_then(|()| std::fs::rename(&file, &moved))
-            .and_then(|()| std::fs::read(&moved))
-            .and_then(|_| std::fs::remove_file(&moved));
+        let uses_cache = |dir: &Path| {
+            let (file, moved) = (dir.join("file"), dir.join("moved"));
+            std::fs::write(&file, "1")
+                .and_then(|()| std::fs::rename(&file, &moved))
+                .and_then(|()| std::fs::read(&moved))
+                .and_then(|_| std::fs::remove_file(&moved))
+        };
         // More than its limit, and less.
         let holds = |n: usize| Vec::<u8>::new().try_reserve_exact(n).is_ok();
         let checks = [
@@ -674,7 +699,10 @@ pub mod tests {
                     .spawn(|| 1)
                     .is_ok_and(|t| t.join().is_ok()),
             ),
-            ("use its cache", !files || kept_in_cache.is_ok()),
+            (
+                "use its cache",
+                dir.is_none_or(|dir| uses_cache(dir).is_ok()),
+            ),
             ("hold memory", holds(64 << 20) && !holds(600 << 20)),
         ];
         let failed = checks.into_iter().filter(|(_, ok)| !ok);
@@ -766,7 +794,7 @@ pub mod tests {
     /// the process, and so do those of `x32`, which says it is `x86_64`.
     #[test]
     fn calls_of_another_architecture_end_the_process() {
-        let filter = filter(REFUSED, MARK as u32);
+        let filter = filter(false, MARK as u32);
         let (read, socket) = (libc::SYS_read as u32, libc::SYS_socket as u32);
         assert_eq!(answer(&filter, ARCH, read), libc::SECCOMP_RET_ALLOW);
         assert_eq!(

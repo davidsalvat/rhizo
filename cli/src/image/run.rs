@@ -187,8 +187,8 @@ impl Allowed {
 
 /// Whether a VM of `memory` MiB can take a template of `bytes` at all: the
 /// kernel holds the file and the files decoded from it at once (design D8).
-fn room(bytes: u64, memory: u64) -> Result<(), String> {
-    let needed = 2 * bytes + BESIDE;
+pub(super) fn room(bytes: u64, memory: u64) -> Result<(), String> {
+    let needed = bytes.saturating_mul(2).saturating_add(BESIDE);
     if needed <= memory << 20 {
         return Ok(());
     }
@@ -215,5 +215,6 @@ mod tests {
              start one with `rhizo up --memory 320`"
         );
         assert!(room(python, 280).is_err());
+        assert!(room(1 << 63, 512).is_err() && room(u64::MAX, 512).is_err());
     }
 }

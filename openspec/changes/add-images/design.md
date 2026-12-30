@@ -425,12 +425,14 @@ The reader is safe Rust. The layers, which are most of an image and all of its
 compressed bytes, are read in a child confined as the package proxy's
 (`confine-package-proxy`), for an image from a file as for one by name. It has
 the image's file, open to be read, and a socket to its parent, and gives back
-the snapshot file of the template. Beyond what the proxy's child may not do, it
-makes no call that takes a path, so it needs no Landlock and runs on every
-kernel. It may write 2 GiB: an image's files, at most 256 MiB, several times.
-It starts without the environment, holds no terminal, and ends with its parent. What it says is not believed: its answer is a line of at most 64 KiB,
-its errors are escaped, and the snapshot is refused for its size before it is
-taken and then checked by the kernel as any snapshot file.
+the snapshot file of the template. It may make the few system calls it needs, a
+list of them, and no other, so also none to come: none takes a path, so it needs
+no Landlock and runs on every kernel. It may write 2 GiB: an image's files, at
+most 256 MiB, several times. It starts without the environment, holds no
+terminal, and ends with its parent. What it says is not believed: its answer is
+a line of at most 64 KiB, its errors are escaped, and the snapshot is refused
+for its size before it is taken and then checked by the kernel as any snapshot
+file.
 
 The parent reads what names the layers: the headers of the archive and the
 index, manifest and configuration, 4 MiB of JSON at most each, by their

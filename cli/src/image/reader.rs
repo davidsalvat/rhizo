@@ -20,6 +20,9 @@ pub const COMMAND: &str = "__image";
 /// Memory it may write: an image's files, 256 MiB at most, as they are read,
 /// in a cell's file system and in the snapshot, with what is around them.
 const MEMORY: u64 = 2 << 30;
+/// Most bytes of a template's snapshot file: twice what its files can hold,
+/// for what is around them.
+const SNAPSHOT_MAX: u64 = 2 * rhizo_fs::DATA_MAX;
 /// Bytes of the line it answers with.
 const LINE_MAX: u64 = 64 << 10;
 
@@ -92,6 +95,9 @@ fn ask(
     let made: Result<Made, String> =
         serde_json::from_slice(&line).map_err(|_| "its reader gave no answer")?;
     let mut made = made.map_err(|why| shown(why.as_bytes()))?;
+    if made.size > SNAPSHOT_MAX {
+        return Err("its reader says it is larger than an image can be".into());
+    }
     room(made.size)?;
     let read = from.take(made.size).read_to_end(&mut made.snapshot);
     read.map_err(|e| format!("its reader failed: {e}"))?;
@@ -149,15 +155,13 @@ pub mod tests {
 
     /// What a reader taken over could say.
     pub const FAULT: &str = "__test-image-";
-    /// The name of a file no process here should reach.
-    const NONE: u64 = u64::MAX;
 
     /// Runs in a process that is not what [`main`] is.
     pub fn fault(what: &str) -> ! {
         // SAFETY: as in `main`.
         let mut parent = unsafe { UnixStream::from_raw_fd(1) };
         parent.read_to_end(&mut Vec::new()).unwrap();
-        let made = |size| {
+        let made = |size: u64| {
             format!(
                 "{{\"Ok\":{{\"names\":1,\"data\":1,\"left_out_dev\":false,\"size\":{size}}}}}\n"
             )
@@ -167,8 +171,8 @@ pub mod tests {
             "endless" => "x".repeat(LINE_MAX as usize + 1),
             "no-answer" => "{}\n".into(),
             "escape" => "{\"Err\":\"\\u001b[2J\"}\n".into(),
-            "large" => made(NONE),
             "short" => made(9) + "12345678",
+            "8 bytes" => made(8) + "12345678 and more",
             "held" => {
                 confine::keep_only(&[]).unwrap();
                 let held = std::fs::read_dir("/proc/self/fd").unwrap();
@@ -177,18 +181,16 @@ pub mod tests {
                 let vars = std::env::vars_os().count();
                 format!("{{\"Err\":\"{} {vars}\"}}\n", held.join(" "))
             }
-            _ => made(8) + "12345678 and more",
+            size => made(size.parse().unwrap()) + "12345678",
         };
         let _ = parent.write_all(said.as_bytes());
         process::exit(0);
     }
 
+    /// [`read_by`] a process that says `what`, for a VM of 512 MiB.
     fn says(what: &str) -> Result<Made, String> {
         let file = File::open("/proc/self/exe").unwrap();
-        let room = |size| match size {
-            NONE => Err("too large".into()),
-            _ => Ok(()),
-        };
+        let room = |bytes| crate::image::run::room(bytes, 512);
         let job = (&[][..], &Start::default(), None);
         read_by(&format!("{FAULT}{what}"), &file, job, room)
     }
@@ -202,12 +204,18 @@ pub mod tests {
             ("endless", "its reader ended without an answer"),
             ("no-answer", "its reader gave no answer"),
             ("escape", "\\u{1b}[2J"),
-            ("large", "too large"),
             ("short", "its reader ended early"),
         ] {
             assert_eq!(says(what).unwrap_err(), why, "{what}");
         }
-        assert_eq!(says("more").unwrap().snapshot, b"12345678");
+        // Twice the first is 0 in 64 bits.
+        for size in [1 << 63, u64::MAX, SNAPSHOT_MAX + 1] {
+            let why = says(&size.to_string()).unwrap_err();
+            assert_eq!(why, "its reader says it is larger than an image can be");
+        }
+        let why = says(&SNAPSHOT_MAX.to_string()).unwrap_err();
+        assert!(why.contains("too much for this VM of 512 MiB"), "{why}");
+        assert_eq!(says("8 bytes").unwrap().snapshot, b"12345678");
     }
 
     /// It holds the image's file, its socket and nothing else of its
