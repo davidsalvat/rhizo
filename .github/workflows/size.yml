@@ -1,0 +1,39 @@
+name: size
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/size]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+          cp probe/size.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet ba20de4 && git apply "$RUNNER_TEMP/size.patch"
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - run: |
+          sudo chmod 666 /dev/kvm; { grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu; cat /sys/kernel/mm/transparent_hugepage/enabled; } > host.txt
+          COW_MINUTES=3 cargo xtask --arch x86_64 bench --cells-only --accel kvm --output x.json > size.txt 2>&1 || true
+          grep -c '^C ' size.txt || { tail -30 size.txt; exit 1; }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-${{ matrix.n }}
+          path: |
+            host.txt
+            size.txt
+          retention-days: 7
