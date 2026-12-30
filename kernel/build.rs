@@ -14,7 +14,7 @@ const OPTIONAL: [&str; 7] = [
 /// kernel too): elsewhere they read as not built, and take no memory from
 /// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
 /// benchmark needs most of it). The C cells here are those no benchmark
-/// runs, but for `signals`.
+/// runs, but for `signals` and `thread_ends`.
 const TEST_ONLY: [&str; 25] = [
     "big",
     "cpuview",
@@ -118,12 +118,14 @@ fn embed_cells() {
         let data = match &from {
             // `peers` also in the control kernel, whose `control` step
             // signals it from the host (task 3.2 of `add-signals`), and
-            // `signals` in the benchmarks (task 5.1).
+            // `signals` in the benchmarks (task 5.1), as `thread_ends`
+            // (change `mark-zero-pages`).
             Some(_)
                 if TEST_ONLY.contains(&name.as_str())
                     && !ktest
                     && !(control && name == "peers")
-                    && !(bench && matches!(name.as_str(), "replace" | "signals")) =>
+                    && !(bench
+                        && matches!(name.as_str(), "replace" | "signals" | "thread_ends")) =>
             {
                 Vec::new()
             }
