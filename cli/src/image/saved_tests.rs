@@ -1,6 +1,6 @@
 //! Task 2.2 of `add-images`: images saved in a file, made by the tests.
 
-use super::saved::Saved;
+use super::saved::{Saved, tree};
 use super::tests::{file, link, raw, shown};
 use flate2::{Compression, write::GzEncoder};
 use proptest::prelude::*;
@@ -139,7 +139,7 @@ fn files(name: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
 
 pub(super) fn list(image: &Saved) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
-    shown(image.tree()?.root(), "", &mut out);
+    shown(tree(&image.file, &image.layers)?.root(), "", &mut out);
     Ok(out)
 }
 
@@ -153,7 +153,7 @@ fn a_layout_is_read() {
     assert_eq!(list(&image).unwrap(), FILES);
     let manifest = &layout.0[layout.0.len() - 2].1;
     assert_eq!(image.digest.to_string(), sum(manifest));
-    let sizes: Vec<_> = image.layers().collect();
+    let sizes: Vec<_> = image.sizes().collect();
     assert_eq!(
         sizes,
         [layout.0[0].1.len() as u64, layout.0[1].1.len() as u64]
@@ -372,6 +372,50 @@ fn a_digest_is_only_a_digest() {
         assert!(error.starts_with("no SHA-256 digest: "), "{error}");
         assert!(!error.contains('\u{1b}'), "{error}");
     }
+}
+
+/// Layers made to reach out of the image or to fill the host, read as `run`
+/// has them read: by a confined process, which says what is wrong with them.
+#[test]
+fn hostile_layers_are_refused_by_the_process_that_reads_them() {
+    const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+    let read = |saved: &Saved| {
+        let job = (&saved.layers[..], &saved.config.config, None);
+        super::reader::read(&saved.file, job, |_| Ok(()))
+    };
+    let of = |layers: &[(&str, Vec<u8>)]| {
+        let mut layout = Layout::default();
+        let image = layout.image("amd64", layers);
+        layout.index(&[image]);
+        let file = saved("hostile", &layout.bytes());
+        read(&Saved::open(&file.0, "amd64").unwrap())
+    };
+    let made = of(&layers()).unwrap();
+    assert_eq!((made.names, made.data), (3, 4096));
+    for (entries, why) in [
+        (
+            vec![file("../../x", "")],
+            "layer 1: ../../x: a path with a \"..\"",
+        ),
+        (
+            vec![link("a", "/etc"), file("a/passwd", "x")],
+            "layer 1: a/passwd: a is no directory",
+        ),
+    ] {
+        assert_eq!(of(&[(OCI, tar(&entries))]).unwrap_err(), why);
+    }
+    let cut = raw(b'0', b"a", b"", &[1; 4096]);
+    let why = "layer 1: a: ends inside an entry's data";
+    assert_eq!(of(&[(OCI, cut[..1024].to_vec())]).unwrap_err(), why);
+
+    // A few bytes packed, more than a cell can hold in what they say.
+    let mut large = raw(b'0', b"a", b"", &[]);
+    large[124..135].copy_from_slice(format!("{:011o}", (256 << 20) + 1).as_bytes());
+    large[148..156].fill(b' ');
+    let sum: u32 = large.iter().map(|&b| u32::from(b)).sum();
+    large[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    let why = "layer 1: a: the files take more than 256 MiB";
+    assert_eq!(of(&[(GZIP, large)]).unwrap_err(), why);
 }
 
 proptest! {
