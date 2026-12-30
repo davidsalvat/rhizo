@@ -359,12 +359,10 @@ fn a_cell_run_to_its_pause_is_charged_once() {
 
 /// Spec `cell-hierarchy`, "Capped subtree": a subtree of two spinning
 /// cells capped at 0.25 CPU (under an idle root), alone on idle CPUs, gets
-/// at most 25 % of a CPU plus one slice per period for each CPU running it
-/// (one with `ktest`, two with `ktest-smp`), on every CPU at once. The cap
-/// is charged at the end of a slice, which lasts up to two timer ticks of
-/// [`SLICE_NS`] (a cell is preempted at its second).
+/// its cap's budgets and at most the slice in progress on each CPU running
+/// it (one with `ktest`, two with `ktest-smp`), and no less than its cap
+/// lets it.
 fn cpu_cap_holds() {
-    const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let mut host = Host::new();
     host.wait_unwatched();
     let root = spawn(&mut host, "idle", &[]);
@@ -375,19 +373,19 @@ fn cpu_cap_holds() {
         spinner_under(&mut host, top, child(1, 1 << 58, 0, 250)),
     ];
     let t0 = now_ns();
-    host.run_until(t0 + 1_000_000_000, |_| false);
-    let elapsed = now_ns() - t0;
+    let (elapsed, late) = run_on_time(&mut host, 1_000_000_000);
     let used = cpu_of(&mut host, &capped);
-    let periods = elapsed.div_ceil(PERIOD) + 1;
     let running = (capped.len() as u64).min(crate::smp::count() as u64);
-    let most = periods * (PERIOD / 4 + running * 2 * SLICE_NS);
+    let slice = host.longest_slice_ns().expect("shared by weight");
+    let most = budgets(t0, elapsed, 250) + running * slice;
     assert!(
         used <= most,
         "the capped subtree used {used} ns in {elapsed} ns (at most {most})"
     );
+    let least = still_runs(elapsed - late, 250);
     assert!(
-        used >= elapsed / 5,
-        "it still ran: {used} ns in {elapsed} ns"
+        used >= least,
+        "it still ran: {used} ns of {least} in {elapsed} ns, {late} taken off"
     );
     for id in [capped[1], capped[0], root] {
         assert!(host.kill(id));
@@ -428,21 +426,22 @@ pub(super) fn capped_gang(looks_hold: fn(u64, u64)) {
         let spec = child(8, 1 << 60, 0, 250);
         host.adopt(gang, root, spec, Actor::Host).expect("placed");
         let (looks, t0) = (prof::get(Count::IdleLooks), now_ns());
-        host.run_until(t0 + 1_000_000_000, |_| false);
-        let (looks, elapsed) = (prof::get(Count::IdleLooks) - looks, now_ns() - t0);
+        let (elapsed, late) = run_on_time(&mut host, 1_000_000_000);
+        let looks = prof::get(Count::IdleLooks) - looks;
         let used = cpu_of(&mut host, &[gang]);
         let charged = host.charged_ns(root).expect("shared by weight");
         assert!(charged >= used, "charged {charged} ns of {used} ns");
         let periods = elapsed.div_ceil(PERIOD) + 1;
         let slice = host.longest_slice_ns().expect("shared by weight");
-        let most = periods * (PERIOD / 4 + cpus.min(4) * slice);
+        let most = budgets(t0, elapsed, 250) + cpus.min(4) * slice;
         assert!(
             used <= most,
             "used {used} ns in {elapsed} ns (at most {most})"
         );
+        let least = still_runs(elapsed - late, 250);
         assert!(
-            used >= elapsed / 5,
-            "it still ran: {used} ns in {elapsed} ns"
+            used >= least,
+            "it still ran: {used} ns of {least} in {elapsed} ns, {late} taken off"
         );
         looks_hold(looks, periods * cpus * 20);
         for id in [gang, root] {
@@ -468,6 +467,42 @@ pub(super) fn budgets(t0: u64, time: u64, cpu_max: u32) -> u64 {
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let periods = (t0 + time) / PERIOD - t0 / PERIOD + 1;
     periods * (PERIOD / 1000 * u64::from(cpu_max))
+}
+
+/// The least a subtree that always has work uses in `time` ns, alone on idle
+/// CPUs, under a cap of `cpu_max` thousandths of a CPU: it runs, or it is
+/// stopped, a period at most for each budget it used.
+fn still_runs(time: u64, cpu_max: u32) -> u64 {
+    time / (1000 + u64::from(cpu_max)) * u64::from(cpu_max)
+}
+
+/// Runs `host` until `ns` went by besides the time in which a CPU was still
+/// to come back from a wait that was over: a host that lets the VM stand makes
+/// a stopped cell go on that much later. Returns how long it ran and that
+/// time. That our own timers are not late,
+/// `timed_waits_last_as_long_on_every_cpu` checks.
+fn run_on_time(host: &mut Host, ns: u64) -> (u64, u64) {
+    let waits = &crate::prof::WAITS;
+    let from = now_ns();
+    waits.with(|w| *w = Some(Vec::new()));
+    loop {
+        let mut ended = waits.with(|w| w.clone()).unwrap_or_default();
+        ended.sort_unstable();
+        // Those of several CPUs at once count once.
+        let (mut late, mut to) = (0, from);
+        for (due, end) in ended {
+            late += end.saturating_sub(due.max(to));
+            to = to.max(end);
+        }
+        let time = now_ns() - from;
+        let left = (ns + late).saturating_sub(time);
+        if left == 0 {
+            waits.with(|w| *w = None);
+            return (time, late);
+        }
+        assert!(time < 10 * ns, "waits ended late for {late} ns of {time}");
+        host.run_until(now_ns() + left, |_| false);
+    }
 }
 
 /// Spec `cell-hierarchy`, "A small cap on many CPUs" (design D1 of
@@ -502,16 +537,19 @@ fn a_cap_holds_over_time() {
                 })
                 .collect();
             let t0 = now_ns();
-            host.run_until(t0 + 20 * PERIOD, |_| false);
-            let (time, used) = (now_ns() - t0, cpu_of(&mut host, &busy));
+            let (time, late) = run_on_time(&mut host, 20 * PERIOD);
+            let used = cpu_of(&mut host, &busy);
             let slice = host.longest_slice_ns().expect("shared by weight");
-            let cap = time / 1000 * u64::from(cpu_max);
             let most = budgets(t0, time, cpu_max) + u64::from(cells) * slice;
             assert!(
                 used <= most,
                 "{name}, cap {cpu_max}: {used} ns in {time} ns (at most {most}, slices to {slice})"
             );
-            assert!(used >= cap / 2, "{name}, cap {cpu_max}: only {used} ns");
+            let least = still_runs(time - late, cpu_max);
+            assert!(
+                used >= least,
+                "{name}, cap {cpu_max}: only {used} ns of {least} in {time} ns, {late} taken off"
+            );
             for id in busy.into_iter().chain([top, root]) {
                 assert!(host.kill(id));
             }
@@ -1450,12 +1488,12 @@ fn cells_kept_stay_within_the_cap() {
     assert_eq!((n.parent(), host.tree().domain(low)), (root, domain));
 
     // As in `cpu_cap_holds`: the cap, and what a slice overruns it.
-    const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let (t0, before) = (now_ns(), cpu_of(&mut host, &[root, low]));
     host.run_until(t0 + 2_000_000_000, |_| false);
     let (time, used) = (now_ns() - t0, cpu_of(&mut host, &[root, low]) - before);
     let running = (crate::smp::count() as u64).min(2);
-    let most = (time.div_ceil(PERIOD) + 1) * (PERIOD / 2 + running * 2 * SLICE_NS);
+    let slice = host.longest_slice_ns().expect("shared by weight");
+    let most = budgets(t0, time, 500) + running * slice;
     assert!(used <= most, "{used} ns of CPU in {time} (at most {most})");
 
     let other = spinner_under(&mut host, root, kept(0));
