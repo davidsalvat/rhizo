@@ -227,6 +227,8 @@ const LIMITS: u64 = 4;
 /// It is a template or shares its tables with one, and has not noted yet in
 /// tables of its own what is [`Inherited`].
 const INHERITS: u64 = 8;
+/// It is a copy that counts the blocks its source counts ([`counted`]).
+const AS_SOURCE: u64 = 16;
 
 /// Memory an operation needs to change what other cells share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -295,7 +297,7 @@ impl Clone for Fs {
         };
         Self {
             tables,
-            shared: Cell::new(self.shared.get() | COPY),
+            shared: Cell::new(self.shared.get() & !AS_SOURCE | COPY),
             lent: None,
             program: self.program,
         }
@@ -333,7 +335,7 @@ impl Fs {
             true => {
                 let sockets = u32::try_from(sockets).unwrap_or(u32::MAX);
                 let limits = (files.min(FD_MAX) as u64) << 16 | u64::from(sockets) << 32;
-                let kept = self.shared.get() & (COPY | INHERITS);
+                let kept = self.shared.get() & (COPY | INHERITS | AS_SOURCE);
                 self.shared.set(kept | LIMITS | limits);
             }
             false => Arc::make_mut(&mut self.tables).set_limits(files, sockets),
@@ -436,6 +438,12 @@ impl Fs {
         let t = Arc::make_mut(&mut self.tables);
         if was & COPY == COPY {
             (t.owed, t.own_bytes) = (t.names, 0);
+            if was & AS_SOURCE == 0 {
+                t.count_none();
+            }
+            for volume in t.alone_volumes() {
+                volume.count_none();
+            }
         }
         t.own_bytes = t.own_bytes.max(t.size());
         t.room = 0;
@@ -454,14 +462,32 @@ impl Fs {
         }
     }
 
-    /// Lets go of the files; how many of their [`blocks`](Tables::blocks)
-    /// others still hold. One look for a copy that changed no file, else one
+    /// Whether it is a copy that has no tables of its own yet.
+    pub(crate) fn is_copy(&self) -> bool {
+        self.shared.get() & COPY == COPY
+    }
+
+    /// This copy of a cell counts the blocks its source counts, as the source
+    /// goes on to. Called before anything changes it.
+    pub fn count_as_source(&mut self) {
+        self.shared.set(self.shared.get() | AS_SOURCE);
+    }
+
+    /// Whether the cell counts the blocks its tables say.
+    pub(crate) fn counts(&self) -> bool {
+        self.shared.get() & (COPY | AS_SOURCE) != COPY
+    }
+
+    /// Lets go of the files; how many of the [`blocks`](Self::blocks) it
+    /// counts others still hold. One look for a copy that changed no file, else one
     /// at each block of the files it changed.
     pub fn leave(self) -> u64 {
-        let all = self.tables.blocks();
+        let (all, counts, account) = (self.blocks(), self.counts(), self.tables.account);
         match Arc::into_inner(self.tables) {
-            None => all,
-            Some(t) => t.inodes.into_iter().flatten().map(leave_record).sum(),
+            Some(t) if counts => (t.inodes.into_iter().flatten())
+                .map(|record| leave_record(record, account))
+                .sum(),
+            _ => all,
         }
     }
 
@@ -483,14 +509,14 @@ impl Fs {
         (held, shared)
     }
 
-    /// The [`blocks`](Tables::blocks) that others hold too, for one that
+    /// The [`blocks`](Self::blocks) that others hold too, for one that
     /// keeps its files: those others give up at once may be among them.
     pub fn blocks_shared(&self) -> u64 {
         match Arc::strong_count(&self.tables) {
-            1 => (self.tables.inodes.iter().flatten())
-                .map(crate::room::held_by_others)
+            1 if self.counts() => (self.tables.inodes.iter().flatten())
+                .map(|record| crate::room::held_by_others(record, self.tables.account))
                 .sum(),
-            _ => self.tables.blocks(),
+            _ => self.blocks(),
         }
     }
 

@@ -227,7 +227,7 @@ fn read(live: &Live) -> (u64, OpenUse) {
     let (descriptors, sockets) = fs.limits();
     let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let open = OpenUse {
-        files: fs.charged_apart(),
+        files: fs.holds_apart(),
         descriptors: small(fs.descriptor_count()),
         descriptor_limit: small(descriptors),
         sockets: fs.socket_count(),

@@ -466,6 +466,42 @@ impl Tables {
         count.0
     }
 
+    /// Hands `f` the files among the inodes, as the encoding has them, and
+    /// the account that counts them in their tables, if any.
+    pub(crate) fn encoded_files(&self, f: &mut dyn FnMut(&File, Option<Account>)) {
+        for (i, slot) in self.inodes.iter().enumerate() {
+            if let Some(inode) = slot
+                && let Node::File(file) = &inode.node
+                && !self.left_out(i as Ino, inode)
+            {
+                f(file, Some(self.account));
+            }
+        }
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts).iter();
+        let mut owned: Vec<_> = (mounts.flatten())
+            .filter_map(|m| Some((m.at, m.live.as_ref().filter(|l| l.owner)?)))
+            .collect();
+        owned.sort_by_key(|o| o.0);
+        for (_, live) in owned {
+            let counts = live.volume.counts();
+            live.volume.read(|t| {
+                let account = counts.then_some(t.account);
+                for inode in t.inodes[1..].iter().flatten().filter(|i| i.links > 0) {
+                    if let Node::File(file) = &inode.node {
+                        f(file, account);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Whether the encoding has not `inode`, numbered `i`: a grant's entry,
+    /// or the program's file once it has no name, unless it is open. Nothing
+    /// in the bytes would refer to it (module `program`).
+    fn left_out(&self, i: Ino, inode: &Inode) -> bool {
+        matches!(inode.node, Node::Kept(Kept::Grant(_))) || inode.links == 0 && !self.has_open(i)
+    }
+
     fn encode_to(&self, out: &mut impl Sink) {
         // The trees of the volumes this cell owns, each taken whole under
         // its lock, and the number its first inode takes after the cell's.
@@ -496,11 +532,8 @@ impl Tables {
             )
         };
         for (i, slot) in self.inodes.iter().enumerate() {
-            // Nor the program's file once it has no name, unless it is open:
-            // nothing in the bytes would refer to it (module `program`).
-            let left_out =
-                |inode: &Inode| grant(&(i as Ino)) || inode.links == 0 && !self.has_open(i as Ino);
-            let Some(inode) = slot.as_deref().filter(|inode| !left_out(inode)) else {
+            let slot = slot.as_deref();
+            let Some(inode) = slot.filter(|inode| !self.left_out(i as Ino, inode)) else {
                 out.push(0);
                 continue;
             };
@@ -697,6 +730,7 @@ impl Tables {
         let mut inodes = Vec::with_capacity(count);
         let mut rhizo = None;
         let (mut kept_sockets, mut targets) = (0, 0);
+        let account = Account::new();
         // Snapshot view roots and live mount points (version 13).
         let mut views = Views::default();
         // The whole inode table as the base's (its count included): shared
@@ -803,7 +837,7 @@ impl Tables {
                     for _ in 0..count {
                         blocks.push(if r.flag()? {
                             let data: &Block = r.take(BLOCK)?.try_into().unwrap();
-                            Some(Arc::new(Box::new(*data)))
+                            Some(Content::new(*data, account))
                         } else {
                             None
                         });
@@ -811,10 +845,11 @@ impl Tables {
                     let mut file = File {
                         size,
                         blocks,
+                        by: account,
                         public: false,
                     };
                     let len = file.blocks.len();
-                    file.cut(len); // an older one may end in holes
+                    file.cut(len, account); // an older one may end in holes
                     Node::File(file)
                 }
                 2 => Node::Socket(r.u64()?),
@@ -950,10 +985,21 @@ impl Tables {
         if !r.0.is_empty() {
             return Err(DecodeError::Truncated);
         }
-        let ((used, holes), names) = match whole {
-            Some(b) => ((b.fs.used, b.fs.holes), b.fs.names),
+        let (held, names) = match whole {
+            Some(b) => {
+                let (blocks, holes) = (b.fs.used, b.fs.holes);
+                let apart = blocks;
+                (
+                    Sum {
+                        blocks,
+                        holes,
+                        apart,
+                    },
+                    b.fs.names,
+                )
+            }
             None => (
-                File::held_among(inodes.iter().flatten()),
+                File::held_among(inodes.iter().flatten(), account),
                 inodes
                     .iter()
                     .flatten()
@@ -997,8 +1043,11 @@ impl Tables {
                 crew: 0,
                 others: false,
             },
-            used,
-            holes,
+            used: held.blocks,
+            holes: held.holes,
+            account,
+            apart: held.apart,
+            gaps: 0,
             kept: 0,
             copied: 0,
             names,

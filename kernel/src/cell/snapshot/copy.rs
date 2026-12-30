@@ -268,13 +268,16 @@ impl Host {
     pub(in crate::cell) fn child_of(
         &mut self,
         mut cell: Cell,
-        fs: Fs,
+        mut fs: Fs,
         wx: WxRanges,
         (capture, echo): (bool, bool),
         (wipe, limited): (bool, bool),
         meter: Option<Meter>,
     ) -> Option<Box<Live>> {
         let id = new_id()?;
+        if meter.as_ref().is_some_and(Meter::shares_files) {
+            fs.count_as_source();
+        }
         let pt = PageTable::<Format>::from_root(cell.root);
         // A copy for a cell with a memory limit takes its root out of what is
         // set aside: a queue that filled is no reason to refuse it.

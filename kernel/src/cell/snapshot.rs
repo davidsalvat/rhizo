@@ -137,6 +137,7 @@ impl Host {
             }
         }
         let (files, sockets) = export_sockets(&live.fs, id);
+        let uncounted = live.fs.uncounted_data();
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -207,6 +208,7 @@ impl Host {
             // while others held the old ones is all its own then.
             heap,
             queues,
+            uncounted,
             sockets: live.fs.sockets_held(),
             resized: false,
         });

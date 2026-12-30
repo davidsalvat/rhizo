@@ -64,6 +64,8 @@ pub(super) struct Suspended {
     pub(super) heap: u64,
     /// How many of them are for queues (`Meter::queue`).
     pub(super) queues: u64,
+    /// The file data among what it has that is not in `heap`.
+    pub(super) uncounted: Option<Box<rhizo_fs::Uncounted>>,
     /// The sockets it holds.
     pub(super) sockets: u32,
     /// Its limits changed since: the snapshot has the old ones.
@@ -768,6 +770,7 @@ impl Host {
             random,
         )?;
         let mut live = self.new_live(cell, capture, echo, files, used.used());
+        live.fs.count_what_it_writes();
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory);
@@ -829,6 +832,7 @@ impl Host {
     ) -> Result<u32, ExecError> {
         let id = cell.id;
         let mut live = self.new_live(cell, capture, echo, files, used);
+        live.fs.count_what_it_writes();
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory.into());

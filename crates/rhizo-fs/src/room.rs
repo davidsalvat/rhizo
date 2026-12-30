@@ -98,12 +98,10 @@ impl Tables {
             return;
         };
         if let Node::File(f) = &record.node {
-            let (held, holes) = f.held();
-            self.used -= held;
-            self.holes -= holes;
+            self.let_go(f.held(self.account));
         }
         self.targets -= links::target_of(&record.node);
-        self.kept += leave_record(record);
+        self.kept += leave_record(record, self.account);
     }
 
     /// Whether the record of inode `ino` stays once its name is gone: it is
@@ -129,23 +127,22 @@ impl Tables {
     }
 
     /// Kernel memory these tables hold for the cell, counted against its
-    /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, their files' block lists, its names, its links' targets, its `epoll`
-    /// interests, and its places in the directories it reads. A fork starts
-    /// with its parent's. The volumes of its live views it owns count too
+    /// memory (design D4 of `add-cell-hierarchy`): the file blocks it counts
+    /// (module `counted`), shared ones included, their files' block lists, its
+    /// names, its links' targets, its `epoll` interests, and its places in the
+    /// directories it reads. The volumes of its live views it owns count too
     /// (design D11), and views of others' files do not.
     pub fn charged(&self) -> u64 {
         let own = self.charged_apart();
         match self.views {
             None => own,
-            Some(_) => own + self.owned_volumes(Tables::charged) + self.volume_locks_charged(),
+            Some(_) => own + self.volumes_charged() + self.volume_locks_charged(),
         }
     }
 
     /// [`charged`](Self::charged) without its volumes', which takes no lock.
     pub fn charged_apart(&self) -> u64 {
-        self.used * BLOCK as u64
-            + (self.used + self.holes) * SLOT_COST
+        self.blocks_charged()
             + self.names
             + self.targets
             + self.interests * INTEREST_COST
@@ -159,9 +156,10 @@ impl Tables {
         self.names + self.targets
     }
 
-    /// Blocks of file data, without its volumes', shared ones included.
+    /// Blocks of file data the cell counts, without its volumes', shared ones
+    /// included.
     pub fn blocks(&self) -> u64 {
-        self.used
+        self.used - self.apart
     }
 
     /// Descriptors open.
@@ -171,7 +169,8 @@ impl Tables {
 
     /// Bytes of file data these tables dropped so far whose memory nobody
     /// got back: other files, a fork's or a view's, held it (change
-    /// `finite-default-limits`), and its own volumes'. Only grows.
+    /// `finite-default-limits`), and its own volumes'. Not of blocks it did
+    /// not count. Only grows.
     pub fn kept(&self) -> u64 {
         let own = self.kept * BLOCK as u64;
         match self.views {
@@ -181,7 +180,8 @@ impl Tables {
     }
 
     /// Blocks of file data copied so far for a write while others held the
-    /// old one, and still did once it was let go. Not those of volumes.
+    /// old one, and still did once it was let go. Not those of volumes, nor
+    /// of blocks it did not count.
     /// Only grows.
     pub fn copied(&self) -> u64 {
         self.copied
@@ -201,13 +201,16 @@ impl Tables {
     }
 }
 
-/// Blocks of the file of `record`, if it is one, that others hold too: more
-/// than they will if they let go meanwhile.
-pub(super) fn held_by_others(record: &Arc<Inode>) -> u64 {
+/// Blocks of the file of `record`, if it is one, that `account` counts and
+/// others hold too: more than they will if they let go meanwhile.
+pub(super) fn held_by_others(record: &Arc<Inode>, account: Account) -> u64 {
     match &record.node {
-        Node::File(f) if Arc::strong_count(record) > 1 => f.held().0,
+        Node::File(f) if Arc::strong_count(record) > 1 => {
+            let held = f.held(account);
+            held.blocks - held.apart
+        }
         Node::File(f) => (f.blocks.iter().flatten())
-            .filter(|b| held_elsewhere(b))
+            .filter(|b| b.account() == account && held_elsewhere(b))
             .count() as u64,
         _ => 0,
     }

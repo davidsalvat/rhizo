@@ -20,8 +20,9 @@ pub struct Leaving {
 pub enum Next {
     /// A record others hold, for [`Tables::own_record`].
     Record,
-    /// A block of a file others hold, for [`Tables::own_block`].
-    Block,
+    /// A block of a file others hold, for [`Tables::own_block`]; whether the
+    /// cell counts it.
+    Block(bool),
     /// Nothing among as many as one call looks at: ask again.
     More,
 }
@@ -113,7 +114,7 @@ impl Fs {
         while let Some(slot) = self.inodes.get(at.at) {
             looks += 1;
             if let Some(record) = slot
-                && let Some(found) = shared_of(record, at, templates, &mut looks)
+                && let Some(found) = shared_of(record, self.account, at, templates, &mut looks)
             {
                 return Some(found);
             }
@@ -171,6 +172,7 @@ impl Fs {
 /// [`Fs::next_shared`] in `record`, that of the inode `at` is at.
 fn shared_of(
     record: &Arc<Inode>,
+    account: Account,
     at: &mut Leaving,
     templates: &mut Templates<'_>,
     looks: &mut usize,
@@ -198,7 +200,7 @@ fn shared_of(
             && held_elsewhere(block)
         {
             if !templates.have_block(at.block, block) {
-                return Some(Next::Block);
+                return Some(Next::Block(block.account() == account));
             }
             *looks += templates.records.len();
         }
@@ -239,13 +241,20 @@ impl Tables {
         Ok(())
     }
 
-    /// Copies the block at `at`, for which the caller holds a [`BLOCK`];
-    /// `false` if others let go of it meanwhile.
+    /// Copies the block at `at`, for which the caller holds a [`BLOCK`], and
+    /// counts it if the cell did not; `false` if others let go of it meanwhile.
     pub fn own_block(&mut self, at: &Leaving) -> bool {
+        let account = self.account;
         let mut copied = 0;
         if let Node::File(f) = &mut self.inode_mut(at.at as Ino).node
             && let Some(Some(block)) = f.blocks.get_mut(at.block)
         {
+            if block.account() != account {
+                let copied = counted::take_over(block, account);
+                f.count_by(account);
+                self.apart -= 1;
+                return copied;
+            }
             to_change(block, &mut copied);
         }
         self.copied += copied;

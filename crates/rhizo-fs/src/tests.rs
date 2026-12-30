@@ -758,7 +758,9 @@ fn metered_blocks_and_names() {
     assert_eq!(fs.write(fd, &[2], Some(100_000)), Ok(1));
     let both = both + 22 * SLOT_COST;
     assert_eq!(fs.charged(), both + 3 * BLOCK_COST, "holes take slots");
-    let copy = fs.clone();
+    let mut copy = fs.clone();
+    assert_eq!(copy.charged(), 2 * NAME_COST + 5, "a copy got its blocks");
+    copy.count_as_source();
     fs.rename(None, b"/d/file", None, b"/d/longer").unwrap();
     assert_eq!(fs.charged(), both + 2 + 3 * BLOCK_COST);
     assert_eq!(
@@ -824,7 +826,8 @@ proptest! {
                     let _ = fs.rename(None, &path(from), None, &to);
                 }
                 Op::Fork { .. } => {
-                    let copy = fs.clone();
+                    let mut copy = fs.clone();
+                    copy.count_as_source();
                     fs = copy;
                 }
                 Op::Snapshot { .. } => {}

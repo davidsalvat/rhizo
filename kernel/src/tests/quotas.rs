@@ -93,6 +93,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_without_room_for_its_files_is_refused),
     ktest_case!(a_suspend_without_room_for_its_files_is_refused),
     ktest_case!(a_resumed_cell_holds_its_files_once),
+    ktest_case!(a_copy_counts_the_file_data_it_writes),
+    ktest_case!(a_suspended_copy_counts_its_file_data_once),
     ktest_case!(a_cell_that_never_forks_is_never_refused),
 ];
 
@@ -3448,4 +3450,133 @@ fn a_resumed_cell_holds_its_files_once() {
     assert!(held < 1 << 20, "{held} bytes more than the file it is from");
     assert!(has_files(&mut host, id));
     takes(&mut host, id, FILES + 4);
+}
+
+/// Megabytes of memory and of `/data` that [`copy_with_data`] shares.
+const DATA: u64 = 4;
+
+/// How a copy of a cell with files got its memory limit.
+#[derive(Debug, Clone, Copy)]
+enum LimitedAs {
+    /// Its template had it.
+    Template,
+    /// The host gave it to the copy.
+    Copy,
+    /// The host gave it to a fork of the copy.
+    Fork,
+}
+
+/// A copy of a template with [`DATA`] MiB of memory and as much in `/data`,
+/// limited to `limit` bytes, which has written its memory, and writes a word in
+/// each page of the file once it has the file `/go`.
+fn copy_with_data(host: &mut Host, how: LimitedAs, limit: u64) -> u32 {
+    let source = spawn(host, "scoped", &[b"write", b"4", b"/data", b"wait"]);
+    until_said(host, source, b"ready\n");
+    super::cells::step_until(host, "the source to wait", |h| h.asleep(source));
+    let data = alloc::vec![7; (DATA << 20) as usize];
+    assert!(host.write_file(source, b"/data", &data));
+    let frames = limit / FRAME_SIZE;
+    if let LimitedAs::Template = how {
+        first_limit(host, source, frames);
+    }
+    assert!(host.freeze(source));
+    let copy = host.spawn_from_template(source, true, false);
+    let copy = copy.expect("a copy");
+    // It looks for `/go`, then sleeps a while, again and again.
+    let looks = |host: &mut Host, id| {
+        super::cells::step_until(host, "the copy to look for its file", |h| h.asleep(id));
+    };
+    looks(host, copy);
+    match how {
+        LimitedAs::Template => copy,
+        LimitedAs::Copy => {
+            first_limit(host, copy, frames);
+            copy
+        }
+        LimitedAs::Fork => {
+            let fork = host.fork(copy, 1).expect("a fork")[0];
+            first_limit(host, fork, frames);
+            looks(host, fork);
+            fork
+        }
+    }
+}
+
+/// Spec `isolation`, "A copy writes the files it got": it counts the
+/// blocks as it writes them, whenever it got its limit, and past the limit the
+/// write is refused.
+fn a_copy_counts_the_file_data_it_writes() {
+    // What has no room for half the file: a copy holds its memory besides, a
+    // fork shares it with the copy, and the template holds both itself.
+    for (how, tight) in [
+        (LimitedAs::Template, None),
+        (LimitedAs::Copy, Some(DATA + DATA / 2)),
+        (LimitedAs::Fork, Some(DATA / 2)),
+    ] {
+        for limit in [Some(4 * DATA), tight].into_iter().flatten() {
+            let fits = Some(limit) != tight;
+            let step = alloc::format!("{how:?}, limit {limit}");
+            let mut host = Host::new();
+            let id = copy_with_data(&mut host, how, limit << 20);
+            let count = |h: &mut Host| h.charged_frames(id).expect("live") * FRAME_SIZE;
+            let (before, free) = (count(&mut host), memory::free_bytes());
+            assert!(host.write_file(id, b"/go", b""));
+            if !fits {
+                host.run(|h| h.finished(id).is_some());
+                let said = &host.finished(id).expect("ended").output;
+                assert!(!said.ends_with(b"written\n"), "{step}: it has no room");
+                continue;
+            }
+            until_said(&mut host, id, b"written\n");
+            let took = free - memory::free_bytes();
+            let more = count(&mut host) - before;
+            assert!(took >= DATA << 20, "{step}: {took} bytes for its copies");
+            assert!(
+                took <= more + SLACK,
+                "{step}: {more} counted of {took} taken"
+            );
+            assert!(host.write_file(id, b"/data", b""));
+            let less = before + more - count(&mut host);
+            assert!(
+                less.abs_diff(DATA << 20) <= SLACK,
+                "{step}: {less} given back"
+            );
+        }
+    }
+}
+
+/// Spec `isolation`, "A copy is suspended with file data it did not write", or
+/// that it did: it counts each block once, and what it empties
+/// gives back what it counted.
+fn a_suspended_copy_counts_its_file_data_once() {
+    for (writes, after) in [(false, false), (true, false), (false, true)] {
+        let step = alloc::format!("written before: {writes}, after: {after}");
+        let mut host = Host::new();
+        let mut id = copy_with_data(&mut host, LimitedAs::Copy, 4 * DATA << 20);
+        let count = |h: &mut Host, id| h.charged_heap(id).expect("live");
+        if writes {
+            assert!(host.write_file(id, b"/go", b""));
+            until_said(&mut host, id, b"written\n");
+        }
+        let before = count(&mut host, id);
+        let snapshot = host.suspend(id).expect("suspended");
+        let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+        id = resumed.unwrap_or_else(|_| panic!("not resumed"));
+        let back = count(&mut host, id);
+        assert!(
+            back.abs_diff(before) <= SLACK,
+            "{step}: {before}, now {back}"
+        );
+        if after {
+            assert!(host.write_file(id, b"/go", b""));
+            until_said(&mut host, id, b"written\n");
+            let more = count(&mut host, id) - back;
+            assert!(more.abs_diff(DATA << 20) <= SLACK, "{step}: {more} more");
+        }
+        let wrote = u64::from(writes || after) * (DATA << 20);
+        let full = count(&mut host, id);
+        assert!(host.write_file(id, b"/data", b""));
+        let less = full - count(&mut host, id);
+        assert!(less.abs_diff(wrote) <= SLACK, "{step}: {less} given back");
+    }
 }

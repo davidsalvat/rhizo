@@ -501,6 +501,7 @@ fn a_block_two_give_up_at_once_is_kept_once() {
         let mut a = Fs::new();
         a.put_file(b"/f", &[7; BLOCKS as usize * BLOCK]).unwrap();
         let mut b = a.clone();
+        b.count_as_source();
         a.own();
         b.own();
         let run = |mut fs: Fs, way: fn(&mut Fs)| {
@@ -523,6 +524,7 @@ fn a_block_two_write_at_once_is_copied_once() {
         let mut a = Fs::new();
         a.put_file(b"/f", &[7; BLOCKS * BLOCK]).unwrap();
         let mut b = a.clone();
+        b.count_as_source();
         a.own();
         b.own();
         let run = |mut fs: Fs| {

@@ -1,7 +1,8 @@
 //! The file blocks a volume holds in memory (design D5 of `add-volumes`):
 //! a fixed number, those written and not yet on disk among them.
 
-use crate::{BLOCK, Block, Ino, Shared};
+use super::Shared;
+use crate::{BLOCK, Block, Ino};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;

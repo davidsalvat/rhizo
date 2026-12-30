@@ -216,13 +216,13 @@ fn a_target_counts_while_its_link_exists() {
     assert_eq!(fs.charged(), linked);
 
     let mut other = Fs::new();
-    let empty = other.charged();
+    let empty = other.holds();
     let view = fs.snapshot(b"/v").unwrap();
     other.mount_snapshot(b"/m", &view).unwrap();
     // `/m` and `/v` have names as long.
-    assert_eq!(other.charged() - empty, linked);
+    assert_eq!(other.holds() - empty, linked);
     other.unmount(b"/m").unwrap();
-    assert_eq!(other.charged() - empty, NAME_COST + 1);
+    assert_eq!(other.holds() - empty, NAME_COST + 1);
 
     let volume = fs.share(b"/v", beside(|_| ())).unwrap();
     assert_eq!(fs.charged(), linked);

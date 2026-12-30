@@ -83,6 +83,9 @@ pub struct Tree {
     closed: Vec<Fd>,
     /// The file locks on it, which no copy has.
     locks: Locks,
+    /// Whether the cell that has it counts none of the blocks the tables
+    /// others share have: those it writes, once the tables are its own.
+    apart: bool,
 }
 
 impl Tree {
@@ -92,6 +95,7 @@ impl Tree {
             shared: None,
             closed: Vec::new(),
             locks: Locks::default(),
+            apart: false,
         }
     }
 
@@ -104,6 +108,7 @@ impl Tree {
             own,
             shared,
             closed,
+            apart,
             ..
         } = self;
         own.get_or_insert_with(|| {
@@ -111,6 +116,9 @@ impl Tree {
             let mut tables = Arc::unwrap_or_clone(shared);
             for fd in core::mem::take(closed) {
                 let _ = tables.close(fd);
+            }
+            if core::mem::take(apart) {
+                tables.count_none();
             }
             tables
         })
@@ -145,6 +153,7 @@ impl Tree {
             shared: self.shared.clone(),
             closed: self.closed.clone(),
             locks: Locks::default(),
+            apart: self.apart,
         }
     }
 }
@@ -324,10 +333,39 @@ impl Volume {
         self.0.limit.store(bytes, Ordering::Relaxed);
     }
 
-    /// Kernel memory the volume holds, charged to its owner: its file
-    /// blocks and names.
+    /// Kernel memory the volume holds, charged to its owner: the file
+    /// blocks it counts and the names.
     pub fn charged(&self) -> u64 {
-        self.read(|t| t.charged())
+        self.blocks_charged() + self.read(|t| t.charged() - t.blocks_charged())
+    }
+
+    /// The part of [`charged`](Self::charged) that is blocks.
+    pub(crate) fn blocks_charged(&self) -> u64 {
+        match self.counts() {
+            true => self.read(Tables::blocks_charged),
+            false => 0,
+        }
+    }
+
+    /// Kernel memory the volume holds, whoever counts it.
+    pub fn holds(&self) -> u64 {
+        self.read(|t| t.holds())
+    }
+
+    /// Whether the cell that has it counts the blocks its tables say.
+    pub(crate) fn counts(&self) -> bool {
+        let mut apart = false;
+        self.0.tree.tree(&mut |t| apart = t.apart);
+        !apart
+    }
+
+    /// The cell that has it, a copy of the one that had it, counts none of
+    /// its blocks until it writes to them.
+    pub(crate) fn count_none(&self) {
+        self.0.tree.tree(&mut |t| match &mut t.own {
+            Some(tables) => tables.count_none(),
+            None => t.apart = true,
+        });
     }
 
     /// Bytes of its memory ([`Shape::memory`](store::format::Shape::memory))
@@ -1367,6 +1405,20 @@ impl Tables {
         })
     }
 
+    /// [`Volume::charged`] of the volumes this cell owns.
+    pub(crate) fn volumes_charged(&self) -> u64 {
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        let live = mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        (live.filter(|l| l.owner)).map(|l| l.volume.charged()).sum()
+    }
+
+    /// The volumes that are this cell's alone.
+    pub(crate) fn alone_volumes(&self) -> impl Iterator<Item = &Volume> {
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        let live = mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        live.filter(|l| l.owner && l.alone).map(|l| &l.volume)
+    }
+
     /// The absolute path of directory `ino` (`/` for the root), written from
     /// its end: `NameTooLong` if it takes [`PATH_MAX`] bytes or more, the
     /// zero byte at its end counted.
@@ -1508,8 +1560,8 @@ impl Tables {
         let (dir, name, there) = self.mount_point(at)?;
         let free = self.inodes.iter().filter(|i| i.is_none()).count()
             + INODES_MAX.saturating_sub(self.inodes.len());
-        let (blocks, holes) = File::held_among(&view.0);
-        if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
+        let held = File::held_among(&view.0, self.account);
+        if free < view.0.len() || self.used + held.blocks > DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
         self.may_change(&[dir])?;
@@ -1551,8 +1603,7 @@ impl Tables {
             };
             self.inodes[numbers[i] as usize] = Some(record);
         }
-        self.used += blocks;
-        self.holes += holes;
+        self.take_in(held);
         self.link(dir, name, numbers[0]);
         self.add_mount(Mount {
             at: numbers[0],
@@ -1641,6 +1692,7 @@ impl Tables {
         }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
+        tree.account = self.account;
         tree.own.fd_limit = u32::MAX;
         tree.opened = Some(Box::default());
         tree.inodes.clear();
@@ -1667,9 +1719,7 @@ impl Tables {
                 }
                 node => {
                     if let Node::File(f) = node {
-                        let (held, holes) = f.held();
-                        tree.used += held;
-                        tree.holes += holes;
+                        tree.take_in(f.held(tree.account));
                     }
                     tree.targets += links::target_of(node);
                     Arc::clone(held)
@@ -1696,17 +1746,17 @@ impl Tables {
             let held = tree.new_desc(Target::Inode(n), 0);
             follow.push((None, tree.new_fd(held, 0, false)?));
         }
+        let gaps = self.gaps;
         // The subtree leaves this tree; its root stays, empty, as the
         // mount point.
         for &ino in &moved[1..] {
             if let Node::File(f) = &self.inode(ino).node {
-                let (held, holes) = f.held();
-                self.used -= held;
-                self.holes -= holes;
+                self.let_go(f.held(self.account));
             }
             self.targets -= links::target_of(&self.inode(ino).node);
             self.empty(ino);
         }
+        tree.gaps = gaps - self.gaps;
         if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
             let names = names_of(entries);
             entries.clear();
@@ -2168,9 +2218,7 @@ impl Tables {
             match &self.inode(ino).node {
                 Node::Dir { entries, .. } => self.names -= names_of(entries),
                 Node::File(f) => {
-                    let (held, holes) = f.held();
-                    self.used -= held;
-                    self.holes -= holes;
+                    self.let_go(f.held(self.account));
                 }
                 Node::Link(target) => self.targets -= target.len() as u64,
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {}

@@ -47,7 +47,7 @@ fn leave(fs: &mut Fs, templates: &mut Templates<'_>) -> (usize, usize) {
                 assert_eq!(fs.unasked(|fs| fs.own_record(&at)), Ok(()));
                 records += 1;
             }
-            Next::Block => {
+            Next::Block(_) => {
                 assert!(fs.own_block(&at));
                 blocks += 1;
             }
@@ -179,7 +179,7 @@ fn the_search_stops_however_little_there_is_to_copy() {
             assert!(passed <= LOOKS, "{passed} blocks at once");
             match next {
                 Next::Record => assert_eq!(cell.unasked(|fs| fs.own_record(&at)), Ok(())),
-                Next::Block => {
+                Next::Block(_) => {
                     assert!(cell.own_block(&at));
                     blocks += 1;
                 }

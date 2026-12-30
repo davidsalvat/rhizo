@@ -227,10 +227,10 @@ fn snapshot_view_is_counted_and_revoked() {
     let names_cost = (NAME_COST + 4) // `data`
         + 10 * (NAME_COST + 2) + 6 * (NAME_COST + 3) // `f0` to `f15`
         + (NAME_COST + 3) + (NAME_COST + 4); // `sub`, `note`
-    assert_eq!(
-        receiver.charged(),
-        before + (16 * MIB + BLOCK) as u64 + (16 * MIB / BLOCK + 1) as u64 * SLOT_COST + names_cost
-    );
+    let blocks = (16 * MIB + BLOCK) as u64 + (16 * MIB / BLOCK + 1) as u64 * SLOT_COST;
+    assert_eq!(receiver.holds(), before + blocks + names_cost);
+    // Its blocks count for who wrote them.
+    assert_eq!(receiver.charged(), before + names_cost);
     let file = receiver.open(None, b"/data/f2", RDONLY, 0).unwrap();
     let dir = receiver.open(None, b"/data/sub", DIR, 0).unwrap();
     receiver.chdir(b"/data/sub").unwrap();
@@ -764,12 +764,12 @@ fn copies_that_leave_their_views() {
     let received = source.open(None, b"/v/a", RW, 2).unwrap();
     source.chdir(b"/work/sub").unwrap();
     let held = [&volume, &theirs].map(open_in);
-    let charged = source.charged();
+    let holds = source.holds();
     let mut copies: Vec<Fs> = (0..3).map(|_| source.clone()).collect();
     copies.iter_mut().for_each(|c| c.unasked(|_| ()));
     copies.iter_mut().for_each(Fs::leave_views);
     for (i, c) in copies.iter_mut().enumerate() {
-        assert_eq!((c.limits(), c.charged()), ((16, 3), charged));
+        assert_eq!((c.limits(), c.holds()), ((16, 3), holds));
         assert_eq!(c.write(own, &[b'0' + i as u8], Some(0)), Ok(1));
         assert_eq!(c.read(received, &mut [0], None), Err(Error::Io));
         assert_eq!(names(c, b"/v"), list(&[".", ".."]));
@@ -959,7 +959,7 @@ fn snapshot_view_encoded_read_only() {
     back.encode(&mut again);
     assert_eq!(again, bytes, "one encoding");
     assert_eq!(read_all(&mut back, b"/v/sub/note").unwrap(), b"old");
-    assert_eq!(back.charged(), receiver.charged());
+    assert_eq!(back.holds(), receiver.holds());
     let ro = Some(Error::ReadOnly);
     assert_eq!(back.open(None, b"/v/new", RW, 2).err(), ro);
     assert_eq!(

@@ -20,6 +20,7 @@ extern crate alloc;
 mod codec;
 mod content;
 mod copies;
+mod counted;
 mod crew;
 mod descriptors;
 mod dev;
@@ -40,11 +41,13 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
+use counted::{Account, Content, Sum};
 use rhizo_hal::index;
 
 pub use codec::Base;
 pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
+pub use counted::Uncounted;
 pub use crew::{Crew, CrewLock, Process};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
@@ -87,6 +90,10 @@ pub const NAME_COST: u64 = 256;
 /// block list, counted against the cell's memory ([`Tables::charged`]):
 /// twice, as a list that grew may have room for as many again.
 pub const SLOT_COST: u64 = 16;
+
+/// Bytes a block a cell has not counted yet takes of its memory once it
+/// writes to it: the block and its slot.
+pub const BLOCK_COST: u64 = BLOCK as u64 + SLOT_COST;
 /// Kernel memory that keeping a description's place in a directory takes
 /// besides the name, counted against the cell's memory
 /// ([`Tables::charged`]): its entry in a list with room to grow.
@@ -198,10 +205,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 type Block = [u8; BLOCK];
 
-/// A block shared between forks. The count lives apart from the data
-/// (`Arc<Box<_>>`, not `Arc<Block>`), so the data fills exactly one page of
-/// the kernel heap instead of spilling 16 bytes into a second one.
-type Shared = Arc<Box<Block>>;
+/// A block shared between forks, its data apart from the count.
+type Shared = Arc<Content>;
 
 /// Whether a file of another cell, or a view of this one, holds `block` of a
 /// file too: a write to it copies it, and dropping it frees nothing.
@@ -217,16 +222,16 @@ fn leave(block: Shared) -> bool {
 }
 
 /// Lets go of the blocks of `record`, if it is a file; how many of them
-/// others still hold.
-fn leave_record(record: Arc<Inode>) -> u64 {
+/// others still hold, of those `account` counts.
+fn leave_record(record: Arc<Inode>, account: Account) -> u64 {
     let Node::File(f) = &record.node else {
         return 0;
     };
-    let held = f.held().0;
+    let held = f.held(account);
     match Arc::into_inner(record).map(|i| i.node) {
-        None => held,
+        None => held.blocks - held.apart,
         Some(Node::File(f)) => (f.blocks.into_iter().flatten())
-            .map(|b| u64::from(leave(b)))
+            .map(|b| u64::from(b.account() == account) & u64::from(leave(b)))
             .sum(),
         Some(_) => 0,
     }
@@ -237,12 +242,12 @@ fn leave_record(record: Arc<Inode>) -> u64 {
 #[inline]
 fn to_change<'a>(block: &'a mut Shared, copied: &mut u64) -> &'a mut Block {
     if held_elsewhere(block) {
-        let copy = Arc::new(Box::clone(block));
+        let copy = Arc::new(Content::clone(block));
         let old = core::mem::replace(block, copy);
         *copied += u64::from(leave(old));
     }
-    let block: &mut Box<Block> = Arc::make_mut(block);
-    block
+    let content: &mut Content = Arc::make_mut(block);
+    content
 }
 
 /// One page of a regular file as it is now, for mapping it into a cell
@@ -295,7 +300,7 @@ impl Page {
 /// new count (`Arc::make_mut`), so to a new key.
 #[derive(Debug)]
 pub struct PageName {
-    _block: Weak<Box<Block>>,
+    _block: Weak<Content>,
 }
 
 /// A regular file held as it was when taken ([`Fs::held_file`]): a write to
@@ -413,6 +418,8 @@ impl HeldFiles {
 struct File {
     size: u64,
     blocks: Vec<Option<Shared>>,
+    /// Who counts all its blocks; [`Account::NONE`] if they are to be asked.
+    by: Account,
     /// Published by the host ([`Fs::publish`]) and not written since: its
     /// pages may be shared with other domains (design D21 of
     /// `add-cell-hierarchy`). Any write or truncation clears it, and no
@@ -456,46 +463,66 @@ impl File {
         drain(&block[off..off + n]).then_some(n)
     }
 
-    /// Blocks written, and holes: the slots of the block list without one.
-    fn held(&self) -> (u64, u64) {
-        let held = self.blocks.iter().filter(|b| b.is_some()).count();
-        (held as u64, (self.blocks.len() - held) as u64)
+    /// Its blocks and holes, for tables of `account`.
+    fn held(&self, account: Account) -> Sum {
+        let blocks = self.blocks.iter().filter(|b| b.is_some()).count() as u64;
+        let others = |b: &&Shared| b.account() != account;
+        Sum {
+            blocks,
+            holes: self.blocks.len() as u64 - blocks,
+            apart: match self.by {
+                by if by == account => 0,
+                Account::NONE => self.blocks.iter().flatten().filter(others).count() as u64,
+                _ => blocks,
+            },
+        }
+    }
+
+    /// `account` counts one more of its blocks.
+    fn count_by(&mut self, account: Account) {
+        if self.by != account {
+            self.by = match self.blocks.len() {
+                1 => account,
+                _ => Account::NONE,
+            };
+        }
     }
 
     /// [`held`](Self::held) of every file among `inodes`.
-    fn held_among<'a>(inodes: impl IntoIterator<Item = &'a Arc<Inode>>) -> (u64, u64) {
-        let (mut blocks, mut holes) = (0, 0);
+    fn held_among<'a>(inodes: impl IntoIterator<Item = &'a Arc<Inode>>, account: Account) -> Sum {
+        let mut sum = Sum::default();
         for i in inodes {
             if let Node::File(f) = &i.node {
-                let (held, gaps) = f.held();
-                blocks += held;
-                holes += gaps;
+                sum += f.held(account);
             }
         }
-        (blocks, holes)
+        sum
     }
 
     /// Cuts the block list to at most `len` slots, ending at a block, and
-    /// gives back the memory of the rest; returns how many blocks and holes
-    /// went, and how many of those blocks other files hold.
-    fn cut(&mut self, len: usize) -> (u64, u64, u64) {
-        let (mut blocks, mut holes, mut kept) = (0, 0, 0);
+    /// gives back the memory of the rest; returns what went, and how many of
+    /// the blocks `account` counts other files hold.
+    fn cut(&mut self, len: usize, account: Account) -> (Sum, u64) {
+        let (mut sum, mut kept) = (Sum::default(), 0);
         while let Some(last) = self.blocks.last() {
             if last.is_some() && self.blocks.len() <= len {
                 break;
             }
             match self.blocks.pop().flatten() {
                 Some(b) => {
-                    blocks += 1;
-                    kept += u64::from(leave(b));
+                    sum.blocks += 1;
+                    match b.account() == account {
+                        true => kept += u64::from(leave(b)),
+                        false => sum.apart += 1,
+                    }
                 }
-                None => holes += 1,
+                None => sum.holes += 1,
             }
         }
         if self.blocks.capacity() > 2 * self.blocks.len() + 8 {
             self.blocks.shrink_to_fit();
         }
-        (blocks, holes, kept)
+        (sum, kept)
     }
 }
 
@@ -700,6 +727,12 @@ pub struct Tables {
     used: u64,
     /// Holes in the files' block lists, [`SLOT_COST`] each.
     holes: u64,
+    /// Who counts the blocks the cell writes (module `counted`).
+    account: Account,
+    /// How many of the blocks held another account counts, or none.
+    apart: u64,
+    /// How many of the holes the cell does not count: it got them so.
+    gaps: u64,
     /// File blocks dropped so far that other files held ([`Tables::kept`]).
     kept: u64,
     /// File blocks copied so far that others held on to ([`Tables::copied`]).
@@ -802,6 +835,9 @@ impl Tables {
             descs: vec![Some(console)],
             used: 0,
             holes: 0,
+            account: Account::new(),
+            apart: 0,
+            gaps: 0,
             kept: 0,
             copied: 0,
             places: Vec::new(),
@@ -847,6 +883,8 @@ fn kind_of(inode: &Inode) -> Kind {
 
 #[cfg(test)]
 mod copies_tests;
+#[cfg(test)]
+mod counted_tests;
 #[cfg(test)]
 mod crew_tests;
 #[cfg(test)]

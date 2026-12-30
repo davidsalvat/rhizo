@@ -25,8 +25,14 @@ pub use commit::Growth;
 pub use steps::Steps;
 pub use turns::Turns;
 
-use crate::{BLOCK, Shared};
+use crate::{BLOCK, Block};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// A block shared between the cache and requests, its data apart from the
+/// count, so that it fills exactly one page of the kernel heap.
+pub(crate) type Shared = Arc<Box<Block>>;
 
 /// Most blocks in one request.
 pub const REQUEST_MAX: usize = 16;
