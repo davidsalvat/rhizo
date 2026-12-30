@@ -36,7 +36,8 @@ threshold.
 - The runner's memory latency (`runner.mem_latency_ns`): `xtask`
   times dependent loads over a 256 MiB buffer on the host before the
   benchmarks, recorded with the runner and published in the
-  `bench-runner` annotation. Not gated.
+  `bench-runner` annotation. Not gated. Removed again: it explains no
+  gated timing (design D6).
 - The laptop workload reports, per boot and per phase (turns, resumed
   turns), how many turns took over 1 ms and the longest, and how late
   the boot CPU's timed waits ended during those phases, published as
@@ -49,7 +50,7 @@ No threshold, gate or baseline changes here.
 
 ## Impact
 
-- Specs: `benchmarks` (runner memory latency, laptop turn stalls).
+- Specs: `benchmarks` (laptop turn stalls, the chat turn's split).
 - Code: `xtask/src/bench.rs` (runner record, the laptop line),
   `kernel/src/workloads.rs` (the laptop line), `bench/README.md`.
 - No kernel behavior change outside the `bench-cell` laptop workload;
