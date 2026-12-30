@@ -475,6 +475,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
             } else {
                 OnParentEnd::Cascade
             },
+            procs: false,
             egress,
             ceiling: Some(ceiling),
             label,
