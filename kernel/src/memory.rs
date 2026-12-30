@@ -53,6 +53,7 @@ impl PhysicalMemory for DirectMap {
     }
 
     fn is_zero_frame(&self, frame: u64) -> bool {
+        #[cfg(feature = "cells")]
         crate::prof::add(crate::prof::Count::ZeroLooks, 1);
         (0..FRAME_SIZE).step_by(64).all(|line| {
             let words = (0..64).step_by(8);

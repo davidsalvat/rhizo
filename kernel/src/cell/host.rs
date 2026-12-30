@@ -115,8 +115,8 @@ pub struct Host {
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
     pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
-    /// The templates whose zero pages are still to be marked, and from which
-    /// address on ([`mark_zeros`](Self::mark_zeros)).
+    /// Those of `templates` whose zero pages are still to be marked, and
+    /// from which address on ([`mark_zeros`](Self::mark_zeros)).
     pub(super) unmarked: Vec<(u32, u64)>,
     /// The snapshot with the files of the cell being resumed, if a save reads
     /// it ([`beside`](Self::beside)).

@@ -35,6 +35,11 @@ in the host's loop, where it would wait otherwise.
   may be queued for others. It then looks again after a slice.
 - **No long wait before the end.** While a template is still to be marked the
   loop does not wait, or waits one slice.
+- **A run still ends.** A step is the only new reason to go on, and the steps
+  end. The wait of a slice comes only while a cell is queued, and a run did not
+  end then before: `take` says there is nothing left only when no queue holds a
+  cell. None stays queued for good, as exclusive sets leave no cell without a
+  CPU it may run on.
 
 ### Known limit
 
@@ -45,7 +50,7 @@ before this change, which costs what it did; nothing is wrong.
 
 | | |
 |---|---|
-| It is dropped | The next step does not find it and goes on with the next. Identifiers are not used again. |
+| It is dropped | It leaves the list of those to mark in the same call, so the list never holds more than there are templates, however busy the host is. |
 | Two at once | One after the other, in the order they were frozen. |
 | A copy of it is frozen | A template of its own. Pages that have the mark are not read again. |
 | It is saved to a file | Its pages are read, not its marks: snapshots have no place for them. A template loaded from a file is marked by the same steps. |

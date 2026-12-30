@@ -272,12 +272,16 @@ fn threads_that_end_read_no_zeros_of_a_template() {
         let mut host = Host::new();
         let first = thread_ends(&mut host);
         let copied = host.fork(first, 1).expect("fork")[0];
+        // A host never idle that makes and drops templates keeps none.
+        let dropped = host.fork(first, 3).expect("fork");
+        assert!(dropped.iter().all(|&id| host.freeze(id)));
+        assert!(dropped.iter().all(|&id| host.drop_template(id)));
+        assert!(host.zeros_marked(), "no step was run, and none waits");
         let gone = host.fork(first, 1).expect("fork")[0];
         assert!(host.freeze(gone) && host.freeze(first) && host.freeze(copied));
         host.step(); // one step of the first of them
         assert!(!host.zeros_marked() || !marks());
         assert!(host.drop_template(gone));
-        host.step(); // which finds it gone
         host.step(); // one step of `first`
         assert!(!host.zeros_marked() || !marks());
         assert!(host.suspend(first).is_none(), "a template stays one");

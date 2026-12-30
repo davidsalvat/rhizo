@@ -65,7 +65,7 @@ impl Host {
             });
         match next {
             Some(at) => self.unmarked[0].1 = at,
-            None => drop(self.unmarked.remove(0)), // done, or it is gone
+            None => drop(self.unmarked.remove(0)), // done
         }
     }
 
@@ -463,6 +463,7 @@ impl Host {
     pub(in crate::cell) fn remove_template(&mut self, id: u32) -> Option<(u64, u64)> {
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
         let (template, fs, _) = self.templates.swap_remove(index);
+        self.unmarked.retain(|&(unmarked, _)| unmarked != id);
         self.forget_modules(template.id);
         let mut meter = self.take_aside(template.id);
         let stay = self.end_template_memory(template.id, template.root, meter.as_ref());

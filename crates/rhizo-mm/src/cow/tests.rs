@@ -1443,7 +1443,7 @@ impl PhysicalMemory for Looked<'_> {
 /// [`PageTable::mark_zeros`] marks the zero pages of anonymous memory, 2
 /// MiB of them at most a step, and no other; a fork has the marks, and
 /// [`PageTable::zero_page`] reads none of those pages (spec
-/// `virtual-memory`, "Pages known to be zero").
+/// `linux-abi`, "Advice on memory known to be zero").
 #[test]
 fn marked_pages_are_not_read() {
     let small = LARGE + (2 << 20);
