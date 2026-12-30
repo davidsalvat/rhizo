@@ -143,6 +143,72 @@ impl Host {
         memory::RESERVE.add(more - core::mem::take(&mut self.admitted));
     }
 
+    /// Before the tree gives `bytes` of memory out of the limit of cell `id`
+    /// to another: lowers the limit of a lead by as much, for its processes
+    /// take from it meanwhile (design D5 of `add-cell-processes`). What that
+    /// leaves out stays set aside until [`put_aside`](Self::put_aside).
+    /// Returns the frames its limit was, for [`widen`](Self::widen); the
+    /// tree's refusal if they use too much of it.
+    pub(super) fn narrow(&mut self, id: u32, bytes: u64) -> Result<Option<u64>, TreeError> {
+        match self.tree.get().has_procs(id) {
+            true if bytes > 0 => self.narrow_lead(id, bytes),
+            _ => Ok(None),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn narrow_lead(&mut self, id: u32, bytes: u64) -> Result<Option<u64>, TreeError> {
+        let own = self.tree.get().own(id).map_or(0, |own| own.memory);
+        // More than there is, or no limit at all, is the tree's to refuse.
+        let Some(own) = own.checked_sub(bytes) else {
+            return Ok(None);
+        };
+        let limit = own / FRAME_SIZE;
+        let narrowed = self.with_live(id, |l| {
+            let account = l.frames.account()?;
+            let was = account.frames().1;
+            Some(account.move_limit(limit).map(|_| was))
+        });
+        match narrowed.flatten() {
+            // Suspended, or before its first process: nobody takes meanwhile.
+            None => Ok(None),
+            Some(None) => Err(TreeError::Budget),
+            Some(Some(was)) => {
+                self.admitted += was as i64 - limit as i64;
+                Ok(Some(was))
+            }
+        }
+    }
+
+    /// The tree refused what the limit of cell `id` was
+    /// [narrowed](Self::narrow) for: it is what it `was` again.
+    pub(super) fn widen(&mut self, id: u32, was: Option<u64>) {
+        if let Some(was) = was {
+            let more = self.with_live(id, |l| l.frames.move_limit(was));
+            self.admitted -= more.unwrap_or(0);
+        }
+    }
+
+    /// Makes `set`, a change of cell `id`'s limits to `limits`: out of its own
+    /// if they are lower, and out of its parent's if they are higher.
+    pub(super) fn set_narrowed(
+        &mut self,
+        id: u32,
+        limits: Limits,
+        set: impl FnOnce(&mut Tree) -> Result<(), TreeError>,
+    ) -> Result<(), TreeError> {
+        let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
+        let (had, parent) = (n.limits().memory, n.parent());
+        let (from, bytes) = match had.checked_sub(limits.memory) {
+            Some(less) => (id, less),
+            None if n.is_module() => (HOST, 0),
+            None => (parent, limits.memory - had),
+        };
+        let was = self.narrow(from, bytes)?;
+        self.tree_mut(set).inspect_err(|_| self.widen(from, was))
+    }
+
     /// Enters `copies`, made from cell `source` and not yet run, as its
     /// siblings (design D13): all, or none and `false`. They keep their
     /// threads' identifiers and take new numbers in their domain, never the
@@ -182,12 +248,41 @@ impl Host {
     ) -> bool {
         let parent = self.tree.get().get(source).map_or(0, |n| n.parent());
         let used = self.usage(parent);
-        if !self.enters(ids.len(), true) {
-            return self.add_copies_ready(source, ids, parent, used, placed);
+        let was = match self.narrow_for_copies(source, parent, ids.len()) {
+            Ok(was) => was,
+            Err(e) => {
+                told(e, source);
+                return false;
+            }
+        };
+        let entered = match self.enters(ids.len(), true) {
+            false => self.add_copies_ready(source, ids, parent, used, placed),
+            true => self
+                .tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
+                .inspect_err(|e| told(*e, source))
+                .is_ok(),
+        };
+        if !entered {
+            self.widen(parent, was);
         }
-        self.tree_mut(|t| t.add_copies(source, ids, &|_| used, placed))
-            .inspect_err(|e| told(*e, source))
-            .is_ok()
+        entered
+    }
+
+    /// [`narrow`](Self::narrow) of the limit of `parent` for `n` copies of
+    /// its child `source`.
+    #[inline(always)]
+    fn narrow_for_copies(
+        &mut self,
+        source: u32,
+        parent: u32,
+        n: usize,
+    ) -> Result<Option<u64>, TreeError> {
+        if parent == HOST {
+            return Ok(None);
+        }
+        let node = self.tree.get().get(source).filter(|s| !s.is_module());
+        let one = node.map_or(0, |s| s.limits().memory);
+        self.narrow(parent, one.saturating_mul(n as u64))
     }
 
     /// After copies of cell `source`, which has a memory limit, entered
@@ -459,11 +554,17 @@ impl Host {
     }
 
     /// What cell `id`, using `used`, may still use of its memory limit,
-    /// which is set aside for it; 0 without one.
+    /// which is set aside for it; 0 without one. Of a lead's only whether
+    /// there is any: its processes may take it while the kernel borrows it.
     pub(super) fn left(&self, id: u32, used: Limits) -> u64 {
-        match self.tree.get().own(id) {
+        let tree = self.tree.get();
+        let left = match tree.own(id) {
             Some(own) if own.memory != u64::MAX => own.memory.saturating_sub(used.memory),
-            _ => 0,
+            _ => return 0,
+        };
+        match tree.has_procs(id) {
+            true => left.min(1),
+            false => left,
         }
     }
 

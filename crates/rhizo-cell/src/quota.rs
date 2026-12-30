@@ -318,6 +318,28 @@ impl Meter {
         true
     }
 
+    /// The lead has no process left, and counts for itself again what its
+    /// account did, as before [`start_crew`](Self::start_crew): `large` 2 MiB
+    /// pages of the cell are not the host's, and each has the page table a
+    /// split needs set aside. `false`, changing nothing, if a process is left.
+    #[cold]
+    #[inline(never)]
+    pub fn end_crew(&mut self, large: u64) -> bool {
+        let Some(pot) = self.pot.as_mut().and_then(Arc::get_mut) else {
+            return false;
+        };
+        let Some(account) = pot.1.take() else {
+            return false;
+        };
+        let (used, limit, heap, queues) = account.close();
+        self.used.set(used);
+        self.heap.set(heap);
+        self.queues.set(queues);
+        self.put_limit(limit);
+        self.set_shared(used + large, large as i64);
+        true
+    }
+
     /// The meter of one more process of this one's crew, if it is of one.
     pub fn process(&self) -> Option<Self> {
         self.account()?;
@@ -786,17 +808,28 @@ impl Meter {
     /// Sets the limit in frames.
     #[inline]
     pub fn set_limit(&self, limit: u64) {
+        if let Some(account) = self.in_crew() {
+            account.set_limit(limit);
+            return;
+        }
         RESERVE.add(self.move_limit(limit));
     }
 
     /// Sets the limit in frames, and returns by how much what is set aside
     /// changes, for the caller to [add](Reserve::add) to the [`RESERVE`]:
     /// where frames go from one meter's limit to another's, one change for
-    /// all of them, so no CPU sees them set aside twice, or free.
+    /// all of them, so no CPU sees them set aside twice, or free. A crew's
+    /// goes no lower than what it uses.
     #[inline]
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
-        self.counts_itself(1);
+        if let Some(account) = self.in_crew() {
+            let moved = account.move_limit(limit);
+            // Past its limit, a crew may be given the same one again.
+            let same = || account.frames().1 == limit;
+            debug_assert!(moved.is_some() || same(), "a limit below what a crew uses");
+            return moved.unwrap_or(0);
+        }
         let was = self.held();
         let queued = self.queued(limit) as i64 - self.queued(self.limit.get()) as i64;
         if limit >= Quota::NONE.frames() {
@@ -806,6 +839,17 @@ impl Meter {
         }
         self.put_limit(limit);
         self.held() as i64 - was as i64 + Reserve::queued(queued)
+    }
+
+    /// Lowers the limit by what it leaves, `most` frames at most, and returns
+    /// by how many: they stay set aside, as another meter's.
+    pub fn lend(&self, most: u64) -> u64 {
+        if let Some(account) = self.in_crew() {
+            return account.lend(most);
+        }
+        let lent = self.limit().saturating_sub(self.counted()).min(most);
+        RESERVE.add(self.move_limit(self.limit() - lent) + lent as i64);
+        lent
     }
 
     /// Frames set aside for the cell's modules.
