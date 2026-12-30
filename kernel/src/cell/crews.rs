@@ -329,6 +329,8 @@ fn on_every_cpu<const LIMIT: u64>(clean: bool) -> u64 {
 pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
     const LIMIT: u64 = 40;
     const LEFT: u64 = 6;
+    let own_files = host.change_files(id, |l| l.fs.mkdir(None, b"/own"));
+    assert_eq!(own_files, Some(Ok(())), "its tables shared with none");
     let checked = host.with_live(id, |live| {
         let mut lead = Meter::family(Quota::NONE.frames());
         lead.set_limit(LIMIT);
@@ -380,7 +382,10 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
             took.set(takes(0));
             Adds::Names(bytes)
         };
-        let made = change_with(live, memory::set_aside, late, |l| l.fs.mkdir(None, dir));
+        // Whatever else it needs is there: only the count refuses it.
+        let made = change_with(live, memory::set_aside, late, |l| {
+            l.fs.unasked(|t| t.mkdir(None, dir))
+        });
         assert_eq!(made, Err(rhizo_fs::Error::NoMemory));
         assert_eq!(account.frames(), (LIMIT, LIMIT), "past the limit");
         other.credit(took.get());
@@ -398,6 +403,8 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
                 hold_own(bytes, left)
             };
             let (aside, counted) = hold_live(&live.frames, bytes, hold).expect("there is memory");
+            let rest = leaves.saturating_sub(bytes / FRAME_SIZE);
+            assert!(!other.charge((rest + 1) * FRAME_SIZE), "what is held");
             assert_eq!(counted, bytes.min(leaves * FRAME_SIZE));
             let (used, limit) = account.frames();
             assert_eq!(used, LIMIT - leaves + counted / FRAME_SIZE);
@@ -412,8 +419,9 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
 
         let lead = core::mem::replace(&mut live.frames, own);
         lead.credit((LIMIT - LEFT) * FRAME_SIZE);
-        assert_eq!(lead.end(), 0, "a process is left");
-        assert_eq!(other.end(), LIMIT);
+        assert_eq!(other.end(), 0, "the lead is left");
+        drop(other);
+        assert_eq!(lead.end(), LIMIT);
         memory::RESERVE.release(LIMIT);
     });
     assert!(checked.is_some(), "live");

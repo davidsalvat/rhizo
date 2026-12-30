@@ -477,7 +477,7 @@ looks first:
 | `store`, `store_queue`, a new channel, a connection from the host | They count first and look after | Nothing to undo |
 | `lent_back`, `sysinfo` | None | |
 | `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` of all of it, before any is used: the part that does not stay counted too, until the copy is made | The hold is let go of and the call is refused, nothing changed |
-| `has_room` before a module's files are mounted (`modules.rs`); a change of `/run/rhizo` no longer looks | `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed. Directories made for a mount stay, counted |
+| `has_room` before a module's files are mounted (`modules.rs`); a change of `/run/rhizo` no longer looks | `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed but tables the cell shared, which it has of its own from then on, as after its own calls. Directories made for a mount stay, counted |
 | `hold_own` when a cell leaves its files (`leaving.rs`) | In a crew, `charge_own` until it is let go of (`hold_live`) | It looks again, and asks the kernel for what is no longer left |
 | `hold_own` when a cell is suspended (`snapshot.rs`) | None: the hold itself | **Not safe beside other processes**. 3.2c, where only a lead alone is suspended |
 | A KV block shared again (`accel.rs`) | `count_again`, an exchange for each frame | The block is unmapped, as past any limit |

@@ -446,13 +446,16 @@ fn a_frame_of_another_holder_counts_once_more() {
     assert!(other.charge(PAGE), "the last one");
     assert!(!lead.count_again());
     assert_eq!(used(), (4, 1), "the limit holds");
-    // As its last mapping goes, and as a mapping that failed half way.
+    // Its mapping goes, and what was set aside for another holder with it.
     lead.hand_over(1, 0);
     assert_eq!(used(), (3, 2));
-    assert!(lead.count_again());
-    lead.hand_over(0, 1);
-    assert_eq!(used(), (3, 2));
     RESERVE.add(-1);
+    // One that failed half way, after its unmapping gave none back.
+    assert!(lead.count_again());
+    assert_eq!(used(), (4, 1));
+    lead.hand_over(0, 1);
+    RESERVE.add(-1);
+    assert_eq!(used(), (3, 1));
     other.credit(3 * PAGE);
     end(&lead);
 }
