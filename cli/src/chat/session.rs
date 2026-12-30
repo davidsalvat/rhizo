@@ -3,11 +3,12 @@
 //! asked to the kernel, and makes events of what comes back. It prints
 //! nothing and reads no keyboard.
 
+use crate::args::Agent;
 use crate::client::{Client, Reply};
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
-use rhizo_control::{Body, Egress, Limits, Message, Request, Run, State};
+use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
@@ -29,6 +30,12 @@ const STATIC_LIMITS: Limits = Limits {
     sockets: 8,
     cells: 1,
 };
+/// Its limits without tools: what it has for itself with them, and no child.
+const BARE_LIMITS: Limits = Limits {
+    memory: PYTHON_MEMORY,
+    cells: 0,
+    ..STATIC_LIMITS
+};
 /// The version `rhizo chat` loads it as: the kernel's CPython's.
 const PYTHON_VERSION: &str = "3.13";
 
@@ -37,12 +44,13 @@ const PYTHON_VERSION: &str = "3.13";
 /// serving `repl:python` (`rhizo_module.py`), frozen where it prints
 /// `warm` and loaded unsigned (design D6 of
 /// `add-cell-modules`). It comes from no file, so its digest is zero.
-fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
+/// `false` when the kernel holds no CPython.
+fn python_module(client: &mut Client, say: fn(&str)) -> Result<bool, String> {
     if crate::module_cmd::table(client)?
         .iter()
         .any(|m| m.name == b"python")
     {
-        return Ok(());
+        return Ok(true);
     }
     let server = Unfinished::new(&client.dir);
     let run = Request::Run(Run {
@@ -60,14 +68,18 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
         watch: true,
         ..Run::default()
     });
-    let (id, watch) = server.start(|| match client.call(&run)? {
+    let started = server.start(|| match client.call(&run)? {
         Reply {
             id: watch,
             body: Body::Cell(id),
             ..
         } => Ok((id, watch)),
         other => Err(format!("unexpected reply {:?}", other.body)),
-    })?;
+    });
+    let (id, watch) = match started {
+        Err(why) if why.starts_with(Error::NoImage.as_str()) => return Ok(false),
+        started => started?,
+    };
     crate::build::until(client, id, watch, None, "warm", None)
         .and_then(|_| client.call(&Request::Freeze(id)))
         .and_then(|_| {
@@ -92,7 +104,7 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
         "loaded module python {PYTHON_VERSION} (unsigned) as template {id}, for the agent's \
          snippets"
     ));
-    Ok(())
+    Ok(true)
 }
 
 /// Most of a line without its end that is held: past it, what came is given
@@ -226,57 +238,69 @@ impl<'a> Session<'a> {
         &mut self,
         llm: &str,
         model: &str,
-        python: bool,
+        agent: Agent,
         say: fn(&str),
     ) -> Result<u32, String> {
         let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
         let url = format!("http://{endpoint}");
         let placement = agent::agent_placement(self.client, &endpoint)?;
-        let run = if python {
-            Run {
+        let agent = match agent {
+            Agent::Static if !python_module(self.client, say)? => {
+                say("no Python in this kernel: the agent has no tools (`--tools none`)");
+                Agent::Bare
+            }
+            agent => agent,
+        };
+        let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let run = match agent {
+            Agent::Python => Run {
                 image: b"cpython".to_vec(),
                 files_from: b"cpython-files".to_vec(),
-                argv: ["/usr/bin/python3", "/app/agent_chat.py", &url, model]
-                    .iter()
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect(),
+                argv: words(&["/usr/bin/python3", "/app/agent_chat.py", &url, model]),
                 input: true,
                 placement,
                 ..Run::default()
-            }
-        } else {
-            python_module(self.client, say)?;
-            // The agent may add `python`, unsigned as `rhizo chat` loads it,
-            // one at a time, approved by no one.
-            let policy = Modules {
-                children: 1,
-                memory: PYTHON_MEMORY,
-                cpu_ns: u64::MAX,
-                sockets: PYTHON_SOCKETS,
-                host: true,
-                entries: vec![Allow {
-                    module: b"python".to_vec(),
-                    version: Vec::new(),
-                    memory: u64::MAX,
-                    cpu_ns: u64::MAX,
-                    sockets: u32::MAX,
-                    flags: allow::UNSIGNED,
-                }],
-            };
-            let placement = rhizo_control::Placement {
-                limits: STATIC_LIMITS,
-                ..placement
-            };
-            Run {
+            },
+            Agent::Bare => Run {
                 image: b"chat".to_vec(),
-                argv: ["chat", &url, model]
-                    .iter()
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect(),
+                argv: words(&["chat", &url, model, "no-tools"]),
                 input: true,
-                placement,
-                modules: Some(Box::new(policy)),
+                placement: rhizo_control::Placement {
+                    limits: BARE_LIMITS,
+                    ..placement
+                },
                 ..Run::default()
+            },
+            Agent::Static => {
+                // The agent may add `python`, unsigned as `rhizo chat` loads it,
+                // one at a time, approved by no one.
+                let policy = Modules {
+                    children: 1,
+                    memory: PYTHON_MEMORY,
+                    cpu_ns: u64::MAX,
+                    sockets: PYTHON_SOCKETS,
+                    host: true,
+                    entries: vec![Allow {
+                        module: b"python".to_vec(),
+                        version: Vec::new(),
+                        memory: u64::MAX,
+                        cpu_ns: u64::MAX,
+                        sockets: u32::MAX,
+                        flags: allow::UNSIGNED,
+                    }],
+                };
+                let placement = rhizo_control::Placement {
+                    limits: STATIC_LIMITS,
+                    ..placement
+                };
+                Run {
+                    image: b"chat".to_vec(),
+                    argv: words(&["chat", &url, model]),
+                    input: true,
+                    placement,
+                    modules: Some(Box::new(policy)),
+                    ..Run::default()
+                }
             }
         };
         let reply = self.client.call(&Request::Run(run))?;
@@ -285,10 +309,10 @@ impl<'a> Session<'a> {
         };
         say(&format!(
             "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
-            if python {
-                "CPython with `agent_chat.py`"
-            } else {
-                "the static agent"
+            match agent {
+                Agent::Python => "CPython with `agent_chat.py`",
+                Agent::Static => "the static agent",
+                Agent::Bare => "the static agent without tools",
             },
             reply.timing()
         ));
