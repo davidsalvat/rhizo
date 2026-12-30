@@ -85,7 +85,10 @@ pub(super) fn change_with<R>(
             // What others hold is not given back by writing over it.
             Adds::Files((bytes, _)) if !limited(live) => (bytes, bytes),
             Adds::Files(more) => more,
-            Adds::Names(most) => (0, most),
+            // Only a crew's other processes take between a look and the change.
+            Adds::Names(most) if live.frames.account().is_some() => (0, most),
+            Adds::Names(most) if !has_room(live, most) => return Err(Error::NoMemory),
+            Adds::Names(_) => (0, 0),
             Adds::Unasked => (0, 0),
         };
         let mut need = copies.unwrap_or_default();
