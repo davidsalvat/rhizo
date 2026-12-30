@@ -154,6 +154,12 @@ impl Account {
         }
     }
 
+    /// [`bring`](Self::bring) of `more`, of which `queues` are for queues.
+    pub fn bring_queues(&self, more: u64, queues: u64) {
+        self.move_queues(queues as i64); // set aside before the count takes them out
+        self.bring(more);
+    }
+
     /// Counts `less` bytes of kernel memory fewer, which are free again:
     /// never more than were counted, nor any of the queues'.
     pub fn credit(&self, less: u64) {
@@ -232,5 +238,12 @@ impl Account {
         self.bytes.store(0, Ordering::Relaxed);
         self.move_queues(-(self.queues.load(Ordering::Relaxed) as i64));
         limit
+    }
+}
+
+impl Drop for Account {
+    /// What no meter ended goes back to the kernel.
+    fn drop(&mut self) {
+        RESERVE.release(self.end());
     }
 }
