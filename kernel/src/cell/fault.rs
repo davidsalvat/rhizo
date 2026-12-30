@@ -857,3 +857,51 @@ pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>, processes: us
         assert_eq!(memory::RESERVE.promised(), promised, "{seed}: set aside");
     }
 }
+
+/// Spec `isolation`, "A copy that writes 2 MiB pages": a limited copy of a
+/// template writes a running write-or-execute page of 2 MiB beside a machine
+/// otherwise full, taken by `take_all`, until it is at its limit.
+#[cfg(feature = "ktest")]
+pub fn writes_a_running_page(
+    take_all: impl FnOnce() -> alloc::vec::Vec<u64>,
+    free: impl FnOnce(alloc::vec::Vec<u64>),
+) {
+    let source = Meter::new(0, Quota::NONE.frames());
+    let frames = &mut cell_frames(&source);
+    let pt = PageTable::<Format>::new(&mut DirectMap, &mut || frames.alloc()).expect("a root");
+    let page = frames.alloc_large().expect("a 2 MiB page");
+    let running = PageFlags::USER | PageFlags::WRITE_OR_EXEC;
+    let tables = &mut || frames.alloc();
+    pt.map(
+        &mut DirectMap,
+        tables,
+        MMAP_BASE,
+        page,
+        PageSize::Large,
+        running,
+    )
+    .expect("mapped");
+    assert!(source.freeze(&pt, &DirectMap, &mut KernelFrames));
+    let meter = Meter::new(0, Quota::NONE.frames());
+    let copy = pt
+        .fork_lower_half(&mut DirectMap, &mut cell_frames(&meter))
+        .expect("a copy");
+    meter.set_used(1);
+    meter.set_limit(40);
+    let taken = take_all();
+    let mut wrote = 0;
+    let tlb = &mut CellTlb::new(None);
+    while resolve_write_wx(&copy, tlb, &meter, MMAP_BASE + wrote * FRAME_SIZE) {
+        wrote += 1;
+    }
+    let (used, size) = (
+        meter.used(),
+        copy.translate(&DirectMap, MMAP_BASE).map(|t| t.size),
+    );
+    free(taken);
+    // Its root and three tables count too.
+    assert_eq!((wrote, used, size), (36, 40, Some(PageSize::Small)));
+    meter.set_limit(Quota::NONE.frames());
+    copy.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
+    pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&source));
+}
