@@ -18,8 +18,6 @@ for another CPU to let go of a cell is part of it.
 - **A cell that ends meanwhile.** The charge comes before the kernel looks at
   what ended, so its domain and its caps pay.
 - **A family of processes.** A request is the lead's, and the lead pays.
-- **Ends.** What the kernel does about cells that ended, between two requests,
-  counts for none.
 
 ## D2. One work, one payer
 Work for a cell may hold work for another: a parent that approves a module's
