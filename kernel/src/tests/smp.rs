@@ -36,6 +36,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_in_parallel_stay_isolated),
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
     ktest_case!(part_of_a_large_page_changes_on_every_cpu),
+    ktest_case!(memory_no_longer_needed_reads_zero_on_every_cpu),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
@@ -542,6 +543,38 @@ fn part_of_a_large_page_changes_on_every_cpu() {
                 "{}",
                 alloc::string::String::from_utf8_lossy(&out)
             );
+        }
+    });
+    assert_eq!(free_or_in_heap(), before, "every frame returned");
+}
+
+/// Spec `linux-abi`, "Memory a cell no longer needs": threads write pages
+/// while another gives `MADV_DONTNEED` on them, alone, with a fork that holds
+/// the same pages, and in a copy of it resumed lazily. No write made after
+/// the call is lost, each reads its own zeros, and every frame comes back.
+fn memory_no_longer_needed_reads_zero_on_every_cpu() {
+    run_expected("advice");
+    let before = free_or_in_heap();
+    in_both_table_modes(|| {
+        run_expected("advice");
+        let mut host = Host::new();
+        let mut files = rhizo_fs::Fs::new();
+        files.host_input().expect("standard input");
+        let image = crate::cell::test_image("advice");
+        let argv: &[&[u8]] = &[b"advice", b"stay"];
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        let id = id.expect("spawn");
+        host.run(|h| h.output(id) == Some(b"filled\n") && h.waits(id));
+        let copies = host.fork(id, 2).expect("fork");
+        let snapshot = host.suspend(copies[0]).expect("live");
+        let lazy = host.resume(snapshot, Resume::Lazy, true, false);
+        // One after another, for its threads to have the CPUs.
+        for cell in [id, copies[1], lazy.expect("resume")] {
+            assert_eq!(host.input(cell, Some(b"x")), Some(Ok(())));
+            host.run(|h| h.finished(cell).is_some());
+            let (ending, out) = ended(&host, cell);
+            assert_eq!(ending, Ending::Exit(0), "{out}");
+            assert!(out.ends_with("advice ok\n"), "{out}");
         }
     });
     assert_eq!(free_or_in_heap(), before, "every frame returned");

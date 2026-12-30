@@ -10,6 +10,7 @@ use rhizo_mm::paging::Aarch64;
 const MUNMAP: u64 = 215;
 const MPROTECT: u64 = 226;
 const MMAP: u64 = 222;
+const MADVISE: u64 = 233;
 const CLONE: u64 = 220;
 const BRK: u64 = 214;
 const GETRANDOM: u64 = 278;
@@ -138,6 +139,7 @@ fn request(kind: u8, from: u64, len: u64, fd: u64, heap: u64) -> (u64, [u64; 6])
         8 => (MMAP, [0, len, 1, MAP_PRIVATE, fd, FRAME_SIZE]),
         9 => (MMAP, [at, len, 7, fixed, 0, 0]),
         10 => (MMAP, [0, len, 7, ANON, 0, 0]),
+        11 => (MADVISE, [at, len, MADV_DONTNEED, 0, 0, 0]),
         _ => (BRK, [heap + len / 2, 0, 0, 0, 0, 0]),
     }
 }
@@ -150,7 +152,7 @@ proptest! {
     #[test]
     fn cut_after_every_part_it_does_the_same(
         runs in proptest::collection::vec((0u64..600, 1u64..1100), 1..3),
-        kind in 0u8..12,
+        kind in 0u8..13,
         from in 0u64..900,
         len in 1u64..1800,
         reserved in 0u64..1100,
@@ -184,6 +186,15 @@ proptest! {
             let parts = last / LARGE - args[0] / LARGE;
             prop_assert!((parts..=parts * 4).contains(&cuts.into()), "{}", cuts);
             prop_assert!(saves != 0 || u64::from(cuts) == parts);
+        }
+        if kind == 11 && result == 0 {
+            let range = args[0]..args[0] + args[1];
+            let (pages, before) = (state(&cut, end).0, state(&world(false).0, end).0);
+            prop_assert_eq!(pages.len(), before.len(), "no page comes or goes");
+            for (page, was) in pages.iter().zip(before).filter(|(page, _)| page.0 >= BASE) {
+                let word = if range.contains(&page.0) { 0 } else { was.1 };
+                prop_assert_eq!(*page, (was.0, word, was.2));
+            }
         }
     }
 }
@@ -257,7 +268,7 @@ fn a_loaded_count_skips_no_check() {
 #[test]
 fn progress_of_another_call_counts_for_nothing() {
     for (from, len) in [(0, 1024), (100, 1000), (512, 512), (0, 1100)] {
-        for kind in 0..12 {
+        for kind in 0..13 {
             let made = |left: bool| {
                 let (mut w, end) = mapped(&[(0, 1100)]);
                 let how = rhizo_fs::OpenFlags {

@@ -582,6 +582,9 @@ impl Abi {
             Some(Sys::Ioctl) => files::ioctl(cx, a[0], a[1], a[2]),
             Some(Sys::ArchPrctl) => arch_prctl(cell, cx, a[0], a[1]),
             Some(Sys::Mprotect) => return memory_call(cell, cx, self.arch, a, mprotect),
+            Some(Sys::Madvise) if a[2] == MADV_DONTNEED => {
+                return memory_call(cell, cx, self.arch, a, dontneed);
+            }
             Some(Sys::Sysinfo) => sysinfo(cell, cx, a[0]),
             Some(Sys::Statx) => files::statx(cx, a),
             // One CPU: what a cell's threads may count on running at once.
