@@ -168,7 +168,7 @@ impl Agent {
         let request = &mut self.talk.request;
         let messages = request.len();
         request.extend(b"], \"tools\": ");
-        request.extend(tools::told(&TOOLS).bytes());
+        tools::tell(request, &TOOLS);
         request.push(b'}');
         let answer = self.model.ask(request);
         request.truncate(messages);
