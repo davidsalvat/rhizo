@@ -138,12 +138,18 @@ fn own_changed(
         }
     }
     // What it left to templates, or is public.
-    if !image::cell_may_hold(live.fs.inherited_cost(), 0) {
+    let room = (live.frames.limit()).saturating_sub(live.frames.used());
+    let left = is_limited(live).then(|| room.saturating_mul(FRAME_SIZE));
+    // An end that promotes it may come while this CPU holds memory.
+    let bits = memory::beside(|| {
+        let _aside = changes::hold_own(live.fs.inherited_cost(), left)?;
+        Some(live.fs.inherit_held())
+    });
+    let Some(bits) = bits else {
         return Owned::NoMemory;
-    }
-    live.fs.inherit_held();
+    };
     let names = live.fs.count_inherited(at);
-    live.frames.bring(names);
+    live.frames.bring(names + bits);
     Owned::All
 }
 

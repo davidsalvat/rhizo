@@ -54,7 +54,9 @@ fn leave(fs: &mut Fs, templates: &mut Templates<'_>) -> (usize, usize) {
             Next::More => {}
         }
     }
-    fs.inherit_held();
+    let (counted, cost) = (fs.own_bytes(), fs.inherited_cost());
+    assert_eq!(fs.inherit_held(), cost, "the bits");
+    assert_eq!(fs.own_bytes(), counted + cost, "are of its tables");
     assert_eq!(said, blocks as u64, "what it said before");
     (records, blocks)
 }

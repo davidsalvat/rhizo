@@ -17,7 +17,9 @@ in a place the template had free, is its own and has no bit.
 A cell that joins another domain gets the bits last, once it has copied all it
 is to copy: for what others still hold then, which is what templates have or
 what is public. So a move that is refused leaves what the cell counts, and what
-it gets back, as it was. A cell that shares its tables with a template, there or
+it gets back, as it was. The bits take of what its limit leaves, which is set
+aside for it: with no other memory free it is moved as before. A cell that
+shares its tables with a template, there or
 ended, takes over the mark instead. A new cell that is placed gets neither: what
 new cells start with stays for good, so nothing of it was ever given back.
 

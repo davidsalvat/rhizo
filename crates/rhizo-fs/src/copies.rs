@@ -604,11 +604,16 @@ impl Fs {
     }
 
     /// [`inherit`](Self::inherit) for a cell with tables of its own that left
-    /// its domain, for what others still hold.
-    pub fn inherit_held(&mut self) {
+    /// its domain, for what others still hold. The bytes its tables take more.
+    #[must_use = "bytes to count"]
+    pub fn inherit_held(&mut self) -> u64 {
         let t = Arc::make_mut(&mut self.tables);
+        let had = t.inherited_bytes();
         t.inherited = Inherited::held(t);
+        let more = t.inherited_bytes().saturating_sub(had);
+        t.own_bytes += more;
         self.forget_others();
+        more
     }
 
     fn forget_others(&mut self) {

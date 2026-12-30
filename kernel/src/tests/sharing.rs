@@ -431,7 +431,10 @@ fn counts_after_a_change(alone: bool, whose: Whose) -> (u64, u64, bool) {
     let count = host.charged_heap(copy).expect("live");
     assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
     if whose == Whose::Left {
+        let count = host.charged_heap(copy).expect("live");
         elsewhere(&mut host, copy);
+        let bits = host.charged_heap(copy).expect("live") - count;
+        assert!(bits >= 40, "its tables take {bits} bytes more");
     }
     let changed = host.charged_heap(copy).expect("live") - count;
     if alone {
