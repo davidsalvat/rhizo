@@ -230,7 +230,9 @@ holds more. That comes with backing on first touch (D4). The price is time:
 the call writes the whole range, or reads it, where Linux only frees the pages
 in use. Each thread that ends on glibc's default stack pays it, for 8 MiB: an
 estimated half a millisecond on a real CPU (writing 8 MiB took 0.41 ms and
-reading it 0.50 ms on the development machine, outside the kernel). A program
+reading it 0.50 ms on the development machine, outside the kernel). On the
+benchmarks' machines a warm turn of Node.js, which ends five threads, took 1.4
+to 2.1 ms more, 27 to 35 %; `mark-zero-pages` takes most of it back. A program
 that reads old bytes where Linux gives zeros is wrong, and that is not kept for
 this cost. Backing on first touch (D4) takes it away, and brings the metric
 that shows it.
