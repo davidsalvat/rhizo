@@ -10,11 +10,13 @@
     )
 )]
 
+use super::leaving::Owned;
 use super::tree::{by_steps, fresh_domain, tell_kept, tell_unkept};
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_cap::walk::{Act, Kind, Walk};
 use rhizo_cap::{Actor, Error as TreeError, HOST, Kept, OnParentEnd};
+use rhizo_fs::Leaving;
 
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
@@ -71,6 +73,8 @@ struct Promoted {
     from: u32,
     /// Its handles passed the exposure check.
     admitted: bool,
+    /// The cell of it a part stopped in, and how far its files are copied.
+    leaving: Option<(u32, Leaving)>,
 }
 
 #[derive(Debug)]
@@ -203,6 +207,14 @@ impl Host {
     /// `tree-in-parts`).
     pub fn end_by_parts(&mut self) {
         self.walks.ends = true;
+    }
+
+    /// The promoted cell whose files are half copied, and the block of a file
+    /// its copies are at.
+    #[cfg(feature = "ktest")]
+    pub fn copying_files(&self) -> Option<(u32, usize)> {
+        let (id, at) = self.walks.promoted.front()?.leaving?;
+        Some((id, at.block()))
     }
 
     /// Whether `end` waits for a walk: its cell's own, opened here if the
@@ -447,6 +459,7 @@ impl Host {
                 top: p,
                 from: top,
                 admitted,
+                leaving: None,
             });
         }
         ended.unfit.reverse();
@@ -503,7 +516,7 @@ impl Host {
                         self.remove_dead(id);
                         true
                     }
-                    _ if p.admitted => self.move_promoted(id, &p),
+                    _ if p.admitted => self.move_promoted(id, &p, start),
                     _ => {
                         self.end_promoted(id, &p);
                         true
@@ -563,15 +576,31 @@ impl Host {
     /// domain it left (design D21 of `add-cell-hierarchy`), or ends, with
     /// those below it once they may run. `false` if it must be asked again:
     /// without memory for its copies while what ends with its former parent
-    /// still frees some.
-    fn move_promoted(&mut self, id: u32, p: &Promoted) -> bool {
+    /// still frees some, or if the part that began at `start` ends in its
+    /// files.
+    fn move_promoted(&mut self, id: u32, p: &Promoted, start: u64) -> bool {
         if id != p.top {
             self.tree_mut(|t| t.apply_lag(id)).expect(BELOW_FIRST);
         }
         let more = self.sync(id);
         memory::RESERVE.add(more);
         let to = self.tree.get().get(p.top).map_or(HOST, |n| n.parent());
-        if to == HOST && !self.unshare(id) {
+        let own = to != HOST || {
+            // Its files come after its pages, which its limit may refuse.
+            let begun = p.leaving.filter(|l| l.0 == id);
+            let mut at = begun.map_or(Leaving::default(), |l| l.1);
+            let files = match begun.is_some() || self.unshare(id) {
+                true => self.own_files(id, &mut at, || late(start)),
+                false => Owned::NoMemory,
+            };
+            if files == Owned::Part {
+                let p = self.walks.promoted.front_mut().expect("it is moved");
+                p.leaving = Some((id, at));
+                return false;
+            }
+            files == Owned::All
+        };
+        if !own {
             if self.walks.open.iter().any(|w| w.walk.top() == p.from) {
                 return false;
             }

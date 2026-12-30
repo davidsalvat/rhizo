@@ -383,7 +383,8 @@ impl Fs {
             Ok(tables) => tables.inodes,
             Err(tables) => tables.inodes.clone(),
         };
-        let held = |mut record: Arc<Inode>| {
+        let held = |(ino, record): (usize, Option<Arc<Inode>>)| {
+            let mut record = record?;
             if !matches!(record.node, Node::File(_)) {
                 return None;
             }
@@ -395,9 +396,9 @@ impl Fs {
                 }
                 f.blocks.iter().flatten().next()?;
             }
-            Some(record)
+            Some((ino as Ino, record))
         };
-        let files = inodes.into_iter().flatten().filter_map(held).collect();
+        let files = inodes.into_iter().enumerate().filter_map(held).collect();
         (HeldFiles(files), shared)
     }
 
@@ -508,7 +509,7 @@ impl Fs {
         let held = lent.len();
         lent.most = held + held.min(Lent::LOOK) / 2;
         lent.sure = held;
-        if held == 0 {
+        if lent.bytes == 0 {
             self.lent = None;
         }
         back
@@ -521,6 +522,15 @@ impl Fs {
     pub fn may_have_back(&self, short: bool) -> bool {
         let grown = |l: &Lent| short || l.len() > l.most;
         self.lent.as_deref().is_some_and(grown)
+    }
+
+    /// The cell left those that hold what it copied: it does not learn when
+    /// they let go, and what it counted for them stays counted.
+    pub fn forget_others(&mut self) {
+        if let Some(lent) = &mut self.lent {
+            (lent.full, lent.last) = (VecDeque::new(), Vec::new());
+            (lent.sure, lent.most) = (0, 0);
+        }
     }
 
     /// The bytes counted for what others hold, or did when
@@ -570,6 +580,11 @@ enum Holders {
     Lender,
     /// Others who read it: a change copies it.
     Others,
+}
+
+/// Whether others hold `held`, or [count](Fs::lend) for it.
+pub(crate) fn is_held<T>(held: &Arc<T>) -> bool {
+    holders(held) != Holders::Us
 }
 
 #[inline(always)]

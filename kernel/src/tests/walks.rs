@@ -431,7 +431,7 @@ pub(super) fn go_on(host: &mut Host, mut done: impl FnMut(&Host) -> bool) {
 
 /// The cells audited as ending with their parent though their policy was
 /// `promote`, with why, sorted.
-fn told_unkept() -> Vec<(u32, Vec<u8>)> {
+pub(super) fn told_unkept() -> Vec<(u32, Vec<u8>)> {
     told(b"not kept at its parent's end: ")
 }
 
