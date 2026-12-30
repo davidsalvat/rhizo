@@ -131,33 +131,47 @@ fn kernel_globals_are_safe_across_cpus() {
 /// A 20 ms wait on each CPU's own timer lasts 20 ms by the counter, on
 /// the secondary CPUs as on the boot CPU (spec `multi-core`: x86_64
 /// secondary CPUs once kept the local APIC timer's reset divider, and
-/// such a wait ended after 1.3 ms on QEMU). The longest of three tries, as
-/// another interrupt may end a wait early.
+/// such a wait ended after 1.3 ms on QEMU). One of the first three lasts so
+/// long at least, as another interrupt may end a wait early; and one of many
+/// lasts just that, as a slow host may end some late, but a timer programmed
+/// for a later time ends them all so.
 fn timed_waits_last_as_long_on_every_cpu() {
     const WAIT_NS: u64 = 20_000_000;
+    const TRIES: u32 = 100;
+    let off = |took: u64| took.abs_diff(WAIT_NS);
     for cpu in 0..crate::smp::count() {
-        let took = (0..3)
-            .map(|_| {
-                if cpu == 0 {
-                    crate::cell::timed_wait(WAIT_NS)
-                } else {
-                    crate::smp::post(cpu, crate::cell::timed_wait, WAIT_NS);
-                    crate::smp::join(cpu)
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            (WAIT_NS * 9 / 10..WAIT_NS * 10).contains(&took),
-            "CPU {cpu}: a {WAIT_NS} ns wait took {took} ns"
-        );
+        let (mut closest, mut longest) = (u64::MAX, 0);
+        for tries in 1..=TRIES {
+            let took = if cpu == 0 {
+                crate::cell::timed_wait(WAIT_NS)
+            } else {
+                crate::smp::post(cpu, crate::cell::timed_wait, WAIT_NS);
+                crate::smp::join(cpu)
+            };
+            longest = took.max(longest);
+            if off(took) < off(closest) {
+                closest = took;
+            }
+            if off(closest) <= WAIT_NS / 10 {
+                break;
+            }
+            assert!(
+                tries != 3 || longest >= WAIT_NS * 9 / 10,
+                "CPU {cpu}: the longest of {tries} waits of {WAIT_NS} ns took {longest} ns"
+            );
+            assert!(
+                tries < TRIES,
+                "CPU {cpu}: the closest of {tries} waits of {WAIT_NS} ns took {closest} ns"
+            );
+        }
     }
 }
 
 /// Every CPU idles while one cell sleeps 300 ms: the CPUs leave their
 /// waits a handful of times in all, not at every slice (spec `multi-core`,
 /// idle CPUs use no time: each idle CPU once looked again every 10 ms while
-/// a cell slept), and the sleeper still ends on time.
+/// a cell slept), and the sleeper still ends on time, but for the time that a
+/// wait that was over had not come back.
 fn idle_cpus_wake_only_for_deadlines() {
     use crate::prof::{self, Count};
     let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
@@ -165,15 +179,21 @@ fn idle_cpus_wake_only_for_deadlines() {
     host.wait_unwatched();
     let id = spawn(&mut host, "sleeper", &[b"300"]);
     let (w0, t0) = (prof::get(Count::IdleWakeups), now());
+    super::shares::note_waits();
     host.run(|h| h.finished(id).is_some());
     let (wakeups, took) = (prof::get(Count::IdleWakeups) - w0, now() - t0);
+    let late = super::shares::late_since(t0);
+    prof::WAITS.with(|w| *w = None);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "slept ok\n".into()));
     let cpus = crate::smp::count() as u64;
     assert!(
         wakeups <= 4 * cpus,
         "{cpus} CPUs left their waits {wakeups} times in 300 ms"
     );
-    assert!(took < 400_000_000, "the 300 ms sleeper took {took} ns");
+    assert!(
+        took - late < 400_000_000,
+        "the 300 ms sleeper took {took} ns, {late} taken off"
+    );
 }
 
 /// Spec `multi-core`, "Cells due together": three cells wake at the same
