@@ -143,6 +143,39 @@ pub(super) fn memory_set_aside_within_a_copy() {
     }
 }
 
+/// What a request asked for counts as in flight until it is over, what the
+/// heap took of it included, whatever other requests its CPU makes meanwhile:
+/// `stayed_within_the_reserve` would else fail tests without a cause.
+pub(super) fn a_request_is_in_flight_until_it_is_over() {
+    let before = memory::IN_FLIGHT.load(Ordering::Relaxed);
+    let is = |frames: u64, when: &str| {
+        let now = memory::IN_FLIGHT.load(Ordering::Relaxed);
+        assert_eq!(now, before + frames, "{when}");
+    };
+    let hold = |frames: u64| ask(frames * FRAME_SIZE) == 1;
+    assert!(hold(8));
+    memory::heap_took(3);
+    is(8, "the heap took some");
+    memory::beside(|| {
+        assert!(hold(4));
+        memory::heap_took(1);
+        is(12, "with one beside it");
+        memory::release_aside();
+    });
+    is(8, "after the one beside it");
+    assert!(!memory::set_aside_within(|| hold(
+        memory::free_for_cells() + 1
+    )));
+    is(8, "after one refused within it");
+    assert!(memory::set_aside_within(|| hold(4)));
+    memory::heap_took(1);
+    is(12, "with one within it");
+    memory::release_within();
+    is(8, "after the one within it");
+    memory::release_aside();
+    is(0, "over");
+}
+
 /// How far `reserved_cells_take_large_pages_at_once` is: 0, the CPUs set
 /// their limits aside; 1, they take and give back; 2, all counted.
 pub(super) static STEP: AtomicU64 = AtomicU64::new(0);

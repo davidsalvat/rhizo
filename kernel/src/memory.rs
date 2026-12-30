@@ -586,7 +586,11 @@ pub fn release_aside() {
 #[cfg(feature = "cells")]
 pub fn beside<R>(op: impl FnOnce() -> R) -> R {
     let held = ASIDE[cpu::index()].swap(0, Ordering::Relaxed);
+    #[cfg(feature = "ktest")]
+    let took = TOOK[cpu::index()].swap(0, Ordering::Relaxed);
     let done = op();
+    #[cfg(feature = "ktest")]
+    TOOK[cpu::index()].fetch_add(took, Ordering::Relaxed);
     let left = ASIDE[cpu::index()].swap(held, Ordering::Relaxed);
     debug_assert_eq!(left, 0, "let go of");
     done
@@ -605,7 +609,14 @@ static OUTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub fn set_aside_within(ask: impl FnOnce() -> bool) -> bool {
     let (aside, outer) = (&ASIDE[cpu::index()], &OUTER[cpu::index()]);
     let held = aside.swap(0, Ordering::Relaxed);
+    #[cfg(feature = "ktest")]
+    let took = TOOK[cpu::index()].swap(0, Ordering::Relaxed);
     let given = ask();
+    #[cfg(feature = "ktest")]
+    match given {
+        true => OUTER_TOOK[cpu::index()].store(took, Ordering::Relaxed),
+        false => _ = TOOK[cpu::index()].fetch_add(took, Ordering::Relaxed),
+    }
     match given {
         true => outer.store(held, Ordering::Relaxed),
         false => aside.store(held, Ordering::Relaxed),
@@ -619,6 +630,11 @@ pub fn release_within() {
     release_aside();
     let held = OUTER[cpu::index()].swap(0, Ordering::Relaxed);
     ASIDE[cpu::index()].store(held, Ordering::Relaxed);
+    #[cfg(feature = "ktest")]
+    TOOK[cpu::index()].store(
+        OUTER_TOOK[cpu::index()].swap(0, Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
 }
 
 /// The kernel heap took `count` frames: those set aside for the copy this
@@ -650,11 +666,15 @@ fn hold_in_flight(count: u64) {
 /// their cells already: held in [`RESERVE`] or taken since. Never less than
 /// that, whatever another CPU is doing.
 #[cfg(feature = "ktest")]
-static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+pub static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 
 /// Those that the heap took on each CPU for the request that runs there.
 #[cfg(feature = "ktest")]
 static TOOK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// What each CPU had in [`TOOK`] when a queue asked for its own, as [`OUTER`].
+#[cfg(feature = "ktest")]
+static OUTER_TOOK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// The most frames the heap was past the kernel's reserve ([`look_past`]).
 #[cfg(feature = "ktest")]
