@@ -7,5 +7,5 @@
 - [x] 1.5 A CPU looks after each 0.5 ms it ran; host tests `a_cell_that_wakes_beside_a_heavy_one_runs_soon`, `light_cells_do_not_wait_behind_a_heavy_one`, `sleepers_do_not_drive_others_about`, `a_pair_that_wakes_each_other_stays_together`
 - [x] 1.6 One domain alone goes by the length of the queues; host tests `the_cells_of_one_domain_fill_the_queues_evenly`, `one_domain_or_two_over_and_over_buys_nothing`, `cells_made_as_roots_take_nothing_from_those_that_stay`
 - [x] 1.7 The bounds of the wait; host tests `no_root_waits_more_than_eight_slices`, `a_crowd_of_roots_waits_no_longer_than_a_few`, `waits_grow_no_longer`
-- [ ] 1.8 `cargo xtask bench --icount-only`: `cell.switch_domains_insns` and `cell.switch_insns` no higher; `cell.wake` by weight and `density.wake_p99_us` on real machines, paired with main
-- [ ] 1.9 `cargo xtask check`; the in-kernel tests on 1 and 4 CPUs
+- [x] 1.8 `cargo xtask bench --icount-only`: `cell.switch_domains_insns` and `cell.switch_insns` no higher; `cell.wake` by weight and `density.wake_p99_us` on real machines, paired with main (1,223 for 1,228 and 829 for 830; `density.wake_p99_us` +0.0 % by turns and by weight, 16 pairs)
+- [x] 1.9 `cargo xtask check`; the in-kernel tests on 1 and 4 CPUs (the areas `shares`, `hierarchy` and `isolation`; the whole suites with the joined run)
