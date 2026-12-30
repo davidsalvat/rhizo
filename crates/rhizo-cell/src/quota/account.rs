@@ -145,6 +145,8 @@ impl Account {
 
     /// Counts `more` bytes the crew holds already, whatever the limit: past
     /// it, it keeps them and takes nothing more.
+    #[cold]
+    #[inline(never)]
     pub fn bring(&self, more: u64) {
         let was = self.bytes.fetch_add(more, Ordering::AcqRel);
         let count = frames(was + more) - frames(was);
@@ -155,6 +157,8 @@ impl Account {
     }
 
     /// [`bring`](Self::bring) of `more`, of which `queues` are for queues.
+    #[cold]
+    #[inline(never)]
     pub fn bring_queues(&self, more: u64, queues: u64) {
         self.move_queues(queues as i64); // set aside before the count takes them out
         self.bring(more);
