@@ -300,6 +300,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
     ("parsum", "sum 15df5a63211010ed\n", Ending::Exit(0)),
     ("shootdown", "", Ending::Fault),
     ("changed_parts", "counts ok\n", Ending::Fault),
+    ("advice", "filled\nadvice ok\n", Ending::Exit(0)),
     // Hostile cells (spec `isolation`) whose answers Linux gives too.
     (
         "hostile_ptrs",

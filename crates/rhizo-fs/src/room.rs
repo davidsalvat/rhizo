@@ -46,7 +46,10 @@ impl Tables {
         let free = self.inodes[self.full..].iter().position(Option::is_none);
         self.full = free.map_or(self.inodes.len(), |i| self.full + i);
         match self.inodes.get_mut(self.full) {
-            Some(slot) => *slot = inode,
+            Some(slot) => {
+                *slot = inode;
+                self.is_new(copies::Held::Inode(self.full as Ino));
+            }
             None if self.full >= INODES_MAX => return Err(Error::NoSpace),
             None => self.inodes.push(inode),
         }
