@@ -5,7 +5,7 @@ top of the one before.
 
 ## 1. One session
 
-- [ ] 1.1 Move the conversation out of the terminal code (D1). Verify: the tests of `chat.rs` and the recorded conversation of the `control` step pass unchanged; `chat.turn_us` stays level; host tests of the session alone for forks, waiting messages, tool calls read and a branch that ends in a turn.
+- [ ] 1.1 Move the conversation out of the terminal code (D1). Verify: the tests of `chat.rs` and the recorded conversation of the `control` step pass unchanged; Rhizo's part of a turn, as `rhizo chat` prints it, stays level with the program from before on the same VM (`chat.turn_us` does not go through this code), with the figures in the pull request; host tests of the session alone for branches that answer at once, a turn that ends once and a branch that ends in a turn. What only the page uses comes with it, in 3.2: messages that wait on a branch, tool calls told apart, and what was said, each with its host tests.
 
 ## 2. The server, on this computer
 
