@@ -147,7 +147,9 @@ The feedback loop, fastest first:
 - CI (`.github/workflows/ci.yml`) runs by what a pull request touches:
   docs only (`docs/`, `openspec/`, `.agents/`, `*.md`, images) runs the
   `docs` job (specs, changed changes, Markdown links, images when they
-  change); `cli/` alone adds the quick checks and the control plane;
+  change); `cli/` alone adds the quick checks and the control plane, and
+  `cli/page/` the `page` job (`bun run verify` there with Bun 1.5.0; commit
+  `dist/`, which it compares);
   anything else runs everything at once, the tests on two
   runners (`ci --part`); a failing quick job (`cargo xtask check`)
   cancels the run. A draft code pull request runs only the quick checks; a

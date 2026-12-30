@@ -55,7 +55,7 @@ impl Tables {
             return Ok(ROOT);
         }
         match dirfd {
-            None => Ok(self.cwd),
+            None => Ok(self.own.cwd),
             Some(fd) => match self.desc(fd)?.target {
                 Target::Inode(ino) if matches!(self.inode(ino).node, Node::Dir { .. }) => Ok(ino),
                 _ => Err(Error::NotDir),
@@ -153,8 +153,8 @@ impl Tables {
         access: u32,
     ) -> Result<Fd> {
         // As on Linux, nothing is made or emptied without a descriptor for it.
-        if (flags.create || flags.truncate) && !self.fds_free(1) {
-            return Err(Error::TooManyFiles);
+        if flags.create || flags.truncate {
+            self.may_open(1)?;
         }
         let path = &*self.plain(dirfd, path, flags.follow(path))?;
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
@@ -215,7 +215,7 @@ impl Tables {
         if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
-        if (flags.write || flags.truncate) && self.program == Some(ino) {
+        if (flags.write || flags.truncate) && self.runs(ino) {
             return Err(Error::TextBusy);
         }
         if flags.truncate && flags.write {
@@ -238,9 +238,7 @@ impl Tables {
                 _ => {}
             }
         }
-        let desc = self.new_desc(Target::Inode(ino), access);
-        self.new_fd(desc, 0, false)
-            .inspect_err(|_| self.free_desc(desc))
+        self.open_target(Target::Inode(ino), access, false)
     }
 
     /// Opens, read only, a new file holding `data`
@@ -253,12 +251,9 @@ impl Tables {
             links: 0,
             node: Node::File(File::default()),
         })?;
-        let desc = self.new_desc(Target::Inode(ino), flags);
-        let Ok(fd) = self.new_fd(desc, 0, false) else {
-            self.free_desc(desc);
-            self.maybe_free(ino);
-            return Err(Error::TooManyFiles);
-        };
+        let fd = self
+            .open_target(Target::Inode(ino), flags, false)
+            .inspect_err(|_| self.maybe_free(ino))?;
         for (i, block) in data.chunks(BLOCK).enumerate() {
             let written = self.write_with(fd, (i * BLOCK) as u64, block.len(), |dst| {
                 dst.copy_from_slice(block);
@@ -425,7 +420,7 @@ impl Tables {
             (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
                 return Err(Error::NotEmpty);
             }
-            (Node::Dir { .. }, true) if ino == self.cwd => return Err(Error::Busy),
+            (Node::Dir { .. }, true) if ino == self.own.cwd => return Err(Error::Busy),
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
             (Node::Dir { .. }, true) => {}
             (_, true) => return Err(Error::NotDir),
@@ -553,7 +548,7 @@ impl Tables {
                 (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
                     return Err(Error::NotEmpty);
                 }
-                (Node::Dir { .. }, true) if target == self.cwd => return Err(Error::Busy),
+                (Node::Dir { .. }, true) if target == self.own.cwd => return Err(Error::Busy),
                 (Node::Dir { .. }, true) => {}
                 (_, true) => return Err(Error::NotDir),
                 _ => {}
@@ -581,8 +576,12 @@ impl Tables {
     /// `getcwd`: the absolute path of the working directory; `NameTooLong`
     /// if it takes [`PATH_MAX`] bytes or more, the zero byte at its end
     /// counted.
+    /// `NotFound` if another process removed it.
     pub fn getcwd(&self) -> Result<Vec<u8>> {
-        let mut path = self.path_of(self.cwd)?;
+        if self.inode(self.own.cwd).links == 0 {
+            return Err(Error::NotFound);
+        }
+        let mut path = self.path_of(self.own.cwd)?;
         match self.view_cwd().transpose()? {
             Some(inside) if inside != b"/" && path == b"/" => return Ok(inside),
             Some(inside) if inside != b"/" => path.extend_from_slice(&inside),
@@ -618,7 +617,7 @@ impl Tables {
             return Err(Error::NotFound); // removed since `fd` was opened
         }
         self.leave_view_cwd();
-        self.cwd = ino;
+        self.own.cwd = ino;
         Ok(())
     }
 

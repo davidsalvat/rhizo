@@ -445,7 +445,7 @@ impl Fs {
         if self.program != ROOT {
             // One its source held, with no name any more, stays counted for
             // this cell until it ends.
-            t.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
+            t.own.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
             self.program = ROOT;
         }
         if was & INHERITS != 0 {
@@ -866,7 +866,7 @@ impl Tables {
             return Ok(());
         }
         let mut pipes = alloc::vec![false; self.objects.len()];
-        for (fd, slot) in self.fds.iter().enumerate() {
+        for (fd, slot) in self.own.fds.iter().enumerate() {
             if let Some((d, _)) = slot
                 && gone(fd as Fd)
                 && let Some(desc) = &self.descs[*d as usize]
@@ -881,10 +881,11 @@ impl Tables {
     /// Asks for the copies of the `epoll` lists that hold a descriptor that
     /// is `gone`, and of the pipes `ends` says.
     fn ask_ends(&mut self, gone: impl Fn(Fd) -> bool, ends: impl Fn(usize) -> bool) -> Result<()> {
+        let gone = self.interests_gone(gone);
         let copied = |(i, o): (usize, &Option<Arc<io::Object>>)| {
             let o = o.as_ref().filter(|o| holders(o) != Holders::Us)?;
             let changes = match &**o {
-                io::Object::Epoll(list) => list.iter().any(|e| gone(e.fd)),
+                io::Object::Epoll(list) => list.iter().any(&gone),
                 _ => ends(i),
             };
             changes.then_some(i as u32)
@@ -1066,7 +1067,7 @@ impl Tables {
         (size_of::<Self>()
             + size_of_val(&self.inodes[..])
             + size_of_val(&self.descs[..])
-            + size_of_val(&self.fds[..])
+            + size_of_val(&self.own.fds[..])
             + self.opened.as_ref().map_or(0, |o| {
                 size_of_val(&o.free_fds[..])
                     + size_of_val(&o.free_descs[..])

@@ -311,6 +311,7 @@ impl Host {
             live.frames.join(meter);
             live.shares = true;
         }
+        live.shares_public = true; // what it shares is not known
         if mode == Resume::Eager {
             // Short of frames, what is left stays pending, restored lazily.
             // Its limit refuses none of them: it held them before.

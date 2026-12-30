@@ -132,7 +132,10 @@ pub use crews::{
 };
 use fault::*;
 #[cfg(feature = "ktest")]
-pub use fault::{counts_follow_writes, groups_stop_at_the_low_mark, meter_balances_through_splits};
+pub use fault::{
+    counts_follow_writes, groups_stop_at_the_low_mark, meter_balances_through_splits,
+    writes_a_running_page,
+};
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]
