@@ -108,6 +108,9 @@ pub struct Host {
     /// When to compute again the shares an end found no memory for, and how
     /// long that is after the last try.
     pub(super) late: Option<(u64, u64)>,
+    /// Of the time that work at a cell's cost takes ([`Host::at_cost_of`]),
+    /// what others pay already.
+    pub(super) paid: u64,
     /// While cells share by weight and round robin would give each the same:
     /// when it is round robin again, if that still holds.
     pub(super) even_at: Option<u64>,
@@ -290,6 +293,7 @@ impl Host {
             by_weight: false,
             with_sets: false,
             late: None,
+            paid: 0,
             even_at: None,
             learnt_in: 0,
             #[cfg(feature = "ktest")]
