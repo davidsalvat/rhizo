@@ -74,6 +74,20 @@ without room for it.
 - **WHEN** a large template is published, and a cell with a limit promotes its child with less room beside a quarter of the kernel's reserve than the list of the shared pages takes
 - **THEN** it is refused, nothing has changed, and the same request is served once there is room
 
+### Requirement: A cell's own part counts once
+Of what an operation sets aside, the part that comes out of what a cell's
+memory limit leaves SHALL count once: until the cell counts it, neither is it
+promised to the cell besides, nor is less promised to it than its limit leaves.
+A cell without a limit SHALL be refused all that is set aside, as before.
+
+#### Scenario: Files, a copy, a suspend and a resume within a limit
+- **WHEN** a cell with a limit writes files, is copied, is suspended and is resumed, by the host and by its own calls
+- **THEN** at no time are fewer frames free beside those promised to cells than before, but for the tables and records the kernel takes for it and the limit its copy gets
+
+#### Scenario: An operation that is refused
+- **WHEN** no memory is left and a write, a suspend and a resume of such a cell are refused
+- **THEN** nothing they set aside stays so
+
 ### Requirement: Idle pages of the kernel serve cells
 The pages that the kernel's own heap keeps idle, while it holds less than
 1 MiB, SHALL serve a request before anything kept loaded is dropped for it, the
