@@ -7,9 +7,12 @@
 //! caller's. [`Flat`] turns a tree into what the scheduler keeps per
 //! cell, when the tree changes, never when a cell runs.
 
+mod tree;
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut, Range};
+use tree::{Entry, FEW, Tree};
 
 /// A node's CPU weight when it sets none.
 pub const DEFAULT_WEIGHT: u32 = 100;
@@ -178,6 +181,12 @@ impl Room {
             }
         }
     }
+}
+
+/// The longest slice, `ns`, as the domains count it: rounded up to four
+/// significant bits after the first.
+fn rounded(ns: u64) -> u64 {
+    ns.next_multiple_of((1 << ns.ilog2()) / 16 + u64::from(ns < 16))
 }
 
 /// Entries by identifier, each at a place of its own that stays the same
@@ -369,6 +378,11 @@ impl Paced {
     /// The CPU time, in ns, that takes its virtual time `off` further.
     fn time(&self, off: u64) -> u64 {
         ((u128::from(off) * u128::from(self.weight)) >> 28) as u64
+    }
+
+    /// Its virtual time, and once it ran a slice more.
+    fn times(&self) -> (u64, u64) {
+        (self.vtime, self.vtime.wrapping_add(self.slice))
     }
 
     fn charge(&mut self, ns: u64) {
@@ -1060,9 +1074,19 @@ pub struct Fair {
     cells: Table<Member>,
     caps: Vec<Cap>,
     clocks: Vec<Clock>,
+    /// The domains present on each CPU by virtual time, while they are many.
+    trees: Vec<Tree>,
+    /// Those of one CPU while they are put in one.
+    order: Vec<Entry>,
     /// The longest slice charged so far, on any CPU: the slice a domain's
     /// finishing virtual time counts (see [`Share::pick`]).
     longest: u64,
+    /// A longer slice has more to do than its charge: that is
+    /// [`longest`](Self::longest), or 0 while a CPU has [`many`](Self::many)
+    /// domains.
+    limit: u64,
+    /// How many domains a pick looks at one by one ([`FEW`]).
+    few: usize,
     /// How many domains have a cell with work.
     working: usize,
     /// The CPU time given since a second domain had work: [`ALONE_NS`] at
@@ -1105,7 +1129,11 @@ impl Share for Fair {
             cells: Table::NEW,
             caps: Vec::new(),
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
+            trees: alloc::vec![Tree::default(); cpus.max(1)],
+            order: Vec::new(),
             longest: 0,
+            limit: 0,
+            few: FEW,
             working: 0,
             alone: ALONE_NS,
             look_ns: 0,
@@ -1141,6 +1169,7 @@ impl Share for Fair {
             clock.strays.clear();
             (clock.last, clock.load) = (None, 0);
         }
+        self.trees.iter_mut().for_each(Tree::clear);
         for &(_, d) in &self.domains.ids {
             let d = &mut self.domains.places[d as usize];
             d.busy = 0;
@@ -1165,7 +1194,7 @@ impl Share for Fair {
                 self.domains[m.dom as usize].add(m.on, m.account.share);
             }
         }
-        (self.dirty, self.whole, self.passed) = (false, false, 0);
+        (self.whole, self.passed) = (false, 0);
         // Often in order: a look at the next few saves a search.
         let mut next = 0;
         for (cpu, arrival, key) in entries {
@@ -1203,6 +1232,7 @@ impl Share for Fair {
         for clock in &mut self.clocks {
             clock.set_load(clock.load);
         }
+        self.learnt();
     }
 
     #[inline]
@@ -1248,6 +1278,7 @@ impl Share for Fair {
             lane.queued -= account.share;
             account.leave(lane.clock);
             self.uncount(i);
+            self.emptied(d, cpu);
             // Many leave at once (a subtree that ends): learning the queues
             // again, at the next pick, costs less than walking for each.
             self.passed += at;
@@ -1263,7 +1294,8 @@ impl Share for Fair {
     ///   CPU's (eligible), the one that would end a full slice with the
     ///   least virtual time (worst-case fair weighted queueing, WF2Q+), so
     ///   that a domain's share never strays a slice from its weight's.
-    ///   Linear in the domains with work in those queues.
+    ///   Looks at each domain with work in the queue while they are few, at
+    ///   some on each level of a [`Tree`] when not.
     /// - Cells of that domain, approximately: the one that would end a
     ///   full slice with the least virtual time, the top of its heap.
     ///
@@ -1357,6 +1389,7 @@ impl Share for Fair {
         let slot = lane.remove(at);
         let i = slot.cell as usize;
         lane.queued -= self.cells[i].account.share;
+        self.emptied(d as usize, cpu);
         self.count(i, to);
         self.move_to(i, to);
         self.queue_at(i, to, slot.key, arrival);
@@ -1470,6 +1503,12 @@ impl Fair {
         room.vec(&mut self.changed, listed);
         for clock in &mut self.clocks {
             room.vec(&mut clock.present, listed);
+        }
+        for tree in self.trees.iter_mut().filter(|_| listed > FEW) {
+            room.vec(&mut tree.nodes, listed);
+        }
+        if listed > FEW {
+            room.vec(&mut self.order, listed);
         }
         room.vec(&mut self.spare, new);
         for i in 0..new {
@@ -1779,6 +1818,7 @@ impl Fair {
                 here.vtime = on;
                 d as usize
             }
+            _ if self.limit == 0 => self.first(q)?,
             _ => self.choose(q)?,
         };
         Some(self.take(d, cpu, q))
@@ -1804,9 +1844,29 @@ impl Fair {
         slot.arrival
     }
 
+    /// [`choose`](Self::choose) while the domains of `q` are in a tree.
+    #[inline(never)]
+    fn first(&mut self, q: usize) -> Option<usize> {
+        if let Some(d) = self.trees[q].taken.take() {
+            self.emptied(d as usize, q);
+        }
+        if !self.many(q) {
+            return self.choose(q); // few are left
+        }
+        if !self.trees[q].on {
+            self.gather(q);
+        }
+        let (clock, tree) = (&mut self.clocks[q], &mut self.trees[q]);
+        let (d, now) = tree.first(clock.vtime)?;
+        clock.jumped = clock.jumped.wrapping_add(now.wrapping_sub(clock.vtime));
+        (clock.vtime, tree.taken) = (now, Some(d));
+        Some(d as usize)
+    }
+
     /// The domain to run of the several with work in queue `q`, by that
     /// queue's virtual time (and the domains whose lane there emptied leave
     /// its list).
+    #[inline(always)]
     fn choose(&mut self, q: usize) -> Option<usize> {
         let clock = &mut self.clocks[q];
         let now = clock.vtime;
@@ -1869,6 +1929,10 @@ impl Fair {
     /// every queue): a domain's parts in them count each by itself.
     #[inline(never)]
     fn pick_across(&mut self, cpu: usize, queues: Range<usize>) -> Option<(usize, u64)> {
+        if self.limit == 0 {
+            queues.clone().for_each(|q| self.trees[q].clear());
+            self.set_limit();
+        }
         for q in queues.clone() {
             if !self.clocks[q].strays.is_empty() {
                 return Some((q, self.stray(q)));
@@ -2080,6 +2144,8 @@ impl Fair {
         let m = &mut self.cells[i];
         m.account.owed = lane.clock.saturating_sub(m.account.vtime);
         m.home = to as u32;
+        self.reorder(d, from);
+        self.reorder(d, to);
     }
 
     /// The cell at `i` neither is queued nor runs any more.
@@ -2153,7 +2219,6 @@ impl Fair {
     /// domains that changed only: each is in the lane of its domain, and by
     /// its share; and each domain's weight is parted by the cells it has.
     fn learn_changed(&mut self) {
-        self.dirty = false;
         for q in 0..self.clocks.len() {
             // Queued before they were known.
             for at in (0..self.clocks[q].strays.len()).rev() {
@@ -2184,6 +2249,13 @@ impl Fair {
         }
         self.forget_empty();
         self.lone(0);
+        self.learnt();
+    }
+
+    /// All is learnt.
+    fn learnt(&mut self) {
+        self.dirty = false;
+        self.set_limit();
     }
 
     /// The changes are learnt: the places of the domains that went are free.
@@ -2207,6 +2279,14 @@ impl Fair {
             self.domains[last as usize].lanes[q].listed = at as u32;
         }
         self.domains[d as usize].lanes[q].listed = NOWHERE;
+        if self.trees[q].on {
+            self.trees[q].remove(d);
+            // Not at once: a few that come and go do not turn it over.
+            if self.clocks[q].present.len() < self.few / 2 {
+                self.trees[q].clear();
+                self.set_limit();
+            }
+        }
     }
 
     /// The queued cell at `i`, new in its domain, enters its lane on `cpu`.
@@ -2260,6 +2340,7 @@ impl Fair {
         let lane = &mut self.domains[d].lanes[cpu];
         (lane.heap, lane.queued) = (heap, queued);
         lane.order();
+        self.emptied(d, cpu);
     }
 
     /// Parts the weight of domain `d` anew among the CPUs, by the shares of
@@ -2293,6 +2374,9 @@ impl Fair {
         while comes != 0 {
             dom.come(comes.trailing_zeros() as usize, &self.clocks);
             comes &= comes - 1;
+        }
+        if self.limit == 0 {
+            (0..cpus).for_each(|q| self.reorder(d, q));
         }
     }
 
@@ -2375,6 +2459,34 @@ impl Fair {
     /// [`charge_at`](Self::charge_at) where the clock did not jump meanwhile.
     #[inline(always)]
     fn charge_on(&mut self, i: usize, cpu: usize, ns: u64) {
+        self.charge_to(i, cpu, ns);
+        if ns > self.limit {
+            self.charged(i, cpu, ns);
+        }
+    }
+
+    /// The cell at `i` was charged more than any before, or while a CPU has
+    /// its domains in a tree, where its own goes to its place. The domains'
+    /// finishing virtual times count the longest slice from now on, rounded
+    /// up by a sixteenth at most so that it cannot grow often.
+    #[inline(never)]
+    fn charged(&mut self, i: usize, cpu: usize, ns: u64) {
+        if ns > self.longest {
+            self.longest = rounded(ns);
+            for lane in self.domains.places.iter_mut().flat_map(|d| &mut d.lanes) {
+                lane.account.slice = paced(self.longest, lane.account.inv);
+            }
+            // Each is put in order again by its own CPU's next pick.
+            self.trees.iter_mut().for_each(Tree::clear);
+            return self.set_limit();
+        }
+        let Member { dom, home, .. } = self.cells[i];
+        let q = if home == NOWHERE { cpu } else { home as usize };
+        self.reorder(dom as usize, q);
+    }
+
+    #[inline(always)]
+    fn charge_to(&mut self, i: usize, cpu: usize, ns: u64) {
         let clock = &mut self.clocks[cpu];
         clock.ran += ns;
         if self.joint {
@@ -2385,9 +2497,6 @@ impl Fair {
             }
         } else {
             clock.vtime = clock.vtime.wrapping_add(paced(ns, clock.inv));
-        }
-        if ns > self.longest {
-            self.lengthen(ns);
         }
         let m = &mut self.cells[i];
         let d = &mut self.domains[m.dom as usize];
@@ -2446,36 +2555,91 @@ impl Fair {
     #[inline(always)]
     fn queue_at(&mut self, i: usize, cpu: usize, key: u32, arrival: u64) {
         let m = &self.cells[i];
-        let share = m.account.share;
-        let slot = Slot {
-            finish: m.account.finish(),
-            arrival,
-            key,
-            cell: i as u32,
-        };
-        let d = m.dom;
-        let lane = &mut self.domains[d as usize].lanes[cpu];
+        let lane = &mut self.domains[m.dom as usize].lanes[cpu];
         if lane.listed == NOWHERE {
-            let present = &mut self.clocks[cpu].present;
-            lane.listed = present.len() as u32;
-            present.push(d);
+            return self.enlist(i, cpu, key, arrival);
         }
+        let share = m.account.share;
         lane.queued = match lane.heap.is_empty() {
             true => share,
             false => lane.queued + share,
         };
-        lane.push(slot);
+        lane.push(Slot {
+            finish: m.account.finish(),
+            arrival,
+            key,
+            cell: i as u32,
+        });
     }
 
-    /// A slice of `ns`, longer than any charged before: the domains'
-    /// finishing virtual times count it from now on.
-    #[cold]
+    /// [`queue_at`](Self::queue_at) for the first cell of a domain on `q`,
+    /// which joins those present there.
     #[inline(never)]
-    fn lengthen(&mut self, ns: u64) {
-        self.longest = ns;
-        for lane in self.domains.places.iter_mut().flat_map(|d| &mut d.lanes) {
-            lane.account.slice = paced(ns, lane.account.inv);
+    fn enlist(&mut self, i: usize, q: usize, key: u32, arrival: u64) {
+        let many = self.clocks[q].present.len() >= self.few;
+        if many && !self.joint {
+            self.limit = 0;
         }
+        let d = self.cells[i].dom;
+        let present = &mut self.clocks[q].present;
+        let lane = &mut self.domains[d as usize].lanes[q];
+        lane.listed = present.len() as u32;
+        present.push(d);
+        if self.trees[q].on {
+            self.trees[q].add(d, lane.account.times());
+        }
+        self.queue_at(i, q, key, arrival);
+    }
+
+    /// Domain `d` may have no cell queued on `q` any more: a tree has none
+    /// such, but the one last taken from.
+    fn emptied(&mut self, d: usize, q: usize) {
+        let (lane, tree) = (&self.domains[d].lanes[q], &self.trees[q]);
+        let gone = lane.heap.is_empty() && lane.listed != NOWHERE;
+        if gone && tree.on && tree.taken != Some(d as u32) {
+            self.unlist(q, lane.listed as usize);
+        }
+    }
+
+    /// Domain `d` may have other times on `q`.
+    fn reorder(&mut self, d: usize, q: usize) {
+        let (lane, tree) = (&self.domains[d].lanes[q], &mut self.trees[q]);
+        if tree.on && lane.listed != NOWHERE {
+            tree.moved(d as u32, lane.account.times());
+        }
+    }
+
+    /// Puts the domains present on `q` in a tree.
+    #[cold]
+    fn gather(&mut self, q: usize) {
+        self.trees[q].clear();
+        self.order.clear();
+        let now = self.clocks[q].vtime;
+        for at in (0..self.clocks[q].present.len()).rev() {
+            let d = self.clocks[q].present[at];
+            let lane = &self.domains[d as usize].lanes[q];
+            if lane.heap.is_empty() {
+                self.unlist(q, at);
+                continue;
+            }
+            let (vtime, finish) = lane.account.times();
+            let past = |t: u64| t.wrapping_sub(now) as i64;
+            self.order.push((past(vtime), past(finish), d));
+        }
+        self.trees[q].fill(&mut self.order, now);
+    }
+
+    /// Whether the domains present on `q` go in a tree: where they are many,
+    /// from the next pick there, and until half of them are left.
+    #[inline]
+    fn many(&self, q: usize) -> bool {
+        self.trees[q].on || self.clocks[q].present.len() > self.few
+    }
+
+    /// No slice so far is longer, and no CPU has many domains.
+    fn set_limit(&mut self) {
+        let many = !self.joint && (0..self.clocks.len()).any(|q| self.many(q));
+        self.limit = if many { 0 } else { self.longest };
     }
 
     /// Takes the first entry of queue `q` no cell is known for.
@@ -3684,6 +3848,7 @@ mod fair_shares {
     fn a_change_looks_at_no_other_domain() {
         const DOMAINS: u32 = 1000;
         let mut s = Scheduler::<u32, Fair>::fair(4);
+        s.shares().few = usize::MAX; // no looks at the domains' trees
         for key in 0..10 * DOMAINS {
             s.shares()
                 .set_cell(key, key % DOMAINS, WHOLE / 10, Vec::new());
