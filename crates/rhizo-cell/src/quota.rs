@@ -824,7 +824,11 @@ impl Meter {
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
         if let Some(account) = self.in_crew() {
-            return account.move_limit(limit).unwrap_or(0);
+            let moved = account.move_limit(limit);
+            // Past its limit, a crew may be given the same one again.
+            let same = || account.frames().1 == limit;
+            debug_assert!(moved.is_some() || same(), "a limit below what a crew uses");
+            return moved.unwrap_or(0);
         }
         let was = self.held();
         let queued = self.queued(limit) as i64 - self.queued(self.limit.get()) as i64;

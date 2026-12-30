@@ -671,6 +671,23 @@ fn processes_on_several_cpus_stay_within_one_limit() {
     end(&lead);
 }
 
+/// A crew past its limit, which it was brought to, keeps the limit it has as
+/// the tree gives it again; a lower one is refused and changes nothing.
+#[test]
+fn a_crew_past_its_limit_keeps_it() {
+    let _serial = serial();
+    let lead = lead(3);
+    assert!(lead.charge(3 * PAGE));
+    lead.bring(PAGE);
+    let before = (account(&lead).frames(), RESERVE.frames());
+    assert_eq!(before.0, (4, 3));
+    assert_eq!(lead.move_limit(3), 0);
+    assert_eq!(account(&lead).move_limit(2), None);
+    assert_eq!((account(&lead).frames(), RESERVE.frames()), before);
+    lead.credit(4 * PAGE);
+    end(&lead);
+}
+
 /// What a program is loaded with is lent out of the limit, no more than it
 /// leaves, by a crew as by a cell alone. It stays set aside, and a crew's
 /// limit goes back up also where more is used than that.
