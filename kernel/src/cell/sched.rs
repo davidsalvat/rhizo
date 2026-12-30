@@ -846,7 +846,10 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
-        memory::RESERVE.shift(files, 0);
+        match ending {
+            Ending::Suspended => memory::settle_aside(files),
+            _ => memory::RESERVE.shift(files, 0),
+        }
         free_tag(live.tag);
         finished
     };
@@ -983,6 +986,8 @@ pub(super) fn idle_until(wake: u64) {
         // `steady-workload-timings`): nothing on other kernels' idle path.
         #[cfg(feature = "bench-cell")]
         prof::wait_late(now_ns().saturating_sub(wake));
+        #[cfg(feature = "ktest")]
+        prof::WAITS.with(|w| w.iter_mut().for_each(|w| w.push((wake, now_ns()))));
     } else {
         while now_ns() < wake {
             core::hint::spin_loop();

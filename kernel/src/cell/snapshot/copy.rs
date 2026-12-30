@@ -661,7 +661,7 @@ impl Host {
         let bytes = copied - own + snapshot.heap_bytes() as u64;
         let done = copied == 0
             || memory::beside(|| {
-                let held = hold_beside(bytes, own);
+                let held = hold_beside(bytes, own, 0);
                 if held.is_some() {
                     snapshot.move_to(cell.domain, &DirectMap, &mut keep);
                 }

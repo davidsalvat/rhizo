@@ -9,7 +9,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::ops::Range;
+use core::ops::{Index, IndexMut, Range};
 
 /// A node's CPU weight when it sets none.
 pub const DEFAULT_WEIGHT: u32 = 100;
@@ -164,6 +164,75 @@ impl Room {
                 None => self.vec(&mut Vec::<Slot>::new(), n),
             }
         }
+    }
+}
+
+/// Entries by identifier, each at a place of its own that stays the same
+/// while others come and go: what else knows an entry knows its place.
+#[derive(Debug, Clone)]
+struct Table<T> {
+    /// Identifiers and places, by identifier.
+    ids: Vec<(u32, u32)>,
+    places: Vec<T>,
+    /// Places without an entry.
+    free: Vec<u32>,
+}
+
+impl<T> Table<T> {
+    const NEW: Self = Self {
+        ids: Vec::new(),
+        places: Vec::new(),
+        free: Vec::new(),
+    };
+
+    fn room(&mut self, room: &mut Room, n: usize) {
+        room.vec(&mut self.ids, n);
+        room.vec(&mut self.places, n);
+        room.vec(&mut self.free, n);
+    }
+
+    #[inline]
+    fn at(&self, id: u32) -> Option<usize> {
+        let at = self.ids.binary_search_by_key(&id, |e| e.0).ok()?;
+        Some(self.ids[at].1 as usize)
+    }
+
+    /// Adds an entry known by `id`, not there yet; returns its place.
+    fn add(&mut self, id: u32, entry: T) -> usize {
+        let place = match self.free.pop() {
+            Some(place) => {
+                self.places[place as usize] = entry;
+                place
+            }
+            None => {
+                self.places.push(entry);
+                self.places.len() as u32 - 1
+            }
+        };
+        let at = self.ids.partition_point(|e| e.0 < id);
+        self.ids.insert(at, (id, place));
+        place as usize
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.ids.iter().map(|e| &self.places[e.1 as usize])
+    }
+}
+
+impl<T> Index<usize> for Table<T> {
+    type Output = T;
+
+    #[inline(always)]
+    fn index(&self, place: usize) -> &T {
+        &self.places[place]
+    }
+}
+
+impl<T> IndexMut<usize> for Table<T> {
+    #[inline(always)]
+    fn index_mut(&mut self, place: usize) -> &mut T {
+        &mut self.places[place]
     }
 }
 
@@ -360,8 +429,7 @@ const NOWHERE: u32 = u32::MAX;
 #[derive(Debug, Clone)]
 struct Member {
     key: u32,
-    domain: u32,
-    /// Its domain's index in [`Fair::domains`] (valid while not dirty).
+    /// Its domain's place in [`Fair::domains`].
     dom: u32,
     /// The CPU whose [`Lane::clock`] its virtual time goes by, where it was
     /// last queued; [`NOWHERE`] before it is queued in its domain.
@@ -382,7 +450,7 @@ struct Slot {
     finish: u128,
     arrival: u64,
     key: u32,
-    /// Its cell's position in [`Fair::cells`] (valid while not dirty).
+    /// Its cell's place in [`Fair::cells`].
     cell: u32,
 }
 
@@ -397,10 +465,11 @@ impl Slot {
 #[derive(Debug, Clone)]
 struct Lane {
     heap: Vec<Slot>,
-    /// Whether its domain is in its CPU's [`Clock::present`]: from its
-    /// first queued cell until a pick finds it empty, so that a domain
-    /// whose cell runs and comes back does not leave and join each time.
-    listed: bool,
+    /// Where its domain is in its CPU's [`Clock::present`], or [`NOWHERE`]:
+    /// there from its first queued cell until a pick finds it empty, so that
+    /// a domain whose cell runs and comes back does not leave and join each
+    /// time.
+    listed: u32,
     /// The part of its domain's weight here and its virtual time, by this
     /// CPU's clock. The part stays as it was while no cell counts here.
     account: Paced,
@@ -425,7 +494,7 @@ impl Default for Lane {
     fn default() -> Self {
         Self {
             heap: Vec::new(),
-            listed: false,
+            listed: NOWHERE,
             account: Paced::new(PARTS, 0),
             count: 0,
             load: 0,
@@ -485,6 +554,13 @@ impl Lane {
         slot
     }
 
+    /// Orders the slots again, all changed.
+    fn order(&mut self) {
+        for i in (0..self.heap.len() / 2).rev() {
+            self.down(i);
+        }
+    }
+
     fn up(&mut self, mut i: usize) {
         while i > 0 {
             let parent = (i - 1) / 2;
@@ -528,14 +604,35 @@ struct Dom {
     lanes: Vec<Lane>,
     /// The CPU whose queue a cell of it was last taken from.
     home: u32,
-    /// The last look at the domains that counted it.
-    stamp: u32,
+    /// How many cells it has.
+    cells: u32,
+    /// Whether it is in [`Fair::changed`].
+    changed: bool,
+    /// Whether cells of it left, came or have other shares: those queued are
+    /// not in order.
+    mixed: bool,
     /// The CPU time charged to it, exactly (in-kernel tests).
     #[cfg(any(test, feature = "ktest"))]
     charged: u64,
 }
 
 impl Dom {
+    fn new(id: u32, lanes: Vec<Lane>) -> Self {
+        Self {
+            id,
+            weight: u64::from(DEFAULT_WEIGHT) * PARTS,
+            busy: 0,
+            on: 0,
+            lanes,
+            home: 0,
+            cells: 0,
+            changed: false,
+            mixed: false,
+            #[cfg(any(test, feature = "ktest"))]
+            charged: 0,
+        }
+    }
+
     /// A cell of `share` counts on CPU `on` too.
     fn add(&mut self, on: u32, share: u64) {
         self.busy += share;
@@ -658,14 +755,14 @@ struct Clock {
     /// nowhere.
     load: u64,
     inv: u64,
-    /// The domains with queued cells here (indices into `Fair::domains`),
+    /// The domains with queued cells here (places in [`Fair::domains`]),
     /// and some whose lane here has emptied since (see [`Lane::listed`]).
     present: Vec<u32>,
     /// Queued entries no cell is known for, by arrival: run first.
     strays: Vec<(u64, u32)>,
-    /// The key and position in [`Fair::cells`] of the cell last picked
-    /// for this CPU: what its charge and requeue look up.
-    last: Option<(u32, u32)>,
+    /// The place in [`Fair::cells`] of the cell last picked for this CPU:
+    /// what its charge and requeue look up.
+    last: Option<u32>,
 }
 
 impl Clock {
@@ -936,11 +1033,12 @@ impl Share for Option<Fair> {
 
 /// Weights, virtual times and caps, by identifier: entries share the CPUs
 /// by weight. Domains, cells and nodes are set when the tree changes,
-/// never when a cell runs; each table is a vector sorted by identifier.
+/// never when a cell runs. A change is learnt before the next pick, from the
+/// queued cells of the domains it changed.
 #[derive(Debug, Clone)]
 pub struct Fair {
-    domains: Vec<Dom>,
-    cells: Vec<Member>,
+    domains: Table<Dom>,
+    cells: Table<Member>,
     caps: Vec<Cap>,
     clocks: Vec<Clock>,
     /// The longest slice charged so far, on any CPU: the slice a domain's
@@ -955,8 +1053,14 @@ pub struct Fair {
     /// simply stay: [`LOOK_NS`], and always while one domain has had work
     /// alone for [`ALONE_NS`].
     look_ns: u64,
-    /// Set by every change of the tables: the queues are learnt again.
+    /// Whether domains changed, or all the queues are to be learnt again.
     dirty: bool,
+    /// Whether all are: at first, and when so many leave them that it costs
+    /// less.
+    whole: bool,
+    /// The domains whose weight or cells changed, those without cells whose
+    /// places are free then among them.
+    changed: Vec<u32>,
     /// The lanes of domains to come ([`Fair::room`]).
     spare: Vec<Vec<Lane>>,
     spent: Vec<u32>,
@@ -970,7 +1074,6 @@ pub struct Fair {
     joint: bool,
     /// The [`reciprocal`] of what all the queues of that pick weigh.
     all: u64,
-    stamp: u32,
     /// Queued cells [`Share::dequeued`] walked past since the queues were
     /// last learnt.
     passed: usize,
@@ -979,8 +1082,8 @@ pub struct Fair {
 impl Share for Fair {
     fn new(cpus: usize) -> Self {
         Self {
-            domains: Vec::new(),
-            cells: Vec::new(),
+            domains: Table::NEW,
+            cells: Table::NEW,
             caps: Vec::new(),
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
             longest: 0,
@@ -988,12 +1091,13 @@ impl Share for Fair {
             alone: ALONE_NS,
             look_ns: 0,
             dirty: true,
+            whole: true,
+            changed: Vec::new(),
             spare: Vec::new(),
             spent: Vec::new(),
             sooner: Vec::new(),
             joint: false,
             all: 0,
-            stamp: 0,
             passed: 0,
         }
     }
@@ -1008,18 +1112,23 @@ impl Share for Fair {
     }
 
     fn rebuild(&mut self, entries: impl Iterator<Item = (usize, u64, u32)>) {
+        if !self.whole {
+            return self.learn_changed();
+        }
+        self.forget_empty();
         let cpus = self.clocks.len();
         for clock in &mut self.clocks {
             clock.present.clear();
             clock.strays.clear();
             (clock.last, clock.load) = (None, 0);
         }
-        for d in &mut self.domains {
+        for &(_, d) in &self.domains.ids {
+            let d = &mut self.domains.places[d as usize];
             d.busy = 0;
             d.lanes.resize_with(cpus, Lane::default);
             for lane in &mut d.lanes {
                 lane.heap.clear();
-                (lane.listed, lane.count) = (false, 0);
+                (lane.listed, lane.count) = (NOWHERE, 0);
             }
             let mut on = d.on;
             while on != 0 {
@@ -1028,21 +1137,27 @@ impl Share for Fair {
                 self.clocks[q].load += d.lanes[q].load;
             }
         }
-        for i in 0..self.cells.len() {
-            let domain = self.cells[i].domain;
-            let d = self.domain_at(domain);
-            let m = &mut self.cells[i];
-            m.dom = d as u32;
+        for &(_, i) in &self.cells.ids {
+            let m = &mut self.cells.places[i as usize];
             if m.runs == NOWHERE {
                 m.on = NOWHERE;
             } else {
-                self.clocks[m.runs as usize].last = Some((m.key, i as u32));
-                self.domains[d].add(m.on, m.account.share);
+                self.clocks[m.runs as usize].last = Some(i);
+                self.domains[m.dom as usize].add(m.on, m.account.share);
             }
         }
-        (self.dirty, self.passed) = (false, 0);
+        (self.dirty, self.whole, self.passed) = (false, false, 0);
+        // Often in order: a look at the next few saves a search.
+        let mut next = 0;
         for (cpu, arrival, key) in entries {
-            let Some(i) = self.cell_at(key) else {
+            crate::looked();
+            let near = self.cells.ids[next..].iter().take(8);
+            let at = match near.enumerate().find(|(_, e)| e.0 == key) {
+                Some((n, _)) => Ok(next + n),
+                None => self.cells.ids.binary_search_by_key(&key, |e| e.0),
+            };
+            next = at.unwrap_or(0);
+            let Ok(i) = at.map(|at| self.cells.ids[at].1 as usize) else {
                 self.clocks[cpu].strays.push((arrival, key));
                 continue;
             };
@@ -1057,7 +1172,8 @@ impl Share for Fair {
             self.queue_at(i, cpu, key, arrival);
         }
         self.working = 0;
-        for d in 0..self.domains.len() {
+        for at in 0..self.domains.ids.len() {
+            let d = self.domains.ids[at].1 as usize;
             self.working += usize::from(self.domains[d].busy != 0);
             if self.domains[d].on != 0 {
                 self.part_out(d);
@@ -1081,7 +1197,7 @@ impl Share for Fair {
 
     #[inline(always)]
     fn queued(&mut self, cpu: usize, key: u32, arrival: u64) {
-        if self.dirty {
+        if self.dirty && !self.catches_up() {
             return; // learnt again from the queues
         }
         let Some(i) = self.cell_of(cpu, key) else {
@@ -1094,7 +1210,7 @@ impl Share for Fair {
     }
 
     fn dequeued(&mut self, cpu: usize, key: u32) {
-        if self.dirty {
+        if self.dirty && !self.catches_up() {
             return;
         }
         let Some(i) = self.cell_at(key) else {
@@ -1116,7 +1232,8 @@ impl Share for Fair {
             // Many leave at once (a subtree that ends): learning the queues
             // again, at the next pick, costs less than walking for each.
             self.passed += at;
-            self.dirty = self.passed > 64 * self.cells.len();
+            self.whole = self.passed > 64 * self.cells.ids.len();
+            self.dirty = self.whole;
         }
     }
 
@@ -1308,7 +1425,7 @@ impl Fair {
     /// How many cells it knows.
     #[allow(clippy::len_without_is_empty, reason = "nobody asks")]
     pub fn len(&self) -> usize {
-        self.cells.len()
+        self.cells.ids.len()
     }
 
     /// Room for `cells` cells and `caps` caps in all; in each of `domains`,
@@ -1322,14 +1439,16 @@ impl Fair {
         (new, each): (usize, usize),
     ) {
         let cpus = self.clocks.len();
-        let at = |f: &Self, id: u32| f.domains.binary_search_by_key(&id, |d| d.id);
-        let unknown = domains.clone().filter(|d| at(self, d.0).is_err()).count();
-        let listed = self.domains.len() + unknown + new;
-        room.vec(&mut self.cells, cells);
+        let unknown = domains.clone().filter(|d| self.domains.at(d.0).is_none());
+        // Places that are not free yet are taken too.
+        let taken = self.domains.places.len() - self.domains.free.len();
+        let listed = taken + unknown.count() + new;
+        self.cells.room(room, cells);
         room.vec(&mut self.caps, caps);
         room.vec(&mut self.spent, caps);
         room.vec(&mut self.sooner, caps);
-        room.vec(&mut self.domains, listed);
+        self.domains.room(room, listed);
+        room.vec(&mut self.changed, listed);
         for clock in &mut self.clocks {
             room.vec(&mut clock.present, listed);
         }
@@ -1344,49 +1463,27 @@ impl Fair {
             }
         }
         for (id, n) in domains {
-            match at(self, id) {
-                Ok(at) => room.lanes(&mut self.domains[at].lanes, cpus, n),
-                Err(at) => {
+            match self.domains.at(id) {
+                Some(at) => room.lanes(&mut self.domains[at].lanes, cpus, n),
+                None => {
                     let mut lanes = Vec::new();
                     room.lanes(&mut lanes, cpus, n);
                     if room.take && !room.short {
-                        self.add_domain(at, id, lanes);
+                        self.domains.add(id, Dom::new(id, lanes));
                     }
                 }
             }
         }
     }
 
-    /// Adds `domain`, new, with the default weight, at its place `at`.
-    fn add_domain(&mut self, at: usize, domain: u32, lanes: Vec<Lane>) {
-        let dom = Dom {
-            id: domain,
-            weight: u64::from(DEFAULT_WEIGHT) * PARTS,
-            busy: 0,
-            on: 0,
-            lanes,
-            home: 0,
-            stamp: 0,
-            #[cfg(any(test, feature = "ktest"))]
-            charged: 0,
-        };
-        self.domains.insert(at, dom);
-        self.dirty = true;
-    }
-
     /// Sets the CPU weight of `domain` (1 to 10,000): domains share each
     /// CPU in proportion to their weights.
     pub fn set_domain(&mut self, domain: u32, weight: u32) {
-        let at = self.domain_at(domain);
-        self.domains[at].weight = u64::from(weight.max(1)) * PARTS;
-        self.dirty = true;
-    }
-
-    /// Forgets `domain`'s weight and virtual time (its last cell ended).
-    pub fn forget_domain(&mut self, domain: u32) {
-        if let Ok(at) = self.domains.binary_search_by_key(&domain, |d| d.id) {
-            self.domains.remove(at);
-            self.dirty = true;
+        let d = self.domain_at(domain);
+        let weight = u64::from(weight.max(1)) * PARTS;
+        if self.domains[d].weight != weight {
+            self.domains[d].weight = weight;
+            self.change(d);
         }
     }
 
@@ -1394,65 +1491,62 @@ impl Fair {
     /// runs `share` of its domain's time (out of [`WHOLE`], as [`Flat`]
     /// places it) and counts against the caps of the `capped` nodes.
     pub fn set_cell(&mut self, key: u32, domain: u32, share: u64, capped: Vec<u32>) {
-        let at = match self.cells.binary_search_by_key(&key, |m| m.key) {
-            Ok(at) => at,
-            Err(at) => {
-                // There before any cell's `dom` is learnt: one added then
-                // would move the domains after it.
-                self.domain_at(domain);
-                let member = Member {
-                    key,
-                    domain,
-                    dom: 0,
-                    home: NOWHERE,
-                    on: NOWHERE,
-                    runs: NOWHERE,
-                    account: Account::new(share),
-                    capped: Vec::new(),
-                };
-                self.cells.insert(at, member);
-                at
-            }
+        let (d, share) = (self.domain_at(domain), share.max(1));
+        let Some(i) = self.cells.at(key) else {
+            let member = Member {
+                key,
+                dom: d as u32,
+                home: NOWHERE,
+                on: NOWHERE,
+                runs: NOWHERE,
+                account: Account::new(share),
+                capped,
+            };
+            self.cells.add(key, member);
+            self.domains[d].cells += 1;
+            return self.mix(d);
         };
         // Out from under a stopped node, it does not wait for its end.
         let stop = |node: u32| {
             let at = self.caps.binary_search_by_key(&node, |c| c.node).ok()?;
             self.caps[at].until
         };
-        for &node in &self.cells[at].capped {
+        for &node in &self.cells[i].capped {
             if !capped.contains(&node)
                 && let Some(until) = stop(node)
             {
                 ends_sooner(&mut self.sooner, until);
             }
         }
-        let member = &mut self.cells[at];
-        if (member.domain, member.account.share) == (domain, share.max(1)) {
-            (member.capped, self.dirty) = (capped, true);
+        let m = &mut self.cells[i];
+        m.capped = capped;
+        let (from, on) = (m.dom as usize, m.on);
+        if (from, m.account.share) == (d, share) {
             return;
         }
-        let home = self.cells[at].home as usize;
-        let d = self.domain_at(domain); // there, as for a new cell
-        let lane = self.domains[d].lanes.get(home);
-        let clock = lane
-            .filter(|_| self.cells[at].domain == domain)
-            .map(|l| l.clock);
-        let member = &mut self.cells[at];
-        match clock {
-            Some(clock) => member.account.reweigh(share, clock),
-            None => (member.home, member.account) = (NOWHERE, Account::new(share)),
+        self.shift(i, on, NOWHERE);
+        let m = &mut self.cells[i];
+        if from == d {
+            let lane = self.domains[d].lanes.get(m.home as usize);
+            match lane.map(|l| l.clock) {
+                Some(clock) => m.account.reweigh(share, clock),
+                None => m.account = Account::new(share),
+            }
+        } else {
+            (m.dom, m.home, m.account) = (d as u32, NOWHERE, Account::new(share));
+            self.domains[from].cells -= 1;
+            self.domains[d].cells += 1;
+            self.mix(from);
         }
-        member.domain = domain;
-        member.capped = capped;
-        self.dirty = true;
+        self.shift(i, NOWHERE, on);
+        self.mix(d);
     }
 
     /// The CPU time charged so far to `domain`, exactly (in-kernel tests
     /// compare domains by it).
     #[cfg(any(test, feature = "ktest"))]
     pub fn domain_charged_ns(&self, domain: u32) -> Option<u64> {
-        let at = self.domains.binary_search_by_key(&domain, |d| d.id).ok()?;
-        Some(self.domains[at].charged)
+        Some(self.domains[self.domains.at(domain)?].charged)
     }
 
     /// The longest slice charged so far (in-kernel tests bound by it what
@@ -1462,21 +1556,22 @@ impl Fair {
         self.longest
     }
 
-    /// Forgets the cell known by `key` (it ended).
-    pub fn forget_cell(&mut self, key: u32) {
-        if let Some(at) = self.cell_at(key) {
-            self.cells.remove(at);
-            self.dirty = true;
-        }
-    }
-
     /// Forgets the cells and capped nodes whose identifier `keep` refuses
     /// (they left the tree), and the domains none of the others is in;
     /// [`Scheduler::unhold`] follows.
     ///
     /// [`Scheduler::unhold`]: crate::Scheduler::unhold
     pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
-        self.cells.retain(|m| keep(m.key));
+        // Taken out while it changes the rest, and put back.
+        let mut ids = core::mem::take(&mut self.cells.ids);
+        ids.retain(|&(key, i)| {
+            let kept = keep(key);
+            if !kept {
+                self.forget(i as usize);
+            }
+            kept
+        });
+        self.cells.ids = ids;
         let sooner = &mut self.sooner;
         self.caps.retain(|c| {
             let kept = keep(c.node);
@@ -1485,14 +1580,46 @@ impl Fair {
             }
             kept
         });
-        self.stamp = self.stamp.wrapping_add(1);
-        for m in &self.cells {
-            if let Ok(at) = self.domains.binary_search_by_key(&m.domain, |d| d.id) {
-                self.domains[at].stamp = self.stamp;
+        let mut ids = core::mem::take(&mut self.domains.ids);
+        ids.retain(|&(_, d)| {
+            let kept = self.domains[d as usize].cells != 0;
+            if !kept {
+                self.change(d as usize); // its place is free then
             }
-        }
-        self.domains.retain(|d| d.stamp == self.stamp);
+            kept
+        });
+        self.domains.ids = ids;
+    }
+
+    /// The cell at `i` is gone: its place is free for another.
+    fn forget(&mut self, i: usize) {
+        let Member { dom, on, .. } = self.cells[i];
+        self.shift(i, on, NOWHERE);
+        let m = &mut self.cells[i];
+        (m.key, m.on, m.runs) = (NOWHERE, NOWHERE, NOWHERE);
+        m.capped = Vec::new();
+        self.cells.free.push(i as u32);
+        self.domains[dom as usize].cells -= 1;
+        self.mix(dom as usize);
+    }
+
+    /// Domain `d` changed: to learn before the next pick.
+    fn change(&mut self, d: usize) {
         self.dirty = true;
+        if !core::mem::replace(&mut self.domains[d].changed, true) {
+            self.changed.push(d as u32);
+        }
+    }
+
+    /// So did its cells.
+    fn mix(&mut self, d: usize) {
+        self.domains[d].mixed = true;
+        self.change(d);
+    }
+
+    /// Whether any node has a cap here.
+    pub fn has_caps(&self) -> bool {
+        !self.caps.is_empty()
     }
 
     /// Sets or removes the CPU cap of `node`: at most `cap_ns` of CPU time
@@ -1526,7 +1653,6 @@ impl Fair {
             }
             (None, Err(_)) => {}
         }
-        self.dirty = true;
     }
 
     /// The cap of node `old` is that of `new`, which the same cell is now
@@ -1653,7 +1779,7 @@ impl Fair {
         }
         let seen = self.clocks[q].jumped;
         let clock = &mut self.clocks[cpu];
-        (clock.last, clock.seen) = (Some((slot.key, slot.cell)), seen);
+        (clock.last, clock.seen) = (Some(slot.cell), seen);
         slot.arrival
     }
 
@@ -1669,8 +1795,11 @@ impl Fair {
         while let Some(&d) = clock.present.get(i) {
             let lane = &mut self.domains[d as usize].lanes[q];
             if lane.heap.is_empty() {
-                lane.listed = false;
+                lane.listed = NOWHERE;
                 clock.present.swap_remove(i);
+                if let Some(&last) = clock.present.get(i) {
+                    self.domains[last as usize].lanes[q].listed = i as u32;
+                }
                 continue;
             }
             i += 1;
@@ -1946,7 +2075,7 @@ impl Fair {
     /// come back, sleeps, waits or ended.
     #[inline]
     fn left(&mut self, cpu: usize) {
-        if let Some((_, i)) = self.clocks[cpu].last
+        if let Some(i) = self.clocks[cpu].last
             && self.cells[i as usize].runs == cpu as u32
         {
             self.uncount(i as usize);
@@ -1969,11 +2098,16 @@ impl Fair {
     /// The cell at `i` counted on `from` and counts on `to`.
     #[inline(never)]
     fn recount(&mut self, i: usize, from: u32, to: u32) {
+        self.shift(i, from, to);
+        self.lone(0);
+        self.part_out(self.cells[i].dom as usize);
+    }
+
+    /// [`recount`](Self::recount), but for the parts of its domain's weight.
+    #[inline(always)]
+    fn shift(&mut self, i: usize, from: u32, to: u32) {
         let Member { dom, account, .. } = &self.cells[i];
-        let (d, share) = (*dom as usize, account.share);
-        let Some(dom) = self.domains.get_mut(d) else {
-            return;
-        };
+        let (dom, share) = (&mut self.domains[*dom as usize], account.share);
         let had = dom.busy != 0;
         if from != NOWHERE {
             dom.busy -= share;
@@ -1983,8 +2117,128 @@ impl Fair {
             dom.add(to, share);
         }
         self.working = self.working + usize::from(dom.busy != 0) - usize::from(had);
+    }
+
+    /// Learns the changes, if not all is to be learnt again.
+    #[cold]
+    fn catches_up(&mut self) -> bool {
+        if !self.whole {
+            self.learn_changed();
+        }
+        !self.whole
+    }
+
+    /// Learns what changed since the last pick, from the queued cells of the
+    /// domains that changed only: each is in the lane of its domain, and by
+    /// its share; and each domain's weight is parted by the cells it has.
+    fn learn_changed(&mut self) {
+        self.dirty = false;
+        for q in 0..self.clocks.len() {
+            // Queued before they were known.
+            for at in (0..self.clocks[q].strays.len()).rev() {
+                let (arrival, key) = self.clocks[q].strays[at];
+                if let Some(i) = self.cells.at(key) {
+                    self.clocks[q].strays.remove(at);
+                    self.enter(i, q, arrival);
+                }
+            }
+        }
+        for at in 0..self.changed.len() {
+            let d = self.changed[at] as usize;
+            if core::mem::take(&mut self.domains[d].mixed) {
+                (0..self.clocks.len()).for_each(|q| self.sift(d, q));
+            }
+        }
+        for at in 0..self.changed.len() {
+            let d = self.changed[at] as usize;
+            if self.domains[d].on != 0 {
+                self.part_out(d);
+            }
+            for q in 0..self.domains[d].lanes.len() {
+                let at = self.domains[d].lanes[q].listed;
+                if self.domains[d].cells == 0 && at != NOWHERE {
+                    self.unlist(q, at as usize);
+                }
+            }
+        }
+        self.forget_empty();
         self.lone(0);
-        self.part_out(d);
+    }
+
+    /// The changes are learnt: the places of the domains that went are free.
+    fn forget_empty(&mut self) {
+        while let Some(d) = self.changed.pop() {
+            let dom = &mut self.domains[d as usize];
+            (dom.changed, dom.mixed) = (false, false);
+            let id = dom.id;
+            if self.domains.at(id) != Some(d as usize) {
+                self.domains[d as usize].lanes = Vec::new();
+                self.domains.free.push(d);
+            }
+        }
+    }
+
+    /// Takes the domain at `at` out of those present on CPU `q`.
+    fn unlist(&mut self, q: usize, at: usize) {
+        let present = &mut self.clocks[q].present;
+        let d = present.swap_remove(at);
+        if let Some(&last) = present.get(at) {
+            self.domains[last as usize].lanes[q].listed = at as u32;
+        }
+        self.domains[d as usize].lanes[q].listed = NOWHERE;
+    }
+
+    /// The queued cell at `i`, new in its domain, enters its lane on `cpu`.
+    fn enter(&mut self, i: usize, cpu: usize, arrival: u64) {
+        self.settle(i, cpu);
+        self.queue_at(i, cpu, self.cells[i].key, arrival);
+    }
+
+    /// The cell at `i`, queued on `cpu`, counts there, by its lane's clock.
+    fn settle(&mut self, i: usize, cpu: usize) {
+        if self.cells[i].on != cpu as u32 {
+            self.shift(i, self.cells[i].on, cpu as u32);
+        }
+        (self.cells[i].on, self.cells[i].runs) = (cpu as u32, NOWHERE);
+        if self.cells[i].home != cpu as u32 {
+            self.move_to(i, cpu);
+        }
+    }
+
+    /// Puts what is queued in domain `d`'s lane on `cpu` in its place again:
+    /// those of other domains now go to them, those of no known cell run
+    /// first.
+    fn sift(&mut self, d: usize, cpu: usize) {
+        let mut heap = core::mem::take(&mut self.domains[d].lanes[cpu].heap);
+        let (mut queued, strays) = (0, self.clocks[cpu].strays.len());
+        heap.retain_mut(|slot| {
+            crate::looked();
+            let i = match self.cells[slot.cell as usize].key == slot.key {
+                true => Some(slot.cell as usize),
+                false => self.cells.at(slot.key), // forgotten, and back
+            };
+            let Some(i) = i else {
+                self.clocks[cpu].strays.push((slot.arrival, slot.key));
+                return false;
+            };
+            if self.cells[i].dom != d as u32 {
+                self.enter(i, cpu, slot.arrival);
+                return false;
+            }
+            // Or it left the domain, and came back.
+            slot.cell = i as u32;
+            self.settle(i, cpu);
+            let m = &self.cells[i];
+            queued += m.account.share;
+            slot.finish = m.account.finish();
+            true
+        });
+        if self.clocks[cpu].strays.len() > strays {
+            self.clocks[cpu].strays.sort_unstable();
+        }
+        let lane = &mut self.domains[d].lanes[cpu];
+        (lane.heap, lane.queued) = (heap, queued);
+        lane.order();
     }
 
     /// Parts the weight of domain `d` anew among the CPUs, by the shares of
@@ -2053,12 +2307,10 @@ impl Fair {
         let Member { dom, home, .. } = self.cells[i];
         let clock = &self.clocks[home as usize];
         let (now, seen) = (clock.vtime, clock.jumped);
-        if let Some(d) = self.domains.get_mut(dom as usize) {
-            let account = &mut d.lanes[home as usize].account;
-            if before(account.vtime, now) {
-                let owed = now.wrapping_sub(account.vtime);
-                account.vtime = account.vtime.wrapping_add(jumped.min(owed));
-            }
+        let account = &mut self.domains[dom as usize].lanes[home as usize].account;
+        if before(account.vtime, now) {
+            let owed = now.wrapping_sub(account.vtime);
+            account.vtime = account.vtime.wrapping_add(jumped.min(owed));
         }
         self.clocks[cpu].seen = seen;
     }
@@ -2117,9 +2369,7 @@ impl Fair {
             self.lengthen(ns);
         }
         let m = &mut self.cells[i];
-        let Some(d) = self.domains.get_mut(m.dom as usize) else {
-            return;
-        };
+        let d = &mut self.domains[m.dom as usize];
         #[cfg(any(test, feature = "ktest"))]
         {
             d.charged += ns;
@@ -2184,9 +2434,10 @@ impl Fair {
         };
         let d = m.dom;
         let lane = &mut self.domains[d as usize].lanes[cpu];
-        if !lane.listed {
-            lane.listed = true;
-            self.clocks[cpu].present.push(d);
+        if lane.listed == NOWHERE {
+            let present = &mut self.clocks[cpu].present;
+            lane.listed = present.len() as u32;
+            present.push(d);
         }
         lane.queued = match lane.heap.is_empty() {
             true => share,
@@ -2201,7 +2452,7 @@ impl Fair {
     #[inline(never)]
     fn lengthen(&mut self, ns: u64) {
         self.longest = ns;
-        for lane in self.domains.iter_mut().flat_map(|d| &mut d.lanes) {
+        for lane in self.domains.places.iter_mut().flat_map(|d| &mut d.lanes) {
             lane.account.slice = paced(ns, lane.account.inv);
         }
     }
@@ -2212,20 +2463,21 @@ impl Fair {
         self.clocks[q].strays.remove(0).0
     }
 
-    /// The position of the cell known by `key`, the one last picked for
+    /// The place of the cell known by `key`, the one last picked for
     /// `cpu` without a search.
     #[inline]
     fn cell_of(&self, cpu: usize, key: u32) -> Option<usize> {
-        match self.clocks[cpu].last {
-            // The bound holds always: with it here, the callers need no other.
-            Some((k, i)) if k == key && (i as usize) < self.cells.len() => Some(i as usize),
+        match self.clocks[cpu].last.map(|i| i as usize) {
+            // Another may have its place. The bound holds always: with it
+            // here, the callers need no other.
+            Some(i) if self.cells.places.get(i).is_some_and(|m| m.key == key) => Some(i),
             _ => self.cell_at(key),
         }
     }
 
-    /// The position of the cell known by `key`.
+    /// The place of the cell known by `key`.
     fn cell_at(&self, key: u32) -> Option<usize> {
-        self.cells.binary_search_by_key(&key, |m| m.key).ok()
+        self.cells.at(key)
     }
 
     fn cell(&self, key: u32) -> Option<&Member> {
@@ -2237,17 +2489,13 @@ impl Fair {
         Some(&self.caps[at])
     }
 
-    /// The position of `domain`, added with the default weight if new.
+    /// The place of `domain`, added with the default weight if new.
     fn domain_at(&mut self, domain: u32) -> usize {
-        match self.domains.binary_search_by_key(&domain, |d| d.id) {
-            Ok(at) => at,
-            Err(at) => {
-                let mut lanes = self.spare.pop().unwrap_or_default();
-                lanes.resize_with(self.clocks.len(), Lane::default);
-                self.add_domain(at, domain, lanes);
-                at
-            }
-        }
+        self.domains.at(domain).unwrap_or_else(|| {
+            let mut lanes = self.spare.pop().unwrap_or_default();
+            lanes.resize_with(self.clocks.len(), Lane::default);
+            self.domains.add(domain, Dom::new(domain, lanes))
+        })
     }
 }
 
@@ -2255,7 +2503,7 @@ impl Fair {
 mod fair_shares {
     use super::*;
     use crate::{SLICE_NS, Scheduler, tests::LOOKS};
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, BTreeSet};
     use proptest::prelude::*;
 
     /// Runs `slices` slices on CPU 0 from `now` (each `len(key)` long; when
@@ -2764,6 +3012,11 @@ mod fair_shares {
     /// What one step of [`lanes_follow_the_queues`] does.
     #[derive(Debug, Clone)]
     enum Op {
+        /// Entry `.0` is forgotten and the domains without entries, and
+        /// known again if `.1`.
+        Forget(u32, bool),
+        /// Every entry has share `.0` of its domain.
+        Shares(u64),
         Take(usize),
         Preempt(usize, u64),
         Sleep(usize, u64),
@@ -2782,7 +3035,9 @@ mod fair_shares {
             (0usize..4, 1u64..20).prop_map(|(c, d)| Op::Sleep(c, d)),
             (1u64..10).prop_map(Op::Tick),
             (0u32..12).prop_map(Op::Host),
-            (0u32..12, 0u32..3).prop_map(|(k, d)| Op::Move(k, d)),
+            (0u32..12, 0u32..5).prop_map(|(k, d)| Op::Move(k, d)),
+            (0u32..12, any::<bool>()).prop_map(|(k, b)| Op::Forget(k, b)),
+            (1u64..5).prop_map(|n| Op::Shares(WHOLE / n)),
             (0u32..12, 1..=SLICE_NS).prop_map(|(k, n)| Op::Work(k, n)),
         ]
     }
@@ -2794,7 +3049,7 @@ mod fair_shares {
         s.refresh();
         let f = s.shares();
         let cpus = f.clocks.len() as u64;
-        for d in &f.domains {
+        for d in f.domains.iter() {
             let parts = d.lanes.iter().map(|l| l.load).sum::<u64>();
             assert!(parts <= d.weight, "{parts} of {}", d.weight);
             assert!(d.busy == 0 || parts >= d.weight - 2 * cpus, "{parts}");
@@ -2807,6 +3062,77 @@ mod fair_shares {
         }
     }
 
+    /// Learning the changes since the last time gives what learning every
+    /// queue again does. (But for the place of those `worked`
+    /// for while they were queued, which is only learnt with a change.)
+    fn learnt_whole(s: &mut Scheduler<u32, Fair>, worked: &BTreeSet<u32>) {
+        let mut again = s.clone();
+        s.refresh();
+        let seen = |s: &mut Scheduler<u32, Fair>| {
+            let f = s.shares();
+            let mut all = Vec::new();
+            for m in f.cells.iter() {
+                let Account {
+                    share, vtime, owed, ..
+                } = m.account;
+                let id = f.domains[m.dom as usize].id;
+                let at = (m.on, m.home, m.runs);
+                all.push(alloc::format!(
+                    "cell {} in {id} at {at:?}: {share} {vtime} {owed}",
+                    m.key
+                ));
+            }
+            for d in f.domains.iter() {
+                let count = f
+                    .cells
+                    .iter()
+                    .filter(|m| f.domains[m.dom as usize].id == d.id);
+                assert_eq!(count.count(), d.cells as usize);
+                all.push(alloc::format!("domain {}: {} {:b}", d.id, d.busy, d.on));
+                for (q, l) in d.lanes.iter().enumerate() {
+                    let mut heap: Vec<_> = l.heap.iter().collect();
+                    heap.sort_unstable_by_key(|s| s.arrival);
+                    let heap: Vec<_> = heap
+                        .iter()
+                        .map(|s| {
+                            (
+                                (!worked.contains(&s.key)).then_some(s.finish),
+                                s.key,
+                                s.cell,
+                            )
+                        })
+                        .collect();
+                    let queued = if heap.is_empty() { 0 } else { l.queued };
+                    let Paced { weight, vtime, .. } = l.account;
+                    all.push(alloc::format!(
+                        "on {q}: {heap:?} {queued} {} {} {} {} {weight} {vtime}",
+                        l.count,
+                        l.load,
+                        l.owed,
+                        l.clock
+                    ));
+                    let listed = f.clocks[q].present.get(l.listed as usize);
+                    assert!(listed.is_none_or(|&p| f.domains[p as usize].id == d.id));
+                    assert!(l.heap.is_empty() || listed.is_some());
+                    assert!((1..l.heap.len()).all(|i| !l.heap[i].before(&l.heap[(i - 1) / 2])));
+                }
+            }
+            for c in &f.clocks {
+                let mut strays = c.strays.clone();
+                strays.sort_unstable();
+                assert_eq!(strays, c.strays);
+                all.push(alloc::format!("clock {} {} {strays:?}", c.vtime, c.load));
+            }
+            all.push(alloc::format!("{} work", f.working));
+            all
+        };
+        (again.shares().dirty, again.shares().whole) = (true, true);
+        again.refresh();
+        for (one, all) in seen(s).iter().zip(&seen(&mut again)) {
+            assert_eq!(one, all);
+        }
+    }
+
     proptest! {
         /// The per-CPU heaps follow the queues through every interleaving
         /// of takes, preemptions, sleeps, removals by key and tree changes:
@@ -2816,7 +3142,7 @@ mod fair_shares {
         fn lanes_follow_the_queues(
             cpus in 1usize..5,
             entries in 1u32..12,
-            ops in proptest::collection::vec(op(), 1..300),
+            ops in proptest::collection::vec((op(), any::<bool>()), 1..300),
         ) {
             let mut s = Scheduler::fair(cpus);
             for e in 0..entries {
@@ -2825,8 +3151,10 @@ mod fair_shares {
                 s.place(e);
             }
             let mut running: Vec<Option<u32>> = alloc::vec![None; cpus];
+            let mut worked = BTreeSet::new();
             let mut now = 0;
-            for op in ops {
+            // Several changes may come before they are learnt.
+            for (op, learn) in ops {
                 match op {
                     Op::Take(c) if c < cpus && running[c].is_none() => {
                         let due = s.next_wake().is_some_and(|t| t <= now);
@@ -2855,14 +3183,34 @@ mod fair_shares {
                             }
                         }
                     }
-                    Op::Work(e, ns) => s.charge(0, e, ns, now),
+                    Op::Work(e, ns) => {
+                        s.charge(0, e, ns, now);
+                        worked.insert(e);
+                    }
                     Op::Move(e, d) if e < entries => {
                         s.shares().set_domain(d, 100);
                         s.shares().set_cell(e, d, WHOLE / 2, Vec::new());
                     }
+                    Op::Forget(e, back) if e < entries => {
+                        s.shares().retain(|k| k != e);
+                        if back {
+                            s.shares().set_cell(e, e % 3, WHOLE / 2, Vec::new());
+                        }
+                    }
+                    Op::Shares(share) => {
+                        for m in s.shares().cells.places.iter().map(|m| (m.key, m.dom)).collect::<Vec<_>>() {
+                            if m.0 != NOWHERE {
+                                let d = s.shares().domains[m.1 as usize].id;
+                                s.shares().set_cell(m.0, d, share, Vec::new());
+                            }
+                        }
+                    }
                     _ => {}
                 }
-                parts_add_up(&mut s);
+                if learn {
+                    learnt_whole(&mut s, &worked);
+                    parts_add_up(&mut s);
+                }
             }
             let held = running.iter().flatten().count();
             prop_assert_eq!(s.len() + held, entries as usize);
@@ -3307,6 +3655,39 @@ mod fair_shares {
             s.place(key);
         });
         assert!(LOOKS.get() <= CELLS as usize, "{} looks", LOOKS.get());
+    }
+
+    /// A change of the tree looks at the queued cells of the domains it
+    /// changes, not at all that are queued.
+    #[test]
+    fn a_change_looks_at_no_other_domain() {
+        const DOMAINS: u32 = 1000;
+        let mut s = Scheduler::<u32, Fair>::fair(4);
+        for key in 0..10 * DOMAINS {
+            s.shares()
+                .set_cell(key, key % DOMAINS, WHOLE / 10, Vec::new());
+            s.place(key);
+        }
+        let looks = |s: &mut Scheduler<u32, Fair>, change: &dyn Fn(&mut Fair)| {
+            s.refresh();
+            LOOKS.set(0);
+            change(s.shares());
+            assert!(s.next(0, 0).is_some());
+            LOOKS.get()
+        };
+        let set = |f: &mut Fair, key, d| f.set_cell(key, d, WHOLE / 11, Vec::new());
+        assert!(looks(&mut s, &|f| set(f, 5, 5)) <= 10, "another share");
+        assert!(looks(&mut s, &|f| set(f, 5, 6)) <= 21, "another domain");
+        assert!(looks(&mut s, &|f| f.retain(|k| k != 7)) <= 10, "one ended");
+        assert_eq!(looks(&mut s, &|f| f.set_domain(8, 50)), 0, "a weight");
+        // All told again, and nothing changed.
+        let same = |f: &mut Fair| {
+            for d in 0..DOMAINS {
+                f.set_domain(d, if d == 8 { 50 } else { DEFAULT_WEIGHT });
+            }
+            f.retain(|_| true);
+        };
+        assert_eq!(looks(&mut s, &same), 0, "nothing");
     }
 
     /// What the children of cell 3 do in [`beside`], each until it leaves.

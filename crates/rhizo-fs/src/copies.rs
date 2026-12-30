@@ -261,6 +261,15 @@ impl Copies {
         };
         (self.names + lent, self.list.min(left - lent))
     }
+
+    /// The bytes that cell counts, and of [`bytes`](Self::bytes) those that
+    /// come out of what its limit leaves, and out of what is kept for its
+    /// queues.
+    pub fn paid_of(&self, left: u64) -> (u64, u64, u64) {
+        let (counted, list) = self.paid(left);
+        let own = (counted + list).min(self.bytes);
+        (counted, own, self.queue.min(self.bytes - own))
+    }
 }
 
 /// The [`LIMITS`] in `shared`, if any wait there.

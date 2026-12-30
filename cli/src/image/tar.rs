@@ -8,7 +8,7 @@
 use std::io::{ErrorKind, Read};
 
 /// Bytes of a header, and what an entry's data is padded to.
-const BLOCK: usize = 512;
+pub(super) const BLOCK: usize = 512;
 /// Most bytes of the records that come before an entry: a long name, or its
 /// extended attributes, which are dropped.
 const RECORDS_MAX: u64 = 1 << 20;
@@ -49,6 +49,20 @@ struct Records {
     target: Option<Vec<u8>>,
     size: Option<Vec<u8>>,
     sparse: bool,
+}
+
+/// The header of a file `name` of `size` bytes, both short enough for one.
+pub(super) fn header(name: &str, size: u64) -> [u8; BLOCK] {
+    let mut h = [0; BLOCK];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..107].copy_from_slice(b"0000644");
+    h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+    h[148..156].fill(b' '); // the sum counts itself as blanks
+    h[156] = b'0';
+    h[257..265].copy_from_slice(b"ustar\x0000");
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    h
 }
 
 impl<'a, R: Read> Archive<'a, R> {
