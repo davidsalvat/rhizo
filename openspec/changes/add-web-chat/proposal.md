@@ -66,5 +66,5 @@ same local network. Nothing of it may be reached from the internet.
 - One new dependency of the host tool, `rcgen` (design D5). The page has its
   own (design D10); using or building `rhizo` needs none of its tools.
 - Hotspots: the control protocol version, `docs/security.md`.
-- No benchmarked path of the kernel changes; `chat.turn_us` guards the session
-  that moves.
+- No benchmarked path changes: `chat.turn_us` talks to the kernel by itself. The
+  session that moves is timed against the program from before (task 1.1).
