@@ -38,10 +38,11 @@ template's records when it is frozen; the bits are made once, with the tables.
 - **Longer:** until the copy ends or is suspended, which leaves it only files of
   its own, where a look at the limit could take it back before. A copy whose
   template stays, which is the usual case, counts what it did.
-- **Taken:** a bit for each file, directory and object, with the tables: 560
+- **Taken:** a bit for each file, directory and object, beside the tables: 592
   bytes for 4,445 of them. The copy counts them as part of its tables.
 - **Time:** a fork pays nothing. In instructions, a copy's first write to a file
-  block, which copies its tables, takes 3,927 where it took 3,631 with 50 files,
-  and 40,302 where it took 39,932 with 3,000. Its first write to each further
-  file takes 2,227 for 2,129; to a further block of the same file, as many as
-  before.
+  block, which copies its tables, takes 3,897 where it took 3,631 with 50 files,
+  and 40,272 where it took 39,932 with 3,000. Its first write to each further
+  file takes 2,236 for 2,129; to a further block of the same file, as many as
+  before. A child's start takes 63,103 for 63,000: it asks at its first changes
+  whether there are bits.
