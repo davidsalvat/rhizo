@@ -87,3 +87,46 @@ mapping.
 #### Scenario: No memory for the split
 - **WHEN** a cell unmaps 16 KiB of a 2 MiB page and no frame is left for the split
 - **THEN** it receives `ENOMEM`, and its memory is as it was
+
+### Requirement: Memory a cell no longer needs
+`madvise` with `MADV_DONTNEED` SHALL make every page of private anonymous
+memory in the range read as zero, with the permissions it had, and change
+nothing for a fork, template or snapshot that shares the memory. At a page of
+a private file mapping, or without memory to replace a shared page, it SHALL
+fail and leave that page's bytes; pages before it may read zero already.
+
+#### Scenario: Zeros where bytes were
+- **WHEN** a cell writes 4 MiB of anonymous memory and calls `madvise(MADV_DONTNEED)` on all but its first and last 4 KiB
+- **THEN** the range reads zero and can be written, and the two pages at the ends keep their bytes
+
+#### Scenario: In a fork
+- **WHEN** a cell writes memory and is forked, and the fork calls `madvise(MADV_DONTNEED)` on it
+- **THEN** the fork reads zero and the cell still reads what it wrote
+
+#### Scenario: Untouched memory in a fork
+- **WHEN** a fork gives the advice on memory it shares and that reads zero already
+- **THEN** the call returns 0 and the fork takes no memory
+
+#### Scenario: A file's pages
+- **WHEN** a cell maps a file privately, writes to the mapping and calls `madvise(MADV_DONTNEED)` on it
+- **THEN** it receives `EINVAL` and reads what it wrote
+
+#### Scenario: Threads on other CPUs
+- **WHEN** a thread on another CPU writes to a page after a `madvise(MADV_DONTNEED)` of it returned
+- **THEN** the page holds what that thread wrote
+
+#### Scenario: Pages of a file in a resumed cell
+- **WHEN** the cell was resumed from a snapshot before giving the advice on a page of a file it mapped
+- **THEN** the page counts as anonymous and reads zero, until snapshots record the mark (format version 24)
+
+#### Scenario: No memory for a page of its own
+- **WHEN** a fork at its memory limit calls `madvise(MADV_DONTNEED)` on a page it shares and has no room for a copy
+- **THEN** it receives `ENOMEM` and still reads what was there
+
+#### Scenario: Ranges without pages
+- **WHEN** a cell gives the advice on a reserved range of 1 GiB of which it touched two pages
+- **THEN** it returns 0, those two read zero and no other page takes memory
+
+#### Scenario: Refused ranges
+- **WHEN** the start is not a multiple of 4 KiB, or the range reaches past the cell's addresses
+- **THEN** the call returns `EINVAL` for the first and `ENOMEM` for the second

@@ -168,6 +168,12 @@ pub trait Pager<F: EntryFormat, M: PhysicalMemory> {
         false
     }
 
+    /// Whether the page at `addr`, not in memory, is one of those: what else
+    /// [`page_in`](Self::page_in) would put there was never touched.
+    fn is_pending(&self, _addr: u64) -> bool {
+        false
+    }
+
     /// The cell's write-or-execute ranges (design D5 of `node-jit`), whose
     /// missing pages [`page_in`](Self::page_in) backs; `None` where the cell
     /// may have none. Kept by the pager, which reaches them only on a fault,
