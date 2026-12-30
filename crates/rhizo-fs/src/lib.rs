@@ -20,6 +20,7 @@ extern crate alloc;
 mod codec;
 mod content;
 mod copies;
+mod crew;
 mod descriptors;
 mod dev;
 mod io;
@@ -44,6 +45,7 @@ use rhizo_hal::index;
 pub use codec::Base;
 pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
+pub use crew::{Crew, CrewLock, Process};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use leaving::{Leaving, Next, Templates};
@@ -830,6 +832,8 @@ fn kind_of(inode: &Inode) -> Kind {
 
 #[cfg(test)]
 mod copies_tests;
+#[cfg(test)]
+mod crew_tests;
 #[cfg(test)]
 mod dev_tests;
 #[cfg(test)]
