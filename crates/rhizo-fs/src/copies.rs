@@ -33,7 +33,7 @@ pub struct Fs {
 }
 
 /// Something of the cell's files that other cells may hold too.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Held {
     Tables,
     Inode(Ino),
@@ -143,6 +143,62 @@ impl Lent {
     }
 }
 
+/// Which inodes, and then which objects, a cell got from a template or shares
+/// with one, a bit each, until it copies them: what it counts then counts
+/// until it ends (change `count-until-the-end`).
+#[derive(Debug, Clone)]
+pub(crate) struct Inherited {
+    bits: Vec<u64>,
+    inodes: usize,
+}
+
+impl Inherited {
+    /// Bytes it takes for all of `t`.
+    fn size(t: &Tables) -> u64 {
+        let words = (t.inodes.len() + t.objects.len()).div_ceil(64);
+        (size_of::<Self>() + words * size_of::<u64>()) as u64
+    }
+
+    fn all(t: &Tables) -> Option<Box<Self>> {
+        let (inodes, all) = (t.inodes.len(), t.inodes.len() + t.objects.len());
+        let mut bits = alloc::vec![u64::MAX; all.div_ceil(64)];
+        if let Some(last) = bits.last_mut() {
+            *last >>= (64 - all % 64) % 64;
+        }
+        Some(Box::new(Self { bits, inodes }))
+    }
+
+    /// What others hold of `t`.
+    fn held(t: &Tables) -> Option<Box<Self>> {
+        fn shared<T>(slot: &Option<Arc<T>>) -> bool {
+            slot.as_ref()
+                .is_some_and(|held| Arc::strong_count(held) > 1)
+        }
+        let inodes = t.inodes.len();
+        let mut bits = alloc::vec![0; (inodes + t.objects.len()).div_ceil(64)];
+        let held = t.inodes.iter().map(shared);
+        for (at, held) in held.chain(t.objects.iter().map(shared)).enumerate() {
+            bits[at / 64] |= u64::from(held) << (at % 64);
+        }
+        Some(Box::new(Self { bits, inodes }))
+    }
+
+    /// Whether `held` was one of them, which it is no more.
+    fn take(&mut self, held: Held) -> bool {
+        let at = match held {
+            Held::Inode(i) if (i as usize) < self.inodes => i as usize,
+            Held::Object(i) => self.inodes + i as usize,
+            _ => return false,
+        };
+        let Some(word) = self.bits.get_mut(at / 64) else {
+            return false;
+        };
+        let was = *word;
+        *word &= !(1 << (at % 64));
+        was != *word
+    }
+}
+
 /// See [`Fs::program`].
 pub(crate) const NO_PROGRAM: Ino = Ino::MAX;
 
@@ -156,6 +212,9 @@ const COPY: u64 = 3;
 /// Limits wait beside the tables: descriptors ([`FD_MAX`] at most) from bit
 /// 16, sockets from bit 32.
 const LIMITS: u64 = 4;
+/// It is a template or shares its tables with one, and has not noted yet in
+/// tables of its own what is [`Inherited`].
+const INHERITS: u64 = 8;
 
 /// Memory an operation needs to change what other cells share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -262,7 +321,8 @@ impl Fs {
             true => {
                 let sockets = u32::try_from(sockets).unwrap_or(u32::MAX);
                 let limits = (files.min(FD_MAX) as u64) << 16 | u64::from(sockets) << 32;
-                self.shared.set(self.shared.get() & COPY | LIMITS | limits);
+                let kept = self.shared.get() & (COPY | INHERITS);
+                self.shared.set(kept | LIMITS | limits);
             }
             false => Arc::make_mut(&mut self.tables).set_limits(files, sockets),
         }
@@ -302,10 +362,15 @@ impl Fs {
     /// Bytes [`own`](Self::own) copies, 0 if nothing shares the tables now,
     /// and bytes of tables this cell has not counted against its memory.
     pub fn own_cost(&self) -> (u64, u64) {
-        let size = self.tables.size();
+        let mut size = self.tables.size();
+        let mut bits = 0;
+        if self.shared.get() & INHERITS != 0 {
+            bits = Inherited::size(&self.tables);
+            size = size - self.tables.inherited_bytes() + bits;
+        }
         let copied = match holders(&self.tables) {
-            Holders::Us => 0,
-            Holders::Lender => size_of::<Tables>() as u64 + COUNTS,
+            Holders::Us => bits,
+            Holders::Lender => size_of::<Tables>() as u64 + COUNTS + bits,
             Holders::Others => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
@@ -370,6 +435,10 @@ impl Fs {
             // this cell until it ends.
             t.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
             self.program = ROOT;
+        }
+        if was & INHERITS != 0 {
+            t.inherited = Inherited::all(t);
+            t.own_bytes = t.own_bytes.max(t.size());
         }
     }
 
@@ -440,12 +509,15 @@ impl Fs {
     /// [`lend`](Self::lend) says.
     pub fn own_lent(&mut self, paid: u64) {
         // Without a reason to hold on to the old ones they stay in place.
-        let old = (paid > 0).then(|| Arc::downgrade(&self.tables));
+        let looks = self.shared.get() & INHERITS == 0;
+        let old = (paid > 0 && looks).then(|| Arc::downgrade(&self.tables));
         self.own();
         if let Some(old) = old {
             let lent = self.lent.get_or_insert_default();
             lent.push((Held::Tables, old, paid));
             lent.sure = lent.len();
+        } else if paid > 0 {
+            self.lent.get_or_insert_default().bytes += paid;
         }
     }
 
@@ -475,7 +547,8 @@ impl Fs {
     }
 
     /// The operation is over: the bytes counted for it that no longer do,
-    /// of what it did not copy after all, or nobody else holds by now.
+    /// of what it did not copy after all, or nobody else holds by now. What it
+    /// got from a template counts until it ends.
     #[must_use = "bytes to credit"]
     pub fn end_lend(&mut self) -> u64 {
         let Some(lent) = &mut self.lent else {
@@ -487,7 +560,14 @@ impl Fs {
             let (held, old, _) = &lent.part(at / Lent::PART)[at % Lent::PART];
             let now = self.tables.weak(*held);
             let copied = now.is_none_or(|now| now.as_ptr().cast::<()>() != old.as_ptr().cast());
-            if copied && old.strong_count() > 0 {
+            let still = old.strong_count() > 0;
+            if copied
+                && self.tables.inherited.is_some()
+                && Arc::make_mut(&mut self.tables).was_inherited(*held)
+            {
+                let counted = lent.remove(at);
+                lent.bytes += counted;
+            } else if copied && still {
                 at += 1;
             } else {
                 back += lent.remove(at);
@@ -524,9 +604,28 @@ impl Fs {
         self.lent.as_deref().is_some_and(grown)
     }
 
-    /// The cell left those that hold what it copied: it does not learn when
-    /// they let go, and what it counted for them stays counted.
-    pub fn forget_others(&mut self) {
+    /// What the cell shares now counts until it ends once it copies it, and so
+    /// does what it counted for others until now: it is a template, whose
+    /// copies are the same, or shares its tables with one and left its domain.
+    pub fn inherit(&mut self) {
+        self.shared.set(self.shared.get() | INHERITS);
+        self.forget_others();
+    }
+
+    /// [`inherit`](Self::inherit) for a cell with tables of its own that left
+    /// its domain, for what others still hold. The bytes its tables take more.
+    #[must_use = "bytes to count"]
+    pub fn inherit_held(&mut self) -> u64 {
+        let t = Arc::make_mut(&mut self.tables);
+        let had = t.inherited_bytes();
+        t.inherited = Inherited::held(t);
+        let more = t.inherited_bytes().saturating_sub(had);
+        t.own_bytes += more;
+        self.forget_others();
+        more
+    }
+
+    fn forget_others(&mut self) {
         if let Some(lent) = &mut self.lent {
             (lent.full, lent.last) = (VecDeque::new(), Vec::new());
             (lent.sure, lent.most) = (0, 0);
@@ -912,6 +1011,30 @@ impl Tables {
         Err(Error::NoMemory)
     }
 
+    /// The cell has something new in the place of `held`: what was there it did
+    /// not get, unless the operation under way copied it and counts it yet.
+    pub(crate) fn is_new(&mut self, held: Held) {
+        if self.sharing.iter().all(|&(at, _)| at != held) {
+            self.was_inherited(held);
+        }
+    }
+
+    /// Whether the cell got `held` from a template; it is its own now.
+    fn was_inherited(&mut self, held: Held) -> bool {
+        (self.inherited.as_mut()).is_some_and(|inherited| inherited.take(held))
+    }
+
+    fn inherited_bytes(&self) -> u64 {
+        let bytes = |i: &Inherited| size_of_val(i) + size_of_val(&i.bits[..]);
+        self.inherited.as_deref().map_or(0, bytes) as u64
+    }
+
+    /// Bytes [`Fs::inherit_held`] takes, and [`Fs::own`] for a copy of a
+    /// template.
+    pub fn inherited_cost(&self) -> u64 {
+        Inherited::size(self)
+    }
+
     /// Bytes a copy of the tables takes, what they refer to not included.
     pub(crate) fn size(&self) -> u64 {
         (size_of::<Self>()
@@ -926,6 +1049,7 @@ impl Tables {
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
             + size_of_val(&self.locks[..]) as u64
+            + self.inherited_bytes()
             + self.views().map_or(0, view::Views::size)
     }
 }
