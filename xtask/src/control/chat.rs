@@ -107,6 +107,71 @@ impl Drop for Chat<'_> {
     }
 }
 
+/// `rhizo chat --tools none`, which needs no CPython in the kernel: the
+/// conversation goes on over a fork, the agent may add nothing, and no
+/// module is loaded for it. With no CPython, a chat with no `--tools` is
+/// the same and says so.
+pub(super) fn without_tools(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    log: &std::cell::RefCell<String>,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let told = |seen: &str, n: u32| match seen.contains(&format!("No tools: message {n}.\n")) {
+        true => Ok(()),
+        false => Err(format!("not told of message {n}, without tools: {seen}")),
+    };
+    let modules = ok(&["module", "list"])?;
+    let words = ["chat", "--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut talk = Chat::start(rhizo, state, &words, log)?;
+    let started = talk.until("[rhizo] ready")?;
+    let cell = started
+        .split_once("[rhizo] chat cell ")
+        .and_then(|(_, rest)| rest.split_once(": the static agent without tools, "))
+        .map(|(id, _)| id.to_string())
+        .ok_or_else(|| format!("no agent without tools: {started}"))?;
+    if !started.contains(&format!("(`rhizo kill {cell}` ends it)")) {
+        return Err(format!("not told how to end its cell: {started}"));
+    }
+    told(&talk.send("One", "[rhizo] model ")?, 1)?;
+    let forked = talk.send("/fork 1", "[rhizo] forked")?;
+    let copy = forked
+        .split_once("into [")
+        .and_then(|(_, rest)| rest.split(']').next())
+        .ok_or_else(|| format!("no branch: {forked}"))?;
+    told(&talk.send("Two", "[rhizo] model ")?, 2)?;
+    talk.send(&format!("/switch {copy}"), "[rhizo] now talking")?;
+    told(&talk.send("Two", "[rhizo] model ")?, 2)?;
+    let tree = ok(&["ps", "--tree"])?;
+    let row = |id: &str| tree.lines().find(|l| l.split(' ').next() == Some(id));
+    for id in [&cell[..], copy] {
+        if !row(id).is_some_and(|l| l.contains(" 0 cells")) {
+            return Err(format!("cell {id} may have children: {tree}"));
+        }
+    }
+    if ok(&["module", "list"])? != modules {
+        return Err("a module was loaded for an agent without tools".into());
+    }
+    drop(talk);
+    for id in [&cell[..], copy] {
+        ok(&["kill", id])?;
+    }
+    if crate::cpython::root().join("usr/bin/python3").exists() {
+        return Ok(());
+    }
+    let mut talk = Chat::start(rhizo, state, &words[..5], log)?;
+    let started = talk.until("[rhizo] ready")?;
+    if !started.contains("[rhizo] no Python in this kernel: the agent has no tools") {
+        return Err(format!("not told that it has no tools: {started}"));
+    }
+    told(&talk.send("One", "[rhizo] model ")?, 1)?;
+    match talk.finish()?.0 {
+        true => Ok(()),
+        false => Err("the agent did not end with its input".into()),
+    }
+}
+
 /// Reads frames from `stream` until the reply to request `id`.
 pub(super) fn read_reply(stream: &mut UnixStream, id: u32) -> Result<Message> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));

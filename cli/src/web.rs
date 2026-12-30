@@ -321,7 +321,7 @@ struct Work {
     dir: Dir,
     board: Arc<Board>,
     /// The model and the agent of a new task, if the page can start one.
-    agent: Option<(String, String, bool)>,
+    agent: Option<(String, String, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
 }
@@ -360,13 +360,13 @@ impl Work {
     }
 
     fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
-        let Some((llm, model, python)) = self.agent.clone() else {
+        let Some((llm, model, agent)) = self.agent.clone() else {
             return Err("started with no model: `rhizo web --llm URL --model NAME`".into());
         };
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
         self.listen(id, move |work, client| {
             let one = lock(&work.starting);
-            let cell = Session::new(client).start(&llm, &model, python, screen::say)?;
+            let cell = Session::new(client).start(&llm, &model, agent, screen::say)?;
             drop(one);
             work.board.with(|t| t.started(id, cell));
             Ok(())
@@ -456,8 +456,8 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     };
     let mut joined = None;
     match web.chat {
-        args::Chat::New { llm, model, python } => {
-            work.agent = Some((llm, model, python));
+        args::Chat::New { llm, model, agent } => {
+            work.agent = Some((llm, model, agent));
             board.with(|t| t.fresh = true);
         }
         args::Chat::Cell(cell) => {

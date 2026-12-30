@@ -4,7 +4,7 @@
 use crate::http::Failure;
 use crate::json::{self, Json};
 use crate::model::Model;
-use crate::tools::{self, TOOLS, Tools, as_text};
+use crate::tools::{self, Tool, Tools, as_text};
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
@@ -21,18 +21,23 @@ const MARK: u8 = 0x1e;
 /// The host's fake model (`xtask/src/fake_api.rs`) knows the agent by
 /// "inside an isolated Rhizo cell".
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
+/// The same without any tool.
+const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
-/// Answers each line of `input` until its end; an error is one of `out`.
+/// Answers each line of `input` until its end, the model told of `offered`;
+/// an error is one of `out`.
 pub fn run(
     model: Model,
     name: &[u8],
+    offered: &'static [Tool],
     mut input: impl BufRead,
     mut out: impl Write,
 ) -> io::Result<()> {
     let mut agent = Agent {
         model,
+        offered,
         tools: Tools::default(),
-        talk: Talk::new(name),
+        talk: Talk::new(name, if offered.is_empty() { BARE } else { SYSTEM }),
     };
     out.write_all(b"\x1eready\n")?;
     let mut line = Vec::new();
@@ -71,11 +76,11 @@ struct Talk {
 }
 
 impl Talk {
-    fn new(model: &[u8]) -> Self {
+    fn new(model: &[u8], system: &[u8]) -> Self {
         let mut request = b"{\"model\": ".to_vec();
         json::write_text(&mut request, model);
         request.extend(b", \"messages\": [{\"role\": \"system\", \"content\": ");
-        json::write_text(&mut request, SYSTEM);
+        json::write_text(&mut request, system);
         request.push(b'}');
         let starts = Vec::new();
         Self { request, starts }
@@ -109,6 +114,8 @@ impl Talk {
 #[derive(Debug)]
 struct Agent {
     model: Model,
+    /// The tools the model is told of, if any.
+    offered: &'static [Tool],
     tools: Tools,
     talk: Talk,
 }
@@ -167,8 +174,11 @@ impl Agent {
     fn ask(&mut self) -> Result<(Json, Option<Json>), Failure> {
         let request = &mut self.talk.request;
         let messages = request.len();
-        request.extend(b"], \"tools\": ");
-        request.extend(tools::told(&TOOLS).bytes());
+        request.push(b']');
+        if !self.offered.is_empty() {
+            request.extend(b", \"tools\": ");
+            request.extend(tools::told(self.offered).bytes());
+        }
         request.push(b'}');
         let answer = self.model.ask(request);
         request.truncate(messages);
@@ -206,7 +216,7 @@ impl Agent {
             Json::Text(t) => t,
             _ => Vec::new(),
         };
-        Ok(match text_call(&content) {
+        Ok(match text_call(&content, self.offered) {
             Some(call) => (Json::Null, Some(Json::List(vec![call]))),
             None => (Json::Text(content), None),
         })
@@ -228,7 +238,10 @@ impl Agent {
         };
         // What was written of the call holds its arguments, so they are
         // within the writer's bound.
-        let result = match (&args, TOOLS.iter().find(|t| t.name.as_bytes() == name)) {
+        let result = match (
+            &args,
+            self.offered.iter().find(|t| t.name.as_bytes() == name),
+        ) {
             (None, _) => b"error: the arguments are not a JSON object".into(),
             (_, None) => {
                 let mut quoted = Vec::new();
@@ -276,9 +289,12 @@ fn take(of: &mut Json, name: &str) -> Option<Json> {
 }
 
 /// The call a model wrote into its text instead of `tool_calls`: the first
-/// JSON object that names a tool and has an object for arguments. Each `{`
+/// JSON object that names one of `offered` and has an object for arguments. Each `{`
 /// may start one, so what the search reads in all is bounded.
-fn text_call(text: &[u8]) -> Option<Json> {
+fn text_call(text: &[u8], offered: &[Tool]) -> Option<Json> {
+    if offered.is_empty() {
+        return None;
+    }
     let (mut at, mut searched) = (0, 0);
     while searched < SEARCHED {
         at += text[at..].iter().position(|b| *b == b'{')?;
@@ -287,7 +303,7 @@ fn text_call(text: &[u8]) -> Option<Json> {
         at += 1;
         let Some(found) = found else { continue };
         let name = found.get("name").and_then(Json::text).unwrap_or(b"");
-        let tool = TOOLS.iter().any(|t| t.name.as_bytes() == name);
+        let tool = offered.iter().any(|t| t.name.as_bytes() == name);
         if let (true, Some(args @ Json::Object(_))) = (tool, found.get("arguments")) {
             let mut written = Vec::new();
             args.write(&mut written);
