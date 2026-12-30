@@ -582,6 +582,36 @@ fn a_view_comes_and_goes_where_another_works() {
     assert!(open.iter().all(Option::is_none), "no place left behind");
 }
 
+/// So does one that loses what it had open there, with the locks on the
+/// directory or as the cell is parked.
+#[test]
+fn a_place_in_a_view_is_never_lost() {
+    let ways: [fn(&mut Tables); 2] = [|fs| fs.lose_locks(None), |fs| drop(fs.park())];
+    for lost in ways {
+        let mut owner = Fs::new();
+        owner.mkdir(None, b"/work").unwrap();
+        owner.mkdir(None, b"/work/d").unwrap();
+        let volume = owner.share(b"/work", view_tests::lock).unwrap();
+        let mut fs = Fs::new();
+        fs.mount_live(b"/v", &volume, true).unwrap();
+        let mut a = lead(fs);
+        let mut b = fork(&mut a);
+        b.on(|fs| fs.chdir(b"/v/d")).unwrap();
+        let dir = a.on(|fs| fs.open(None, b"/v/d", OpenFlags::default(), 0));
+        let dir = dir.unwrap();
+        let mut range = WHOLE;
+        range.exclusive = false;
+        a.on(|fs| fs.lock(dir, Holder::Process, range, (5, false)))
+            .unwrap();
+        a.on(lost);
+        assert_eq!(a.on(|fs| fs.fstat(dir)).err(), Some(Error::Io));
+        assert_eq!(b.on(|fs| fs.getcwd()).unwrap(), b"/v");
+        assert_eq!(a.on(|fs| fs.getcwd()).unwrap(), b"/");
+        assert!(ends(b).is_none());
+        ends(a).expect("the last");
+    }
+}
+
 /// The file another process runs cannot be written or emptied, and stays
 /// without its name, until that process runs another or ends.
 #[test]

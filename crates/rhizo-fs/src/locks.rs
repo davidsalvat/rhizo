@@ -721,7 +721,7 @@ impl Tables {
             if let Some(locker) = live.filter(|_| asked).and_then(|l| l.locker.take()) {
                 let holds = Holds::of(locker.cell, &locker.volume);
                 drop(locker);
-                self.revoke(|_, f| f.mount() == m && holds.has(f));
+                self.revoke(m, |_, f| holds.has(f));
             }
         }
     }
@@ -731,7 +731,7 @@ impl Tables {
         for (m, cell) in source.lockers() {
             let holds = Holds::of(cell, &source.live(m).volume);
             let file = |slot| source.views().and_then(|v| v.file(slot));
-            self.revoke(|slot, f| f.mount() == m && file(slot).is_some_and(|f| holds.has(f)));
+            self.revoke(m, |slot, _| file(slot).is_some_and(|f| holds.has(f)));
         }
     }
 

@@ -233,8 +233,10 @@ impl<L: CrewLock> Process<L> {
         })
     }
 
-    /// The process ended, with nothing open any more. The last one gives the
-    /// crew's files back; of two that leave at once, one is the last.
+    /// The process ended, with nothing open any more, and those its closes
+    /// woke [taken](Self::take_woken): after this nobody says who they are.
+    /// The last one gives the crew's files back; of two that leave at once,
+    /// one is the last.
     pub fn leave(mut self) -> Option<Fs> {
         let open = self.own.fds.iter().any(Option::is_some) || self.own.program.is_some();
         assert!(!open, "a process closes its files first");

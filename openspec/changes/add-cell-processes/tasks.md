@@ -58,6 +58,8 @@ for this change. Every task that touches code all cells run shows, with
 
   **Condition:** a lead that was parked, or suspended and resumed, counts for itself; its next process makes the account again, also when pages of the lead are still to be restored. `start_crew` refuses then, so the process waits until they are, or is refused, and never runs uncounted: the in-kernel `a_resumed_lead_makes_its_account_again`, parked and resumed at once and lazily, with the sums of `a_lead_and_its_limits` after it.
 
+  **Condition:** `fork` makes sure of the room in the table of descriptions for the new process's two places before that process exists, as for its places in the lists of who waits.
+
   **Condition:** before the first crew is made, no setter of a `Meter` is left that a crew's meter only avoids by a debug assertion (design D5): each handles the account, or refuses in a release build too.
 
   **Condition:** the files of a crew are copied by a function of the crew, which gives the copy tables of its own, counted before the lock (design D5), with `a_crew_goes_on_after_a_copy`: a copy between any two pieces, both sides changed after it, neither sees the other's.
@@ -74,7 +76,7 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 8. Snapshots (after 7 and the marks of `tree-in-parts`)
 
-- [ ] 8.1 Snapshot format 24: records, the shared half once, with the members' `F_SETLK` ranges (after `add-file-locks`), the description an `epoll` entry names and the directory each process works in (removed ones too), the checks of decoding, the step from 23 and a recorded file of that version, and each cell's executable (design D12); verify `cargo test -p rhizo-snapshot procs`, with hostile bytes, and `an_executable_written_over_is_saved` (a cell whose program was written over, and one whose was removed, saved and loaded: `/proc/self/exe` reads the old bytes, equal blocks stored once)
+- [ ] 8.1 Snapshot format 24: records, the shared half once, with the members' `F_SETLK` ranges (after `add-file-locks`), the description an `epoll` entry names and the directory each process works in (removed ones too), the checks of decoding (of a crew that is one process again too, whose `epoll` lists may hold an entry of a closed number), the step from 23 and a recorded file of that version, and each cell's executable (design D12); verify `cargo test -p rhizo-snapshot procs`, with hostile bytes, and `an_executable_written_over_is_saved` (a cell whose program was written over, and one whose was removed, saved and loaded: `/proc/self/exe` reads the old bytes, equal blocks stored once)
 - [ ] 8.1b The page records' bit of a private file mapping (after 8.1 and `PageFlags::FILE` of `add-bun-workload`): kept by a page restored as clean, and 512 records join only if they agree on it; verify `cargo test -p rhizo-snapshot file_pages`, a write-or-execute page of a file and a file of version 23 (no page has it) among its cases
 - [ ] 8.2 A whole crew suspended, resumed, saved, loaded and forked (design D11); verify the in-kernel `a_crew_across_suspend` (a pipeline waiting on a full pipe, a parent in `vfork`, a member kept out of a range another holds; eager and lazy resume) and `a_forked_crew_keeps_its_numbers`, and the `control` step, on both architectures
 

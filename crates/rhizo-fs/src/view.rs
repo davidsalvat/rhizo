@@ -1835,7 +1835,7 @@ impl Tables {
 
     /// Takes out what the cell, captured and about to end, has open on
     /// volumes on disk, to hold it open: nothing is allocated. What was open
-    /// through any view is revoked here.
+    /// through any view is [revoked](Self::revoke) here.
     pub fn park(&mut self) -> Parked {
         let Some(views) = self.views.as_mut() else {
             return Parked(Vec::new());
@@ -1843,8 +1843,11 @@ impl Tables {
         let mut open = core::mem::take(&mut views.open);
         self.own.view_cwd = None;
         for desc in self.descs.iter_mut().flatten() {
-            if let Target::View(_) = desc.target {
-                desc.target = Target::Revoked;
+            if let Target::View(slot) = desc.target {
+                desc.target = match &open[slot as usize] {
+                    Some(f) if desc.flags & PLACE != 0 => Target::Inode(views.mount(f.mount).at),
+                    _ => Target::Revoked,
+                };
             }
         }
         open.retain(|f| f.as_ref().is_some_and(|f| f.node().is_some()));
@@ -2104,41 +2107,23 @@ impl Tables {
             Some(_) => {}
             None => self.drop_snapshot(ino),
         }
-        if self.own.crew != 0 {
-            self.leave_places(m);
-        }
+        self.revoke(m, |_, _| true);
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
-        self.revoke(|_, f| f.mount == m);
         Ok(())
     }
 
-    /// The processes of a crew that work in the view of mount `m` do so at its
-    /// mount point from now on.
-    #[cold]
-    #[inline(never)]
-    fn leave_places(&mut self, m: u32) {
-        let views = self.views.as_ref().expect("mounted");
-        let at = Target::Inode(views.mount(m).at);
-        for desc in self.descs.iter_mut().flatten() {
-            if desc.flags & PLACE != 0
-                && let Target::View(slot) = desc.target
-                && views.file(slot).is_some_and(|f| f.mount == m)
-            {
-                desc.target = at;
-            }
-        }
-    }
-
-    /// Closes the live-view files `lost` says, by slot; what was open through
-    /// them fails with `Io` from now on.
-    pub(crate) fn revoke(&mut self, lost: impl Fn(u32, &ViewFd) -> bool) {
+    /// Closes the files of live mount `m` that `lost` says, by slot; what was
+    /// open through them fails with `Io` from now on, and a process that works
+    /// in one does so at the mount point.
+    pub(crate) fn revoke(&mut self, m: u32, lost: impl Fn(u32, &ViewFd) -> bool) {
         let Some(views) = self.views.as_mut() else {
             return;
         };
+        let at = views.mount(m).at;
         for (slot, file) in (0..).zip(&mut views.open) {
             // Dropped, it closes the volume's descriptor.
-            file.take_if(|f| lost(slot, f));
+            file.take_if(|f| f.mount == m && lost(slot, f));
         }
         if (self.own.view_cwd).is_some_and(|c| views.open[c as usize].is_none()) {
             self.own.view_cwd = None;
@@ -2147,7 +2132,10 @@ impl Tables {
             if let Target::View(i) = desc.target
                 && views.open[i as usize].is_none()
             {
-                desc.target = Target::Revoked;
+                desc.target = match desc.flags & PLACE {
+                    0 => Target::Revoked,
+                    _ => Target::Inode(at),
+                };
             }
         }
     }

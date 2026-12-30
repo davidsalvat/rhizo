@@ -874,7 +874,11 @@ impl Tables {
             descs.push(Some(Desc {
                 target,
                 offset: r.u64()?,
-                flags: r.u32()?,
+                // A place is no open file, and no snapshot has one.
+                flags: match r.u32()? {
+                    flags if flags & PLACE == 0 => flags,
+                    _ => return Err(DecodeError::Corrupt),
+                },
                 refs: r.u32()?,
             }));
         }
