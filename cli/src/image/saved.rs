@@ -7,8 +7,8 @@ use super::layers::{LIMITS, Tree};
 use super::tar::{Archive, Kind};
 use crate::shown;
 use flate2::read::MultiGzDecoder;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
@@ -27,7 +27,7 @@ pub(super) const JSON_MAX: u64 = 4 << 20;
 pub(super) const INDEXES_MAX: usize = 3;
 
 /// A SHA-256, as images name what they hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sum(pub [u8; 32]);
 
 impl Sum {
@@ -145,7 +145,7 @@ struct Rootfs {
 }
 
 /// How the image wants its program started, and what of that no cell gets.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Start {
     pub entrypoint: Option<Vec<String>>,
@@ -153,14 +153,17 @@ pub struct Start {
     pub env: Option<Vec<String>>,
     pub working_dir: Option<String>,
     pub user: Option<String>,
+    #[serde(skip_serializing)]
     pub exposed_ports: Option<HashMap<String, serde::de::IgnoredAny>>,
+    #[serde(skip_serializing)]
     pub volumes: Option<HashMap<String, serde::de::IgnoredAny>>,
+    #[serde(skip_serializing)]
     pub healthcheck: Option<serde::de::IgnoredAny>,
 }
 
 /// A layer: where it is in the file, and the digests it must have.
-#[derive(Debug)]
-struct Layer {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Layer {
     at: Span,
     gzip: bool,
     /// Of its bytes in the file, where the image gives it.
@@ -168,7 +171,7 @@ struct Layer {
     unpacked: Sum,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Span {
     start: u64,
     len: u64,
@@ -178,12 +181,12 @@ struct Span {
 /// were not read yet.
 #[derive(Debug)]
 pub struct Saved {
-    file: File,
+    pub file: File,
     /// The digest of its manifest, or of its configuration in a file without
     /// one, which covers the layers as well.
     pub digest: Sum,
     pub config: Config,
-    layers: Vec<Layer>,
+    pub layers: Vec<Layer>,
 }
 
 /// The files of an image's archive.
@@ -211,38 +214,37 @@ impl Saved {
     }
 
     /// Bytes its layers take in the file, one number for each.
-    pub fn layers(&self) -> impl ExactSizeIterator<Item = u64> {
+    pub fn sizes(&self) -> impl ExactSizeIterator<Item = u64> {
         self.layers.iter().map(|l| l.at.len)
     }
+}
 
-    /// The image's files: every layer read, and refused if it is not the one
-    /// its digest names.
-    pub fn tree(&self) -> Result<Tree, String> {
-        let mut tree = Tree::new(LIMITS);
-        for (i, layer) in self.layers.iter().enumerate() {
-            let other = || format!("layer {}: is not what its digest names", i + 1);
-            let mut packed = Hashed::new(At {
-                file: &self.file,
-                span: layer.at,
-            });
-            let unpacked = match layer.gzip {
-                true => {
-                    let mut plain = Hashed::new(MultiGzDecoder::new(BufReader::new(&mut packed)));
-                    tree.add(&mut plain)?;
-                    plain.sum()
-                }
-                false => {
-                    let mut plain = Hashed::new(&mut packed);
-                    tree.add(&mut plain)?;
-                    plain.sum()
-                }
-            };
-            if unpacked != layer.unpacked || layer.packed.is_some_and(|p| p != packed.sum()) {
-                return Err(other());
+/// The files of the image whose `layers` are in `file`: each is read, and
+/// refused if it is not the one its digest names. For the process of
+/// [`super::reader`] alone.
+pub fn tree(file: &File, layers: &[Layer]) -> Result<Tree, String> {
+    let mut tree = Tree::new(LIMITS);
+    for (i, layer) in layers.iter().enumerate() {
+        let other = || format!("layer {}: is not what its digest names", i + 1);
+        let span = layer.at;
+        let mut packed = Hashed::new(At { file, span });
+        let unpacked = match layer.gzip {
+            true => {
+                let mut plain = Hashed::new(MultiGzDecoder::new(BufReader::new(&mut packed)));
+                tree.add(&mut plain)?;
+                plain.sum()
             }
+            false => {
+                let mut plain = Hashed::new(&mut packed);
+                tree.add(&mut plain)?;
+                plain.sum()
+            }
+        };
+        if unpacked != layer.unpacked || layer.packed.is_some_and(|p| p != packed.sum()) {
+            return Err(other());
         }
-        Ok(tree)
     }
+    Ok(tree)
 }
 
 type Found = (Sum, Config, Vec<Layer>);

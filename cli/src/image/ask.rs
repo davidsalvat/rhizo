@@ -1,7 +1,7 @@
 //! What the operator sees of an image before it first runs, and answers
 //! (design D5 of `add-images`).
 
-use super::layers::Tree;
+use super::reader::Made;
 use super::run::Image;
 use super::saved::{Saved, Start};
 use crate::approvals::{bytes, count, foreign, row, time};
@@ -77,16 +77,16 @@ pub fn given(image: &Image, run: &args::Run, placement: &Placement) -> Result<Gi
     Ok(given)
 }
 
-/// Image `saved` for `arch`, whose files are `tree`, and what it is `given`,
+/// Image `saved` for `arch`, whose layers came to `made`, and what it is `given`,
 /// for the operator. `takes`: as [`takes`] says.
 pub fn question(
     image: &Image,
-    (saved, tree): (&Saved, &Tree),
+    (saved, made): (&Saved, &Made),
     arch: &str,
     takes: &str,
     given: &Given,
 ) -> String {
-    let sizes: Vec<u64> = saved.layers().collect();
+    let sizes: Vec<u64> = saved.sizes().collect();
     let Start {
         entrypoint,
         cmd,
@@ -109,7 +109,7 @@ pub fn question(
     );
     field(
         "files",
-        &format!("{}, {}", tree.names(), size(tree.data() as usize)),
+        &format!("{}, {}", made.names, size(made.data as usize)),
     );
     let words = [entrypoint, cmd].into_iter().flatten().flatten();
     field(
