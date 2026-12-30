@@ -548,14 +548,11 @@ fn flood() -> i32 {
     }
 }
 
-/// Mode `goes`: asks for a channel and ends without the answer, a little
-/// later.
+/// Mode `goes`: asks for a channel and ends once the answer is there.
 fn goes() -> i32 {
     let k = open_kernel();
     send(k, CHANNEL, &SEND.to_le_bytes(), &[]);
-    for round in 0..200_000 {
-        core::hint::black_box(round);
-    }
+    while read_now(k, &mut [0; 256]) < 0 {}
     0
 }
 

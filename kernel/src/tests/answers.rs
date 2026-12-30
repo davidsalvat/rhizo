@@ -27,9 +27,10 @@ const MUCH: u64 = 200_000_000;
 /// Counted, but never used up.
 const COUNTED: u64 = 1 << 40;
 
-/// Limits of a root whose CPU time is counted.
+/// Limits of a root whose CPU time is counted. A test has up to three at
+/// once, so 36 MiB of the 109 a kernel with every image in it leaves cells.
 const ROOT: Quota = Quota {
-    memory: 40 * MIB,
+    memory: 12 * MIB,
     cpu_ns: 2 * COUNTED,
     sockets: 64,
     ..Quota::DEFAULT
@@ -39,7 +40,7 @@ const ROOT: Quota = Quota {
 fn below(cells: u32) -> Spec {
     Spec {
         limits: Limits {
-            memory: 16 * MIB,
+            memory: 6 * MIB,
             cpu_ns: COUNTED / 4,
             sockets: 16,
             cells,
@@ -156,7 +157,7 @@ fn a_request_counts_against_the_cap() {
         .expect("placed");
     capped.cpu_max = 50;
     capped.limits = Limits {
-        memory: 8 * MIB,
+        memory: 3 * MIB,
         cpu_ns: COUNTED / 16,
         sockets: 4,
         cells: 0,
@@ -192,42 +193,37 @@ fn a_request_counts_against_the_cap() {
 }
 
 /// The same requirement: a cell that ends while its request is answered has
-/// paid for it: its domain has.
+/// paid for it: its domain has. The cell ends once it has the answer, which
+/// is made before the rest of that work.
 fn a_request_of_a_cell_that_ends_is_its_domains() {
     if crate::smp::count() == 1 {
-        return; // its end is known before its request is looked at
+        return; // no other CPU runs the cell meanwhile
     }
     let mut host = Host::new();
     let root = spawn(&mut host, "idle", &[]);
     assert!(host.set_limits(root, ROOT, 4));
     let capped = keep_weights(&mut host);
     host.run(|h| h.asleep(root) && h.asleep(capped));
-    // Until its channel was made: when its end is known sooner its request
-    // goes, and when it ends sooner it is refused, at its cost too.
-    for tried in 0.. {
-        assert!(tried < 500, "no channel was made");
-        let id = spawn(&mut host, "asker", &[b"goes"]);
-        host.adopt(id, root, below(0), Actor::Host).expect("placed");
-        host.grant_kernel(id, kernel::CHANNEL)
-            .expect("kernel endpoint");
-        drag_work_for(id, MUCH);
-        last_look();
-        let before = host.charged_ns(root).expect("shared by weight");
-        let (mut answered, mut refused) = (false, 0);
-        host.run(|h| {
-            let look = last_look();
-            answered |= look.cells().contains(&id);
-            refused += look.refused;
-            h.finished(id).is_some()
-        });
-        host.take_finished();
-        let charged = host.charged_ns(root).expect("by weight") - before;
-        assert!(!answered || charged >= MUCH, "{charged} ns");
-        if answered && refused == 0 {
-            break;
-        }
-    }
+    let id = spawn(&mut host, "asker", &[b"goes"]);
+    host.adopt(id, root, below(0), Actor::Host).expect("placed");
+    host.grant_kernel(id, kernel::CHANNEL)
+        .expect("kernel endpoint");
+    drag_work_for(id, MUCH);
+    last_look();
+    let before = host.charged_ns(root).expect("shared by weight");
+    let mut answered = false;
+    host.run(|h| {
+        let look = last_look();
+        assert_eq!(look.refused, 0, "a channel was made");
+        answered |= look.cells().contains(&id);
+        h.finished(id).is_some()
+    });
     drag_work_for(0, 0);
+    assert!(answered, "its request was looked at");
+    let ended = host.finished(id).map(|f| f.ending);
+    assert_eq!(ended, Some(Ending::Exit(0)), "with its answer");
+    let charged = host.charged_ns(root).expect("by weight") - before;
+    assert!(charged >= MUCH, "{charged} ns");
     assert!(host.kill(capped) && host.kill(root));
 }
 
@@ -236,7 +232,11 @@ fn a_request_of_a_cell_that_ends_is_its_domains() {
 fn an_add_is_paid_by_the_cell_that_asked() {
     let mut host = Host::new();
     let parent = spawn(&mut host, "asker", &[b"approver"]);
-    assert!(host.set_limits(parent, ROOT, 8));
+    let room = Quota {
+        memory: 32 * MIB,
+        ..ROOT
+    };
+    assert!(host.set_limits(parent, room, 8));
     let budget = Budget {
         children: 2,
         memory: 8 * MIB,
@@ -254,10 +254,11 @@ fn an_add_is_paid_by_the_cell_that_asked() {
         .expect("kernel endpoint");
     host.run(|h| h.asleep(parent));
     let agent = spawn(&mut host, "asker", &[b"again", b"1000000000"]);
-    let spec = Spec {
+    let mut spec = Spec {
         modules: policy(),
         ..below(4)
     };
+    spec.limits.memory = 16 * MIB;
     host.adopt(agent, parent, spec, Actor::Host)
         .expect("under its approver");
     host.grant_kernel(agent, kernel::MODULES)
