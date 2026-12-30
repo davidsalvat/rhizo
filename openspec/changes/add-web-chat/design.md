@@ -94,6 +94,11 @@ not arrive. What an agent is doing is its real step and the seconds it takes,
 never an invented bar. Movement takes 0.12 to 0.22 s, and none where the
 system asks for less. A draft stays with its task.
 
+**Many pages.** A browser opens 6 connections to one server, for all its
+pages, and a page needs one for its events. So a page that nobody sees ends
+its stream and looks once in 15 seconds, for the count of answers in its
+title.
+
 **Colour**: neutral greys, and one green for what deserves the eye: send,
 working, a new answer, an added line, links and the keyboard's focus. Ten
 colours are named, in light and dark; no other is in the page.

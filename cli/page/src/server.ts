@@ -35,6 +35,9 @@ export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said:
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
 
+/** The server does not do what was asked, and says why. */
+export class Refused extends Error {}
+
 export class Server {
   constructor(
     /** Where it is: the page's own origin. */
@@ -54,13 +57,42 @@ export class Server {
     this.storage.setItem("token", token);
   }
 
-  /** What happens, until the connection ends. */
-  async *events(): AsyncGenerator<Event> {
-    const reply = await fetch(`${this.at}/events`, {
+  private async ask(path: string, more?: RequestInit): Promise<Response> {
+    const reply = await fetch(this.at + path, {
+      ...more,
       headers: { "X-Rhizo-Token": this.storage.getItem("token") ?? "" },
     });
     if (reply.status === 403) throw new Outside();
-    if (!reply.ok || !reply.body) throw new Error(`status ${reply.status}`);
+    if (reply.status === 409) throw new Refused(((await reply.json()) as { why: string }).why);
+    if (!reply.ok) throw new Error(`status ${reply.status}`);
+    return reply;
+  }
+
+  private async do<Answer>(command: object): Promise<Answer> {
+    const reply = await this.ask("/do", { method: "POST", body: JSON.stringify(command) });
+    return (await reply.json()) as Answer;
+  }
+
+  /** Starts a task with its first message: its number. */
+  async start(text: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "new", text })).task;
+  }
+
+  /** Sends a message to a task: the message's number. */
+  async say(task: number, text: string): Promise<number> {
+    return (await this.do<{ n: number }>({ do: "say", task, text })).n;
+  }
+
+  /** What was said in a task. */
+  async task(id: number): Promise<Said[]> {
+    const reply = await this.ask(`/task?id=${id}`);
+    return ((await reply.json()) as { said: Said[] }).said;
+  }
+
+  /** What happens, until the connection or `signal` ends it. */
+  async *events(signal?: AbortSignal): AsyncGenerator<Event> {
+    const reply = await this.ask("/events", { signal });
+    if (!reply.body) return;
     let rest = "";
     const text = reply.body.pipeThrough(new TextDecoderStream());
     for await (const piece of text) {
