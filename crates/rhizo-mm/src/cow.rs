@@ -768,7 +768,8 @@ impl<F: EntryFormat> PageTable<F> {
             flags = flags | PageFlags::KEPT;
         }
         let leaf = F::leaf(page, PageSize::Small, flags);
-        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE)) | entry & F::FILE;
+        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE));
+        let leaf = leaf | entry & (F::FILE | F::ZERO);
         // The address is the entry's low bits from bit 12: the next part's
         // entry is the word plus 4 KiB.
         for i in 0..ENTRIES {
@@ -785,6 +786,7 @@ impl<F: EntryFormat> PageTable<F> {
     /// returns where that part ends; `None`, with nothing changed, where there
     /// is no page or a file's ([`is_file`](Self::is_file)).
     ///
+    /// A page marked zero ([`mark_zeros`](Self::mark_zeros)) is not read.
     /// A page that takes writes is this hierarchy's alone, with no mark: the
     /// part is zeroed in it, entry and frame as they are. Any other is read
     /// first, and left as it is if the part reads zero: nothing is copied,
@@ -813,6 +815,9 @@ impl<F: EntryFormat> PageTable<F> {
         let base = virt & !(size.bytes() - 1);
         let old = F::address(entry) & !(size.bytes() - 1);
         let to = end.min(base + size.bytes());
+        if entry & F::ZERO != 0 {
+            return Ok(Some(to));
+        }
         let mut parts = (virt..to).step_by(FRAME_SIZE as usize);
         let now = self.translate(mem, virt);
         if now.is_some_and(|t| t.flags.is_writable()) {
@@ -873,6 +878,59 @@ impl<F: EntryFormat> PageTable<F> {
         mem.write_u64(slot, F::leaf(new, size, kept));
         frames.free_copied(old, size);
         Ok(Some(to))
+    }
+
+    /// One step of marking the pages of anonymous memory that hold only
+    /// zeros ([`EntryFormat::ZERO`], change `mark-zero-pages`), from `from`
+    /// on: reads 2 MiB of pages at most, and returns where the next step
+    /// starts, `None` after the last page (or with no bit for the mark). A
+    /// writable page marked is copy-on-write from then on.
+    ///
+    /// For a hierarchy that runs no more. Its tables may be shared: a page
+    /// it maps then takes no write anywhere (invariant), and nobody but a
+    /// table's only holder changes an entry of it, except to make it
+    /// copy-on-write as this does. One such change lost to another loses a
+    /// mark, or an accessed bit, never the page nor the refusal of writes.
+    pub fn mark_zeros(&self, mem: &mut impl PhysicalMemory, from: u64) -> Option<u64> {
+        if F::ZERO == 0 {
+            return None;
+        }
+        let (mut at, mut left) = (from, ENTRIES);
+        while at < LOWER_HALF_END {
+            if left == 0 {
+                return Some(at);
+            }
+            let Some((slot, entry, level)) = self.leaf_slot(mem, at) else {
+                at = self.hole_end(mem, at)?;
+                left -= 1;
+                continue;
+            };
+            let size = leaf_size(level).bytes();
+            let base = at & !(size - 1);
+            let flags = F::flags(entry);
+            let writes = flags.is_writable()
+                || flags.contains(PageFlags::COPY_ON_WRITE)
+                || F::is_clean(entry);
+            let skip = !writes
+                || size > crate::LARGE_PAGE_SIZE
+                || flags.contains(PageFlags::WRITE_OR_EXEC)
+                || entry & (F::FILE | F::ZERO) != 0;
+            if skip {
+                left -= 1;
+            } else {
+                let count = size / FRAME_SIZE;
+                if count > left {
+                    return Some(base); // the next step reads it
+                }
+                left -= count;
+                let page = F::address(entry) & !(size - 1);
+                if (0..count).all(|i| mem.is_zero_frame(page + i * FRAME_SIZE)) {
+                    mem.write_u64(slot, copy_on_write::<F>(entry) | F::ZERO);
+                }
+            }
+            at = base + size;
+        }
+        None
     }
 
     /// The slot of the entry for the last-level table on the way to `virt`,
@@ -1408,7 +1466,7 @@ fn split_large<F: EntryFormat>(
     }
     let written = index(virt, 0);
     let leaf = F::leaf(page, PageSize::Small, F::flags(entry)) | entry & F::FILE;
-    let read_only = F::with_cow(F::with_leaf_writable(leaf, false), true);
+    let read_only = F::with_cow(F::with_leaf_writable(leaf, false), true) | entry & F::ZERO;
     // The address is the entry's low bits from bit 12: the next part's
     // entry is the word plus 4 KiB.
     for i in 0..ENTRIES {

@@ -26,6 +26,8 @@ use rhizo_mm::paging::PageFlags;
 mod accel;
 mod boot;
 mod budgets;
+#[cfg(feature = "bun")]
+mod bun;
 mod cells;
 mod collusion;
 mod cpu;
@@ -42,6 +44,8 @@ mod hostile;
 mod images;
 mod inbound;
 mod isolation;
+#[cfg(any(feature = "node", feature = "bun"))]
+mod javascript;
 mod jit;
 mod leaks;
 mod libc;
@@ -140,15 +144,15 @@ pub fn stayed_within_the_reserve(name: &'static str) {
 }
 
 /// The regular suite: the tests of every area, area after area. In the
-/// Node.js and package builds it is compiled but not run (it runs in the
+/// Node.js, Bun and package builds it is compiled but not run (it runs in the
 /// plain `ktest` build).
 #[cfg_attr(
-    any(feature = "node", feature = "packages"),
+    any(feature = "node", feature = "bun", feature = "packages"),
     allow(dead_code, reason = "the suite runs in the regular `ktest` build")
 )]
 static SUITE: [TestCase; count(AREAS)] = concat(AREAS);
 
-#[cfg(not(any(feature = "node", feature = "packages")))]
+#[cfg(not(any(feature = "node", feature = "bun", feature = "packages")))]
 /// Every in-kernel test case, in execution order.
 pub static ALL: &[TestCase] = &SUITE;
 
@@ -156,6 +160,10 @@ pub static ALL: &[TestCase] = &SUITE;
 /// built with Node.js embedded, whose VM has the memory it needs.
 #[cfg(feature = "node")]
 pub static ALL: &[TestCase] = node::ALL;
+
+/// The Bun tests (change `add-bun-workload`), alone likewise.
+#[cfg(feature = "bun")]
+pub static ALL: &[TestCase] = bun::ALL;
 
 /// The package tests (change `add-pip-packages`), alone in the kernel
 /// built with the packages embedded, whose VM has the memory they need.

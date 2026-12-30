@@ -38,6 +38,7 @@ mod turns;
 mod unfinished;
 mod volume;
 mod watch;
+mod web;
 
 use args::{Command, FileValue};
 use blake2::{Blake2b512, Digest};
@@ -155,6 +156,7 @@ fn main() -> ExitCode {
             }
             Command::Run(run) => cmd_run(&dir, &run),
             Command::Chat(chat) => chat::run(&mut Client::connect(&dir)?, &chat),
+            Command::Web(web) => web::run(&dir, web),
             Command::Ps => cmd_ps(&dir, false),
             Command::PsTree => cmd_ps(&dir, true),
             Command::Stats { id, json } => stats::run(&dir, id, json),

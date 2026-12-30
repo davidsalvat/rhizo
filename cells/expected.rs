@@ -387,6 +387,25 @@ pub const NODE_STDOUT: &str = "warm\n\
 #[allow(dead_code)]
 pub const NODE_MODEL_LINE: &str = "model: 200 compute {\"n\": 705, \"seed\": 225}\n";
 
+/// Bun on the same script (packed only with `RHIZO_BUN`; change
+/// `add-bun-workload`), which prints what it prints on Node.js: compiled
+/// ahead of time, and with its JIT; and `cells/bun/serve.js`, with what it
+/// prints. The environment asks for less memory at start (design D4).
+#[allow(dead_code)]
+pub const BUN_ARGV: [&str; 1] = ["/app/demo"];
+#[allow(dead_code)]
+pub const BUN_JIT_ARGV: [&str; 2] = ["/usr/bin/bun", "/app/demo.js"];
+#[allow(dead_code)]
+pub const BUN_SERVE_ARGV: [&str; 2] = ["/usr/bin/bun", "/app/serve.js"];
+#[allow(dead_code)]
+pub const BUN_SERVE_STDOUT: &str = "served: 200 {\"path\":\"/tool\",\"twice\":42}\n";
+#[allow(dead_code)]
+pub const BUN_ENVP: [&str; 3] = [
+    "MIMALLOC_ARENA_EAGER_COMMIT=0",
+    "BUN_JSC_structureHeapSizeInKB=8192",
+    "BUN_JSC_markedBlockCageSizeInMB=64",
+];
+
 /// The CPython agent (`cells/python/agent_loop.py`, change
 /// `add-agent-workload`) after [`AGENT_TURNS`] turns with the host's fake
 /// model: its transcript, the same as a Linux process (`linux` mode) and as

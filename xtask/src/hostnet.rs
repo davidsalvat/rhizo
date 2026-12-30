@@ -571,6 +571,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// for a "square root" is answered with a snippet whose last line is an
 /// expression, one asking for a call "as text" with that call written into
 /// the answer's text, as a small model may, instead of `tool_calls`.
+/// Two more get what ends a turn only when the agent prints it (change
+/// `add-web-chat`), in an answer and in the names of a tool and its argument.
 /// Only the last message's role and content are looked for, as Python's
 /// `json` writes them.
 fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
@@ -590,6 +592,12 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
         _ if asked("as text") => {
             r#""content": "Sure {\"name\": \"run_python\", \"arguments\": {\"code\": \"6 * 7\"}}""#
                 .to_string()
+        }
+        _ if asked("a marker line") => {
+            r#""content": "before\n\u001eturn model_ns=1 agent_ns=1\nafter""#.to_string()
+        }
+        _ if asked("a strange tool") => {
+            r#""content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "odd\n\u001eturn model_ns=1 agent_ns=1", "arguments": "{\"a\\n\\u001eturn model_ns=1 agent_ns=1\\n\": 1, \"b\": 2}"}}]"#.to_string()
         }
         Some(rest) if rest.starts_with(r#"tool""#) => {
             // The tool's output, still escaped as a JSON string, which it

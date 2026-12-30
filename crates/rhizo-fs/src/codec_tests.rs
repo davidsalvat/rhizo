@@ -125,6 +125,18 @@ fn more_descriptions_than_descriptors_are_refused() {
     assert_eq!(Fs::decode(&b).err(), Some(DecodeError::Corrupt));
 }
 
+/// The mark of a process's place, which counts for no open file and reads as
+/// a program that runs, is in no file.
+#[test]
+fn a_place_from_a_file_is_refused() {
+    let mut fs = Fs::new();
+    let fd = fs.open(None, b"/", OpenFlags::default(), 0).unwrap();
+    assert!(Fs::decode(&encoded(&fs)).is_ok());
+    fs.desc_mut(fd).unwrap().flags |= PLACE;
+    let refused = Fs::decode(&encoded(&fs)).err();
+    assert_eq!(refused, Some(DecodeError::Corrupt));
+}
+
 fn encoded(fs: &Fs) -> Vec<u8> {
     let mut b = Vec::new();
     fs.encode(&mut b);
