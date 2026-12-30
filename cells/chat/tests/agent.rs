@@ -1,7 +1,8 @@
 //! Conversations against a server that sends what each test scripts.
 
 use rhizo_chat::http::BODY;
-use rhizo_chat::json::{VALUES, WRITTEN, parse};
+use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
+use rhizo_chat::tools::{TOOLS, Tool};
 use rhizo_chat::{agent, model::Model};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -52,14 +53,19 @@ fn request(from: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
 
 /// As [`talk_raw`], without the lines that give a turn's times.
 fn talk(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
-    let (out, seen) = talk_raw(input, scripts);
+    let (out, seen) = talk_raw(input, TOOLS, scripts);
     let lines = out.lines().filter(|l| !l.starts_with("\x1eturn "));
     (lines.collect::<Vec<_>>().join("\n"), seen)
 }
 
-/// Talks with `input` to a server that takes one connection per script:
-/// what the agent printed and the requests of each connection.
-fn talk_raw(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
+/// An agent with `tools` talks with `input` to a server that takes one
+/// connection per script: what the agent printed and the requests of each
+/// connection.
+fn talk_raw(
+    input: &str,
+    tools: &'static [Tool],
+    scripts: Vec<Script>,
+) -> (String, Vec<Vec<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("its address"));
     let server = thread::spawn(move || {
@@ -78,7 +84,7 @@ fn talk_raw(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
     });
     let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
-    agent::run(model, b"m", input.as_bytes(), &mut out).expect("written");
+    agent::run(model, b"m", tools, input.as_bytes(), &mut out).expect("written");
     let out = String::from_utf8(out).expect("text");
     (out, server.join().expect("the server ends"))
 }
@@ -269,7 +275,7 @@ fn tools_run_and_their_errors_are_results() {
 /// `text` as a JSON string.
 fn rhizo_text(text: &str) -> String {
     let mut out = Vec::new();
-    rhizo_chat::json::write_text(&mut out, text.as_bytes());
+    write_text(&mut out, text.as_bytes());
     String::from_utf8(out).expect("ASCII")
 }
 
@@ -347,7 +353,7 @@ fn nothing_but_the_agent_writes_its_marks() {
         ),
         ("a server's error", vec![status.into()]),
     ] {
-        let (out, _) = talk_raw("go\n", vec![answers]);
+        let (out, _) = talk_raw("go\n", TOOLS, vec![answers]);
         assert_eq!(out.matches('\x1e').count(), 2, "{from}: {out}");
         assert!(out.contains("turn model_ns=1 agent_ns=1"), "{from}: {out}");
         let last = out.lines().last().expect("a line");
@@ -376,5 +382,32 @@ fn a_model_has_an_address_and_no_name() {
     }
     for url in ["http://1.2.3.4", "1.2.3.4:8/v1/", "http://1.2.3.4:8//x/"] {
         assert!(Model::at(url).is_some(), "{url}");
+    }
+}
+
+/// Without tools the model is told of none; a call it makes all the same is
+/// answered with an error, and one in its text is text.
+#[test]
+fn without_tools_the_model_is_told_of_none() {
+    let inline = r#"{"name": "list_dir", "arguments": {"path": "/"}}"#;
+    let answers = vec![
+        say(r#""hello""#),
+        call(r#""list_dir""#, r#""{\"path\": \"/\"}""#),
+        say(&rhizo_text(inline)),
+    ];
+    let (out, seen) = talk_raw("one\ntwo\n", &[], vec![answers]);
+    let shown: Vec<_> = out.lines().filter(|l| !l.starts_with('\x1e')).collect();
+    let call = ["  [tool] list_dir", "      /", "  [tool] ->"];
+    let refused = "      error: no tool named 'list_dir'";
+    assert_eq!(shown, [&["hello"], &call[..], &[refused, inline]].concat());
+    for request in &seen[0] {
+        let request = parse(request).expect("JSON");
+        assert_eq!(request.get("tools"), None);
+        let Some(Json::List(messages)) = request.get("messages") else {
+            panic!("{request:?}")
+        };
+        let system = messages[0].get("content").and_then(Json::text);
+        let system = String::from_utf8_lossy(system.expect("a system prompt")).into_owned();
+        assert!(system.contains("no tools"), "{system}");
     }
 }
