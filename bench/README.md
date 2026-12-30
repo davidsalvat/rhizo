@@ -173,7 +173,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.syscall_kpti_ns/rhizo/<vmm>` | timing | The same with KPTI forced on (spec `isolation`): two CR3 switches per call |
 | `cell.switch_kpti_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with KPTI forced on |
 | `cell.run_kpti_us/rhizo/<vmm>` | timing | `cell.run_us` with KPTI forced on |
-| `cell.cow_fault_ns/rhizo/<vmm>` | timing | The kernel's side of one copy-on-write fault of a 4 KiB page (frame, copy, entry, TLB flush; the trap itself is about `cell.syscall_ns`), accounted alone (`profile` build) while a fork of a cell holding 1 MiB writes every page |
+| `cell.cow_fault_ns/rhizo/<vmm>` | timing | The kernel's side of one copy-on-write fault of a 4 KiB page (frame, copy, entry, TLB flush; the trap itself is about `cell.syscall_ns`), accounted alone (`profile` build) while a fork of a cell holding 1 MiB writes every page, taken a second time in the same boot: the pages are in the CPU's caches. Figures from before change `settle-cow-fault` are the first taking and do not compare |
+| `cell.cow_fault_first_ns/rhizo/<vmm>` | timing, not gated | The same as the first taking of its boot (before change `settle-cow-fault` this was `cell.cow_fault_ns`): the pages come from memory, so it moves with the machine's caches from boot to boot |
 | `<metric>_insns/rhizo/<vmm>-icount` | instructions | Every timed figure above, and every breakdown, counted in retired instructions under QEMU with `-icount` (see below) |
 | `<metric>_insns/rhizo/<vmm>`, `<metric>_cycles/rhizo/<vmm>` | counts | Every single-CPU timed figure counted by the guest's PMU in retired instructions and core cycles, where the guest has one (see below) |
 | `breakdown.<workload>.<part>_us/rhizo/<vmm>` | timing, not gated | Where a workload's time goes (see below) |
