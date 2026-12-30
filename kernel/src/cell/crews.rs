@@ -5,6 +5,8 @@ use super::changes::{Adds, change_with, has_room, hold_live, hold_own, take_copy
 use super::fault::{resolve_write, short};
 use super::frames::{may_take, may_take_page, sharing};
 use super::*;
+use core::sync::atomic::AtomicBool;
+use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Spec, modules};
 use rhizo_cell::MMAP_BASE;
 use rhizo_cell::quota::{Meter, RESERVE};
 use rhizo_hal::PhysicalMemory;
@@ -425,4 +427,257 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
         memory::RESERVE.release(LIMIT);
     });
     assert!(checked.is_some(), "live");
+}
+
+/// Design D5 of `add-cell-processes`: the host and the cells above change the
+/// limits of `lead`, whose processes take and give back between two of them.
+/// What its account does not have left is refused before the tree changes, a
+/// child cell and a copy of one are carved from it, and after every step what
+/// is set aside is what the meters say, and the cell above has what it has over
+/// `plain`, one cell with as many pages under another such parent.
+pub fn a_lead_and_its_limits(host: &mut Host, lead: u32, plain: u32, spare: [u32; 2]) {
+    const PAGES: u64 = 100;
+    let both = [lead, plain];
+    let above = both.map(|id| host.tree().get(id).expect("placed").parent());
+    // Before its first process the cell counts for itself.
+    let before = memory::RESERVE.frames();
+    let whole = host.tree().get(lead).expect("a cell").limits();
+    let half = Limits {
+        memory: whole.memory / 2,
+        ..whole
+    };
+    for limits in [half, whole] {
+        assert_eq!(host.set_tree_limits(lead, limits, Actor::Host), Ok(()));
+    }
+    assert_eq!(memory::RESERVE.frames(), before, "no process yet");
+    let crew = host.make_lead(lead, 3);
+    let account = crew[0].account().expect("a crew's");
+    let mut frames = Vec::new();
+    for process in &crew {
+        for _ in 0..PAGES {
+            frames.push(cell_frames(process).alloc().expect("within the limit"));
+        }
+    }
+    host.with_live(plain, |l| assert!(l.frames.charge(3 * PAGES * FRAME_SIZE)));
+    let held = |host: &mut Host, id| host.with_live(id, |l| l.frames.held() + l.frames.budget());
+    // What is set aside besides the crew's and what the cells have.
+    let rest = |host: &mut Host| {
+        let (used, limit) = account.frames();
+        let cells: Vec<_> = host.tree().iter().map(|n| n.id()).collect();
+        let held: u64 = cells.iter().filter_map(|&id| held(host, id)).sum();
+        memory::RESERVE.frames() as i64 - (held + limit - used) as i64
+    };
+    let start = rest(host);
+    // What the tree and the kernel say of a cell and of the one above it.
+    let says = |host: &mut Host, k: usize| {
+        let mut of = |id| {
+            let used = host.with_live(id, |l| l.frames.counted()).expect("live");
+            let used = Limits {
+                memory: used * FRAME_SIZE,
+                ..Limits::ZERO
+            };
+            let left = host.tree().free_budget(id, used).expect("a cell");
+            (
+                used.memory,
+                left.memory,
+                host.with_live(id, |l| l.frames.left()),
+            )
+        };
+        (of(both[k]), of(above[k]).1, of(above[k]).2)
+    };
+    let limits = |host: &Host, id| host.tree().get(id).expect("a cell").limits();
+    let same = |host: &mut Host, what: &str| {
+        assert_eq!(rest(host), start, "{what}: set aside");
+        assert_eq!(says(host, 0), says(host, 1), "{what}");
+        let own = host.tree().own(lead).expect("a cell").memory / FRAME_SIZE;
+        assert_eq!(account.frames().1, own, "{what}: the account and the tree");
+    };
+    same(host, "three processes");
+
+    // A limit below what they use, whoever asks; then all they use.
+    let used = account.frames().0 * FRAME_SIZE;
+    let to = |memory| Limits { memory, ..whole };
+    let below = host.set_tree_limits(lead, to(used - FRAME_SIZE), Actor::Host);
+    assert_eq!(below, Err(TreeError::Budget));
+    let mut quota = Quota::DEFAULT;
+    quota.memory = used - FRAME_SIZE;
+    assert!(!host.set_limits(lead, quota, whole.cells), "what they have");
+    assert!(!host.set_limits(lead, Quota::DEFAULT, whole.cells), "none");
+    assert_eq!(limits(host, lead), whole);
+    same(host, "a limit refused");
+    for id in both {
+        assert_eq!(host.set_tree_limits(id, to(used), Actor::Host), Ok(()));
+    }
+    assert_eq!(cell_frames(&crew[1]).alloc(), None, "the limit is lower");
+    same(host, "all they use");
+    for id in both {
+        assert_eq!(host.set_tree_limits(id, whole, Actor::Host), Ok(()));
+    }
+    same(host, "the limit it had");
+
+    // A child cell of 1 MiB: refused where a process has the last of it.
+    let child = Spec {
+        limits: Limits {
+            memory: 1 << 20,
+            cells: 0,
+            sockets: 0,
+            ..whole
+        },
+        ..Spec::default()
+    };
+    let taken = (crew[2].left() + 1) * FRAME_SIZE - child.limits.memory;
+    assert!(crew[2].charge(taken));
+    let refused = host.place(spare[0], lead, child.clone(), 0);
+    assert_eq!(refused, Err(TreeError::Budget));
+    let budget = modules::Budget {
+        memory: child.limits.memory,
+        ..modules::Budget::ZERO
+    };
+    let policy = modules::Policy::new(budget, modules::Approver::Host, &[]).expect("a policy");
+    for id in above {
+        assert_eq!(host.set_modules(id, policy.clone()), Ok(()));
+    }
+    let refused = host.set_modules(lead, policy.clone());
+    assert_eq!(refused, Err(TreeError::Budget));
+    crew[2].credit(taken);
+    same(host, "a child and a budget refused");
+    for policy in [policy, modules::Policy::EMPTY] {
+        for id in both {
+            assert_eq!(host.set_modules(id, policy.clone()), Ok(()));
+        }
+        same(host, "a budget for modules");
+    }
+    for (id, by) in spare.into_iter().zip(both) {
+        assert_eq!(host.place(id, by, child.clone(), 0), Ok(()));
+    }
+    same(host, "a child");
+    // And a copy of that child.
+    let taken = (crew[0].left() + 1) * FRAME_SIZE - child.limits.memory;
+    assert!(crew[0].charge(taken));
+    assert!(host.fork(spare[0], 1).is_none_or(|c| c.is_empty()));
+    crew[0].credit(taken);
+    same(host, "a copy refused");
+    // Part of what a copy shares with its source is in no meter's hold.
+    let copy = |host: &mut Host, id| (host.fork(id, 1).expect("a copy")[0], rest(host) - start);
+    let of_lead = copy(host, spare[0]);
+    let of_plain = copy(host, spare[1]);
+    assert_eq!(2 * of_lead.1, of_plain.1, "a copy: set aside");
+    let copies = [of_lead.0, of_plain.0];
+    assert_eq!(says(host, 0), says(host, 1), "a copy");
+    for id in spare.into_iter().chain(copies) {
+        assert!(host.kill(id));
+    }
+    same(host, "the children ended");
+
+    // A process ends: the limit stays the lead's until it ends itself.
+    let mut crew = crew;
+    for frame in frames {
+        cell_frames(&crew[0]).free(frame, PageSize::Small);
+    }
+    host.with_live(plain, |l| l.frames.credit(3 * PAGES * FRAME_SIZE));
+    let free = memory::RESERVE.frames();
+    assert_eq!(crew.pop().map(|p| p.end()), Some(0));
+    assert_eq!(memory::RESERVE.frames(), free);
+    drop(crew);
+    for id in both {
+        assert!(host.kill(id));
+    }
+    let [a, b] = above.map(|id| (held(host, id), host.tree().own(id)));
+    assert_eq!(a, b, "all of it is the parents' again");
+}
+
+/// The same limits change while processes take and give back on every other
+/// CPU: whatever comes first, no process passes the limit as it is then, none
+/// is taken from below what they use, and at the end nothing is set aside but
+/// what the limit leaves.
+pub fn a_leads_limit_moves_beside_its_processes(host: &mut Host, lead: u32, spare: u32) {
+    type Start = [Option<Meter>; rhizo_core::smp::MAX_CPUS];
+    static STOP: AtomicBool = AtomicBool::new(false);
+    fn takes(arg: u64) -> u64 {
+        let cpu = crate::arch::cpu::index();
+        // SAFETY: the boot CPU gives each CPU the place of its own number, and
+        // waits for all before it looks at them again.
+        let mine = unsafe { (*(arg as *mut Start).cast::<Option<Meter>>().add(cpu)).take() };
+        let meter = mine.expect("a process");
+        let account = meter.account().expect("a crew's");
+        let mut refused = 0;
+        let mut bytes = 0;
+        while !STOP.load(Ordering::Acquire) {
+            let (used, limit) = account.frames();
+            assert!(used <= limit, "{used} of {limit} on CPU {cpu}");
+            bytes = (bytes * 5 + 4_099 * (cpu as u64 + 1)) % (1 << 20);
+            match meter.charge(bytes) {
+                true => meter.credit(bytes),
+                false => refused += 1,
+            }
+        }
+        refused
+    }
+    let mut crew = host.make_lead(lead, crate::smp::count());
+    let first = crew.pop().expect("a process");
+    let account = first.account().expect("a crew's");
+    let before = (account.frames(), memory::RESERVE.frames());
+    let mut start: Start = [const { None }; rhizo_core::smp::MAX_CPUS];
+    for (place, meter) in start.iter_mut().skip(1).zip(crew) {
+        *place = Some(meter);
+    }
+    STOP.store(false, Ordering::Release);
+    let arg = &raw mut start as u64;
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, takes, arg);
+    }
+    let whole = host.tree().get(lead).expect("a cell").limits();
+    let used = before.0.0 * FRAME_SIZE;
+    let small = Limits {
+        memory: used + (1 << 19),
+        ..whole
+    };
+    let child = Spec {
+        limits: Limits {
+            memory: whole.memory - small.memory,
+            cells: 0,
+            sockets: 0,
+            ..whole
+        },
+        ..Spec::default()
+    };
+    let (mut lowered, mut carved) = (0, 0);
+    for _ in 0..2_000 {
+        if host.set_tree_limits(lead, small, Actor::Host).is_ok() {
+            lowered += 1;
+            assert_eq!(host.set_tree_limits(lead, whole, Actor::Host), Ok(()));
+        }
+        if host.place(spare, lead, child.clone(), 0).is_ok() {
+            carved += 1;
+            assert_eq!(host.place(spare, HOST, Spec::default(), 0), Ok(()));
+        }
+    }
+    STOP.store(true, Ordering::Release);
+    let refused: u64 = (1..crate::smp::count()).map(crate::smp::join).sum();
+    assert!(
+        lowered > 0 && carved > 0,
+        "{lowered} lower, {carved} carved"
+    );
+    assert!(
+        refused > 0 || crate::smp::count() == 1,
+        "never at the limit"
+    );
+    // At the root it keeps the limit it had.
+    assert!(host.kill(spare));
+    assert_eq!((account.frames(), memory::RESERVE.frames()), before);
+}
+
+impl Host {
+    /// Makes live cell `id` the lead of a crew, and returns the meters of `n`
+    /// processes.
+    fn make_lead(&mut self, id: u32, n: usize) -> Vec<Meter> {
+        let made = self.with_live(id, |live| {
+            let own = count_held(live.cell.root, None, true);
+            live.frames.start_family(&own);
+            assert!(live.frames.start_crew());
+            let process = |_| live.frames.process().expect("a process");
+            (0..n).map(process).collect()
+        });
+        made.expect("live")
+    }
 }

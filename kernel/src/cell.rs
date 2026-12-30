@@ -127,7 +127,7 @@ use cpu::seen;
 #[cfg(feature = "ktest")]
 pub use crews::{
     a_crew_counts_before_it_relies_on_a_look, a_crew_forks_and_ends_on_every_cpu,
-    a_crew_pays_for_its_copies,
+    a_crew_pays_for_its_copies, a_lead_and_its_limits, a_leads_limit_moves_beside_its_processes,
 };
 use fault::*;
 #[cfg(feature = "ktest")]
