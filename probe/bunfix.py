@@ -24,7 +24,7 @@ sub(w, ("    let free = memory::free_bytes();\n    for _ in 0..10 {", '''    if 
         }
         assert!(host.kill(id));
         host.run_until(now_ns() + 1_000_000, |_| false);
-        for n in [1u64, 10, 100] {
+        for n in [1u64, 10, 100, 10, 100] {
             host.finished.clear();
             let free = memory::free_bytes();
             let t0 = bench_clock();
@@ -64,7 +64,7 @@ sub(b, ('''    unavailable: crate::bun_unavailable_reason,
 if os.environ.get("NORULE"):
     sub('crates/rhizo-mm/src/cow.rs', ("let promoted = copies + 1 == PROMOTE\n", "let promoted = false && copies + 1 == PROMOTE\n"))
 shutil.copy(here + '/linux_bun.c', t + '/bench/host/linux_bun.c')
-sub('xtask/src/compare.rs', ("fn static_init(", "pub(crate) fn static_init("))
+sub('xtask/src/compare.rs', ("        std::hint::spin_loop();\n    }\n    Err(\"Firecracker's API socket", "        std::thread::sleep(Duration::from_micros(100));\n    }\n    Err(\"Firecracker's API socket"), ("fn static_init(", "pub(crate) fn static_init("))
 v = 'xtask/src/versus.rs'
 sub(v, ("pub fn cmd(opts: &Options) -> Result {\n", '''pub fn cmd(opts: &Options) -> Result {
     if std::env::var_os("PROBE_BUN").is_some() {
@@ -92,6 +92,8 @@ fn probe_bun() -> Result {
     let mut vm = Fc::boot(&binary, &dir, &config, 0)?;
     vm.wait("warm")?;
     println!("PROBE fc cold_to_warm_us={:.0}", micros(t0));
+    vm.stdin.write_all(b"s\n").and_then(|()| vm.stdin.flush()).map_err(|e| e.to_string())?;
+    vm.wait("stopped")?;
     std::thread::sleep(Duration::from_millis(500));
     let snap = dir.join("base");
     let t0 = Instant::now();
@@ -103,14 +105,24 @@ fn probe_bun() -> Result {
     let one = |id: usize| -> Result<(Fc, String)> {
         let mut vm = Fc::restore(&binary, &dir, &snap, id)?;
         vm.stdin.write_all(b"go\\n").and_then(|()| vm.stdin.flush()).map_err(|e| e.to_string())?;
-        let line = vm.wait("folded")?;
-        Ok((vm, line.trim().to_string()))
+        for again in 0..20 {
+            match vm.lines.recv_timeout(Duration::from_secs(3)) {
+                Ok(line) if line.contains("folded") => return Ok((vm, line.trim().to_string())),
+                Ok(_) => {}
+                Err(_) => {
+                    println!("PROBE fc copy {id} silent for 3 s, asked again ({again})");
+                    vm.stdin.write_all(b"g\n").and_then(|()| vm.stdin.flush()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Err("no answer".into())
     };
     drop(one(1)?); // fills the page cache
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     for round in 0..3 {
         for n in [1usize, 10, 100] {
-            for w in [1, workers] {
+            for w in [1, workers / 2, workers, workers * 2] {
+                if w > n && w > 1 { continue; }
                 let t0 = Instant::now();
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let vms: Vec<(Fc, String)> = std::thread::scope(|s| {
