@@ -465,8 +465,9 @@ impl Meter {
     }
 
     /// Counts `blocks` of file data fewer, which the cell gave up and others
-    /// still hold: as many as the pot has.
+    /// still hold: as many as the pot has, and no more than it counts.
     pub fn gave_up_files(&self, blocks: u64) {
+        let blocks = blocks.min(self.heap().div_ceil(FRAME_SIZE));
         let taken = self.files.as_ref().map_or(0, |pot| pot.take(blocks));
         // What the limit leaves first: no frame looks free in between.
         self.credit(taken * FRAME_SIZE);

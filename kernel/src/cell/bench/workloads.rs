@@ -272,28 +272,78 @@ pub(super) fn python() -> Option<(u64, u64)> {
     Some((cold[ROUNDS / 2], warm[ROUNDS / 2]))
 }
 
+/// Measures one runtime of the script; `None` when it was not packed.
+pub(super) type Measure = fn() -> Option<Javascript>;
+
+/// Copies of a warm template whose memory is measured.
+const COPIES: u64 = 10;
+
+/// The figures of a JavaScript runtime ([`javascript`]).
+pub(super) struct Javascript {
+    /// Nanoseconds from a spawn, and from a copy, to the end.
+    pub cold: u64,
+    pub warm: u64,
+    /// Changes of write-or-execute pages in one cold run.
+    pub flips: u64,
+    /// Bytes read in one copy to know whether they are zero already (change
+    /// `mark-zero-pages`).
+    pub looked: u64,
+    /// Bytes the first cell took once warm, its files' pages included, and
+    /// [`COPIES`] copies of it more, each of which answered (0 where no
+    /// metric reads them).
+    pub cell: u64,
+    pub copies: u64,
+}
+
 /// Node.js answering one tool call (`cells/node/demo.js`; change
 /// `add-node-workload`), with `--jitless` or with its JIT (`jit`, change
-/// `node-jit`): spawned cold from its files (`ld.so`, Node's start-up,
-/// warm-up, answer, exit), and forked from a template frozen after its
-/// warm-up. Medians over 7 rounds, after a first spawn that fills the page
-/// cache, and the changes of write-or-execute pages in one more cold run;
-/// `None` when Node.js was not packed.
-pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
-    const ROUNDS: usize = 7;
+/// `node-jit`); `None` when it was not packed.
+pub(super) fn node(jit: bool) -> Option<Javascript> {
     let argv: &[&[u8]] = match jit {
         false => &[b"/usr/bin/node", b"--jitless", b"/app/demo.js", b"wait"],
         true => &[b"/usr/bin/node", b"/app/demo.js", b"wait"],
     };
+    let copies = if jit { 0 } else { COPIES };
+    Some(javascript(&node_files()?, argv, &[], copies))
+}
+
+/// The same script compiled ahead of time by Bun (change
+/// `add-bun-workload`); `None` when it was not packed.
+pub(super) fn bun() -> Option<Javascript> {
+    // Less memory asked for at start (design D4).
+    let envp: [&[u8]; 3] = [
+        b"MIMALLOC_ARENA_EAGER_COMMIT=0",
+        b"BUN_JSC_structureHeapSizeInKB=8192",
+        b"BUN_JSC_markedBlockCageSizeInMB=64",
+    ];
+    Some(javascript(
+        &bun_files()?,
+        &[b"/app/demo", b"wait"],
+        &envp,
+        COPIES,
+    ))
+}
+
+/// `argv`, whose last word is `wait`, spawned cold from `files` (`ld.so`, the
+/// runtime's start-up, warm-up, answer, exit), and forked from a template
+/// frozen after its warm-up. Medians over 7 rounds, after a first spawn that
+/// fills the page cache. Then the memory of `copies` copies.
+fn javascript(files: &Fs, argv: &[&[u8]], envp: &[&[u8]], copies: u64) -> Javascript {
+    const ROUNDS: usize = 7;
     let script = argv.len() - 1; // without `wait`
-    let files = node_files()?;
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
     // Cold runs do not pause; the template does, after `warm`.
     let spawn = |host: &mut Host, argv: &[&[u8]]| {
-        host.spawn_file(files.clone(), argv[0], argv, &[], true, false)
+        host.spawn_file(files.clone(), argv[0], argv, envp, true, false)
             .expect("spawn")
     };
+    let free = memory::free_bytes();
+    let id = spawn(&mut host, argv);
+    warmed_up(&mut host, id);
+    let cell = free - memory::free_bytes();
+    assert!(host.kill(id));
+    host.run(|_| false);
     let (mut cold, mut warm) = (Vec::new(), Vec::new());
     for round in 0..=ROUNDS {
         host.finished.clear();
@@ -316,13 +366,14 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
     // `warm` ended: the same state on every VMM (design D2 of
     // `fast-node-template`).
     let template = spawn(&mut host, argv);
-    host.run_to_pause(template, b"warm", Pause::Waits)
-        .unwrap_or_else(|why| panic!("{why}"));
+    warmed_up(&mut host, template);
     assert!(host.freeze(template));
     // The pause (50 ms) ends before the first fork, as for a template made
     // long before: a fork's `epoll_pwait` has timed out, but libuv compares
-    // the timer's due time with the clock and would wait for the rest.
+    // the timer's due time with the clock and would wait for the rest. The
+    // host runs meanwhile, as one in service does.
     let end = now_ns() + 50_000_000;
+    host.run_until(end, |_| false);
     while now_ns() < end {}
     for _ in 0..ROUNDS {
         host.finished.clear();
@@ -334,9 +385,49 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
         warm.push(ns(t0, bench_clock()));
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
+    prof::start();
+    let id = host
+        .spawn_from_template(template, true, false)
+        .expect("fork");
+    host.run(|h| h.finished(id).is_some());
+    let looked = prof::stop().count(Count::ZeroLooks) * FRAME_SIZE;
     cold.sort_unstable();
     warm.sort_unstable();
-    Some((cold[ROUNDS / 2], warm[ROUNDS / 2], flips))
+    let mut figures = Javascript {
+        cold: cold[ROUNDS / 2],
+        warm: warm[ROUNDS / 2],
+        flips,
+        looked,
+        cell,
+        copies: 0,
+    };
+    if copies == 0 {
+        return figures;
+    }
+    // Copies that answered and wait.
+    let answer = host.finished(id).expect("ended").output.clone();
+    let answer = answer.trim_ascii_end();
+    host.finished.clear();
+    let staying = [argv, &[b"stay"]].concat();
+    let template = spawn(&mut host, &staying);
+    warmed_up(&mut host, template);
+    assert!(host.freeze(template));
+    let free = memory::free_bytes();
+    for _ in 0..copies {
+        let id = host
+            .spawn_from_template(template, true, false)
+            .expect("fork");
+        host.run_to_pause(id, answer, Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+    }
+    figures.copies = free - memory::free_bytes();
+    figures
+}
+
+/// Runs live cell `id` into its pause after `warm`.
+fn warmed_up(host: &mut Host, id: u32) {
+    host.run_to_pause(id, b"warm", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
 }
 
 /// CPython answering one tool call (`cells/python/agent_demo.py`, design D3

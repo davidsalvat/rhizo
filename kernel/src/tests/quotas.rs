@@ -17,6 +17,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pipes_count),
     ktest_case!(mapped_file_pages_count),
     ktest_case!(a_program_of_private_files_counts_in_each_child),
+    ktest_case!(a_child_program_counts_its_parents_files),
+    ktest_case!(who_deletes_a_file_a_child_program_has),
+    ktest_case!(a_child_program_without_room_for_its_files),
+    ktest_case!(a_child_program_refused_late_changes_nothing),
     ktest_case!(file_holes_count),
     ktest_case!(names_of_sockets_count),
     ktest_case!(copies_of_file_pages_count),
@@ -578,6 +582,218 @@ fn programs(published: bool) -> Vec<u64> {
     host.run(|h| h.finished(asker).is_some());
     crate::cell::withdraw_pages(&pages);
     ran.into_iter().map(|(_, frames)| frames).collect()
+}
+
+/// A cell with a limit of 12 MiB that runs `asker` as `argv` says, with that
+/// program and a large file in its files, which it did not write.
+fn maker(host: &mut Host, argv: &[&[u8]], memory: u64) -> u32 {
+    let image = crate::cell::test_image("asker");
+    let mut files = rhizo_fs::Fs::new();
+    files.put_file(b"/asker", image).expect("its program");
+    files
+        .put_file(b"/library", &alloc::vec![7; 8 << 20])
+        .expect("its library");
+    let id = host
+        .spawn_with_files(image, argv, files, true, false)
+        .expect("spawn asker");
+    let quota = Quota {
+        memory,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, quota, 8));
+    use rhizo_control::cell::kernel;
+    host.grant_kernel(id, kernel::SPAWN | kernel::CHANNEL)
+        .expect("kernel endpoint");
+    id
+}
+
+/// What the cells of `host` count, their children's with it, is within
+/// `limit` and no less than the `took` bytes the kernel gave away; what is
+/// set aside is what their limits leave.
+fn counted_is_taken(host: &mut Host, free: u64, limit: u64, step: &str) {
+    let live: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+    let counted: u64 = live.iter().filter_map(|&id| host.charged_frames(id)).sum();
+    let took = free.saturating_sub(memory::free_bytes());
+    let counted = counted * FRAME_SIZE;
+    assert!(
+        took <= counted + SLACK && counted <= limit,
+        "{step}: {took} bytes taken, {counted} counted, of {limit}"
+    );
+    let mut pots: Vec<_> = live.iter().filter_map(|&id| host.file_pot(id)).collect();
+    pots.sort_unstable();
+    pots.dedup();
+    let shared: u64 = pots.iter().map(|p| p.1).sum();
+    let left = super::hierarchy::left(host, None);
+    assert_eq!(memory::RESERVE.promised(), left + shared, "{step}");
+}
+
+/// Spec `cell-hierarchy`, "A program with its parent's files": a cell writes a
+/// file, starts a program with its files and deletes the file, again and
+/// again. The children count what they hold, all within the cell's limit. The
+/// first run grows the kernel's tables, which keep their room.
+fn a_child_program_counts_its_parents_files() {
+    rounds_of_children();
+    let before = memory_balance();
+    rounds_of_children();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+fn rounds_of_children() {
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    // Children of 3 MiB: the budget has room for three, with a file each.
+    let id = maker(&mut host, &[b"asker", b"rounds", b"3", b"3"], LIMIT);
+    let free = memory::free_bytes();
+    until_said(&mut host, id, b"rounds over\n");
+    let out = "program 0\n".repeat(3) + "rounds over\n";
+    assert_eq!(host.output(id), Some(out.as_bytes()));
+    counted_is_taken(&mut host, free, LIMIT, "three rounds");
+    let children: Vec<u32> = host.tree().children(id).collect();
+    for child in children {
+        assert!(host.charged_frames(child) >= Some(512), "it holds the file");
+        assert!(host.kill(child));
+        host.run(|h| h.finished(child).is_some());
+        counted_is_taken(&mut host, free, LIMIT, "a child ended");
+    }
+    assert!(free.saturating_sub(memory::free_bytes()) <= SLACK);
+    assert!(host.kill(id));
+    host.run(|h| h.finished(id).is_some());
+}
+
+/// Of a parent and the child that runs a program of its files, either deletes
+/// a file first: each counts it until it does, and the other goes on.
+fn who_deletes_a_file_a_child_program_has() {
+    const LIMIT: u64 = 12 << 20;
+    const FILE: u64 = 512;
+    for child_first in [true, false] {
+        let mut host = Host::new();
+        let mut argv: Vec<&[u8]> = alloc::vec![b"asker", b"rounds", b"4", b"1", b"drops"];
+        if child_first {
+            argv.push(b"keep");
+        }
+        let id = maker(&mut host, &argv, LIMIT);
+        let free = memory::free_bytes();
+        until_said(&mut host, id, b"rounds over\n");
+        let child = host.tree().children(id).next().expect("a child");
+        let counts = |h: &mut Host| [id, child].map(|c| h.charged_frames(c) >= Some(FILE));
+        assert_eq!(counts(&mut host), [child_first, true]);
+        assert!(host.write_file(child, b"/go", b""));
+        until_said(&mut host, child, b"dropped\n");
+        assert_eq!(counts(&mut host), [child_first, false]);
+        counted_is_taken(&mut host, free, LIMIT, "deleted by the child");
+        assert!(host.kill(id));
+        host.run(|h| h.finished(id).is_some());
+    }
+}
+
+/// A child whose limit has no room for the file data its parent counts is
+/// refused, and changes nothing; what the parent only started with asks for
+/// no room. So for a child of a child.
+fn a_child_program_without_room_for_its_files() {
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    // One that cannot hold the file, and one that has no room beside it for
+    // the program.
+    for mib in [&b"1"[..], b"2"] {
+        let id = maker(&mut host, &[b"asker", b"rounds", mib, b"2"], LIMIT);
+        let free = memory::free_bytes();
+        until_said(&mut host, id, b"rounds over\n");
+        assert_eq!(
+            host.output(id),
+            Some(&b"program 12\nprogram 12\nrounds over\n"[..])
+        );
+        assert_eq!(host.file_pot(id).map_or(0, |p| p.1), 0);
+        assert!(host.charged_frames(id) < Some(512), "its files are gone");
+        counted_is_taken(&mut host, free, LIMIT, "refused");
+        assert!(host.kill(id));
+    }
+    // Without a file of its own, the small one is made.
+    let id = maker(&mut host, &[b"asker", b"parents"], LIMIT);
+    until_said(&mut host, id, b"parent\n");
+    let made = |h: &mut Host, id| h.output(id).map(<[u8]>::to_vec);
+    assert_eq!(
+        made(&mut host, id).as_deref(),
+        Some(&b"program 0\nprogram 0\nparent\n"[..])
+    );
+    assert!(host.kill(id));
+    // The file a child has from its parent counts for its own children.
+    let argv: [&[u8]; 5] = [b"asker", b"rounds", b"8", b"1", b"parents"];
+    let id = maker(&mut host, &argv, 16 << 20);
+    let free = memory::free_bytes();
+    until_said(&mut host, id, b"rounds over\n");
+    let child = host.tree().children(id).next().expect("a child");
+    let cells = rhizo_cap::Limits {
+        cells: 2,
+        ..host.tree().get(child).expect("a cell").limits()
+    };
+    host.set_tree_limits(child, cells, rhizo_cap::Actor::Host)
+        .expect("children of its own");
+    host.grant_kernel(child, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    until_said(&mut host, child, b"parent\n");
+    assert_eq!(
+        made(&mut host, child).as_deref(),
+        Some(&b"program 12\nprogram 0\nparent\n"[..])
+    );
+    counted_is_taken(&mut host, free, 16 << 20, "a child of the child");
+}
+
+/// A child refused once its program is loaded changes nothing: for want of
+/// the kernel's own memory, by the tree, for a handle it is passed and for its
+/// channel. The next one, with room, is made.
+fn a_child_program_refused_late_changes_nothing() {
+    use super::images::{take_reserve, without_free_frames};
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    let id = maker(&mut host, &[b"asker", b"late"], LIMIT);
+    until_said(&mut host, id, b"wrote\n");
+    let goes_on = |host: &mut Host| {
+        while !host.asleep(id) {
+            assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+            host.step();
+        }
+    };
+    goes_on(&mut host);
+    let holds = |host: &mut Host| {
+        let pot = host.file_pot(id).map_or(0, |p| p.1);
+        let counts = host.charged_frames(id).expect("live");
+        (counts, pot, memory::RESERVE.promised())
+    };
+    let was = holds(&mut host);
+    assert_eq!(was.1, 0);
+    // Three times: the first may grow the kernel's tables.
+    let refused = |host: &mut Host, step: &str| {
+        let mut free = 0;
+        for n in 0..3 {
+            assert!(host.wake(id));
+            goes_on(host);
+            assert_eq!(host.tree().children(id).count(), 0, "{step}");
+            assert_eq!(holds(host), was, "{step}");
+            let now = memory::free_bytes();
+            assert!(n < 2 || now >= free, "{step}: {free} free, then {now}");
+            free = now;
+        }
+    };
+    without_free_frames(|| {
+        let whole = memory::reserve_left();
+        let mut taken = Vec::with_capacity(whole as usize);
+        take_reserve(&mut taken, whole / 4);
+        refused(&mut host, "without the kernel's memory");
+        for frame in taken {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+    });
+    let said = host.output(id).map_or(0, <[u8]>::len);
+    refused(&mut host, "by the tree");
+    refused(&mut host, "for a handle");
+    refused(&mut host, "for its channel");
+    assert!(host.wake(id));
+    goes_on(&mut host);
+    let out = "program 122\n".repeat(3) + &"program 13\n".repeat(3) + &"program 17\n".repeat(3);
+    let said = &host.output(id).expect("live")[said..];
+    assert_eq!(said, (out + "program 0\n").as_bytes());
+    let child = host.tree().children(id).next().expect("a child");
+    assert!(host.charged_frames(child) >= Some(512), "it holds the file");
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and

@@ -145,7 +145,8 @@ pub trait EntryFormat {
     fn table_writable(entry: u64) -> bool;
     /// A table entry that allows (or forbids) writes below it.
     fn with_table_writable(entry: u64, writable: bool) -> u64;
-    /// A leaf entry that allows (or forbids) writes.
+    /// A leaf entry that allows (or forbids) writes. One that allows them
+    /// loses its [`ZERO`](Self::ZERO).
     fn with_leaf_writable(entry: u64, writable: bool) -> u64;
     /// A leaf entry that allows (or forbids) instruction fetches, at the
     /// privilege its page is for (user pages: from the cell only).
@@ -170,6 +171,13 @@ pub trait EntryFormat {
     /// other page pays for it: whoever builds an entry again from its flags
     /// takes it from the old one.
     const FILE: u64;
+    /// The bit of a leaf entry that says its page holds only zeros (change
+    /// `mark-zero-pages`), 0 where there is none: a hint
+    /// [`PageTable::zero_page`] is spared reading the page by. The hardware
+    /// ignores it. An entry that takes writes never has it
+    /// ([`with_leaf_writable`](Self::with_leaf_writable)), nor one built
+    /// from its flags.
+    const ZERO: u64;
 }
 
 /// The software marks of a leaf: write-or-execute, clean and kept.
@@ -230,26 +238,31 @@ mod x86 {
     /// Ignored by the hardware in a leaf (Intel SDM volume 3A, 4.5: bits 58
     /// to 52): the page is of a file.
     pub const FILE: u64 = 1 << 53;
+    /// Ignored by the hardware in a leaf, as [`FILE`]: the page is zero.
+    pub const ZERO: u64 = 1 << 54;
     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    const _: () = assert!(FILE & ZERO == 0);
     const _: () = assert!(
-        FILE & (PRESENT
-            | WRITABLE
-            | USER
-            | WRITE_THROUGH
-            | CACHE_DISABLE
-            | HUGE
-            | NO_EXECUTE
-            | COW
-            | WX
-            | CLEAN
-            | KEPT
-            | ADDR)
+        (FILE | ZERO)
+            & (PRESENT
+                | WRITABLE
+                | USER
+                | WRITE_THROUGH
+                | CACHE_DISABLE
+                | HUGE
+                | NO_EXECUTE
+                | COW
+                | WX
+                | CLEAN
+                | KEPT
+                | ADDR)
             == 0
     );
 }
 
 impl EntryFormat for X86_64 {
     const FILE: u64 = x86::FILE;
+    const ZERO: u64 = x86::ZERO;
 
     fn table(frame: u64) -> u64 {
         // Permissions are decided at the leaf.
@@ -318,12 +331,18 @@ impl EntryFormat for X86_64 {
     }
 
     fn with_table_writable(entry: u64, writable: bool) -> u64 {
-        Self::with_leaf_writable(entry, writable)
+        // Not `with_leaf_writable`: `ZERO` is a bit of the count of copies
+        // here.
+        if writable {
+            entry | x86::WRITABLE
+        } else {
+            entry & !x86::WRITABLE
+        }
     }
 
     fn with_leaf_writable(entry: u64, writable: bool) -> u64 {
         if writable {
-            entry | x86::WRITABLE
+            (entry | x86::WRITABLE) & !x86::ZERO
         } else {
             entry & !x86::WRITABLE
         }
@@ -427,6 +446,7 @@ mod a64 {
 
 impl EntryFormat for Aarch64 {
     const FILE: u64 = a64::FILE;
+    const ZERO: u64 = 0;
 
     fn table(frame: u64) -> u64 {
         frame | a64::VALID | a64::TABLE_OR_PAGE

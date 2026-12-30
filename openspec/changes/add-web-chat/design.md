@@ -120,7 +120,10 @@ when it connects again.
 Bounds: a head of 16 KiB, a body of 128 KiB (a message of 64 KiB, escaped), 10
 seconds for the TLS handshake and the request, 32 connections that have not
 shown a session, and 64 that have. The two are counted apart, so strangers
-cannot take the places of those inside.
+cannot take the places of those inside. Every request begins as a stranger's,
+so one more than the 32 closes the oldest of them instead of being refused:
+connections that say nothing cannot keep out the request of somebody inside.
+At most 64 sessions are open.
 
 **Considered: a web framework** (`hyper`, `axum`). An asynchronous runtime and
 tens of crates for five paths, in the program that holds the control socket.
