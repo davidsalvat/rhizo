@@ -872,21 +872,6 @@ impl Fs {
     }
 }
 
-/// The processes of a crew that work in one of the files `lost` says do so at
-/// its view's mount point now.
-#[cold]
-#[inline(never)]
-fn leave_places(descs: &mut [Option<Desc>], views: &Views, lost: &dyn Fn(u32, &ViewFd) -> bool) {
-    for desc in descs.iter_mut().flatten().filter(|d| d.flags & PLACE != 0) {
-        if let Target::View(slot) = desc.target
-            && let Some(file) = views.file(slot)
-            && lost(slot, file)
-        {
-            desc.target = Target::Inode(views.mount(file.mount).at);
-        }
-    }
-}
-
 impl Tables {
     pub(crate) fn views(&self) -> Option<&Views> {
         self.views.as_deref()
@@ -2119,10 +2104,30 @@ impl Tables {
             Some(_) => {}
             None => self.drop_snapshot(ino),
         }
-        self.revoke(|_, f| f.mount == m);
+        if self.own.crew != 0 {
+            self.leave_places(m);
+        }
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
+        self.revoke(|_, f| f.mount == m);
         Ok(())
+    }
+
+    /// The processes of a crew that work in the view of mount `m` do so at its
+    /// mount point from now on.
+    #[cold]
+    #[inline(never)]
+    fn leave_places(&mut self, m: u32) {
+        let views = self.views.as_ref().expect("mounted");
+        let at = Target::Inode(views.mount(m).at);
+        for desc in self.descs.iter_mut().flatten() {
+            if desc.flags & PLACE != 0
+                && let Target::View(slot) = desc.target
+                && views.file(slot).is_some_and(|f| f.mount == m)
+            {
+                desc.target = at;
+            }
+        }
     }
 
     /// Closes the live-view files `lost` says, by slot; what was open through
@@ -2131,9 +2136,6 @@ impl Tables {
         let Some(views) = self.views.as_mut() else {
             return;
         };
-        if self.own.crew != 0 {
-            leave_places(&mut self.descs, views, &lost);
-        }
         for (slot, file) in (0..).zip(&mut views.open) {
             // Dropped, it closes the volume's descriptor.
             file.take_if(|f| lost(slot, f));
