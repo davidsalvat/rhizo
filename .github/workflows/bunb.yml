@@ -1,0 +1,54 @@
+name: bunb
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/bunb]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    env:
+      RHIZO_NODE: "1"
+      RHIZO_BUN: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bun-in-a-cell
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - uses: actions/checkout@v4
+        with:
+          path: probes
+          sparse-checkout: probe
+      - run: |
+          grep -m1 'model name' /proc/cpuinfo | tee host.txt; nproc >> host.txt; free -m >> host.txt; mkdir res
+          for i in 1 2 3; do for w in bun node; do for v in qemu-microvm firecracker; do
+            cargo xtask --arch x86_64 bench --workload $w --vmm $v --accel kvm --output "$PWD/res/$w-$v-$i.json" > one.log 2>&1 || { echo "$w $v $i"; tail -30 one.log; }
+          done; done; echo "$i $SECONDS"; done
+          python3 probes/probe/bunfix.py .
+          for r in on off; do
+            [ $r = on ] || sed -i 's/let promoted = copies + 1 == PROMOTE/let promoted = false \&\& copies + 1 == PROMOTE/' crates/rhizo-mm/src/cow.rs
+            git diff --stat; for v in qemu-microvm firecracker; do
+              cargo xtask --arch x86_64 bench --workload bun --vmm $v --accel kvm --output "$PWD/res/probe-$r-$v.json" > one.log 2>&1 || tail -40 one.log
+              grep -a PROBE one.log | sed "s/^/rule=$r /" | tee -a probe.txt
+          done; done
+          PROBE_BUN=1 cargo xtask --arch x86_64 compare > fc.log 2>&1 || tail -40 fc.log
+          grep -a PROBE fc.log | tee -a probe.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bunb-${{ matrix.n }}
+          path: |
+            host.txt
+            res
+            one.log
+            fc.log
+            probe.txt
+          retention-days: 7
