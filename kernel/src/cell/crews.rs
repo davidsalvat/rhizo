@@ -687,7 +687,98 @@ pub fn a_leads_limit_moves_beside_its_processes(host: &mut Host, lead: u32, spar
     assert_eq!((account.frames(), memory::RESERVE.frames()), before);
 }
 
+/// Design D5 of `add-cell-processes`: a lead whose processes ended is parked,
+/// suspended and resumed as `plain`, a cell that maps as much and never had
+/// one, and what is set aside for both changes alike, step by step. With a
+/// process, nothing captures it and nothing changes. Returns both, resumed.
+pub fn a_lead_is_captured_once(host: &mut Host, lead: u32, plain: u32) -> [u32; 2] {
+    let both = [lead, plain];
+    let counts = |host: &mut Host, id| {
+        host.with_live(id, |l| {
+            let m = &l.frames;
+            (m.used(), m.heap(), m.queues(), m.limit(), m.left())
+        })
+    };
+    let aside = || memory::RESERVE.frames() as i64;
+    // What a step sets aside for each.
+    let alike = |host: &mut Host, what: &str, step: &mut dyn FnMut(&mut Host, usize)| {
+        let more = [0, 1].map(|k| {
+            let was = aside();
+            step(host, k);
+            aside() - was
+        });
+        assert_eq!(more[0], more[1], "{what}");
+    };
+    // Some turns run them until both wait.
+    let turns = |host: &mut Host, look: fn(&mut Host, u32)| {
+        let mut left = 100;
+        host.run(|h| {
+            look(h, lead);
+            left -= 1;
+            left == 0
+        });
+    };
+    turns(host, |_, _| ());
+    host.with_live(plain, |l| {
+        let own = count_held(l.cell.root, None, true);
+        l.frames.start_family(&own);
+    });
+    let whole = counts(host, plain);
+    let process = host.make_lead(lead, 1).pop().expect("a process");
+    let before = (aside(), counts(host, lead));
+    assert!(process.charge(3 * FRAME_SIZE));
+    let captured = |host: &mut Host| {
+        host.fork(lead, 1).is_some() || host.freeze(lead) || host.suspend(lead).is_some()
+    };
+    assert!(!captured(host), "with a process");
+    turns(host, |h, lead| assert!(!h.park(lead), "with a process"));
+    process.credit(3 * FRAME_SIZE);
+    assert_eq!((aside(), counts(host, lead)), before);
+    assert_eq!(process.end(), 0);
+    drop(process);
+    // Its pages count for no copy, also without one.
+    assert!(host.fork(lead, 1).is_none() && !host.freeze(lead));
+    assert_eq!((aside(), counts(host, lead)), before);
+
+    // Parked as it sleeps, and back as it runs.
+    let [a, b] = both.map(|id| {
+        let was = aside();
+        host.run(|h| h.park(id));
+        let parked = aside() - was;
+        assert!(parked > 0, "its tables");
+        (parked, counts(host, id))
+    });
+    assert_eq!(a, b);
+    turns(host, |_, _| ());
+    assert_eq!(both.map(|id| counts(host, id)), [whole; 2]);
+    assert_eq!(aside(), before.0);
+    // A lead again, it is suspended.
+    drop(host.make_lead_again(lead));
+    let mut kept = [None, None];
+    alike(host, "suspended", &mut |host, k| {
+        kept[k] = Some(host.suspend(both[k]).expect("suspended"));
+    });
+    let mut back = both;
+    alike(host, "resumed", &mut |host, k| {
+        let snapshot = kept[k].take().expect("one of each");
+        back[k] = host
+            .resume(snapshot, Resume::Eager, true, true)
+            .expect("resumed");
+    });
+    let [a, b] = back.map(|id| counts(host, id));
+    assert_eq!(a, b);
+    back
+}
+
 impl Host {
+    /// Makes the meter of live cell `id`, of a family of its own, a lead's.
+    fn make_lead_again(&mut self, id: u32) -> Option<Meter> {
+        self.with_live(id, |live| {
+            assert!(live.frames.start_crew());
+            live.frames.process()
+        })?
+    }
+
     /// Makes live cell `id` the lead of a crew, and returns the meters of `n`
     /// processes.
     fn make_lead(&mut self, id: u32, n: usize) -> Vec<Meter> {

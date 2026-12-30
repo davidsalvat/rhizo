@@ -243,6 +243,15 @@ impl Account {
         was.map_or(0, |(used, limit)| of(used, limit))
     }
 
+    /// The frames used, the limit, the bytes counted and those of them for
+    /// queues, which are another's to count from now on: what is set aside
+    /// stays.
+    pub(super) fn close(self) -> (u64, u64, u64, u64) {
+        let (used, limit) = halves(self.word.swap(0, Ordering::AcqRel));
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        (used, limit, bytes, self.queues.swap(0, Ordering::Relaxed))
+    }
+
     /// The crew has ended: its processes gave back what they had. Returns its
     /// limit, all of it still set aside, for the caller to give back in the
     /// step in which its parent gets it. The account counts nothing and has

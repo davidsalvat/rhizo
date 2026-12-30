@@ -40,7 +40,7 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
-        if !undo_cut(&mut live) {
+        if !frames::counts_alone(&mut live) || !undo_cut(&mut live) {
             self.requeue(live, wake);
             return None;
         }
