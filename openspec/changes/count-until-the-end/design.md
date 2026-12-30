@@ -11,8 +11,15 @@ go, as before. So each thing of a template counts once at most, however often
 the copy forks or changes it.
 
 A template's own files carry the mark from when it is frozen, and its copies and
-their forks take it over. A cell that joins another domain gets it for all it
-still shares.
+their forks take it over. What a copy puts in the place of something it got, or
+in a place the template had free, is its own and has no bit.
+
+A cell that joins another domain gets the bits last, once it has copied all it
+is to copy: for what others still hold then, which is what templates have or
+what is public. So a move that is refused leaves what the cell counts, and what
+it gets back, as it was. A cell that shares its tables with a template, there or
+ended, takes over the mark instead. A new cell that is placed gets neither: what
+new cells start with stays for good, so nothing of it was ever given back.
 
 **Rejected:** never to look again, for all cells. A cell that forks often and
 changes the same file between two forks would count one more each time.

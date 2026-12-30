@@ -33,7 +33,7 @@ pub struct Fs {
 }
 
 /// Something of the cell's files that other cells may hold too.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Held {
     Tables,
     Inode(Ino),
@@ -167,6 +167,21 @@ impl Inherited {
         Self { bits, inodes }
     }
 
+    /// What others hold of `t`.
+    fn held(t: &Tables) -> Self {
+        fn shared<T>(slot: &Option<Arc<T>>) -> bool {
+            slot.as_ref()
+                .is_some_and(|held| Arc::strong_count(held) > 1)
+        }
+        let inodes = t.inodes.len();
+        let mut bits = alloc::vec![0; (inodes + t.objects.len()).div_ceil(64)];
+        let held = t.inodes.iter().map(shared);
+        for (at, held) in held.chain(t.objects.iter().map(shared)).enumerate() {
+            bits[at / 64] |= u64::from(held) << (at % 64);
+        }
+        Self { bits, inodes }
+    }
+
     /// Whether `held` was one of them, which it is no more.
     fn take(&mut self, held: Held) -> bool {
         let at = match held {
@@ -196,8 +211,8 @@ const COPY: u64 = 3;
 /// Limits wait beside the tables: descriptors ([`FD_MAX`] at most) from bit
 /// 16, sockets from bit 32.
 const LIMITS: u64 = 4;
-/// It is a template or a copy of one, or left its domain, and has not noted
-/// yet in its own tables what is [`Inherited`].
+/// It is a template or shares its tables with one, and has not noted yet in
+/// tables of its own what is [`Inherited`].
 const INHERITS: u64 = 8;
 
 /// Memory an operation needs to change what other cells share.
@@ -414,23 +429,9 @@ impl Fs {
             self.program = ROOT;
         }
         if was & INHERITS != 0 {
-            self.note_inherited();
-            self.own_bytes = self.own_bytes.max(self.size());
+            t.inherited = Inherited::all(t);
+            t.own_bytes = t.own_bytes.max(t.size());
         }
-    }
-
-    /// Notes in the cell's own tables all it holds as what it
-    /// [inherits](Self::inherit); [`own`](Self::own) does it for tables that
-    /// were shared.
-    pub fn note_inherited(&mut self) {
-        self.shared.set(self.shared.get() & !INHERITS);
-        let t = Arc::make_mut(&mut self.tables);
-        t.inherited = Inherited::all(t);
-    }
-
-    /// Bytes [`note_inherited`](Self::note_inherited) takes.
-    pub fn inherited_cost(&self) -> u64 {
-        Inherited::size(&self.tables)
     }
 
     /// Lets go of the files; how many of their [`blocks`](Tables::blocks)
@@ -594,9 +595,21 @@ impl Fs {
 
     /// What the cell shares now counts until it ends once it copies it, and so
     /// does what it counted for others until now: it is a template, whose
-    /// copies are the same, or leaves its domain.
+    /// copies are the same, or shares its tables with one and left its domain.
     pub fn inherit(&mut self) {
         self.shared.set(self.shared.get() | INHERITS);
+        self.forget_others();
+    }
+
+    /// [`inherit`](Self::inherit) for a cell with tables of its own that left
+    /// its domain, for what others still hold.
+    pub fn inherit_held(&mut self) {
+        let t = Arc::make_mut(&mut self.tables);
+        t.inherited = Inherited::held(t);
+        self.forget_others();
+    }
+
+    fn forget_others(&mut self) {
         if let Some(lent) = &mut self.lent {
             (lent.full, lent.last) = (VecDeque::new(), Vec::new());
             (lent.sure, lent.most) = (0, 0);
@@ -980,6 +993,20 @@ impl Tables {
         self.copies = c;
         self.sharing = sharing;
         Err(Error::NoMemory)
+    }
+
+    /// The cell has something new in the place of `held`: what was there it did
+    /// not get, unless the operation under way copied it and counts it yet.
+    pub(crate) fn is_new(&mut self, held: Held) {
+        if self.sharing.iter().all(|&(at, _)| at != held) {
+            self.inherited.take(held);
+        }
+    }
+
+    /// Bytes [`Fs::inherit_held`] takes, and [`Fs::own`] for a copy of a
+    /// template.
+    pub fn inherited_cost(&self) -> u64 {
+        Inherited::size(self)
     }
 
     /// Bytes a copy of the tables takes, what they refer to not included.
