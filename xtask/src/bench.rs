@@ -1721,17 +1721,22 @@ fn parse_node_line(output: &str) -> Option<(u64, u64)> {
 
 /// The metrics of the `rhizo-node-jit` line of a Node.js `bench-cell`
 /// kernel: Node.js with its JIT, cold and warm, and the changes of
-/// write-or-execute pages in one cold run (change `node-jit`).
+/// write-or-execute pages in one cold run (change `node-jit`). First what
+/// `rhizo-node` says one warm turn read of the memory it gave up (change
+/// `mark-zero-pages`).
 fn parse_node_jit_line(output: &str) -> Vec<(&'static str, &'static str, f64)> {
+    let read = crate::profile::field(output, "rhizo-node", "advice_bytes");
     let field = |key| crate::profile::field(output, "rhizo-node-jit", key);
-    match (field("cold_ns"), field("warm_ns"), field("flips")) {
+    let jit = match (field("cold_ns"), field("warm_ns"), field("flips")) {
         (Some(cold), Some(warm), Some(flips)) => vec![
             ("workload.node_jit_cold_us", "us", cold as f64 / 1000.0),
             ("workload.node_jit_warm_us", "us", warm as f64 / 1000.0),
             ("workload.node_jit_flips", "flips", flips as f64),
         ],
         _ => Vec::new(),
-    }
+    };
+    let read = read.map(|n| ("workload.node_advice_bytes", "bytes", n as f64));
+    read.into_iter().chain(jit).collect()
 }
 
 /// The module metrics the packages' kernel prints after numpy's (task 5.1
@@ -5003,6 +5008,10 @@ mod tests {
         );
         assert_eq!(parse_node_line(jit), Some((9, 4)), "the jitless line");
         assert!(parse_node_jit_line("rhizo-node cold_ns=9 warm_ns=4\n").is_empty());
+        assert_eq!(
+            parse_node_jit_line("rhizo-node cold_ns=9 warm_ns=4 advice_bytes=4096\n"),
+            vec![("workload.node_advice_bytes", "bytes", 4096.0)]
+        );
     }
 
     #[test]
