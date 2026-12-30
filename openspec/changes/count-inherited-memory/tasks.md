@@ -32,6 +32,8 @@ reason the proposal gives; the pull request shows both results.
 
 - [x] 3.1 File blocks a copy holds go through a pot (D7). Verify the host tests `a_shared_block_is_set_aside_once_for_each_other_holder` (a property), `two_at_once_take_a_shared_block_once`, `a_block_two_give_up_at_once_is_kept_once` and `a_block_two_write_at_once_is_copied_once`, and the in-kernel `files_a_copy_still_holds_are_not_set_aside`, `files_copies_write_are_theirs`, `files_of_a_suspended_copy_are_its_own` and `a_cell_that_never_forks_is_never_refused` (done on x86_64; AArch64 is frozen, #867)
 
+- [x] 3.2 A child that runs a program of its parent's files counts the file data its parent counts, as a fork does (D7). Verify the in-kernel `a_child_program_counts_its_parents_files`, `who_deletes_a_file_a_child_program_has` and `a_child_program_without_room_for_its_files`, on 1 and on 4 CPUs (x86_64; AArch64 is frozen, #867)
+
 ## 4. Cost
 
 - [ ] 4.1 `cargo xtask bench --icount-only` on both architectures before and after, with `cell.fork_insns`, `cell.cow_fault` and `cell.fork_touch` in the pull request, and throwaway counts, with a limit and without, of a frame given back, a fork, the end of a cell and `freeze`. No baseline is raised
