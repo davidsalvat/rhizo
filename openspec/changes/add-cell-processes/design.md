@@ -583,10 +583,15 @@ most 1,025 records, under their lock, instead of in the tree.
 
 **What it changes.** `linux-abi` says that a copy's `getpid` differs from its
 source's ("Copies are told apart"), which cannot hold for a lead: both are 1. Task
-6.1 brings that requirement's change. A copy of a lead is told by its generation
-(`/run/rhizo/generation`) and by its pages under `MADV_WIPEONFORK`, not by its
-number. A library that looks only at the number would not notice, so 6.1 also
-checks what those the workloads pack do.
+6.1 brings that requirement's change.
+
+**No copy of a lead before its programs notice it.** With equal numbers a copy is
+told only by its generation (`/run/rhizo/generation`) and by its pages under
+`MADV_WIPEONFORK`. That is not enough: OpenSSL 3.0.13 goes by `getpid` alone.
+Tried natively with a copy made without the C library's hooks: with the same
+number, source and copy drew the same bytes from `RAND_bytes`; with another, they
+did not. So a lead is not forked by the host, frozen as a template or saved until
+this is solved (open question below) and the test of 6.1 passes.
 
 ## D9. Signals, groups and sessions
 
@@ -842,3 +847,12 @@ packed tree (the differential check):
   processes are two cells, so long records that they append to one log could mix,
   where Linux keeps each `write` whole. To be answered before the processes of a
   crew share files (D5).
+- **How does a program notice that its crew was copied?** (D8) Its number is the
+  same, and OpenSSL looks at nothing else. Proposed: `getpid` alone answers a
+  number never given before in each process of a copy, as in every copy today,
+  while each keeps the one it is known by. `kill`, `wait4`, groups and `getppid`
+  use the known one, so `$!` and a pid file hold; `kill` and `tgkill` take the new
+  one too, so a program can signal itself. What it costs: a program that compares
+  `getpid` with a number it kept before the copy sees two, as in a copy today. The
+  other way is to refuse copies of a lead, which leaves out the agents that run a
+  shell. To be decided before 6.1.
