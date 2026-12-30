@@ -1094,8 +1094,7 @@ change meanwhile, as every change is the host's. One short step puts it in
 place. Those that wait enter it in parts, the lock let go in between; the
 scheduler's queues stay the truth, so one that left meanwhile is not found,
 and a CPU with none entered yet goes by turns. It goes back to round robin
-only when nothing has needed weights for a while, so that a cell cannot make
-it build over and over.
+only when nothing has needed weights for a while.
 
 **Without memory** a change is refused, as today. An end needs none, but for a
 promoted child that comes to be a domain: that one keeps its place in the old
@@ -1103,7 +1102,7 @@ domain and is tried again.
 
 **Checked** against the shares computed from the whole tree after each change
 (a property test), by the counts of spawn, end, move and switch, and by tests
-that a cell gains nothing by changing the tree at each slice.
+that the parts hold while the tree changes at each slice.
 
 ## Alternatives
 
