@@ -288,10 +288,6 @@ impl Host {
             &[],
             start_random(),
         );
-        if cell.is_err() && limited {
-            used.gave_up_files(parent.fs.blocks());
-            memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));
-        }
         let made = cell.map(|mut cell| {
             // It sees what its parent sees of the CPU (design D2 of
             // `add-cpu-profile`).
@@ -305,6 +301,12 @@ impl Host {
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
+        if limited && !matches!(made, Ok((_, Some(_), ..))) {
+            used.gave_up_files(parent.fs.blocks());
+        }
+        if made.is_err() && limited {
+            memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));
+        }
         self.requeue(parent, wake);
         let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
         let refused = files.is_none();
@@ -444,14 +446,15 @@ impl Host {
 }
 
 /// The file blocks `live` counts, by its heap: what else it counts there is
-/// known, so it is not taken for blocks.
+/// known, so it is not taken for blocks. A part of one counts as one.
 fn blocks_counted(live: &Live) -> u64 {
     let fs = &live.fs;
     let names = fs.names().saturating_sub(fs.uncounted());
     let other = live.frames.queues() + fs.own_bytes() + fs.lent() + names;
     // Each with its slot in its file's list.
-    let counted = live.frames.heap().saturating_sub(other) / (FRAME_SIZE + rhizo_fs::SLOT_COST);
-    counted.min(fs.blocks())
+    let counted = live.frames.heap().saturating_sub(other);
+    let blocks = counted.div_ceil(FRAME_SIZE + rhizo_fs::SLOT_COST);
+    blocks.min(fs.blocks())
 }
 
 /// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes

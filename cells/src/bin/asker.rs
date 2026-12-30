@@ -685,6 +685,18 @@ fn asker_in(k: usize, role: &[u8], label: &[u8], mib: u64) {
     line(b"program", ask(k, SPAWN, p.get(), &[]).0);
 }
 
+fn write_data() {
+    static DATA: [u8; 4096] = [7; 4096];
+    let path = c"/data".as_ptr() as usize;
+    let fd = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR | 0x40, 0o600, 0, 0]);
+    check(fd >= 0, "make a file");
+    for _ in 0..512 {
+        let wrote = write(fd as usize, &DATA);
+        check(wrote == DATA.len() as isize, "room for it");
+    }
+    syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+}
+
 fn unlink_data() -> isize {
     let path = c"/data".as_ptr() as usize;
     syscall(UNLINKAT, [AT_FDCWD, path, 0, 0, 0, 0])
@@ -694,19 +706,10 @@ fn unlink_data() -> isize {
 /// child with the MiB its first says, in the role its third names, and
 /// deletes the file, unless a fourth has it kept.
 fn rounds() -> i32 {
-    const MOST: usize = 2 << 20;
-    static DATA: [u8; 4096] = [7; 4096];
     let number = |n: usize| arg(n).map_or(0, rhizo_cells::number);
     let k = kernel_now();
     for n in 0..number(3) as u8 {
-        let made = [AT_FDCWD, c"/data".as_ptr() as usize, O_RDWR | 0x40, 0o600];
-        let fd = syscall(nr::OPENAT, [made[0], made[1], made[2], made[3], 0, 0]);
-        check(fd >= 0, "make a file");
-        for _ in 0..MOST / DATA.len() {
-            let wrote = write(fd as usize, &DATA);
-            check(wrote == DATA.len() as isize, "room for it");
-        }
-        syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        write_data();
         asker_in(
             k,
             arg(4).unwrap_or(b"stays"),
@@ -735,6 +738,49 @@ fn drops() -> ! {
     }
     check(unlink_data() == 0, "delete it");
     print(b"dropped\n");
+    stays()
+}
+
+/// Writes 2 MiB to `/data`, then asks for a child that runs this program each
+/// time it is woken: three times as it should be, three times each with more
+/// descendants than it may have, with rights it does not hold on a channel, and
+/// with two things under one label, and then as it should be again.
+fn late() -> ! {
+    let k = kernel_now();
+    let (_, ends, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+    write_data();
+    print(b"wrote\n");
+    for n in 0.. {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let (cells, pass, up) = match n / 3 {
+            1 => (99, None, false),
+            2 => (0, Some(!0), false),
+            3 => (0, Some(SEND), true),
+            _ => (0, None, false),
+        };
+        let mut p = Payload::new();
+        p.u8(2)
+            .bytes(b"/asker")
+            .u32(2)
+            .bytes(b"asker")
+            .bytes(b"stays");
+        p.bytes(b"late")
+            .u64(4 << 20)
+            .u64(u64::MAX)
+            .u32(4)
+            .u32(cells);
+        // As `child` has them, to the handles passed.
+        p.u8(0).u8(0).u8(0).u8(0).u32(pass.is_some() as u32);
+        if let Some(rights) = pass {
+            p.u8(0).u8(0).u16(rights).bytes(b"one");
+        }
+        match up {
+            true => p.u8(1).u16(SEND | RECEIVE).bytes(b"one"),
+            false => p.u8(0),
+        };
+        let fds = &ends[..pass.is_some() as usize];
+        line(b"program", ask(k, SPAWN, p.get(), fds).0);
+    }
     stays()
 }
 
@@ -2031,6 +2077,7 @@ fn main() -> i32 {
         Some(b"rounds") => rounds(),
         Some(b"stays") => stays(),
         Some(b"drops") => drops(),
+        Some(b"late") => late(),
         Some(b"parents") => parents(),
         Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),

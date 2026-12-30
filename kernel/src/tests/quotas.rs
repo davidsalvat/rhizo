@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_child_program_counts_its_parents_files),
     ktest_case!(who_deletes_a_file_a_child_program_has),
     ktest_case!(a_child_program_without_room_for_its_files),
+    ktest_case!(a_child_program_refused_late_changes_nothing),
     ktest_case!(file_holes_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
@@ -599,7 +600,8 @@ fn maker(host: &mut Host, argv: &[&[u8]], memory: u64) -> u32 {
         ..Quota::DEFAULT
     };
     assert!(host.set_limits(id, quota, 8));
-    host.grant_kernel(id, rhizo_control::cell::kernel::SPAWN)
+    use rhizo_control::cell::kernel;
+    host.grant_kernel(id, kernel::SPAWN | kernel::CHANNEL)
         .expect("kernel endpoint");
     id
 }
@@ -733,6 +735,64 @@ fn a_child_program_without_room_for_its_files() {
         Some(&b"program 12\nprogram 0\nparent\n"[..])
     );
     counted_is_taken(&mut host, free, 16 << 20, "a child of the child");
+}
+
+/// A child refused once its program is loaded changes nothing: for want of
+/// the kernel's own memory, by the tree, for a handle it is passed and for its
+/// channel. The next one, with room, is made.
+fn a_child_program_refused_late_changes_nothing() {
+    use super::images::{take_reserve, without_free_frames};
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    let id = maker(&mut host, &[b"asker", b"late"], LIMIT);
+    until_said(&mut host, id, b"wrote\n");
+    let goes_on = |host: &mut Host| {
+        while !host.asleep(id) {
+            assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+            host.step();
+        }
+    };
+    goes_on(&mut host);
+    let holds = |host: &mut Host| {
+        let pot = host.file_pot(id).map_or(0, |p| p.1);
+        let counts = host.charged_frames(id).expect("live");
+        (counts, pot, memory::RESERVE.promised())
+    };
+    let was = holds(&mut host);
+    assert_eq!(was.1, 0);
+    // Three times: the first may grow the kernel's tables.
+    let refused = |host: &mut Host, step: &str| {
+        let mut free = 0;
+        for n in 0..3 {
+            assert!(host.wake(id));
+            goes_on(host);
+            assert_eq!(host.tree().children(id).count(), 0, "{step}");
+            assert_eq!(holds(host), was, "{step}");
+            let now = memory::free_bytes();
+            assert!(n < 2 || now >= free, "{step}: {free} free, then {now}");
+            free = now;
+        }
+    };
+    without_free_frames(|| {
+        let whole = memory::reserve_left();
+        let mut taken = Vec::with_capacity(whole as usize);
+        take_reserve(&mut taken, whole / 4);
+        refused(&mut host, "without the kernel's memory");
+        for frame in taken {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+    });
+    let said = host.output(id).map_or(0, <[u8]>::len);
+    refused(&mut host, "by the tree");
+    refused(&mut host, "for a handle");
+    refused(&mut host, "for its channel");
+    assert!(host.wake(id));
+    goes_on(&mut host);
+    let out = "program 122\n".repeat(3) + &"program 13\n".repeat(3) + &"program 17\n".repeat(3);
+    let said = &host.output(id).expect("live")[said..];
+    assert_eq!(said, (out + "program 0\n").as_bytes());
+    let child = host.tree().children(id).next().expect("a child");
+    assert!(host.charged_frames(child) >= Some(512), "it holds the file");
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and
