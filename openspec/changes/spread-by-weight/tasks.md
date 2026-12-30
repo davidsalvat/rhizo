@@ -5,7 +5,7 @@
 - [x] 1.3 Cells that do not divide evenly take turns; host tests `cells_that_do_not_divide_evenly_take_turns`, `a_lag_does_not_go_round`, `time_without_work_does_not_count`
 - [x] 1.4 CPU sets, caps and threads on several CPUs; host tests `cells_spread_within_their_sets`, `a_cell_that_a_cap_holds_does_not_weigh`, `a_cell_on_several_cpus_counts_once`
 - [x] 1.5 A CPU looks after each 0.5 ms it ran; host tests `a_cell_that_wakes_beside_a_heavy_one_runs_soon`, `light_cells_do_not_wait_behind_a_heavy_one`, `sleepers_do_not_drive_others_about`, `a_pair_that_wakes_each_other_stays_together`
-- [x] 1.6 One domain alone goes by the length of the queues; host tests `the_cells_of_one_domain_fill_the_queues_evenly`, `one_domain_or_two_over_and_over_buys_nothing`
+- [x] 1.6 One domain alone goes by the length of the queues; host tests `the_cells_of_one_domain_fill_the_queues_evenly`, `one_domain_or_two_over_and_over_buys_nothing`, `cells_made_as_roots_take_nothing_from_those_that_stay`
 - [x] 1.7 The bounds of the wait; host tests `no_root_waits_more_than_eight_slices`, `a_crowd_of_roots_waits_no_longer_than_a_few`, `waits_grow_no_longer`
 - [ ] 1.8 `cargo xtask bench --icount-only`: `cell.switch_domains_insns` and `cell.switch_insns` no higher; `cell.wake` by weight and `density.wake_p99_us` on real machines, paired with main
 - [ ] 1.9 `cargo xtask check`; the in-kernel tests on 1 and 4 CPUs

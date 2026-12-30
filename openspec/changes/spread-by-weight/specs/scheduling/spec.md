@@ -8,8 +8,8 @@ end of its CPU's queue unless that queue holds more cells than the shortest one;
 then to the end of the shortest. A new, resumed or forked cell SHALL join the
 shortest queue (the lowest-numbered CPU on ties). A sleeper whose time has come
 SHALL join the queue of the CPU that finds it. While cells share the CPUs by
-weight and more than one domain has work, queues SHALL be filled by weight
-instead ("Queues filled by weight").
+weight, queues SHALL be filled by weight instead ("Queues filled by weight"),
+until one domain alone has had work for 100 ms of CPU time.
 
 #### Scenario: Nobody starves
 - **WHEN** in every round each CPU takes a cell and gives it back, in any order
@@ -18,8 +18,9 @@ instead ("Queues filled by weight").
 ## ADDED Requirements
 
 ### Requirement: Queues filled by weight
-While cells of more than one domain share the CPUs by weight, a new, resumed or forked cell SHALL join
-the queue of the CPU, of those it may use, with the least weight. One that goes
+While cells of more than one domain share the CPUs by weight, a new, resumed or
+forked cell SHALL join the queue of the CPU, of those it may use, with the least
+weight. One that goes
 back or wakes SHALL go to another CPU only where that has much less weight, or
 gave more CPU time for a weight. What it is owed SHALL go along. A CPU SHALL not
 idle while a cell that may run there waits.
@@ -34,7 +35,11 @@ idle while a cell that may run there waits.
 
 #### Scenario: One domain or two, over and over
 - **WHEN** a second domain gets work and leaves it, over and over, beside one whose cells always have work
-- **THEN** it gets no more than its part, and no cell of the other gets more, or waits longer, than under the more favourable, or the less favourable, of the two ways to fill the queues
+- **THEN** it gets no more than its part, and no cell of the other gets more than its due without it or than the length of the queues gives it, or waits longer than under the less favourable of the two ways to fill the queues
+
+#### Scenario: Cells made as roots
+- **WHEN** cells of a domain end once they ran, and each is followed by another that is a root of its own until it is put into the domain
+- **THEN** those of the domain that stay get their due
 
 #### Scenario: A light cell beside a heavy one
 - **WHEN** light cells that run for microseconds or milliseconds and sleep always wake on the CPU of a cell of a hundred times their weight, on four or eight CPUs

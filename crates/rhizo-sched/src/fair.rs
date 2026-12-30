@@ -748,8 +748,8 @@ pub trait Share {
 
     /// Whether the entry known by `key`, that `cpu` ran last, goes where the
     /// load is less ([`after`](Self::after)): while another domain than its
-    /// own has work. The cells of one domain alone go by the length of the
-    /// queues.
+    /// own has work, and for a while after. The cells of one domain alone go by
+    /// the length of the queues.
     fn spreads(&self, _cpu: usize, _key: u32) -> bool {
         false
     }
@@ -936,8 +936,12 @@ pub struct Fair {
     longest: u64,
     /// How many domains have a cell with work.
     working: usize,
+    /// The CPU time given since a second domain had work: [`ALONE_NS`] at
+    /// most.
+    alone: u64,
     /// After how much time that a CPU ran a cell that goes back does not
-    /// simply stay: [`LOOK_NS`], and always while one domain alone has work.
+    /// simply stay: [`LOOK_NS`], and always while one domain has had work
+    /// alone for [`ALONE_NS`].
     look_ns: u64,
     /// Set by every change of the tables: the queues are learnt again.
     dirty: bool,
@@ -969,6 +973,7 @@ impl Share for Fair {
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
             longest: 0,
             working: 0,
+            alone: ALONE_NS,
             look_ns: 0,
             dirty: true,
             spare: Vec::new(),
@@ -1046,7 +1051,7 @@ impl Share for Fair {
                 self.part_out(d);
             }
         }
-        self.look_ns = if self.working > 1 { LOOK_NS } else { 0 };
+        self.lone(0);
         // Also where a domain left and no other's part changed.
         for clock in &mut self.clocks {
             clock.set_load(clock.load);
@@ -1154,7 +1159,7 @@ impl Share for Fair {
             return false;
         };
         let own = &self.domains[self.cells[i].dom as usize];
-        self.working > usize::from(own.busy != 0)
+        self.look_ns != 0 || self.working > usize::from(own.busy != 0)
     }
 
     fn after(&mut self, cpu: usize, key: u32, allowed: u64) -> (usize, bool) {
@@ -1217,6 +1222,7 @@ impl Share for Fair {
         let Some(i) = self.cell_of(cpu, key) else {
             return false;
         };
+        self.lone(self.clocks[cpu].ran / LOOK_NS * LOOK_NS + ns);
         self.clocks[cpu].ran %= LOOK_NS;
         self.charge_at(i, cpu, ns);
         let m = &self.cells[i];
@@ -1281,6 +1287,10 @@ const LOOKS: usize = 64;
 /// not pay for a look each time, nor change CPU each time.
 /// A power of two, some 0.5 ms.
 const LOOK_NS: u64 = 1 << 19;
+
+/// After how much CPU time that one domain alone had work its cells go by the
+/// length of the queues.
+const ALONE_NS: u64 = 100_000_000;
 
 impl Fair {
     /// How many cells it knows.
@@ -1929,6 +1939,19 @@ impl Fair {
         }
     }
 
+    /// How long one domain has had work alone, `ns` later: whether by weight
+    /// or by the length of the queues. Not at once, as the cells of one that
+    /// comes and goes would find the queues filled by one rule under the
+    /// other, over and over.
+    #[inline]
+    fn lone(&mut self, ns: u64) {
+        self.alone = match self.working {
+            0 | 1 => (self.alone + ns).min(ALONE_NS),
+            _ => 0,
+        };
+        self.look_ns = if self.alone < ALONE_NS { LOOK_NS } else { 0 };
+    }
+
     /// The cell at `i` counted on `from` and counts on `to`.
     #[inline(never)]
     fn recount(&mut self, i: usize, from: u32, to: u32) {
@@ -1946,7 +1969,7 @@ impl Fair {
             dom.add(to, share);
         }
         self.working = self.working + usize::from(dom.busy != 0) - usize::from(had);
-        self.look_ns = if self.working > 1 { LOOK_NS } else { 0 };
+        self.lone(0);
         self.part_out(d);
     }
 
@@ -4000,6 +4023,17 @@ mod fair_shares {
         }
     }
 
+    /// Numbers below the one asked for, the same ones each time.
+    fn dice() -> impl FnMut(u64) -> u64 {
+        let mut x = 1u64;
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        }
+    }
+
     /// What the longest waits are now, so that they grow no more unseen: in
     /// the worst mix that a search found, in which cells of one domain wait
     /// for another of their own, and in any thousand mixes.
@@ -4016,13 +4050,7 @@ mod fair_shares {
         ];
         let seen = by_weight(4, &[177, 8773], &cells, 6000, 13808416148659754311);
         assert!(seen.wait <= 8.0 && seen.least >= 0.9, "{seen:?}");
-        let mut x = 1u64;
-        let mut below = |n: u64| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x % n
-        };
+        let mut below = dice();
         for i in 0..1000 {
             let cpus = 2 + below(7) as usize;
             let top = [1, 3, 30, 10_000][i % 4];
@@ -4160,13 +4188,81 @@ mod fair_shares {
         s.place(9);
         let uneven = (300..600).filter(|i| round(&mut s, i * SLICE_NS) > 1);
         assert!(uneven.count() > 150, "by weight");
+        assert!(s.remove(9).is_some());
+        (600..700).for_each(|i| _ = round(&mut s, i * SLICE_NS));
+        for i in 700..900 {
+            assert!(round(&mut s, i * SLICE_NS) <= 1, "alone again");
+        }
+    }
+
+    /// A crowd of one domain on four CPUs, four that stay and eight that the
+    /// first CPU's host ends once they ran, each followed by another that is a
+    /// root of its own until the host puts it into the domain: a second domain
+    /// with work for a moment, over and over. Those that stay lose nothing by
+    /// it.
+    #[test]
+    fn cells_made_as_roots_take_nothing_from_those_that_stay() {
+        const CPUS: usize = 4;
+        let mut s: Scheduler<u32, Fair> = Scheduler::fair(CPUS);
+        // Of equal weight, but for a tenth.
+        let share = |k: u32| if k < 4 { WHOLE / 9 } else { WHOLE / 72 * 5 };
+        let mut live: Vec<u32> = (0..12).collect();
+        for &k in &live {
+            s.shares().set_cell(k, 0, share(k) / 2, Vec::new());
+            s.place(k);
+        }
+        let (mut ran, mut joins, mut next) = (Vec::new(), None::<u32>, 12);
+        let mut ends = [(0u64, 0u64, None::<u32>); CPUS];
+        let (mut stay, mut all) = (0, 0);
+        let mut below = dice();
+        for _ in 0..20_000 {
+            let c = (0..CPUS).min_by_key(|&c| ends[c].0).expect("a CPU");
+            let (now, ns, who) = ends[c];
+            if let Some(k) = who {
+                all += ns;
+                stay += if k < 4 { ns } else { 0 };
+                s.requeue_charged(c, k, || (ns, now));
+                ran.extend((k >= 4).then_some(k));
+            }
+            ran.retain(|k| live.contains(k));
+            let mut host = false;
+            if c == 0
+                && let Some(k) = joins.take()
+            {
+                s.shares().set_cell(k, 0, share(k) / 2, Vec::new());
+                s.shares().retain(|k| live.contains(&k));
+                host = true;
+            } else if c == 0 && !ran.is_empty() {
+                let k = ran.remove(0);
+                if s.remove(k).is_none() {
+                    let on = ends.iter_mut().find(|e| e.2 == Some(k));
+                    on.expect("runs").2 = None;
+                }
+                live.retain(|&l| l != k);
+                live.push(next);
+                s.shares().set_cell(next, next, WHOLE, Vec::new());
+                s.shares().retain(|k| live.contains(&k));
+                s.place(next);
+                (joins, next, host) = (Some(next), next + 1, true);
+            }
+            ends[c] = match host {
+                true => (now + below(SLICE_NS / 2) + 1, 0, None),
+                false => {
+                    let ns = SLICE_NS / 2 + below(SLICE_NS);
+                    (now + ns, ns, s.next(c, now))
+                }
+            };
+        }
+        // A little less than four of nine parts, as the last are roots at first.
+        assert!(9 * stay > 4 * all * 9 / 10, "{stay} of {all}");
     }
 
     /// A crowd of one domain, one of them heavy, goes by the length of the
     /// queues while alone and by weight while another domain has work. That
     /// one comes and goes over and over: it gets no more than its part of the
-    /// time, and no cell of the crowd gets more, or waits longer, than under
-    /// the better, or the worse, of the two rules.
+    /// time, and no cell of the crowd gets more than its due without it or
+    /// than the length of the queues gives it, or waits longer than under the
+    /// worse of the two rules.
     #[test]
     fn one_domain_or_two_over_and_over_buys_nothing() {
         const CROWD: usize = 9;
@@ -4191,9 +4287,9 @@ mod fair_shares {
             let case = std::format!("{habit:?}: {:?} {:?}", seen.got, seen.turn);
             assert!(seen.got[CROWD] <= 0.4 * 1.05, "{case}");
             // The heavy one, and the longest of the others.
-            for of in [0..1, 1..CROWD] {
+            for (of, due) in [(0..1, 1.0), (1..CROWD, 0.125)] {
                 let most = |v: &[f64]| v[of.clone()].iter().copied().fold(0.0, f64::max);
-                let got = most(&alone.got).max(most(&both.got));
+                let got = most(&alone.got).max(due);
                 let turn = most(&alone.turn).max(most(&both.turn));
                 assert!(most(&seen.got) <= 1.05 * got, "{got}: {case}");
                 assert!(most(&seen.turn) <= turn + 1.0, "{turn}: {case}");

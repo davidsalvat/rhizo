@@ -42,8 +42,12 @@ than a sixth of the load, two of a domain at most are too heavy to go.
 **One domain alone.** While no other domain has work, cells go by the length of
 the queues, as in round robin: this change shares between domains. Any other
 domain's first cell with work brings the rules above, its last one's sleep ends
-them, and what each cell is owed stays as it was both times. So a domain that
-comes and goes gets no more than its part.
+them, 100 ms of CPU time later, and what each cell is owed stays as it was both
+times. Not at once: a new cell is a root until it is put under its parent, so a
+domain whose cells make others would go from one rule to the other at each of
+them. The queues filled by one are uneven to the other, and those that stay lost
+time to the new ones (`cells_made_as_roots_take_nothing_from_those_that_stay`).
+So a domain that comes and goes gets no more than its part.
 
 An idle CPU needs no rule: it takes a waiting cell from any queue itself, as it
 does in round robin. So no CPU idles while a cell that may run there waits.
