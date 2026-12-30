@@ -13,7 +13,7 @@ use rhizo_cell::args::{Args, ArgsError};
 use rhizo_cell::elf::{Aux, ElfError, Machine};
 use rhizo_cell::space::Frames;
 use rhizo_cell::{Cell, memory};
-use rhizo_fs::HeldFile;
+use rhizo_fs::{Files, HeldFile};
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::EntryFormat;
 
@@ -120,8 +120,8 @@ pub(crate) fn execve<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Ke
             end_call(cell, e, was_cut)
         }
     };
-    if cx.fs.has_released() {
-        for h in cx.fs.take_released() {
+    if cx.fs.look(|t| t.has_released()) {
+        for h in cx.fs.on(|t| t.take_released()) {
             cx.net.net().release(h);
         }
     }
@@ -181,21 +181,21 @@ fn begin<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     let mut path = files::path(cx, from.path)?;
     let mut file = if path.is_empty() && from.flags & files::AT_EMPTY_PATH != 0 {
         path = format!("/dev/fd/{}", from.dir as u32).into_bytes();
-        opened(cx.fs.held_fd(from.dir as u32))?
+        opened(cx.fs.look(|t| t.held_fd(from.dir as u32)))?
     } else {
         let dir = files::dirfd(from.dir)?;
         let is_link = |s: rhizo_fs::Stat| s.kind == rhizo_fs::Kind::Link;
         if from.flags & files::AT_SYMLINK_NOFOLLOW != 0
-            && cx.fs.lstat(dir, &path).is_ok_and(is_link)
+            && cx.fs.look(|t| t.lstat(dir, &path)).is_ok_and(is_link)
         {
             return Err(files::err(rhizo_fs::Error::Loop));
         }
-        opened(cx.fs.held_file(dir, &path))?
+        opened(cx.fs.look(|t| t.held_file(dir, &path)))?
     };
     let mut script = Vec::new();
     if let Some(line) = file.page(0).bytes().strip_prefix(b"#!") {
         let (interp, arg) = first_line(line).ok_or(-ENOEXEC)?;
-        file = opened(cx.fs.held_file(None, &interp))?;
+        file = opened(cx.fs.look(|t| t.held_file(None, &interp)))?;
         if file.page(0).bytes().starts_with(b"#!") {
             return Err(-ENOEXEC);
         }
@@ -206,16 +206,16 @@ fn begin<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     if !cx.store(HELD_BYTES) {
         return Err(-ENOMEM);
     }
-    let loading =
-        Loading::new::<F>(cx.fs, file, machine, cx.mem, cx.frames).and_then(|l| {
-            match l.load.layout().pc {
-                pc if pc < rhizo_cell::USER_END => Ok(l),
-                pc => {
-                    l.load.give_up::<F>(cx.mem, cx.frames);
-                    Err(ElfError::BadEntry(pc).into())
-                }
+    let open = |path: &[u8]| cx.fs.look(|t| t.held_file(None, path));
+    let loading = Loading::new::<F>(open, file, machine, cx.mem, cx.frames).and_then(|l| {
+        match l.load.layout().pc {
+            pc if pc < rhizo_cell::USER_END => Ok(l),
+            pc => {
+                l.load.give_up::<F>(cx.mem, cx.frames);
+                Err(ElfError::BadEntry(pc).into())
             }
-        });
+        }
+    });
     let loading = loading.map_err(|e| {
         cx.frames.credit(HELD_BYTES);
         e.errno()
@@ -270,7 +270,7 @@ fn change_files<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M,
     main: &HeldFile,
 ) -> Result<(), i64> {
     if cx.fs.is_shared() {
-        if !cx.fs.has_cloexec() {
+        if !cx.fs.look(|t| t.has_cloexec()) {
             return cx.fs.exec(main).map_err(files::err);
         }
         if !cx.own_tables() {
