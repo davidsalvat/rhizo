@@ -547,10 +547,26 @@ pub fn set_aside_step(bytes: u64, spare: bool) -> bool {
             let held = ASIDE[cpu::index()].swap(count, Ordering::Relaxed);
             debug_assert_eq!(held, 0, "set aside before");
         }
+        #[cfg(feature = "ktest")]
+        if !fits && spare {
+            let has = |a: &AtomicU64| a.load(Ordering::Relaxed) > 0;
+            let holders = ASIDE.iter().zip(&TAKEN).filter(|(a, t)| has(a) || has(t));
+            HOLDERS.fetch_min(holders.count() as u64, Ordering::Relaxed);
+        }
         fits
     })
     .unwrap_or(false)
 }
+
+/// The frames a test has on each CPU of those [`set_aside_step`] gave it, by
+/// its own count, kept under the allocator's lock.
+#[cfg(feature = "ktest")]
+pub static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// The fewest CPUs that had frames set aside or [`TAKEN`] as
+/// [`set_aside_step`] refused one the kernel's reserve.
+#[cfg(feature = "ktest")]
+pub static HOLDERS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The copy this CPU [set memory aside](set_aside) for is made, or not:
 /// what it did not take goes back.

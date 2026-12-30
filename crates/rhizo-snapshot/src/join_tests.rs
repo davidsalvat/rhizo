@@ -112,6 +112,7 @@ fn neighbours<F: EntryFormat>(
         frames,
         |_, _, _| {},
         true,
+        0,
     );
     space::destroy(pt, mem, frames);
     (snap, run[0])
