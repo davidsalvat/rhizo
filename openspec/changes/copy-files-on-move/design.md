@@ -4,11 +4,12 @@
 
 What the cell shares with other cells of its files: its tables, the records of
 files and directories, blocks, and the objects behind its descriptors. Not
-public files, nor what a template holds, there or ended (`keep-template-files`):
-that stays shared until the last copy lets go of it, wherever the copy is. A
+public files, nor what a template holds, there or ended (`keep-template-files`,
+`keep-template-directories`, `keep-template-objects`): that stays shared until the last copy lets go of it, wherever the copy is. A
 block is found in a template by its file's number, its place and its address. If
 the template is gone and nothing of it was kept, nothing is found and the block
-is copied.
+is copied. A cell that changed no file since it was made of a template, or new,
+shares its tables with it too, and copies nothing.
 
 So a copy of a template copies only what it shares with its own forks, and the
 parts of D2 matter for forks. Of a cell and its fork that both leave, the first
@@ -63,14 +64,28 @@ audit says so, as for pages.
 
 ## D4. Moves asked for
 
-The host's placement of one cell copies whole. A move of a subtree (`reparent`,
-and a cell's own request to promote a child) is checked and its memory set aside
-before anything changes. Without the memory nothing moves, and who asked gets
-the error. Then a walk copies in parts, and the subtree joins its new place when
-all is copied. The answer comes then.
+The host's placement of a cell, a move of a subtree (`reparent`) and a cell's
+own request to promote a child copy files where they copy pages: whole, and at
+the cost of whoever asked. A walk does it in parts later (D5). The move is
+checked before anything is copied. Files come after the pages of the whole
+subtree.
 
-The subtree is sealed and stands still meanwhile, under the rules of the other
-walks (D1 and D5 of `tree-in-parts`):
+A cell with a limit has the memory for its blocks set aside. For one without,
+the kernel counts the blocks first and refuses the move if they do not all fit.
+
+All of the subtree moves, or nothing: refused for want of memory at any file of
+any cell, every cell stays in its place, with its parent and its limits, and who
+asked gets the error. What was copied by then stays the cell's own, as pages do,
+and counts for it as if it had written there; the names of a directory it copied
+count at its next change there.
+
+## D5. Moves in parts
+
+A move is to copy in parts as an end does. A walk that does so
+has to answer whoever asked when it ends, which the control
+kernel can do once its loop goes on with walks (task 3.5 of `tree-in-parts`). The
+subtree is then sealed and stands still, under the rules of the other walks (D1
+and D5 there):
 
 - A kill wins, whether of the subtree, of a cell of it, or of a cell above. So
   does a deadline that falls due. What was set aside goes back.

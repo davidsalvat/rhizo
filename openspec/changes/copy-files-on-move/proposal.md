@@ -9,7 +9,7 @@ follow the same rule.
 
 - A cell that joins another domain takes copies of its files, as of its pages:
   when its parent's end promotes it, and when the host or a cell moves it.
-- At an end by parts, and in a move of a subtree, the copies go in parts.
+- At an end by parts, and later in a move of a subtree, the copies go in parts.
 
 ## Impact
 

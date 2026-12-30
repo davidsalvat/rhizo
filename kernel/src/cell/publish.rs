@@ -216,8 +216,9 @@ impl Host {
         self.unshare_all(&mut [id], whose, |_| Ok(())).is_ok()
     }
 
-    /// Gives every cell of `id`'s subtree private copies of what it shares
-    /// before the subtree moves into another domain (design D21), at the cost
+    /// Gives every cell of `id`'s subtree private copies of the pages it
+    /// shares, and then of its files (change `copy-files-on-move`), before the
+    /// subtree moves into another domain (design D21), at the cost
     /// of `by`, who asked. Refused before anything is copied if one of them,
     /// or memory, cannot hold its copies, or if `ready`, asked only if there
     /// is something to copy, refuses (design D6 of `count-inherited-memory`).
@@ -229,7 +230,12 @@ impl Host {
     ) -> Result<(), CapError> {
         let mut cells = self.tree.get().subtree(id)?;
         let whose = self.needs_of(by);
-        self.at_cost_of(by, |h| h.unshare_all(&mut cells, whose, ready))
+        self.at_cost_of(by, |h| {
+            h.unshare_all(&mut cells, whose, ready)?;
+            let cells = h.tree.get().subtree(id)?;
+            let own = cells.iter().all(|&id| h.own_all_files(id));
+            own.then_some(()).ok_or(CapError::NoMemory)
+        })
     }
 
     /// [`unshare_subtree`](Self::unshare_subtree) of `cells`, whose list it
