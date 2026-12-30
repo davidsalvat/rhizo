@@ -393,8 +393,11 @@ impl Host {
             Actor::Cell(cell) => cell,
             Actor::Host => id,
         };
-        // While round robin holds, every cell is a root that it suits.
-        let plain = to == HOST && cpus == 0;
+        // A cell without children promoted with its weight whole.
+        let plain = to == HOST
+            && cpus == 0
+            && !change.splits_weight()
+            && crate::cell::shares::plain_as_root(self.tree.get(), id);
         let root = self.tree.get().root_of(id).unwrap_or(HOST);
         // Leaving its domain, its subtree first takes private copies of
         // what it shares there, or the move is refused (design D21).

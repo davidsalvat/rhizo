@@ -33,6 +33,16 @@ fn plain(n: &Node) -> bool {
     even(n) && n.cpus() == 0
 }
 
+/// Whether every node of `tree` is plain, or is once cell `id` is a root
+/// with its weight.
+pub(super) fn plain_as_root(tree: &Tree, id: u32) -> bool {
+    let alone = |n: &Node| n.children() == 0 && tree.standing(n).cpu_max == u32::MAX;
+    tree.iter().all(|n| match n.id() == id {
+        true => alone(n) && n.weight() == WEIGHT_DEFAULT,
+        false => plain(n),
+    })
+}
+
 /// Whether a root placed with `spec` is plain (see [`plain`]).
 pub(super) fn plain_root(spec: &rhizo_cap::Spec) -> bool {
     spec.weight == WEIGHT_DEFAULT && spec.cpu_max == u32::MAX && spec.cpus == 0
@@ -741,6 +751,9 @@ impl Host {
         for id in FIRST..FIRST + n {
             tree.add_root(id, rhizo_cap::Spec::default(), 0)
                 .expect("room for a root");
+        }
+        if self.by_weight {
+            self.reshare_without();
         }
     }
 }
