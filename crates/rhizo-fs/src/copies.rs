@@ -379,27 +379,16 @@ impl Fs {
     /// give up at once may be counted.
     pub fn leave_shared(self) -> (HeldFiles, u64) {
         let shared = self.blocks_shared();
-        let inodes = match Arc::try_unwrap(self.tables) {
-            Ok(tables) => tables.inodes,
-            Err(tables) => tables.inodes.clone(),
+        let held = match Arc::try_unwrap(self.tables) {
+            Ok(tables) => HeldFiles::of(tables.inodes),
+            // What is open on a volume goes while it is attached.
+            Err(tables) if tables.views.is_some() => HeldFiles::of(tables.inodes.clone()),
+            Err(tables) => HeldFiles {
+                tables: Some(tables),
+                ..HeldFiles::default()
+            },
         };
-        let held = |(ino, record): (usize, Option<Arc<Inode>>)| {
-            let mut record = record?;
-            if !matches!(record.node, Node::File(_)) {
-                return None;
-            }
-            if Arc::strong_count(&record) == 1
-                && let Node::File(f) = &mut Arc::make_mut(&mut record).node
-            {
-                for block in &mut f.blocks {
-                    *block = block.take().filter(held_elsewhere);
-                }
-                f.blocks.iter().flatten().next()?;
-            }
-            Some((ino as Ino, record))
-        };
-        let files = inodes.into_iter().enumerate().filter_map(held).collect();
-        (HeldFiles(files), shared)
+        (held, shared)
     }
 
     /// The [`blocks`](Tables::blocks) that others hold too, for one that

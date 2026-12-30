@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(published_pages_come_back_after_a_shortage),
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
+    ktest_case!(a_template_with_many_names_ends),
     ktest_case!(a_template_a_cell_copied_ends),
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
@@ -297,6 +298,52 @@ fn template_dropped_under_two_domains() {
         a_template_ends_before_its_copies(how);
         assert_eq!(memory_balance(), before, "{how:?}: gone with its last copy");
     }
+}
+
+/// Its directories, and the tables they are in, stay as its files do (spec
+/// `isolation`, "Directories of a template that ended").
+fn a_template_with_many_names_ends() {
+    names_written(Shared::Published); // what the kernel keeps from then on
+    let before = memory_balance();
+    for how in [Shared::Published, Shared::Not, Shared::InOneDomain] {
+        let taken = names_written(how);
+        // A node of a directory has 11 names at most.
+        let copied = taken >= NAMES / 11;
+        assert_eq!(copied, how != Shared::InOneDomain, "{how:?}: {taken}");
+        assert_eq!(memory_balance(), before, "{how:?}: gone with its last copy");
+    }
+}
+
+const NAMES: usize = 2000;
+
+/// How many more blocks of the kernel's heap are in use once the last copy of
+/// a template that ended before made a file in a directory of [`NAMES`].
+fn names_written(how: Shared) -> usize {
+    let mut host = Host::new();
+    let template = spawn(&mut host, "idle", &[]);
+    for n in 0..NAMES {
+        assert!(host.write_file(template, alloc::format!("/d/{n}").as_bytes(), b""));
+    }
+    assert!(host.freeze(template));
+    if how == Shared::Published {
+        assert_eq!(host.publish(template, false), Ok(()));
+    }
+    let [a, b] = [0; 2].map(|_| {
+        let id = (host.spawn_from_template(template, true, true)).expect("copy");
+        match how {
+            Shared::InOneDomain => id,
+            _ => elsewhere(&mut host, id),
+        }
+    });
+    assert!(host.drop_template(template));
+    assert!(host.kill(b));
+    let live = crate::heap::stats().live;
+    assert!(host.write_file(a, b"/d/new", b""));
+    let taken = crate::heap::stats().live.saturating_sub(live);
+    let last = alloc::format!("/d/{}", NAMES - 1);
+    assert_eq!(host.read_file(a, last.as_bytes()), Some(Ok(Vec::new())));
+    assert!(host.kill(a));
+    taken
 }
 
 /// What a template and its copies are to each other: only `InOneDomain` are
