@@ -605,6 +605,18 @@ impl Cap {
         }
     }
 
+    /// Its budget is `budget` from `period` on: what it owes until then is
+    /// paid by the old one. Returns the end of its stop so far if that now
+    /// ends sooner.
+    fn set_budget(&mut self, budget: u64, period: u64) -> Option<u64> {
+        self.pay(period);
+        self.budget = budget;
+        // One not stopped stays so until its next charge.
+        let until = self.until?;
+        self.stop();
+        self.until.is_none_or(|u| u < until).then_some(until)
+    }
+
     /// Stops it for as long as it owes a budget or more.
     fn stop(&mut self) {
         let periods = self.used / self.budget.max(1);
@@ -1492,15 +1504,8 @@ impl Fair {
         let at = self.caps.binary_search_by_key(&node, |c| c.node);
         match (cap_ns, at) {
             (Some(budget), Ok(at)) if self.caps[at].budget != budget => {
-                let cap = &mut self.caps[at];
-                cap.pay(now / PERIOD_NS);
-                cap.budget = budget;
-                // One not stopped stays so until its next charge.
-                if let Some(until) = cap.until {
-                    cap.stop();
-                    if cap.until.is_none_or(|u| u < until) {
-                        ends_sooner(&mut self.sooner, until);
-                    }
+                if let Some(until) = self.caps[at].set_budget(budget, now / PERIOD_NS) {
+                    ends_sooner(&mut self.sooner, until);
                 }
             }
             (Some(_), Ok(_)) => {}
@@ -1541,8 +1546,12 @@ impl Fair {
     /// Capped nodes end and cells below them are kept: of each `(from, to,
     /// parts, budget)`, `to`, with a cap of `budget` now, owes an even part,
     /// one of `parts`, of what `from` owes at `now`, or what it owes itself
-    /// if that is more (design D3 of `owe-cap-overrun`). Without memory for
-    /// its record, it owes nothing yet.
+    /// if that is more (design D3 of `owe-cap-overrun`), and pays it by
+    /// `budget` from `now` on: the shares may follow only later. Without
+    /// memory for its record, it owes nothing yet. [`Scheduler::unhold`]
+    /// follows if a `budget` may be more than before.
+    ///
+    /// [`Scheduler::unhold`]: crate::Scheduler::unhold
     pub fn hand_down(&mut self, parts: impl Iterator<Item = (u32, u32, u32, u64)>, now: u64) {
         let (period, known) = (now / PERIOD_NS, self.caps.len());
         for (from, to, parts, budget) in parts {
@@ -1555,12 +1564,18 @@ impl Fair {
             };
             self.caps[from].pay(period);
             let owed = self.caps[from].used / u64::from(parts.max(1));
+            let known = at(&self.caps, to);
+            if let Some(to) = known
+                && let Some(until) = self.caps[to].set_budget(budget, period)
+            {
+                ends_sooner(&mut self.sooner, until);
+            }
             if owed == 0 {
                 continue;
             }
             // Those of one cell come together.
             let last = self.caps.len() - 1;
-            let to = match at(&self.caps, to) {
+            let to = match known {
                 Some(at) => at,
                 None if self.caps[last].node == to => last,
                 None => {
@@ -1582,7 +1597,6 @@ impl Fair {
                 }
             };
             let cap = &mut self.caps[to];
-            cap.pay(period);
             if owed > cap.used {
                 cap.used = owed;
                 cap.stop();
@@ -2658,6 +2672,53 @@ mod fair_shares {
             s.place(id);
             let until = s.remove(id).expect("there").1;
             assert_eq!(until, Some(10 * PERIOD_NS), "half and half");
+        }
+    }
+
+    /// What a kept cell owes, its part of an ended one's debt or its own if
+    /// that is more, it pays by its new cap from the end on, whatever its cap
+    /// was: the new value that comes two periods later changes nothing
+    /// (change `pay-by-the-new-cap`).
+    #[test]
+    fn a_kept_cell_pays_by_its_new_cap() {
+        const B: u64 = PERIOD_NS / 10;
+        const END: u64 = 4 * PERIOD_NS + B;
+        let until = |s: &mut Scheduler<u32, Fair>| {
+            s.place(4);
+            s.remove(4).expect("there").1.map(|at| at / PERIOD_NS)
+        };
+        // Its cap before, what it used up to when, whether it gets a part
+        // of six budgets, and the period it may run in again, if stopped.
+        for (own, ns, at, part, want) in [
+            (B, 0, 0, true, Some(10)),
+            (B / 4, 0, 0, true, Some(10)),
+            (B, B / 2, END, true, Some(10)),
+            (B, B / 2, END, false, None),
+            // Eight budgets left at the end, by its cap before: sixteen now.
+            (B, 12 * B, 2 * PERIOD_NS, true, Some(20)),
+            (B, 12 * B, 2 * PERIOD_NS, false, Some(20)),
+            // Eleven left, by the lower one: twenty-two now, so sooner.
+            (B / 4, 12 * B, 2 * PERIOD_NS, true, Some(26)),
+            (B / 4, 12 * B, 2 * PERIOD_NS, false, Some(26)),
+        ] {
+            let what = (own, ns, at, part);
+            let mut s = owing(B, PERIOD_NS, PERIOD_NS);
+            s.shares().set_cap(4, Some(own), 0);
+            s.shares().set_cap(5, Some(B), 0);
+            s.shares().set_cell(4, 0, WHOLE, alloc::vec![4]);
+            s.charge(0, 4, ns, at);
+            s.place(4); // to sleep until its stop ends, if stopped
+            let from = if part { 7 } else { 5 };
+            s.shares().hand_down([(from, 4, 2, B / 2)].into_iter(), END);
+            s.unhold();
+            s.remove(1);
+            let wakes = s.next_wake().map(|at| at / PERIOD_NS);
+            assert!(wakes <= want, "{what:?}: asleep until {wakes:?}");
+            s.remove(4);
+            assert_eq!(until(&mut s), want, "{what:?}");
+            s.shares().set_cap(4, Some(B / 2), 6 * PERIOD_NS);
+            assert_eq!(s.shares().sooner(), None, "{what:?}");
+            assert_eq!(until(&mut s), want, "{what:?}, with the shares");
         }
     }
 
