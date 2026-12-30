@@ -88,6 +88,12 @@ impl<'a> Templates<'a> {
         self.records.iter().any(|r| Arc::ptr_eq(r, record))
     }
 
+    fn have_object(&self, i: usize, object: &Arc<io::Object>) -> bool {
+        let there = (self.there.iter()).filter_map(|fs| fs.objects.get(i)?.as_ref());
+        let ended = self.ended.iter().filter_map(|held| held.object(i));
+        there.chain(ended).any(|o| Arc::ptr_eq(o, object))
+    }
+
     fn have_block(&self, b: usize, block: &Shared) -> bool {
         self.records.iter().any(|r| match &r.node {
             Node::File(f) => matches!(f.blocks.get(b), Some(Some(t)) if Arc::ptr_eq(t, block)),
@@ -117,8 +123,13 @@ impl Fs {
             }
         }
         while let Some(slot) = self.objects.get(at.at - self.inodes.len()) {
-            if slot.as_ref().is_some_and(copies::is_held) {
-                return Some(Next::Record);
+            if let Some(object) = slot
+                && copies::is_held(object)
+            {
+                if !templates.have_object(at.at - self.inodes.len(), object) {
+                    return Some(Next::Record);
+                }
+                looks += templates.there.len() + templates.ended.len();
             }
             at.at += 1;
             looks += 1;
