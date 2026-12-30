@@ -4,7 +4,7 @@
 //! cell's tree.
 
 use super::*;
-use crate::files::err;
+use crate::files::{NAME_BYTES, err};
 use crate::poll::{with_user_bytes, would_wait};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -325,27 +325,41 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
                 if cx.net.net().local_addr(h).map_err(net_err)?.is_some() {
                     return Err(-EINVAL);
                 }
-                let name = cx.net.net().new_name();
-                cx.copying(|cx| cx.fs.bind_name(None, &path, name))
-                    .map_err(|e| match e {
-                        rhizo_fs::Error::Exists => -EADDRINUSE,
-                        e => err(e),
-                    })?;
-                if let Err(e) = cx.net.net().bind(
-                    h,
-                    &Addr::Unix {
-                        name,
-                        path: path.clone(),
-                    },
-                ) {
-                    let _ = cx.fs.unasked(|t| t.unlink(None, &path, false)); // made above
-                    return Err(net_err(e));
+                // The name counts against the cell's memory, as a file's.
+                let before = cx.held();
+                if !cx.store(NAME_BYTES) {
+                    return Err(-ENOMEM);
                 }
+                let made = bind_name(cx, h, &path);
+                cx.settle(NAME_BYTES, before);
+                made?;
             }
         }
         Ok(0)
     };
     run(cx).unwrap_or_else(|e| e)
+}
+
+/// Makes the name `path` and gives it to socket `h`, or neither.
+fn bind_name<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: Handle,
+    path: &[u8],
+) -> Result<(), i64> {
+    let name = cx.net.net().new_name();
+    let made = cx.copying(|cx| cx.fs.bind_name(None, path, name));
+    made.map_err(|e| match e {
+        rhizo_fs::Error::Exists => -EADDRINUSE,
+        e => err(e),
+    })?;
+    let addr = Addr::Unix {
+        name,
+        path: path.to_vec(),
+    };
+    cx.net.net().bind(h, &addr).map_err(|e| {
+        let _ = cx.fs.unasked(|t| t.unlink(None, path, false)); // made above
+        net_err(e)
+    })
 }
 
 pub(crate) fn listen<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
