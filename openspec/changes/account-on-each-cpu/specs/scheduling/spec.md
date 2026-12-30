@@ -11,7 +11,7 @@ what was used on it. A CPU cap SHALL stay one for all CPUs.
 
 #### Scenario: Every cell runs
 - **WHEN** two to six domains of one weight, with two to five cells each that always have work, share two to eight CPUs, however the cells came to the queues
-- **THEN** each cell gets at least two fifths of its due, and waits no longer than five slices of its due
+- **THEN** each cell gets at least three quarters of its due, and waits no longer than five slices of its due
 
 #### Scenario: A cap over several CPUs
 - **WHEN** the cells under a capped node run on four CPUs at once
