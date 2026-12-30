@@ -1,0 +1,9 @@
+Fixed on 30 December 2026, before the first run.
+Kernels: ba20de4 (old) and ba20de4 with probe/up.patch (new).
+Link orders: shuffle seeds 5 to 16, twelve, none seen before.
+Rounds: 5 per order and kernel, one machine per class, `bench --cells-only --vmm qemu-microvm`.
+Classes: AMD EPYC 7763 and Intel Xeon 6975P-C.
+An order's figure: the median over its rounds of new against old. The result: the median over the twelve orders.
+In only if, on both classes: cell.crowded_fork_us clearly lower (every order below 0), and at most +0.5 % for
+cell.run_us, cell.run_kpti_us, workload.agent_fork_us, cell.crowded_end_us.
+Judged once, without the five orders seen before.
