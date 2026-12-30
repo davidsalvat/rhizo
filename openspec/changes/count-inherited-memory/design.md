@@ -216,6 +216,12 @@ these pages back credits nobody, and a copy of one is counted
 (`CopyFrames`, as #367 does for cached pages). A copy of the template
 starts with count 1.
 
+A copy of a 2 MiB page counts its 512 frames, and the limit is asked for all of
+them first. Without room for them the page is split and the cell copies the
+4 KiB parts it writes, until it is at its limit. The eight parts of a group
+(`cow-groups`) are counted once they are mapped, so the limit is asked for a
+whole group before each. The tables on the way to a copy count too.
+
 **After such a template ended** what its copies share with it is still the
 host's. They count what they counted before, in one domain or in several.
 The memory comes back when the last of them ends. Pages come back sooner where
