@@ -655,3 +655,31 @@ fn processes_on_several_cpus_stay_within_one_limit() {
     assert_eq!(*memory.0.lock().unwrap(), LIMIT + 8);
     end(&lead);
 }
+
+/// What a program is loaded with is lent out of the limit, no more than it
+/// leaves, by a crew as by a cell alone. It stays set aside, and a crew's
+/// limit goes back up also where more is used than that.
+#[test]
+fn what_is_lent_leaves_the_limit_and_stays_set_aside() {
+    let _serial = serial();
+    let alone = Meter::new(0, 9);
+    let lead = lead(9);
+    for meter in [&alone, &lead] {
+        let before = RESERVE.frames();
+        assert!(meter.charge(3 * PAGE));
+        assert_eq!(meter.lend(4), 4);
+        assert_eq!((meter.limit(), meter.left()), (5, 2));
+        assert_eq!(meter.lend(4), 2, "all that is left");
+        assert_eq!(meter.lend(4), 0);
+        assert_eq!(RESERVE.frames(), before - 3, "set aside for the borrower");
+        assert!(!meter.charge(1));
+        meter.bring(2 * PAGE);
+        assert_eq!(meter.move_limit(9), 4, "used is 5");
+        assert_eq!(RESERVE.frames(), before - 3, "the borrower's comes back");
+        RESERVE.add(4 - 6); // what it had been lent goes with it
+        meter.credit(5 * PAGE);
+        assert_eq!(RESERVE.frames(), before);
+    }
+    RESERVE.release(alone.end());
+    end(&lead);
+}

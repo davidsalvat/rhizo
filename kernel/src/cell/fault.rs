@@ -737,8 +737,12 @@ pub fn meter_balances_through_splits() {
 /// in runs and at random, from each of `seeds`. After each write
 /// its meter counts what its tables hold, never past the limit; what the
 /// limit leaves is set aside; and a write is refused only at the limit.
+///
+/// With more `processes` than one the copy is a crew's, and each writes in its
+/// own tables: their account counts the frames gone from the kernel (design D5
+/// of `add-cell-processes`).
 #[cfg(feature = "ktest")]
-pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>) {
+pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>, processes: usize) {
     const LARGE: u64 = 2;
     const SMALL: u64 = 64;
     let parts = LARGE_PAGE_SIZE / FRAME_SIZE;
@@ -770,7 +774,12 @@ pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>) {
                 .expect("mapped");
         }
         assert!(source.freeze(&pt, &DirectMap, &mut KernelFrames));
-        let meter = Meter::new(0, Quota::NONE.frames());
+        let free = memory::free_bytes();
+        let crew = processes > 1;
+        let mut meter = match crew {
+            false => Meter::new(0, Quota::NONE.frames()),
+            true => Meter::family(Quota::NONE.frames()),
+        };
         let copy = pt
             .fork_lower_half(&mut DirectMap, &mut cell_frames(&meter))
             .expect("a copy");
@@ -787,17 +796,32 @@ pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>) {
             );
             held
         };
-        meter.set_used(holds());
         let promised = memory::RESERVE.promised();
         let limits = [16, 40, 300, 512, 530, 700, 1100, 2000];
         let mut limit = limits[below(8) as usize];
-        meter.set_limit(limit);
+        let mut others = Vec::new();
+        if crew {
+            limit = limit.max(limits[1]);
+            meter.set_limit(limit);
+            assert!(meter.start_crew());
+            others.resize_with(processes - 1, || {
+                let process = meter.process().expect("a process");
+                let frames = &mut cell_frames(&process);
+                let tables = copy.fork_lower_half(&mut DirectMap, frames);
+                (tables.expect("its tables"), process)
+            });
+        } else {
+            meter.set_used(holds());
+            meter.set_limit(limit);
+        }
+        let gone = || (free - memory::free_bytes()) / FRAME_SIZE;
+        let uncounted = gone() as i64 - meter.counted() as i64;
         let mut at = 0;
-        for step in 0..250 {
+        for step in 0..250 * processes {
             if below(20) == 0 {
                 limit = match below(2) {
-                    0 => meter.used() + below(4),
-                    _ => meter.used().max(limits[below(8) as usize]),
+                    0 => meter.counted() + below(4),
+                    _ => meter.counted().max(limits[below(8) as usize]),
                 };
                 meter.set_limit(limit);
             }
@@ -806,20 +830,30 @@ pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>) {
                 1 => below(LARGE) * parts,
                 _ => (at + 1) % (LARGE * parts + SMALL),
             };
-            let was = meter.used();
+            let was = meter.counted();
             let to = MMAP_BASE + at * FRAME_SIZE;
-            let wrote = resolve_write(&copy, &mut CellTlb::new(None), &meter, to);
-            let (used, what) = (meter.used(), (seed, step, at, limit));
-            assert_eq!(used, holds(), "{what:?}: held, {was} before");
+            let (tables, writer) = match crew.then(|| below(processes as u64) as usize) {
+                Some(i) if i > 0 => (&others[i - 1].0, &others[i - 1].1),
+                _ => (&copy, &meter),
+            };
+            let wrote = resolve_write(tables, &mut CellTlb::new(None), writer, to);
+            let (used, what) = (meter.counted(), (seed, step, at, limit));
+            let left = gone() as i64 - uncounted;
+            assert_eq!(used as i64, left, "{what:?}: gone, {was} before");
+            assert!(crew || used == holds(), "{what:?}: held, {was} before");
             assert!(used <= limit, "{what:?}: {used}, {was} before");
             // A page and the tables on its way.
             assert!(wrote || used + 4 > limit, "{what:?}: refused at {used}");
             let aside = memory::RESERVE.promised() - promised;
             assert_eq!(aside, limit - used, "{what:?}: set aside");
         }
-        meter.set_limit(Quota::NONE.frames());
+        for (tables, process) in others {
+            tables.destroy_lower_half(&mut DirectMap, &mut cell_frames(&process));
+        }
         copy.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
         pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&source));
-        assert_eq!((meter.used(), source.used()), (0, 0), "{seed}");
+        assert_eq!((meter.counted(), source.used()), (0, 0), "{seed}");
+        memory::RESERVE.release(meter.end());
+        assert_eq!(memory::RESERVE.promised(), promised, "{seed}: set aside");
     }
 }

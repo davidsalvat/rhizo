@@ -477,11 +477,13 @@ looks first:
 | `store`, `store_queue`, a new channel, a connection from the host | They count first and look after | Nothing to undo |
 | `lent_back`, `sysinfo` | None | |
 | `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` of all of it, before any is used: the part that does not stay counted too, until the copy is made | The hold is let go of and the call is refused, nothing changed |
-| `has_room` before a module's files are mounted (`modules.rs`), and before a change of `/run/rhizo` where no crew is | In a crew, `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed but tables the cell shared, which it has of its own from then on, as after its own calls. Directories made for a mount stay, counted |
+| `has_room` before a module's files are mounted (`modules.rs`), and before a change of `/run/rhizo` where no crew is | In a crew, `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed but tables the cell shared, which it has of its own from then on, as after its own calls. A mount may be refused so between two of its steps: the directories made for it stay, counted, and asking again uses them |
 | `hold_own` when a cell leaves its files (`leaving.rs`) | In a crew, `charge_own` until it is let go of (`hold_live`) | It looks again, and asks the kernel for what is no longer left |
 | `hold_own` when a cell is suspended (`snapshot.rs`) | None: the hold itself | **Not safe beside other processes**. 3.2c, where only a lead alone is suspended |
 | A KV block shared again (`accel.rs`) | `count_again`, an exchange for each frame | The block is unmapped, as past any limit |
-| Room for a new limit (`admit.rs`) | `move_limit` | 3.2d: the account refuses, before the tree changes |
+| What the tree gives out of a lead's limit: a lower limit, a child cell, a copy of one, a cell moved under it, a budget for modules (`tree.rs`, `operate.rs`, `admit.rs`) | `narrow`: the account's limit is lowered first, by an exchange | `Budget`, as from the tree, which has not changed. If the tree refuses, the limit is what it was again (`widen`) |
+| What a child's program is loaded with (`children.rs`) | `lend`: what is left, up to the child's limit, in one exchange | It is lent less, and loading it fails for want of memory |
+| Memory for the tree's own records, part of it out of what is left (`left` in `admit.rs`) | None: a lead's is not relied on | The kernel is asked for all but a byte of it |
 
 **What only a crew's meter is kept from**, each with the task that settles it:
 

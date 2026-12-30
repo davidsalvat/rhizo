@@ -24,6 +24,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_crew_pays_for_its_copies),
     ktest_case!(a_crew_forks_and_ends_on_every_cpu),
     ktest_case!(a_crew_counts_before_it_relies_on_a_look),
+    ktest_case!(a_lead_and_its_limits),
+    ktest_case!(a_leads_limit_moves_beside_its_processes),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
@@ -162,6 +164,45 @@ fn a_crew_counts_before_it_relies_on_a_look() {
     assert!(host.kill(id));
 }
 
+/// A cell of 8 MiB, which may have processes or not, under one of 32 MiB.
+fn under_a_parent(host: &mut Host, procs: bool) -> u32 {
+    let parent = spawn(host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8), "a budget");
+    let id = spawn(host, "idle", &[]);
+    let spec = rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory: 8 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 4,
+        },
+        procs,
+        ..Default::default()
+    };
+    host.place(id, parent, spec, 0).expect("placed");
+    id
+}
+
+/// [`crate::cell::a_lead_and_its_limits`].
+fn a_lead_and_its_limits() {
+    let mut host = Host::new();
+    let [lead, plain] = [true, false].map(|procs| under_a_parent(&mut host, procs));
+    let spare = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    crate::cell::a_lead_and_its_limits(&mut host, lead, plain, spare);
+}
+
+/// [`crate::cell::a_leads_limit_moves_beside_its_processes`].
+fn a_leads_limit_moves_beside_its_processes() {
+    let mut host = Host::new();
+    let lead = under_a_parent(&mut host, true);
+    let spare = spawn(&mut host, "idle", &[]);
+    crate::cell::a_leads_limit_moves_beside_its_processes(&mut host, lead, spare);
+}
+
 /// Design D4 of `cow-groups`: a group copies its parts only above the
 /// low mark and within the cell's limit, the written part always; run
 /// twice, the second round gives every frame back.
@@ -175,10 +216,12 @@ fn groups_stop_at_the_low_mark() {
 /// Spec `isolation`, "A copy counts the pages it writes", for random writes;
 /// run again, every frame comes back.
 fn a_copy_counts_the_pages_it_writes() {
-    crate::cell::counts_follow_writes(1..=8);
-    let before = memory::free_bytes();
-    crate::cell::counts_follow_writes(1..=2);
-    assert_eq!(memory::free_bytes(), before, "every frame returned");
+    for processes in [1, 2] {
+        crate::cell::counts_follow_writes(1..=8, processes);
+        let before = memory::free_bytes();
+        crate::cell::counts_follow_writes(1..=2, processes);
+        assert_eq!(memory::free_bytes(), before, "every frame returned");
+    }
 }
 
 /// A `hog` that holds 16 MiB, most of it in 2 MiB pages, of which each of
