@@ -1035,6 +1035,76 @@ coordinator). #504 joins `held_cpu` and the frames set aside into
 that is not linear. This change comes after both and uses that search
 for each cell.
 
+## D9. The shares of the CPUs by what changes (task 3.2c)
+
+A cell's share is its part of its domain's time by the weights on the way
+from its root (D23 of `add-cell-hierarchy`). Today every change of the tree
+computes all of them. They come to be computed by what a change touches, in
+four steps, each right alone.
+
+**Shares beside each other, not of a whole (3.2c1).** Nothing in the
+scheduler needs the shares of a domain to add up to a fixed number: a queue
+goes by the sum of those that are in it. So the root's share is its weight in
+a fixed unit, and so is what a child of the root has together with all below
+it. Further down, a cell and its children part what the cell's subtree has, as
+before. The parts are the same as before; what is new is whom a change
+touches:
+
+| What changes | Whose shares change |
+|---|---|
+| a child of a root comes, goes or weighs more | its own and those below it |
+| the same below another parent | those of that parent's subtree |
+| a root's weight | its own; its domain's weight |
+| a subtree moves | the moved ones, and both parents' as above |
+| a cap | none; those below count against it or not |
+
+A process of a cell (`add-cell-processes`) has no weight, and its cell's sum
+of children's weights leaves it out. The cell and its processes part the
+cell's own share evenly, so one that comes or goes changes the shares of those
+alone.
+
+The unit is 2^24. A parent has at most 1,024 children of weight 10,000, so the
+sum of a domain stays below 2^48. A virtual time counts 2^48 for each
+nanosecond of a share of 1, where it counted 2^32, so that a short run still
+counts in the largest domain.
+
+A cell that is not queued changes no queue's order: when it comes, goes or
+weighs otherwise, no queued cell is looked at.
+
+**The host tells what changed (3.2c2).** A change of the tree gives the
+scheduler the cells whose row of the table above it is, with the room for
+them, and not the whole tree. The tree counts the cells that are not plain
+roots, so that whether round robin does is one test. The scheduler keeps each
+cell's parent, weight and the sum of its children's weights by place, so that
+it finds a share with at most 16 steps. While a root has an exclusive CPU set
+everything is computed as today: only the host gives those.
+
+**Below another parent, on use (3.2c3).** There the shares of a whole subtree
+change at once. The parent notes the change's number; a cell whose number is
+older finds its share again when it is charged, queued or picked. The number
+is one 64-bit counter, read and written under the scheduler's lock with the
+links and sums, one change at a time: no share comes from half a change, and
+it does not wrap in the life of a machine. The order of a queue is by the
+shares its cells were queued with, and the one picked is looked at again
+before it runs.
+
+**From round robin to weights, and back (3.2c4).** The table is built beside
+the scheduler, its lock not held, while cells go on by turns; the tree cannot
+change meanwhile, as every change is the host's. One short step puts it in
+place. Those that wait enter it in parts, the lock let go in between; the
+scheduler's queues stay the truth, so one that left meanwhile is not found,
+and a CPU with none entered yet goes by turns. It goes back to round robin
+only when nothing has needed weights for a while, so that a cell cannot make
+it build over and over.
+
+**Without memory** a change is refused, as today. An end needs none, but for a
+promoted child that comes to be a domain: that one keeps its place in the old
+domain and is tried again.
+
+**Checked** against the shares computed from the whole tree after each change
+(a property test), by the counts of spawn, end, move and switch, and by tests
+that a cell gains nothing by changing the tree at each slice.
+
 ## Alternatives
 
 - **A queue of the whole subtree, built in parts.** Up to 256 KiB that
