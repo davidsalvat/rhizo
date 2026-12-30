@@ -59,7 +59,8 @@ fn wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     flags: u64,
     send: bool,
 ) -> i64 {
-    let nonblocking = flags & MSG_DONTWAIT != 0 || cx.fs.nonblocking(fd as u32).unwrap_or(true);
+    let nonblocking =
+        flags & MSG_DONTWAIT != 0 || cx.fs.look(|t| t.nonblocking(fd as u32)).unwrap_or(true);
     let timeout = cx.net.net().options(h).map_or(0, |o| {
         if send {
             o.snd_timeout_ns
@@ -226,7 +227,7 @@ pub(crate) fn sendmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<
     fds: &[u32],
     flags: u64,
 ) -> Option<i64> {
-    let h = cx.fs.socket(fd as u32).ok()?;
+    let h = cx.fs.look(|t| t.socket(fd as u32)).ok()?;
     let total = iov
         .iter()
         .fold(0, |total: u64, &(_, len)| total.saturating_add(len));
@@ -262,7 +263,7 @@ pub(crate) fn sendmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<
         if hs.net.serves(end ^ 1) {
             let mut socks: Vec<Handle> = Vec::new();
             for &f in fds {
-                let s = match cx.fs.socket(f) {
+                let s = match cx.fs.look(|t| t.socket(f)) {
                     Ok(s) if movable(hs.net, s).is_some() => s,
                     Err(rhizo_fs::Error::BadFd) => return Some(-EBADF),
                     _ => return Some(-EPERM),
@@ -294,7 +295,7 @@ pub(crate) fn sendmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<
             for &f in fds {
                 let what = cx
                     .fs
-                    .socket(f)
+                    .look(|t| t.socket(f))
                     .map_err(|e| match e {
                         rhizo_fs::Error::BadFd => -EBADF,
                         _ => -EPERM,
@@ -393,7 +394,7 @@ pub(crate) fn recvmsg_rights<
     into: &mut Scatter<'_>,
     flags: u64,
 ) -> Option<i64> {
-    let h = cx.fs.socket(fd as u32).ok()?;
+    let h = cx.fs.look(|t| t.socket(fd as u32)).ok()?;
     let reserved = cx.reserved();
     let got = {
         let hs = cx.net.handles()?;
@@ -447,7 +448,7 @@ pub(crate) fn recvmsg_rights<
                                 false
                             });
                     let new = match counted {
-                        true => cx.fs.socket_fd(id, false, cloexec).ok(),
+                        true => cx.fs.on(|t| t.socket_fd(id, false, cloexec)).ok(),
                         false => None,
                     };
                     if new.is_none() && counted {
@@ -523,7 +524,7 @@ pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
     if net.peer_addr(h).is_ok() {
         return -EISCONN;
     }
-    let e = match cx.fs.rhizo_entry(None, path) {
+    let e = match cx.fs.look(|t| t.rhizo_entry(None, path)) {
         Ok(Kept::Socket(e)) if is_packet(net, e) => e,
         Ok(Kept::Grant(g)) => {
             let label = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
@@ -551,7 +552,7 @@ fn give<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     fd: u64,
     e: Handle,
 ) -> i64 {
-    match cx.fs.replace_socket(fd as u32, e) {
+    match cx.fs.on(|t| t.replace_socket(fd as u32, e)) {
         Ok(old) => {
             cx.net.net().release(old);
             0
@@ -878,7 +879,7 @@ pub(crate) fn drop_entries<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F,
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
 ) {
-    let dropped = cx.fs.take_dropped();
+    let dropped = cx.fs.on(|t| t.take_dropped());
     let Some(hs) = cx.net.handles() else {
         return;
     };
