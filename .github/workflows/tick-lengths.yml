@@ -26,7 +26,7 @@ jobs:
           export RHIZO_JOBS=1 RHIZO_QEMU=$PWD/probe/qemu.py
           sudo sysctl -w kernel.sched_rt_runtime_us=-1
           sudo setcap cap_sys_nice+ep "$(command -v chrt)"
-          for step in plain first plain2 first2; do
+          for step in plain plain2; do
             case $step in first*) export BEFORE="chrt -f 10";; *) export BEFORE=;; esac
             export LENGTHS_OUT=$PWD/$step.txt; : > "$LENGTHS_OUT"
             timeout 600 cargo xtask --arch x86_64 test --only ktest-smp > log.txt 2>&1

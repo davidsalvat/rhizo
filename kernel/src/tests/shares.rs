@@ -2410,14 +2410,16 @@ fn lengths(name: &str) {
         .map(|n| n.swap(0, Relaxed));
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole),
-        "\nLENGTHS {name} all {} past20 {} past20.97 {} past22 {} past25 {} past40 {} longest_us {}",
+        "\nLENGTHS {name} all {} past20 {} past20.97 {} past22 {} past25 {} past40 {} longest_us {} outside_us {} outside_of_long_us {}",
         n[0],
         n[1],
         n[2],
         n[3],
         n[4],
         n[5],
-        n[6] / 1000
+        n[6] / 1000,
+        n[7] / 1000,
+        n[8] / 1000
     );
 }
 

@@ -302,7 +302,11 @@ pub(super) fn run_slice(
             check_holder(cpu, live.tag, live.cell.id, flush);
             let trap = {
                 let _p = cost::scope(Part::Cell);
-                user::enter_user(live.cell.root, live.tag, flush, live.cell.regs_mut())
+                let from = now_ns();
+                let trap = user::enter_user(live.cell.root, live.tag, flush, live.cell.regs_mut());
+                rhizo_sched::fair::INSIDE[cpu]
+                    .fetch_add(now_ns() - from, core::sync::atomic::Ordering::Relaxed);
+                trap
             };
             live.clean |= flushed_on(cpu);
             match trap {

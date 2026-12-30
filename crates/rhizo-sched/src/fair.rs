@@ -102,17 +102,26 @@ fn rounded(ns: u64) -> u64 {
 }
 
 /// Lengths counted: all, past each of [`LIMITS`], and the longest.
-pub static LENGTHS: [core::sync::atomic::AtomicU64; 7] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 7];
+pub static LENGTHS: [core::sync::atomic::AtomicU64; 9] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 9];
+/// Time in the cell in the slice each CPU runs.
+pub static INSIDE: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 const LIMITS: [u64; 5] = [20_000_000, 20_971_520, 22_000_000, 25_000_000, 40_000_000];
 
-fn count_length(ns: u64) {
+fn count_length(cpu: usize, ns: u64) {
     use core::sync::atomic::Ordering::Relaxed;
     LENGTHS[0].fetch_add(1, Relaxed);
     for (n, limit) in LENGTHS[1..6].iter().zip(LIMITS) {
         n.fetch_add(u64::from(ns > limit), Relaxed);
     }
     LENGTHS[6].fetch_max(ns, Relaxed);
+    let outside = ns.saturating_sub(INSIDE[cpu].swap(0, Relaxed));
+    // The most time outside the cell: of any, and of one past 20.97 ms.
+    LENGTHS[7].fetch_max(outside, Relaxed);
+    if ns > LIMITS[1] {
+        LENGTHS[8].fetch_max(outside, Relaxed);
+    }
 }
 
 /// Entries by identifier, each at a place of its own that stays the same
@@ -1352,7 +1361,7 @@ impl Share for Fair {
     /// known by `key`, its domain and its capped nodes.
     #[inline]
     fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) -> bool {
-        count_length(ns);
+        count_length(cpu, ns);
         let Some(i) = self.cell_of(cpu, key) else {
             return false;
         };
