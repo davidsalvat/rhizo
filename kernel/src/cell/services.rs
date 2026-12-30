@@ -183,8 +183,12 @@ impl Services for KernelServices<'_> {
         cell_may_hold(bytes, holds)
     }
 
-    fn set_aside(&mut self, bytes: u64, counted: u64, holds: u64) -> bool {
-        set_aside(bytes, counted, holds)
+    fn set_aside(&mut self, bytes: u64, own: u64, kept: u64, holds: u64) -> bool {
+        set_aside(bytes, own, kept, holds)
+    }
+
+    fn own_counted(&mut self, frames: u64) {
+        memory::own_counted(frames);
     }
 
     fn release(&mut self) {

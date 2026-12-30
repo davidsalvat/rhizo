@@ -134,8 +134,9 @@ const AREAS: &[&[TestCase]] = &[
 /// reserve meanwhile (design D7 of `drop-only-what-serves`): the frames set
 /// aside for cells were free each time the heap grew.
 pub fn stayed_within_the_reserve(name: &'static str) {
-    let past = crate::memory::take_past();
+    let (past, by_hand) = crate::memory::take_past();
     assert!(past == 0, "{name}: {past} frames past the kernel's reserve");
+    assert!(by_hand == 0, "{name}: {by_hand} frames still taken by hand");
 }
 
 /// The regular suite: the tests of every area, area after area. In the

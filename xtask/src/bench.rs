@@ -977,6 +977,7 @@ fn measure_cells(
         let (mut switch_same_domain, mut switch_barrier) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
+        let mut promote_files = Vec::new();
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
         let (mut image_run, mut image_published) = (Vec::new(), Vec::new());
@@ -1194,6 +1195,9 @@ fn measure_cells(
                             v.push(ns as f64 / 1000.0);
                         }
                     }
+                    if let Some(ns) = field("rhizo-promote", "files_ns") {
+                        promote_files.push(ns as f64 / 1000.0);
+                    }
                     for (v, key) in viewed.iter_mut().zip(VIEW_KEYS) {
                         if let Some(ns) = field("rhizo-view", key) {
                             v.push(ns as f64 / 1000.0);
@@ -1346,6 +1350,7 @@ fn measure_cells(
             ("cell.crowded_resume_us", "us", crowd_resume),
             ("cell.crowded_end_us", "us", crowd_end),
             ("cell.crowded_move_us", "us", crowd_move),
+            ("cell.promote_files_us", "us", &mut promote_files),
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
@@ -3100,17 +3105,32 @@ fn far_better_lines(baseline: &Value, env: &str, results: &Results) -> Vec<Strin
     out
 }
 
-fn check_baseline(env: &str, results: &Results) -> Result {
-    let baseline = load_baseline()?;
-    if baseline["environments"][env]
-        .as_object()
-        .is_none_or(Map::is_empty)
+/// Fails if `env` stores no baseline of any figure of the run: a check that
+/// compared nothing would pass whatever was measured.
+fn something_to_compare(baseline: &Value, env: &str, results: &Results) -> Result {
+    let stored = stored_values(baseline, env, results);
+    if results
+        .metrics
+        .iter()
+        .any(|m| stored.contains_key(&m.key()))
     {
-        report::text(&format!(
-            "no baseline stored for environment `{env}`; nothing to compare"
-        ));
         return Ok(());
     }
+    Err(Failure::new("bench", "nothing to compare with")
+        .location(format!("{BASELINE} (`environments.{env}`)"))
+        .expected("a baseline of at least one figure of the run")
+        .actual(format!("none in environment `{env}`"))
+        .hint(
+            "name the environment that holds them: `--env ci` on x86_64, `--env ci-arm` on \
+             AArch64",
+        )
+        .reproduce(format!("cargo xtask bench --env {env} --check"))
+        .into_error())
+}
+
+fn check_baseline(env: &str, results: &Results) -> Result {
+    let baseline = load_baseline()?;
+    something_to_compare(&baseline, env, results)?;
     let invalid = invalid_class_entries(&baseline, env);
     if !invalid.is_empty() {
         return Err(Failure::new("bench", "runner-class baselines not allowed")
@@ -3922,6 +3942,23 @@ mod tests {
             p90: median,
             runs: 5,
             boots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_check_without_a_baseline_fails() {
+        let icount = Some("qemu-microvm-icount");
+        let run = results(vec![metric("cell.spawn_insns", "rhizo", icount, 100.0)]);
+        let baseline = json!({"environments": {
+            "ci": {"cell.spawn_insns/rhizo/qemu-microvm-icount": 90.0},
+            "ci-arm": {"cell.spawn_insns/rhizo/qemu-virt-icount": 90.0},
+            "dedicated": {},
+        }});
+        assert!(something_to_compare(&baseline, "ci", &run).is_ok());
+        // Empty, never stored, and of figures the run does not have.
+        for env in ["dedicated", "local", "ci-arm"] {
+            let e = something_to_compare(&baseline, env, &run).unwrap_err();
+            assert!(e.contains("--env ci"), "{env}: {e}");
         }
     }
 

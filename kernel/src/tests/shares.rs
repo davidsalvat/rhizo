@@ -464,7 +464,7 @@ fn capped_under_idle(host: &mut Host, name: &str, args: &[&[u8]], cpu_max: u32) 
 
 /// What a cap of `cpu_max` thousandths of a CPU gives in the `time` ns from
 /// `t0` on: a whole budget in each period of the clock they touch.
-fn budgets(t0: u64, time: u64, cpu_max: u32) -> u64 {
+pub(super) fn budgets(t0: u64, time: u64, cpu_max: u32) -> u64 {
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let periods = (t0 + time) / PERIOD - t0 / PERIOD + 1;
     periods * (PERIOD / 1000 * u64::from(cpu_max))
@@ -553,6 +553,8 @@ fn a_stopped_cell_ends_at_once() {
         while cpu_of(&mut host, &[cell]) == 0 {
             host.step();
         }
+        // A hundred budgets: its first slice may be shorter than one.
+        host.charge_moved(cell, SLICE_NS);
         assert!(host.cap_holds(cell), "its cap holds it");
         match how {
             0 => {

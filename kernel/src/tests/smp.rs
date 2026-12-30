@@ -21,7 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_set_aside_is_given_once),
     ktest_case!(a_quarter_of_the_reserve_stays_whoever_asks),
     ktest_case!(memory_set_aside_within_a_copy),
-    ktest_case!(a_request_is_in_flight_until_it_is_over),
+    ktest_case!(a_cells_own_part_is_promised_once),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(cells_due_together_run_together, 2),

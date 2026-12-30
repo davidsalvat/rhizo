@@ -340,7 +340,9 @@ impl Host {
                     // It left its domain (design D21): a cell that cannot
                     // take private copies of what it shared there ends,
                     // suspended or not.
-                    let kept = !admitted || to != HOST || self.unshare(cell, Needs::Unasked);
+                    let kept = !admitted
+                        || to != HOST
+                        || self.unshare(cell, Needs::Unasked) && self.own_all_files(cell);
                     if !kept {
                         tell_unkept(cell, "no memory for its own copies");
                     }
@@ -519,24 +521,21 @@ impl Host {
                 apply(&mut live.cell);
                 let q = live.cell.quota;
                 let limited = |frames: u64| frames < Quota::NONE.frames();
-                if let Some(lazy) = &mut live.demand.lazy
-                    && limited(q.frames())
-                    && !limited(live.frames.limit())
-                {
-                    // Its first limit counts the pages not restored yet.
-                    lazy.count_in(&live.frames);
-                }
-                // A parked cell's tables are free: a limit sets them aside.
-                let counted = park::counted_tables(live);
-                if limited(q.frames()) && !limited(live.frames.limit()) {
+                let (was, is) = (limited(live.frames.limit()), limited(q.frames()));
+                if is && !was {
+                    if let Some(lazy) = &mut live.demand.lazy {
+                        // Its first limit counts the pages not restored yet.
+                        lazy.count_in(&live.frames);
+                    }
+                    // A parked cell's tables are free: a limit sets them aside.
                     live.frames
-                        .set_used(live.frames.used().saturating_sub(counted));
+                        .set_used((live.frames.used()).saturating_sub(park::counted_tables(live)));
                     live.frames.expect_tables(park::tables(live));
                 }
                 let mut more =
                     live.frames.move_limit(q.frames()) + live.frames.move_budget(budget, held);
-                if counted == 0 {
-                    // Its limit went: as if it had been parked without one.
+                if was && !is {
+                    // As if it had been parked without a limit.
                     live.frames
                         .set_used(live.frames.used() + park::counted_tables(live));
                 }

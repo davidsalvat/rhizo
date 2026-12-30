@@ -1200,7 +1200,7 @@ fn asks_for_children(host: &mut Host, mode: &[u8], own: u64) -> u32 {
         memory: 8 * MIB + own,
         cpu_ns: u64::MAX,
         sockets: 32,
-        cells: 1,
+        cells: 2,
     };
     let spec = Spec {
         limits,
@@ -1238,9 +1238,15 @@ fn a_childs_entry_counts_once_it_has_ended() {
         // What it inherited counts with the first.
         (0..2).for_each(|_| one_child(&mut host, asker, true));
         let before = host.charged_heap(asker).expect("live");
-        (0..CHILDREN).for_each(|_| one_child(&mut host, asker, ended));
+        for _ in 0..CHILDREN {
+            // The asker may have two at a time: the last may still run.
+            while host.tree().len() > 2 {
+                host.step();
+            }
+            one_child(&mut host, asker, ended);
+        }
         while host.tree().len() > 1 {
-            host.step(); // the last child
+            host.step(); // the last children
         }
         let counted = host.charged_heap(asker).expect("live") - before;
         let entries = if mode == b"goes-on" { CHILDREN } else { 0 };

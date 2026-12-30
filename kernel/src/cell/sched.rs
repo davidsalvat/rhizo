@@ -847,7 +847,10 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
             peak: live.peak,
             aside: u32::try_from(live.frames.end()).unwrap_or(u32::MAX),
         };
-        memory::RESERVE.shift(files, 0);
+        match ending {
+            Ending::Suspended => memory::settle_aside(files),
+            _ => memory::RESERVE.shift(files, 0),
+        }
         free_tag(live.tag);
         finished
     };

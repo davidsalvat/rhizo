@@ -431,7 +431,7 @@ pub(super) fn go_on(host: &mut Host, mut done: impl FnMut(&Host) -> bool) {
 
 /// The cells audited as ending with their parent though their policy was
 /// `promote`, with why, sorted.
-fn told_unkept() -> Vec<(u32, Vec<u8>)> {
+pub(super) fn told_unkept() -> Vec<(u32, Vec<u8>)> {
     told(b"not kept at its parent's end: ")
 }
 
@@ -821,11 +821,35 @@ fn a_promoted_cell_gives_back_what_ended_channels_held() {
     assert!(host.tree().is_empty());
 }
 
-/// What ran past the cap of a cell that ended, the child it kept owes: that
-/// one runs only once its part of the cap has paid for it.
+/// What a cell that ended owed past its cap, the two children it kept owe in
+/// even parts: one of them runs only once as many periods began as its part
+/// needs (design D3 of `owe-cap-overrun`), by the clock they are counted by,
+/// whether the end is applied at once or by parts.
 fn a_promoted_cell_owes_its_part_of_a_cap() {
+    for by_parts in [false, true] {
+        owes_its_part(by_parts);
+    }
+}
+
+fn owes_its_part(by_parts: bool) {
+    const DEBT_NS: u64 = 10 * MS;
+    const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
     let mut host = looking_host();
-    let top = root_for_many(&mut host);
+    let top = match by_parts {
+        true => root_for_many(&mut host),
+        false => {
+            let id = spawn(&mut host, "idle", &[]);
+            assert!(host.set_limits(
+                id,
+                Quota {
+                    memory: 64 << 20,
+                    ..Quota::DEFAULT
+                },
+                64
+            ));
+            id
+        }
+    };
     // Asleep before they share the cap: it would pay for their start too.
     let idle: Vec<u32> = (0..PART_CELLS)
         .map(|_| spawn(&mut host, "idle", &[]))
@@ -833,7 +857,7 @@ fn a_promoted_cell_owes_its_part_of_a_cap() {
     run_until(&mut host, "they sleep", |h| {
         h.asleep(top) && idle.iter().all(|&c| h.asleep(c))
     });
-    let burns = spawn(&mut host, "spin", &[]);
+    let (runs, seen) = watched_progress(&mut host);
     let capped = |limits, on_parent_end| Spec {
         limits,
         cpu_max: 10, // 1 % of a CPU
@@ -842,36 +866,39 @@ fn a_promoted_cell_owes_its_part_of_a_cap() {
     };
     host.place(top, HOST, capped(limits(64, 64), OnParentEnd::Cascade), 0)
         .expect("a cap");
-    for id in idle {
-        let spec = capped(limits(1, 0), OnParentEnd::Cascade);
+    let kept = [runs, idle[0]];
+    for id in idle.iter().copied().chain([runs]) {
+        let on_parent_end = match kept.contains(&id) {
+            true => OnParentEnd::Promote,
+            false => OnParentEnd::Cascade,
+        };
+        let spec = capped(limits(1, 0), on_parent_end);
         host.adopt(id, top, spec, Actor::Host).expect("placed");
     }
-    let counted = Limits {
-        cpu_ns: 1_000_000 * MS,
-        ..limits(2, 0)
-    };
-    let spec = capped(counted, OnParentEnd::Cascade);
-    host.adopt(burns, top, spec, Actor::Host).expect("placed");
-    let used = |h: &mut Host| h.cpu_ns(burns).expect("counted");
-    let (from, had) = (now_ns(), used(&mut host));
-    run_until(&mut host, "it runs", |h| used(h) > had);
-    let ran_ns = used(&mut host) - had;
-    let (runs, seen) = watched_progress(&mut host);
-    let kept = capped(counted, OnParentEnd::Promote);
-    host.adopt(runs, top, kept, Actor::Host).expect("placed");
     let ran = || seen.word(0).load(Ordering::Relaxed);
     let before = ran();
-    // A slice is as long as the host lets it be, and 1 % pays it in 100
-    // times that.
-    let owed_ns = used(&mut host) - had;
+    // Work of a set length for a cell that ends too, not a slice: that is as
+    // long as the host lets it be, and one shorter than a budget stops nobody.
+    let from = now_ns() - DEBT_NS;
+    host.charge_moved(idle[1], DEBT_NS);
     assert!(host.kill(top));
     all_walks_end(&mut host);
-    let end = now_ns() + 100 * owed_ns + 10_000 * MS;
-    host.run_until(end, |_| ran() > before);
-    assert!(ran() > before, "it pays");
-    let took = now_ns() - from;
-    assert!(took >= 50 * ran_ns, "{ran_ns} paid in {took}");
-    assert!(host.kill(runs));
+    run_until(&mut host, "it pays", |_| ran() > before);
+    let begun = now_ns() / PERIOD - from / PERIOD;
+    let cpu_max = kept.map(|id| {
+        let n = host.tree().get(id).expect("kept");
+        host.tree().standing(n).cpu_max
+    });
+    assert_eq!(cpu_max, [5, 5], "even parts of the cap");
+    let budget = PERIOD / 1000 * u64::from(cpu_max[0]);
+    let needed = DEBT_NS / kept.len() as u64 / budget;
+    assert!(
+        begun >= needed,
+        "by parts: {by_parts}, ran after {begun} periods of {needed}"
+    );
+    for id in kept {
+        assert!(host.kill(id));
+    }
     assert!(host.tree().is_empty());
 }
 

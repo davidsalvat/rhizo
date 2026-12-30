@@ -124,6 +124,31 @@ beside it is the same quarter of the reserve, where it was half.
 
 **In every test** the runner looks whether the kernel stayed within its reserve.
 In the test build only, the heap compares what is free with what is set aside
-for cells each time it grows, and a test that saw less free fails. What a running
-request holds may be set aside for its cell as well, so it does not count until
-the request is over.
+for cells each time it grows, and a test that saw less free fails. What a test
+takes by hand of the reserve and of cells' frames is the test's, not the
+kernel's, and does not count until it is given back.
+
+## D8. The cell's own part counts once
+
+Of what an operation sets aside, the cell's own part counts once. What a limit
+leaves is set aside for its cell already. An operation that takes its memory
+from that holds it, so that no other CPU sees it free, and marks it in the same
+word of the reserve, as queues are: it is held, and promised only by the limit.
+Each frame the heap takes then lowers by one both what is free and what is
+promised.
+
+The mark ends where the count is settled:
+
+- A change of files counts what it adds first, and the count and the mark
+  change in one step (`Meter::charge_own`). The rest of what it holds goes back
+  as it ends.
+- A suspended cell's end gives back what it held in one step with its hold
+  (`memory::settle_aside`). The tables made for the capture go before, since
+  they hold the files too.
+- A resumed cell counts its files before it gets its limit. The mark ends right
+  after the snapshot's copy of them went (`memory::own_is_back`). In between is
+  only the freeing.
+
+The mark is kept in the CPU's own record of what it holds, so it is put by and
+comes back with it (`beside`, `set_aside_within`). Cells without a limit look at
+all that is set aside, marked or not, and are refused what they were before.

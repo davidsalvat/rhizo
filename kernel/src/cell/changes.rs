@@ -11,31 +11,37 @@ const TRIES: usize = 4;
 /// Counts `c` against the cell's memory and has `aside` set the memory for
 /// it aside, as a cell's call does (`rhizo_abi`'s `take_copy`); returns as
 /// much.
-fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Option<u64> {
-    let left = |live: &Live| {
+fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64, u64) -> bool) -> Option<u64> {
+    let of = |live: &Live| {
         let left = live.frames.limit().saturating_sub(live.frames.used());
         left.saturating_mul(FRAME_SIZE)
     };
-    if live
-        .fs
-        .may_have_back(left(live) < c.names + c.lent + c.list)
-    {
+    let mut left = of(live);
+    if live.fs.may_have_back(left < c.names + c.lent + c.list) {
         live.frames.credit(live.fs.lent_back());
+        left = of(live);
     }
     let bytes = c.bytes;
-    let (counted, own, holds) = match limited(live) {
+    let (counted, own, kept, holds) = match limited(live) {
         true => {
-            let (counted, list) = c.paid(left(live));
-            (counted, (counted + c.queue + list).min(bytes), 0)
+            let (counted, own, kept) = c.paid_of(left);
+            (counted, own, kept, 0)
         }
         false => {
             let holds = live.frames.used() + c.names.div_ceil(FRAME_SIZE);
-            (c.names, 0, holds)
+            (c.names, 0, 0, holds)
         }
     };
-    let held = bytes == 0 || aside(bytes - own, own, holds);
+    let held = bytes == 0 || aside(bytes - own - kept, own, kept, holds);
+    let charged = || match own.div_ceil(FRAME_SIZE) {
+        0 => live.frames.charge(counted),
+        own => {
+            let own = live.frames.charge_own(counted, own);
+            own.map(memory::own_counted).is_some()
+        }
+    };
     // A cell past its limit is refused more, not what counts already.
-    let taken = held && (counted == 0 || live.frames.charge(counted));
+    let taken = held && (counted == 0 || charged());
     if held && !taken {
         memory::release_aside();
     }
@@ -50,7 +56,7 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64) -> bool) -> Op
 /// it adds of names counts whatever the limit.
 pub(super) fn change_with<R>(
     live: &mut Live,
-    aside: impl Fn(u64, u64, u64) -> bool,
+    aside: impl Fn(u64, u64, u64, u64) -> bool,
     adds: impl Fn(&Fs) -> Option<(u64, u64)>,
     mut op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
@@ -94,8 +100,13 @@ pub(super) fn change_with<R>(
         if more.is_some() {
             let after = holds(live);
             (live.frames).gave_up_files((kept(live) - gave) / FRAME_SIZE);
-            live.frames.credit(counted + before.saturating_sub(after));
-            live.frames.bring(after.saturating_sub(before));
+            // In one change, so that none of it is promised in between.
+            let less = counted + before.saturating_sub(after);
+            let more = after.saturating_sub(before);
+            match less.checked_sub(more) {
+                Some(less) => live.frames.credit(less),
+                None => live.frames.bring(more - less),
+            }
         }
         // A volume's tables come first, then what is in them.
         match done {
@@ -194,7 +205,7 @@ pub(crate) fn hold_past_limit(bytes: u64) -> Option<Aside> {
 /// Sets `bytes` aside for what the kernel is about to make, until what this
 /// returns is dropped; `None` without the memory.
 pub(crate) fn hold(bytes: u64) -> Option<Aside> {
-    image::set_aside(bytes, 0, 0).then_some(Aside(true))
+    image::set_aside(bytes, 0, 0, 0).then_some(Aside(true))
 }
 
 /// [`hold`] of `bytes` for the next thing a step makes, in place of what it
@@ -202,7 +213,7 @@ pub(crate) fn hold(bytes: u64) -> Option<Aside> {
 /// step that asks so keeps an [`Aside::of_steps`].
 pub(super) fn hold_next(bytes: u64) -> bool {
     memory::release_aside();
-    image::set_aside(bytes, 0, 0)
+    image::set_aside(bytes, 0, 0, 0)
 }
 
 /// What a cell with a memory limit is suspended or restored with beyond what
@@ -214,16 +225,18 @@ const SPARE: u64 = 64 << 10;
 /// [`hold`] for a cell for which a memory limit has `left` bytes set aside,
 /// `None` without one.
 pub(super) fn hold_own(bytes: u64, left: Option<u64>) -> Option<Aside> {
-    let own = left.map_or(0, |left| bytes.min(left + SPARE));
+    let own = left.map_or(0, |left| bytes.min(left));
+    let spare = left.map_or(0, |_| (bytes - own).min(SPARE));
     match bytes {
         0 => Some(Aside::NONE),
-        _ => hold_beside(bytes - own, own),
+        _ => hold_beside(bytes - own - spare, own, spare),
     }
 }
 
-/// [`hold`] of `bytes`, and of `own` that are set aside for a cell already.
-pub(super) fn hold_beside(bytes: u64, own: u64) -> Option<Aside> {
-    image::set_aside(bytes, own, 0).then_some(Aside(true))
+/// [`hold`] of `bytes`, of `own` that the limit of a cell has set aside
+/// already, and of `spare` of the kernel's reserve.
+pub(super) fn hold_beside(bytes: u64, own: u64, spare: u64) -> Option<Aside> {
+    image::set_aside(bytes, own, spare, 0).then_some(Aside(true))
 }
 
 /// `snapshot` as bytes that stand alone; `None` without the memory for them.
@@ -322,16 +335,16 @@ impl Host {
     ) -> Option<Result<R>> {
         for _ in 0..TRIES {
             let lacked = core::cell::Cell::new(None);
-            let aside = |bytes, own, holds| {
-                let held = memory::set_aside(bytes, own, holds);
+            let aside = |bytes, own, kept, holds| {
+                let held = memory::set_aside(bytes, own, kept, holds);
                 if !held {
-                    lacked.set(Some((bytes, own, holds)));
+                    lacked.set(Some((bytes, own, kept, holds)));
                 }
                 held
             };
             let done = self.with_live(id, |l| change_with(l, aside, &adds, &mut op))?;
             match lacked.get() {
-                Some((bytes, own, holds)) if image::set_aside(bytes, own, holds) => {
+                Some((bytes, own, kept, holds)) if image::set_aside(bytes, own, kept, holds) => {
                     memory::release_aside()
                 }
                 _ => return Some(done),

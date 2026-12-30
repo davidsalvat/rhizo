@@ -190,6 +190,15 @@ impl Copies {
         };
         (self.names + lent, self.list.min(left - lent))
     }
+
+    /// The bytes that cell counts, and of [`bytes`](Self::bytes) those that
+    /// come out of what its limit leaves, and out of what is kept for its
+    /// queues.
+    pub fn paid_of(&self, left: u64) -> (u64, u64, u64) {
+        let (counted, list) = self.paid(left);
+        let own = (counted + list).min(self.bytes);
+        (counted, own, self.queue.min(self.bytes - own))
+    }
 }
 
 /// The [`LIMITS`] in `shared`, if any wait there.
@@ -379,26 +388,18 @@ impl Fs {
     /// give up at once may be counted.
     pub fn leave_shared(self) -> (HeldFiles, u64) {
         let shared = self.blocks_shared();
-        let inodes = match Arc::try_unwrap(self.tables) {
-            Ok(tables) => tables.inodes,
-            Err(tables) => tables.inodes.clone(),
-        };
-        let held = |mut record: Arc<Inode>| {
-            if !matches!(record.node, Node::File(_)) {
-                return None;
+        let held = match Arc::try_unwrap(self.tables) {
+            Ok(tables) => HeldFiles::of(tables.inodes, tables.objects),
+            // What is open on a volume goes while it is attached.
+            Err(tables) if tables.views.is_some() => {
+                HeldFiles::of(tables.inodes.clone(), tables.objects.clone())
             }
-            if Arc::strong_count(&record) == 1
-                && let Node::File(f) = &mut Arc::make_mut(&mut record).node
-            {
-                for block in &mut f.blocks {
-                    *block = block.take().filter(held_elsewhere);
-                }
-                f.blocks.iter().flatten().next()?;
-            }
-            Some(record)
+            Err(tables) => HeldFiles {
+                tables: Some(tables),
+                ..HeldFiles::default()
+            },
         };
-        let files = inodes.into_iter().flatten().filter_map(held).collect();
-        (HeldFiles(files), shared)
+        (held, shared)
     }
 
     /// The [`blocks`](Tables::blocks) that others hold too, for one that
@@ -508,7 +509,7 @@ impl Fs {
         let held = lent.len();
         lent.most = held + held.min(Lent::LOOK) / 2;
         lent.sure = held;
-        if held == 0 {
+        if lent.bytes == 0 {
             self.lent = None;
         }
         back
@@ -521,6 +522,15 @@ impl Fs {
     pub fn may_have_back(&self, short: bool) -> bool {
         let grown = |l: &Lent| short || l.len() > l.most;
         self.lent.as_deref().is_some_and(grown)
+    }
+
+    /// The cell left those that hold what it copied: it does not learn when
+    /// they let go, and what it counted for them stays counted.
+    pub fn forget_others(&mut self) {
+        if let Some(lent) = &mut self.lent {
+            (lent.full, lent.last) = (VecDeque::new(), Vec::new());
+            (lent.sure, lent.most) = (0, 0);
+        }
     }
 
     /// The bytes counted for what others hold, or did when
@@ -570,6 +580,11 @@ enum Holders {
     Lender,
     /// Others who read it: a change copies it.
     Others,
+}
+
+/// Whether others hold `held`, or [count](Fs::lend) for it.
+pub(crate) fn is_held<T>(held: &Arc<T>) -> bool {
+    holders(held) != Holders::Us
 }
 
 #[inline(always)]
