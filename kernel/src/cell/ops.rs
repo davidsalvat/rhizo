@@ -285,6 +285,13 @@ impl Host {
         self.with_live(id, |live| live.frames.heap())
     }
 
+    /// Bytes of its files' tables and names that live cell `id` does not
+    /// count: its first changes would.
+    #[cfg(feature = "ktest")]
+    pub fn uncounted_files(&mut self, id: u32) -> Option<u64> {
+        self.with_live(id, |live| live.fs.own_cost().1 + live.fs.uncounted())
+    }
+
     /// Frames counted against the memory quota of live cell `id`.
     #[cfg_attr(
         not(feature = "ktest"),

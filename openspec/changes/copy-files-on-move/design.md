@@ -45,8 +45,15 @@ place kept in the same way, is task 5.
 ## D3. Memory
 
 Files come after pages, as pages can be refused. The cell's limit refuses no
-copy of a file: what a cell shares already counts against its limit whole, so
-one that is at its limit, or past it, is kept. What its copies need is set aside
+copy of a file: the blocks a cell shares already count against its limit whole,
+so one that is at its limit, or past it, is kept.
+
+Its tables, and names it has from the cell it is a copy of, count only at its
+first change of them. If it gets its own here they count from then on, also past
+its limit: it keeps them, and gets nothing more until it is below it again. That
+is at most the size of the tables, and what the cell that made these names
+counted for them within its own limit. A name takes 256 bytes and its length. The
+kernel's memory for each copy is asked for before it is taken. What its copies need is set aside
 with its fork (D7 of `count-inherited-memory`), and is used as its writes would
 use it. The part of it that is for a template's blocks stays set aside.
 

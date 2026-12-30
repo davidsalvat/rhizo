@@ -25,3 +25,14 @@ would then change them in place.
 A fork pays nothing: it shares the tables as before, and no count is kept. A
 copy at its first change copies the tables also if it is the last, as any other
 copy does. With a memory limit it needs room for them then.
+
+## D3. Copies that join another domain
+
+They leave to the template what it holds, there or ended, directories too now
+(D1 of `copy-files-on-move`). A copy that changed nothing goes on sharing the
+template's tables and copies nothing, unless it has views, whose tables are not
+held. So does a new cell with the files every cell starts with.
+
+The names in a directory left to a template count at the copy's first change
+there, as before. So a copy kept at its parent's end counts what it did, but for
+what it shared with its own forks.

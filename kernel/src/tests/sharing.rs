@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
     ktest_case!(promoted_cells_have_files_of_their_own),
     ktest_case!(the_search_for_what_to_copy_stops),
+    ktest_case!(kept_copies_count_only_what_they_changed),
     ktest_case!(promoted_cells_at_their_limit_are_kept),
     ktest_case!(a_promoted_cell_is_written_beside_and_killed_half_way),
     ktest_case!(a_moved_template_keeps_its_pages),
@@ -640,8 +641,71 @@ fn the_search_for_what_to_copy_stops() {
     assert!(among >= 8, "stopped at {places:?}");
 }
 
-/// A cell at its limit, and its fork, are kept at their parent's end: they
-/// have all that is copied already.
+/// Copies of a template that are kept at their parent's end count then what
+/// they did before: one that changed nothing, one that wrote over a file (its
+/// record and tables), and one that made another (its directory's names too).
+/// No other directory is copied. The template ends, and they read it all.
+fn kept_copies_count_only_what_they_changed() {
+    const DIRS: usize = 40;
+    let path = |dir: usize, n: usize| alloc::format!("/dir{dir}/a file {n}");
+    for (by_parts, below) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000)); // cells that stop wake nobody
+        let parent = walks::root_for_many(&mut host);
+        let template = spawn(&mut host, "idle", &[]);
+        for (dir, n) in (0..DIRS).flat_map(|dir| (0..20).map(move |n| (dir, n))) {
+            assert!(host.write_file(template, path(dir, n).as_bytes(), b"template's"));
+        }
+        let spec = Spec {
+            limits: walks::limits(6, 0),
+            ..Spec::default()
+        };
+        if below {
+            host.place(template, parent, spec.clone(), 0)
+                .expect("placed");
+        }
+        assert!(host.freeze(template));
+        let copies = [0; 3].map(|_| {
+            let id = (host.spawn_from_template(template, true, true)).expect("copy");
+            let spec = Spec {
+                on_parent_end: OnParentEnd::Promote,
+                ..spec.clone()
+            };
+            host.place(id, parent, spec, 0).expect("placed");
+            id
+        });
+        let [_, wrote, made] = copies;
+        assert!(host.write_file(wrote, path(3, 3).as_bytes(), b"its own"));
+        assert!(host.write_file(made, b"/dir5/new", b"its own"));
+        let before = copies.map(|id| host.charged_heap(id).expect("live"));
+        assert!(before[0] < before[1] && before[1] < before[2], "{before:?}");
+        if by_parts {
+            walks::place_many(&mut host, parent);
+        }
+        assert!(host.kill(parent));
+        walks::go_on(&mut host, |_| false);
+        let after = copies.map(|id| host.charged_heap(id).expect("kept"));
+        assert_eq!(after, before, "by parts {by_parts}, below {below}");
+        assert_eq!(host.drop_template(template), !below);
+        for (at, &id) in copies.iter().enumerate() {
+            for (dir, n) in (0..DIRS).flat_map(|dir| (0..20).map(move |n| (dir, n))) {
+                let own = at == 1 && (dir, n) == (3, 3);
+                let text = if own { &b"its own"[..] } else { b"template's" };
+                let read = host.read_file(id, path(dir, n).as_bytes());
+                assert_eq!(read, Some(Ok(text.to_vec())), "copy {at}: {dir}, {n}");
+            }
+            // A directory it did not change counts when it does.
+            let names = (0..20).map(|n| path(9, n).len() as u64).sum::<u64>();
+            assert!(host.write_file(id, b"/dir9/new", b"x"));
+            let now = host.charged_heap(id).expect("live");
+            assert!(now > after[at] + names, "copy {at}: {now}");
+            assert!(host.kill(id), "the others have it all");
+        }
+    }
+}
+
+/// A cell at its limit, and its fork, are kept at their parent's end. The fork
+/// counts its tables and their names then, which it had not, past its limit.
 fn promoted_cells_at_their_limit_are_kept() {
     for by_parts in [false, true] {
         let mut host = Host::new();
@@ -668,10 +732,19 @@ fn promoted_cells_at_their_limit_are_kept() {
             walks::place_many(&mut host, parent);
         }
         crate::audit::forget();
+        let heap = host.charged_heap(b).expect("live");
+        let more = host.uncounted_files(b).expect("live");
+        assert!(more > 200 * 40, "{more}");
         assert!(host.kill(parent));
         walks::go_on(&mut host, |_| false);
         assert_eq!(walks::told_unkept(), [], "by parts {by_parts}");
         assert_ne!(host.domain(a), host.domain(b));
+        // But for the directories every cell starts with, which stay shared.
+        let new = spawn(&mut host, "idle", &[]);
+        let [left, new] = [b, new].map(|id| host.uncounted_files(id).expect("live"));
+        assert!(left > 0 && left < new, "{left} of {new}");
+        let now = host.charged_heap(b);
+        assert_eq!(now, Some(heap + more - left), "by parts {by_parts}");
         for id in [a, b] {
             assert!(host.finished(id).is_none() && host.kill(id));
         }

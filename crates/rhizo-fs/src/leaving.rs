@@ -11,6 +11,8 @@ pub struct Leaving {
     at: usize,
     /// The next block of that inode, whose record is the cell's own.
     block: usize,
+    /// Bytes of the names in the directories it left to templates.
+    names: u64,
 }
 
 /// What [`Fs::next_shared`] found.
@@ -59,7 +61,15 @@ impl<'a> Templates<'a> {
         }
     }
 
-    /// Looks up the records of file `ino`, once while its blocks are gone
+    /// Whether one has all of `fs`: a copy that changed nothing. Not one with
+    /// views, whose tables are not held once it ends.
+    pub fn have_all(&self, fs: &Fs) -> bool {
+        let there = self.there.iter().map(|t| &t.tables);
+        let ended = self.ended.iter().filter_map(|held| held.tables.as_ref());
+        fs.views.is_none() && there.chain(ended).any(|t| Arc::ptr_eq(t, &fs.tables))
+    }
+
+    /// Looks up the records of inode `ino`, once while its blocks are gone
     /// over: a copy's files keep their numbers. Returns how many templates it
     /// asked.
     fn turn_to(&mut self, ino: usize) -> usize {
@@ -70,8 +80,7 @@ impl<'a> Templates<'a> {
         self.records.clear();
         let there = (self.there.iter()).filter_map(|fs| fs.inodes.get(ino)?.as_ref());
         let ended = self.ended.iter().filter_map(|held| held.record(ino));
-        let files = |r: &&Arc<Inode>| matches!(r.node, Node::File(_));
-        self.records.extend(there.chain(ended).filter(files));
+        self.records.extend(there.chain(ended));
         self.there.len() + self.ended.len()
     }
 
@@ -133,11 +142,13 @@ fn shared_of(
         Node::File(f) => Some(f),
         _ => None,
     };
-    if file.is_some() {
-        *looks += templates.turn_to(at.at);
-        if templates.have_record(record) {
-            return None;
+    *looks += templates.turn_to(at.at);
+    if templates.have_record(record) {
+        if let Node::Dir { entries, .. } = &record.node {
+            at.names += view::names_of(entries);
+            *looks += entries.len();
         }
+        return None;
     }
     if copies::is_held(record) {
         return Some(Next::Record);
@@ -163,18 +174,23 @@ fn shared_of(
 
 impl Tables {
     /// The bytes of inherited names the cell has not counted, which count
-    /// from now on: no copy of a record asks for them then.
+    /// once it has gone over all up to `at`. Those of a directory a template
+    /// holds do at a change of it, as before.
     #[must_use = "bytes to count"]
-    pub fn count_inherited(&mut self) -> u64 {
-        core::mem::take(&mut self.owed)
+    pub fn count_inherited(&mut self, at: &Leaving) -> u64 {
+        let left = at.names.min(self.owed);
+        core::mem::replace(&mut self.owed, left) - left
     }
 
     /// Makes the record at `at` the cell's own, if there is room for it as
-    /// for a change of it.
+    /// for a change of it. Its names [count](Self::count_inherited) later.
     pub fn own_record(&mut self, at: &Leaving) -> Result<()> {
         match at.at.checked_sub(self.inodes.len()) {
             None => {
-                self.may_change(&[at.at as Ino])?;
+                let owed = core::mem::take(&mut self.owed);
+                let may = self.may_change(&[at.at as Ino]);
+                self.owed = owed;
+                may?;
                 self.inode_mut(at.at as Ino);
             }
             Some(i) => {

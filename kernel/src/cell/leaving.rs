@@ -43,7 +43,10 @@ impl Host {
                 None => Owned::All,
             };
         };
-        let there = self.templates.iter().map(|(_, fs, _)| fs).collect();
+        // What new cells start with is as a template's, which never ends.
+        let base = no_files();
+        let there = self.templates.iter().map(|(_, fs, _)| fs);
+        let there = there.chain([&base]).collect();
         let mut templates = Templates::new(there, &self.published.files);
         let done = own_files(&mut live, at, &mut templates, late);
         self.requeue(live, wake);
@@ -57,7 +60,27 @@ fn own_files(
     templates: &mut Templates<'_>,
     late: impl Fn() -> bool,
 ) -> Owned {
-    // It has all that already: its limit refuses none of it.
+    if !templates.have_all(&live.fs) {
+        let done = own_changed(live, at, templates, late);
+        if done != Owned::All {
+            return done;
+        }
+        live.fs.forget_others();
+    }
+    if live.frames.shares_files() {
+        live.frames.part_files(live.fs.blocks_shared());
+    }
+    Owned::All
+}
+
+/// [`own_files`] of a cell that has files `templates` do not.
+fn own_changed(
+    live: &mut Live,
+    at: &mut Leaving,
+    templates: &mut Templates<'_>,
+    late: impl Fn() -> bool,
+) -> Owned {
+    // Its limit refuses none of what it gets, only the kernel's memory does.
     if live.fs.is_shared() {
         let c = live.fs.own_copies();
         if !image::cell_may_hold(c.bytes, live.frames.copied()) {
@@ -66,8 +89,6 @@ fn own_files(
         live.fs.own();
         live.frames.bring(c.names);
     }
-    let names = live.fs.count_inherited();
-    live.frames.bring(names);
     while let Some(next) = live.fs.next_shared(at, templates) {
         let own = match next {
             Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
@@ -81,10 +102,8 @@ fn own_files(
             return Owned::Part; // it went on, by one at least
         }
     }
-    live.fs.forget_others();
-    if live.frames.shares_files() {
-        live.frames.part_files(live.fs.blocks_shared());
-    }
+    let names = live.fs.count_inherited(at);
+    live.frames.bring(names);
     Owned::All
 }
 
