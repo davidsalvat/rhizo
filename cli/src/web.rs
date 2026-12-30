@@ -30,6 +30,30 @@ const MAX_GUESTS: usize = 64;
 /// A file of the page: its path, its type and what it holds.
 type File = (&'static str, &'static str, &'static [u8]);
 
+/// The page, as `cli/page/build.ts` built it.
+const PAGE: &[File] = &[
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_bytes!("../page/dist/index.html"),
+    ),
+    (
+        "/page.js",
+        "text/javascript",
+        include_bytes!("../page/dist/page.js"),
+    ),
+    (
+        "/page.css",
+        "text/css",
+        include_bytes!("../page/dist/page.css"),
+    ),
+    (
+        "/licences.txt",
+        "text/plain; charset=utf-8",
+        include_bytes!("../page/dist/licences.txt"),
+    ),
+];
+
 /// What a request that proved its session asks. Only [`Asked::Do`] may
 /// change anything, and only a `POST` is one.
 #[derive(Debug, PartialEq)]

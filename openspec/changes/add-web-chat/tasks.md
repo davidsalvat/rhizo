@@ -14,7 +14,7 @@ top of the one before.
 
 ## 3. The page
 
-- [ ] 3.1 The page's tools, its colours and measures, the pretend server, and the CI job (D10). Verify: the job fails with a byte of `dist/` changed, with a type error and with a colour that is not one of the ten; `cargo build` works with no Bun on the machine; the pull request states each package and its licence.
+- [x] 3.1 The page's tools, its colours and measures, the pretend server, and the CI job (D10). Verify: the job fails with a byte of `dist/` changed, with a type error and with a colour that is not one of the ten; `cargo build` works with no Bun on the machine; the pull request states each package and its licence.
 - [ ] 3.2 `rhizo web` and the page with its tasks and conversation, in both modes (D2, D7). Verify: the `control` step talks to the fake model through HTTP, tool call included; a host test holds the recordings against the server's events; Playwright tests against the pretend server for a slow answer, a message that does not arrive, a draft kept and the shortcuts, which do nothing while one types. Before the page uses the session, a line of a cell and the messages held for a client get a bound, each with a host test, and a model's answer that holds a marker line ends no turn, tried on the agent the page uses.
 - [ ] 3.3 The browser test with a hostile cell (D7), run in CI. Verify: it fails when the page writes a cell's line as markup and the policy is off, each tried once by hand and said in the pull request.
 - [ ] 3.4 The width of a phone, light and dark, keyboard only. Verify: images of each in the pull request; contrast of 4.5 for all text.
