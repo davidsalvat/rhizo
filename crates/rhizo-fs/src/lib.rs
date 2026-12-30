@@ -671,7 +671,7 @@ struct Own {
     /// Descriptor → description index, and the close-on-exec flag.
     fds: Vec<Option<(u32, bool)>>,
     /// Descriptors the cell may have open (its quota, at most [`FD_MAX`]).
-    fd_limit: usize,
+    fd_limit: u32,
     cwd: Ino,
     /// The working directory when it is in a live view (an index of the
     /// views' `open`); `cwd` is then the view's mount point.
@@ -790,7 +790,7 @@ impl Tables {
         Self {
             own: Own {
                 fds: vec![Some((0, false)); 3],
-                fd_limit: FD_MAX,
+                fd_limit: FD_MAX as u32,
                 cwd: ROOT,
                 view_cwd: None,
                 program: None,

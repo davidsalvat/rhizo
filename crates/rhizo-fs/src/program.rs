@@ -64,9 +64,16 @@ impl Fs {
 impl Tables {
     /// Whether `ino` is the file of the cell's program, or of another
     /// process's of its crew.
+    #[inline]
     pub(crate) fn runs(&self, ino: Ino) -> bool {
+        self.own.program == Some(ino) || self.own.others && self.others_run(ino)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn others_run(&self, ino: Ino) -> bool {
         let run = |d: &Desc| d.flags & PLACE != 0 && d.target == Target::Inode(ino);
-        self.own.program == Some(ino) || self.own.others && self.descs.iter().flatten().any(run)
+        self.descs.iter().flatten().any(run)
     }
 
     /// Whether a descriptor may write to `ino`.

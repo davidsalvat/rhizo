@@ -986,7 +986,7 @@ impl Tables {
             descs,
             own: Own {
                 fds,
-                fd_limit: FD_MAX,
+                fd_limit: FD_MAX as u32,
                 cwd,
                 view_cwd: None,
                 program: None,

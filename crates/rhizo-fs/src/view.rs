@@ -872,6 +872,21 @@ impl Fs {
     }
 }
 
+/// The processes of a crew that work in one of the files `lost` says do so at
+/// its view's mount point now.
+#[cold]
+#[inline(never)]
+fn leave_places(descs: &mut [Option<Desc>], views: &Views, lost: &dyn Fn(u32, &ViewFd) -> bool) {
+    for desc in descs.iter_mut().flatten().filter(|d| d.flags & PLACE != 0) {
+        if let Target::View(slot) = desc.target
+            && let Some(file) = views.file(slot)
+            && lost(slot, file)
+        {
+            desc.target = Target::Inode(views.mount(file.mount).at);
+        }
+    }
+}
+
 impl Tables {
     pub(crate) fn views(&self) -> Option<&Views> {
         self.views.as_deref()
@@ -1641,7 +1656,7 @@ impl Tables {
         }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
-        tree.own.fd_limit = usize::MAX;
+        tree.own.fd_limit = u32::MAX;
         tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
@@ -2117,16 +2132,7 @@ impl Tables {
             return;
         };
         if self.own.crew != 0 {
-            // A process that worked there does so at the mount point now.
-            let places = self.descs.iter_mut().flatten();
-            for desc in places.filter(|d| d.flags & PLACE != 0) {
-                if let Target::View(slot) = desc.target
-                    && let Some(file) = views.file(slot)
-                    && lost(slot, file)
-                {
-                    desc.target = Target::Inode(views.mount(file.mount).at);
-                }
-            }
+            leave_places(&mut self.descs, views, &lost);
         }
         for (slot, file) in (0..).zip(&mut views.open) {
             // Dropped, it closes the volume's descriptor.

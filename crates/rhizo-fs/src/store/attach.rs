@@ -497,7 +497,7 @@ impl Attach {
             return None;
         };
         let mut t = Tables::new();
-        t.own.fd_limit = usize::MAX;
+        t.own.fd_limit = u32::MAX;
         t.opened = Some(Box::default());
         t.inodes.clear();
         let (mut made, mut numbers) = (Vec::new(), Vec::new());

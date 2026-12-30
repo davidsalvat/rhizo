@@ -142,7 +142,7 @@ impl Tables {
     /// Refuses `n` descriptions more: with fewer descriptors free, or past
     /// what the crew may have open ([`crew_full`](Self::crew_full)).
     pub(crate) fn may_open(&self, n: usize) -> Result<()> {
-        let free = (0..self.own.fd_limit)
+        let free = (0..self.own.fd_limit as usize)
             .filter(|&i| self.own.fds.get(i).is_none_or(Option::is_none))
             .take(n)
             .count();
@@ -156,12 +156,20 @@ impl Tables {
     /// Whether `n` more open descriptions are too many for a crew: the
     /// number a cell may have, which bounds one process's descriptors, and
     /// so what it has open.
+    #[inline]
     fn crew_full(&self, n: usize) -> bool {
+        self.own.others && self.open_descs() + n > self.own.fd_limit as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn open_descs(&self) -> usize {
         let open = |d: &&Desc| d.flags & PLACE == 0;
-        self.own.others && self.descs.iter().flatten().filter(open).count() + n > self.own.fd_limit
+        self.descs.iter().flatten().filter(open).count()
     }
 
     /// A new description of `target` and the lowest free descriptor for it.
+    #[inline]
     pub(crate) fn open_target(&mut self, target: Target, flags: u32, cloexec: bool) -> Result<Fd> {
         let desc = self.new_desc(target, flags);
         let mut fd = self.new_fd(desc, 0, cloexec);

@@ -424,6 +424,7 @@ go. The rules of this one:
   | `getdents` after a seek into the middle | 16,384 names walked | 0.35 ms |
   | `getcwd`, the whole call | 16,384 names walked | 36 µs |
   | A path resolved | 4,095 bytes, and 16 KiB of links' targets followed | 0.45 ms |
+  | The tables copied for a copy of the crew | 16,384 names, 1,000 descriptors | 0.1 ms |
 
   The first two are of the release kernel, counted under `-icount`; the others are of
   a release build on a loaded host. `getcwd` looks through each directory of the path
@@ -435,6 +436,23 @@ go. The rules of this one:
   250 MiB of them takes 10 ms.
 - **It is held for one piece of one call, never across a wait** or a return to
   the scheduler.
+
+**How a system call reaches the files.** `rhizo-abi` gets one more type from the
+kernel, as for sockets and pages: the cell's files, with `look`, which gives a piece
+the tables to read, and `on`, to change. For a cell without `--procs` they are its
+`Fs`, as today; for a process they take the lock. The kernel chooses once for each
+call, and the calls are compiled for both, so no access of a cell that is no crew has
+a test in it.
+
+- *Not one in the other.* Both borrow the process's files for themselves, so a piece
+  that takes the lock again does not compile.
+- *Two holds are not one.* Between a check and what it decides another process may
+  come. The two go in one piece; where they cannot, the second looks again.
+- *Sockets are asked outside.* `poll` and `epoll_wait` ask the sockets while they walk
+  the files, which in a crew is the wrong order. A process takes from the files what
+  to ask, lets go, and asks. It joins the sockets' queues with the look at them, under
+  their lock, as today; and it goes among those that wait for the files only if they
+  did not change since the first hold. So what gets ready in between is seen.
 
 **A copy of a crew's files has tables of its own.** A cell alone is copied by
 reference: source and copy share the tables until one changes them, and that one makes
