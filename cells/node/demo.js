@@ -8,7 +8,8 @@
 // the tool call it got back. Deterministic: the same output on Linux and in
 // a cell. A copy of the frozen cell replaces `Math.random` first (design D22
 // of `add-cell-hierarchy`); with the argument `random`, it then prints
-// `Math.random()` and `crypto.randomUUID()`, which every copy draws anew.
+// `Math.random()` and `crypto.randomUUID()`, which every copy draws anew. With
+// `stay` it waits when done, so that what it holds can be measured.
 "use strict";
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -182,6 +183,9 @@ async function main() {
   const url = args.find((a) => a.startsWith("http://"));
   if (url) {
     console.log(`model: ${await ask(url, reply)}`);
+  }
+  if (args.includes("stay")) {
+    setInterval(() => {}, 1e9);
   }
 }
 

@@ -94,14 +94,18 @@ not stand in for it: a cell could run memory it never asked to execute.
 
 ## D5. Builds
 
-npm's `@oven/bun-linux-x64` and `@oven/bun-linux-aarch64` 1.5.0, pinned by
-hash. The normal x86_64 build runs although cells have no AVX.
+npm's `@oven/bun-linux-x64` 1.5.0, pinned by hash. The normal build runs
+although cells have no AVX. AArch64 is frozen (`freeze-aarch64`): its build is
+not pinned, and there the step says that it did not run.
 
-`bun compile` refuses to build for another platform. `xtask` compiles the
-demo only where the host has the cells' architecture, as it packs the
-distribution's programs: CI's AArch64 runners build their own, and elsewhere
-the compiled program's tests say that they did not run. The build with a JIT
-is packed on any host.
+`bun compile` refuses to build for another platform, so `xtask` compiles the
+demo only on an x86_64 Linux host. No two builds of one script are the same
+bytes (each has a build id), so `xtask` keeps the first one of each text of the
+script: otherwise every run would build the kernels again.
+
+The test kernel holds the compiled program and Bun itself, the benchmark
+kernel the compiled program only. No other kernel holds either: outside tests a
+runtime is an image (`rhizo run --image`), not part of the kernel.
 
 ## D6. Part of a 2 MiB page
 
