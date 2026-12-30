@@ -46,6 +46,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_stays_recorded_in_a_save_with_views),
     ktest_case!(volume_copies_only_read),
     ktest_case!(volume_in_a_template),
+    ktest_case!(volume_goes_with_the_last_copy_of_a_template),
     ktest_case!(volume_is_not_passed_to_a_child),
     ktest_case!(volume_bound_at_load),
     ktest_case!(volume_refused_at_load),
@@ -1612,6 +1613,41 @@ fn volume_copies_only_read() {
         assert_eq!(ended(&host, copy), (Ending::Exit(0), "only reads\n".into()));
     }
     detached(&mut host, before);
+}
+
+/// Spec `fork`, "Copies read their source's volumes": a template with a file
+/// open on a volume ends while copies share its files. The volume is
+/// detached with the last of them, or with its grant.
+fn volume_goes_with_the_last_copy_of_a_template() {
+    have(b"small", SMALL);
+    let before = taken();
+    for revoked in [false, true] {
+        let mut host = Host::new();
+        let (template, g) = sharer(&mut host);
+        assert!(host.freeze(template));
+        let mut copies = Vec::new();
+        for _ in 0..3 {
+            let copy = host.spawn_from_template(template, true, false);
+            copies.push(copy.expect("a copy"));
+        }
+        assert!(host.kill(copies[0]));
+        assert!(memory::RESERVE.frames() > before.0, "still attached");
+        if revoked {
+            host.revoke(Actor::Host, g).expect("revoked");
+            assert!(host.drop_template(template));
+        } else {
+            assert!(host.drop_template(template));
+            for &copy in &copies[1..] {
+                assert_eq!(goes_on(&mut host, copy), "only reads\n");
+            }
+        }
+        detached(&mut host, before.0);
+        for &copy in copies[1..].iter().filter(|_| revoked) {
+            assert_eq!(goes_on(&mut host, copy), "lost\n");
+        }
+        drop(host);
+        assert_eq!(taken(), before, "revoked: {revoked}");
+    }
 }
 
 /// Spec `fork`, "Copies read their source's volumes", for templates: a copy

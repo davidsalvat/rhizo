@@ -470,15 +470,8 @@ impl Fs {
     pub fn leave_shared(self) -> (HeldFiles, u64) {
         let shared = self.blocks_shared();
         let held = match Arc::try_unwrap(self.tables) {
-            Ok(tables) => HeldFiles::of(tables.inodes, tables.objects),
-            // What is open on a volume goes while it is attached.
-            Err(tables) if tables.views.is_some() => {
-                HeldFiles::of(tables.inodes.clone(), tables.objects.clone())
-            }
-            Err(tables) => HeldFiles {
-                tables: Some(tables),
-                ..HeldFiles::default()
-            },
+            Ok(tables) => HeldFiles::of(tables),
+            Err(tables) => HeldFiles::whole(tables),
         };
         (held, shared)
     }

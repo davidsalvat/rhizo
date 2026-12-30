@@ -326,11 +326,23 @@ pub struct HeldFiles {
     records: Vec<(Ino, Arc<Inode>)>,
     /// And what they have open: pipes, counters, `epoll` instances.
     objects: Vec<(u32, Arc<io::Object>)>,
+    /// The same of each volume that was the cell's alone, which its copies
+    /// have one of their own of.
+    volumes: Vec<HeldFiles>,
 }
 
 impl HeldFiles {
-    /// What others share of `inodes` and `objects`, let go of by a cell.
-    fn of(inodes: Vec<Option<Arc<Inode>>>, objects: Vec<Option<Arc<io::Object>>>) -> Self {
+    /// What others share of `tables`, let go of by a cell.
+    fn of(tables: Tables) -> Self {
+        let Tables {
+            inodes,
+            objects,
+            views,
+            ..
+        } = tables;
+        let volumes = views.as_ref().map(|v| v.held()).unwrap_or_default();
+        // What it has open there goes: its copies have their own.
+        drop(views);
         let held = |(ino, record): (usize, Option<Arc<Inode>>)| {
             let mut record = record?;
             if Arc::strong_count(&record) == 1 {
@@ -351,6 +363,15 @@ impl HeldFiles {
             tables: None,
             records: inodes.into_iter().enumerate().filter_map(held).collect(),
             objects: (0..).zip(objects).filter_map(shared).collect(),
+            volumes,
+        }
+    }
+
+    /// All of `tables`, which others share.
+    fn whole(tables: Arc<Tables>) -> Self {
+        Self {
+            tables: Some(tables),
+            ..Self::default()
         }
     }
 
@@ -376,12 +397,13 @@ impl HeldFiles {
     pub fn are_shared(&mut self) -> bool {
         match self.tables.take().map(Arc::try_unwrap) {
             None => {}
-            Some(Ok(tables)) => *self = Self::of(tables.inodes, tables.objects),
+            Some(Ok(tables)) => *self = Self::of(tables),
             Some(Err(shared)) => {
                 self.tables = Some(shared);
                 return true;
             }
         }
+        self.volumes.retain_mut(Self::are_shared);
         while (self.objects.last()).is_some_and(|(_, o)| Arc::strong_count(o) == 1) {
             self.objects.pop();
         }
@@ -399,7 +421,7 @@ impl HeldFiles {
             }
             self.records.pop();
         }
-        !self.objects.is_empty()
+        !self.objects.is_empty() || !self.volumes.is_empty()
     }
 }
 

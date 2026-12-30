@@ -61,12 +61,11 @@ impl<'a> Templates<'a> {
         }
     }
 
-    /// Whether one has all of `fs`: a copy that changed nothing. Not one with
-    /// views, whose tables are not held once it ends.
+    /// Whether one has all of `fs`: a copy that changed nothing.
     pub fn have_all(&self, fs: &Fs) -> bool {
         let there = self.there.iter().map(|t| &t.tables);
         let ended = self.ended.iter().filter_map(|held| held.tables.as_ref());
-        fs.views.is_none() && there.chain(ended).any(|t| Arc::ptr_eq(t, &fs.tables))
+        there.chain(ended).any(|t| Arc::ptr_eq(t, &fs.tables))
     }
 
     /// Looks up the records of inode `ino`, once while its blocks are gone

@@ -79,6 +79,11 @@ impl Lock for Mutex<Tree> {
         f(tree.tables());
     }
 
+    fn tree(&self, f: &mut dyn FnMut(&mut Tree)) -> bool {
+        f(&mut self.try_lock().expect("a volume is never locked twice"));
+        true
+    }
+
     fn copy(&self) -> Option<Box<dyn Lock>> {
         let mut tree = self.try_lock().expect("a volume is never locked twice");
         Some(Box::new(Mutex::new(tree.copy())))
@@ -941,6 +946,72 @@ fn live_view_kept_by_its_owners() {
     write_file(&mut owner, b"/work/new", b"N").unwrap();
     assert_eq!(read_all(&mut copy, b"/work/new").unwrap(), b"N");
     assert_eq!(read_all(&mut receiver, b"/again/new").unwrap(), b"N");
+}
+
+/// What copies share of the volume of a cell that is gone, and of its tables
+/// with a snapshot view in them, stays for the last copy too: it copies what
+/// it changes.
+#[test]
+fn held_volumes_stay_while_shared() {
+    /// The tables of its volume that others share, and the record of `a`.
+    fn inside(fs: &Fs) -> (Weak<Tables>, Weak<Inode>) {
+        let mount = fs.views().unwrap().mounts.iter().flatten();
+        let volume = &mount.filter_map(|m| m.live.as_ref()).next().unwrap().volume;
+        let mut out = None;
+        assert!(volume.tree(&mut |t| {
+            let shared = t.shared.as_ref().map(Arc::downgrade).unwrap_or_default();
+            let a = t.look().lookup(None, b"/a").unwrap();
+            let record = t.look().inodes[a as usize].as_ref().unwrap();
+            out = Some((shared, Arc::downgrade(record)));
+        }));
+        out.unwrap()
+    }
+    let change = |fs: &mut Fs, data: &[u8]| {
+        let fd = fs.open(None, b"/work/a", RW, 2).unwrap();
+        assert_eq!(fs.write(fd, data, None), Ok(data.len()));
+        fs.close(fd).unwrap();
+    };
+    // What both copies did before the cell ended.
+    for before in ["nothing", "a file", "a file in the volume"] {
+        for first_does in ["nothing", "changes", "ends"] {
+            let (mut source, volume) = shared();
+            let data = dataset().snapshot(b"/data").unwrap();
+            source.mount_snapshot(b"/v", &data).unwrap();
+            drop(source.keep_own(&volume, &mut None).unwrap());
+            drop((data, volume));
+            let mut copies = [source.clone(), source.clone()];
+            for fs in &mut copies {
+                match before {
+                    "a file" => write_file(fs, b"/new", b"x").unwrap(),
+                    "a file in the volume" => write_file(fs, b"/work/new", b"x").unwrap(),
+                    _ => {}
+                }
+            }
+            let what = format!("{before} before, the first {first_does}");
+            let tables = Arc::downgrade(&source.tables);
+            let (mut held, _) = source.leave_shared();
+            assert_eq!(tables.strong_count() > 0, before == "nothing", "{what}");
+            let [mut first, mut last] = copies;
+            let (shared, record) = inside(&last);
+            match first_does {
+                "changes" => change(&mut first, b"1"),
+                "ends" => first = Fs::new(),
+                _ => {}
+            }
+            assert!(held.are_shared(), "{what}");
+            change(&mut last, b"2");
+            assert!(!inside(&last).1.ptr_eq(&record), "{what}: a copy of it");
+            assert!(record.strong_count() > 0, "{what}: which stays");
+            let whole = before != "a file in the volume";
+            assert_eq!(shared.strong_count() > 0, whole, "{what}: its tables");
+            assert_eq!(read_all(&mut last, b"/work/a").unwrap(), b"2");
+            assert_eq!(read_all(&mut last, b"/v/sub/note").unwrap(), b"old");
+            drop((first, last));
+            assert!(!held.are_shared(), "{what}");
+            let left = [tables.strong_count(), shared.strong_count()];
+            assert_eq!((left, record.strong_count()), ([0, 0], 0), "{what}");
+        }
+    }
 }
 
 /// Format version 13: a snapshot view decodes read-only, as it was

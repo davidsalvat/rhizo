@@ -374,6 +374,9 @@ impl Host {
         // What the owners had open there: closed once, after the last of
         // them took its copy, or each would copy the tables again.
         drop((open, last));
+        // Held files with what was open there too, now that no cell shares
+        // the tables they are.
+        self.release_held_files();
         let mut ended: Vec<(u32, Option<u32>)> = Vec::new();
         for &(v, holder, owner) in gone {
             if ended.iter().any(|e| e.0 == v) {
@@ -536,6 +539,7 @@ impl Host {
         for holder in rest {
             self.unmount(holder, &volume);
         }
+        self.release_held_files();
         if stored {
             volumes::leave(&volume);
         }
