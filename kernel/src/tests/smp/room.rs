@@ -38,20 +38,27 @@ pub(super) fn memory_set_aside_is_given_once() {
     }
 }
 
+/// How often each CPU is given what it asks of the reserve.
+const GIVEN: u64 = 100;
+
 /// [`a_quarter_of_the_reserve_stays_whoever_asks`]: asks for `bytes`, as the
-/// children of cells with a limit do, and takes them if they are given, 200
-/// times. How often they were given, and past 32 bits how often refused.
+/// children of cells with a limit do, and takes them, until it was given them
+/// [`GIVEN`] times or a CPU was refused with fewer than two others holding
+/// theirs. However long the host keeps a CPU that holds some from running, the
+/// others only ask more often. How often they were given.
 fn ask_of_the_reserve(bytes: u64) -> u64 {
-    let mut seen = 0;
-    for _ in 0..200 {
+    let taken = &memory::TAKEN[crate::arch::cpu::index()];
+    let mut given = 0;
+    while given < GIVEN && memory::HOLDERS.load(Ordering::Relaxed) >= 2 {
         let Some(aside) = crate::cell::hold_past_limit(bytes) else {
-            seen += 1 << 32;
+            core::hint::spin_loop();
             continue;
         };
         let mut held = 0;
         for _ in 0..bytes / FRAME_SIZE {
             let frame = memory::with_frames(|f| {
                 memory::heap_took(1);
+                taken.fetch_add(1, Ordering::Relaxed);
                 f.alloc()
             });
             chain(&mut held, frame.flatten().expect("set aside"));
@@ -59,11 +66,14 @@ fn ask_of_the_reserve(bytes: u64) -> u64 {
         LEAST.fetch_min(memory::reserve_left(), Ordering::Relaxed);
         drop(aside);
         while let Some(frame) = unchain(&mut held) {
-            memory::with_frames(|f| f.free_contiguous(frame, 1));
+            memory::with_frames(|f| {
+                f.free_contiguous(frame, 1);
+                taken.fetch_sub(1, Ordering::Relaxed);
+            });
         }
-        seen += 1;
+        given += 1;
     }
-    seen
+    given
 }
 
 /// The least left of the kernel's reserve that [`ask_of_the_reserve`] saw.
@@ -71,8 +81,9 @@ static LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// With no other frame free, every CPU asks at once for what the children of
 /// cells with a limit need, two sevenths of the kernel's reserve each: two fit,
-/// a third would leave a seventh. A quarter of it is there throughout, and all
-/// of it comes back (spec `cells`, "Past the reserve").
+/// a third would leave a seventh. None is refused but beside two that hold
+/// theirs, a quarter of the reserve is there throughout, and all of it comes
+/// back (spec `cells`, "Past the reserve").
 pub(super) fn a_quarter_of_the_reserve_stays_whoever_asks() {
     let cpus = crate::smp::count();
     crate::cell::drop_images();
@@ -80,15 +91,16 @@ pub(super) fn a_quarter_of_the_reserve_stays_whoever_asks() {
     let whole = memory::reserve_left();
     let bytes = whole * 2 / 7 * FRAME_SIZE;
     LEAST.store(u64::MAX, Ordering::Relaxed);
+    memory::HOLDERS.store(u64::MAX, Ordering::Relaxed);
     for cpu in 1..cpus {
         crate::smp::post(cpu, ask_of_the_reserve, bytes);
     }
-    let seen = ask_of_the_reserve(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
-    let (given, refused) = (seen & u64::from(u32::MAX), seen >> 32);
+    let given = ask_of_the_reserve(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
+    let holders = memory::HOLDERS.load(Ordering::Relaxed);
     let (least, now) = (LEAST.load(Ordering::Relaxed), memory::reserve_left());
     full.free();
-    assert_eq!(given + refused, 200 * cpus as u64);
-    assert!(given >= 200, "{given} given, {refused} refused");
+    assert!(holders >= 2, "refused with {holders} holding theirs");
+    assert_eq!(given, GIVEN * cpus as u64);
     assert!(least >= whole / 4, "{least} of {whole} left");
     assert_eq!(now, whole, "all of it back");
 }
