@@ -1252,6 +1252,8 @@ mod cut_tests;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]
+mod names_tests;
+#[cfg(test)]
 mod net_tests;
 #[cfg(test)]
 mod stream_tests;
