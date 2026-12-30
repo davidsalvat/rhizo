@@ -12,10 +12,10 @@ pub(super) fn profiled(console: &mut impl Console) {
         parallel_breakdown(console);
         return;
     }
+    let [first, settled] = [(); 2].map(|()| bench_ns(cow_fault_ticks()).unwrap_or(0));
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-ops cow_fault_ns={}",
-        bench_ns(cow_fault_ticks()).unwrap_or(0)
+        "rhizo-ops cow_fault_first_ns={first} cow_fault_ns={settled}"
     );
     breakdowns(console);
 }
@@ -40,7 +40,8 @@ fn ballast_template(host: &mut Host, mib: &[u8]) -> u32 {
 /// Counter ticks the kernel spends resolving one copy-on-write fault of a
 /// 4 KiB page (frame, copy, entry and TLB flush; the trap itself is the
 /// system call's round trip): that part accounted alone while a fork of a
-/// cell holding 1 MiB (small pages) writes every page.
+/// cell holding 1 MiB (small pages) writes every page. The first taking of a
+/// boot copies into pages no CPU cache holds, the next into the same pages.
 fn cow_fault_ticks() -> u64 {
     let mut host = Host::new();
     let big = ballast_template(&mut host, b"1");
