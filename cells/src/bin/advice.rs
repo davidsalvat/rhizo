@@ -1,7 +1,10 @@
 //! `MADV_DONTNEED` under writers (spec `linux-abi`, change
 //! `add-bun-workload`). Fills three 2 MiB pages and prints `filled`; with
 //! `stay` it then waits for a byte of input, for the host to make something
-//! else share them. Then it gives the advice on the second, and over and
+//! else share them; with `late` it waits so before it fills them, still zero,
+//! and then a page of each 256 and those looked at, too few for a split page
+//! to be joined again.
+//! Then it gives the advice on the second, and over and
 //! over on all but the first and last 4 KiB of the three, while two threads
 //! on other CPUs write there: what no thread writes reads zero, also to
 //! them, the two ends keep their bytes, and what a thread writes once the
@@ -87,10 +90,18 @@ fn main() -> i32 {
     BASE.store((at as usize).next_multiple_of(LARGE), Ordering::Release);
     let fill = |page: usize| word(page).store(page as u64 + 1, Ordering::Relaxed);
     let others = |round| advised(round).filter(|p| (0..THREADS).all(|i| !written(i).contains(p)));
-    (0..PAGES).for_each(fill);
+    let input = || check(read_full(0, &mut [0]) == 1, "input");
+    let late = arg(1) == Some(b"late");
+    if late {
+        input();
+    }
+    let looked_at = |p: usize| p == PAGES - 1 || READ.iter().any(|&(page, _)| page == p);
+    (0..PAGES)
+        .filter(|&p| !late || p % 256 == 0 || looked_at(p))
+        .for_each(fill);
     print(b"filled\n");
     if arg(1) == Some(b"stay") {
-        check(read_full(0, &mut [0]) == 1, "input");
+        input();
     }
     for (i, tid) in TIDS.iter().enumerate() {
         // SAFETY: only the address is taken; each stack is one thread's.

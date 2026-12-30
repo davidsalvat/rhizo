@@ -96,7 +96,9 @@ gcc with a static glibc for the C cells (`gcc`, `libc6-dev`; to cross-build,
 `gcc-x86-64-linux-gnu`), and `zlib1g-dev` to build the CPython cell
 (when `RHIZO_CPYTHON_SRC` names its tarball). With `RHIZO_NODE` set, `xtask` downloads the pinned Node.js
 build and runs its tests (step `ktest-node`, a kernel of its own in a
-1 GiB VM) and benchmarks; with `RHIZO_CPYTHON_SRC` set it also downloads
+1 GiB VM) and benchmarks; with `RHIZO_BUN` set (x86_64), the pinned Bun build,
+which compiles the same script (step `ktest-bun`, in 2 GiB; `cargo xtask bench
+--workload bun`); with `RHIZO_CPYTHON_SRC` set it also downloads
 pinned wheels from PyPI (numpy, requests) for step `ktest-packages` and
 the numpy benchmark. With `RHIZO_LLAMA` set, the host tests download
 the pinned llama.cpp CPU build and run the accelerator broker against
@@ -112,7 +114,7 @@ The feedback loop, fastest first:
 |---|---|---|
 | `cargo test -p <crate> <name>` | < 1 s | One host test |
 | `cargo xtask check` | seconds | fmt, clippy (all crates), host tests, crate dependency rules. **Run after every edit.** |
-| `cargo xtask test --only <step>` | seconds | One VM step: `boot`, `ktest` (192 MiB), `ktest-smp` (4 vCPUs, 192 MiB), `ktest-no-smap` (x86_64: hostile cells on CPUs without SMAP), `ktest-icount` (CPU time against the clock, under `-icount`), `ktest-node` (Node.js, with `RHIZO_NODE`), `ktest-packages` (numpy and requests, with `RHIZO_CPYTHON_SRC`), or a self-check such as `ktest-page-fault` |
+| `cargo xtask test --only <step>` | seconds | One VM step: `boot`, `ktest` (192 MiB), `ktest-smp` (4 vCPUs, 192 MiB), `ktest-no-smap` (x86_64: hostile cells on CPUs without SMAP), `ktest-icount` (CPU time against the clock, under `-icount`), `ktest-node` (Node.js, with `RHIZO_NODE`), `ktest-bun` (Bun, with `RHIZO_BUN`), `ktest-packages` (numpy and requests, with `RHIZO_CPYTHON_SRC`), or a self-check such as `ktest-page-fault` |
 | `cargo xtask test --affected` | seconds to ~1 min | Only the host test crates and VM steps the files changed against `origin/main` reach, through the crate table below (local loop only; CI runs everything) |
 | `cargo xtask test` | ~1 min | Host tests, boot check, in-kernel tests, all self-checks |
 | `cargo xtask ci` | minutes | Everything CI runs. **Run before pushing.** (`--part K/N`: one of `N` shares of the test steps, as CI's two runners do; `--no-host`: without the host tests, which `check` runs) |
@@ -145,7 +147,9 @@ The feedback loop, fastest first:
 - CI (`.github/workflows/ci.yml`) runs by what a pull request touches:
   docs only (`docs/`, `openspec/`, `.agents/`, `*.md`, images) runs the
   `docs` job (specs, changed changes, Markdown links, images when they
-  change); `cli/` alone adds the quick checks and the control plane;
+  change); `cli/` alone adds the quick checks and the control plane, and
+  `cli/page/` the `page` job (`bun run verify` there with Bun 1.5.0; commit
+  `dist/`, which it compares);
   anything else runs everything at once, the tests on two
   runners (`ci --part`); a failing quick job (`cargo xtask check`)
   cancels the run. A draft code pull request runs only the quick checks; a

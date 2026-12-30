@@ -251,9 +251,13 @@ fn events_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     // holding one.
     let net = core::cell::RefCell::new(&mut *cx.net);
     let ev = cx.fs.poll(fd, &|h| net.borrow_mut().net().poll(h))?;
-    Ok(ev
-        | if ev & POLLIN != 0 { POLLRDNORM } else { 0 }
-        | if ev & POLLOUT != 0 { POLLWRNORM } else { 0 })
+    Ok(with_normal(ev))
+}
+
+/// `ev`, with `POLLRDNORM` beside `POLLIN` and `POLLWRNORM` beside `POLLOUT`.
+fn with_normal(ev: u32) -> u32 {
+    ev | if ev & POLLIN != 0 { POLLRDNORM } else { 0 }
+        | if ev & POLLOUT != 0 { POLLWRNORM } else { 0 }
 }
 
 /// A `timespec` timeout at `addr` (null: none), in nanoseconds.
@@ -482,12 +486,12 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         if e.events & !EPOLL_FLAGS == 0 {
             continue; // a one-shot entry that already fired
         }
-        let Ok(ev) = events_of(cx, e.fd) else {
-            continue;
-        };
+        let net = core::cell::RefCell::new(&mut *cx.net);
+        let socket = |h| net.borrow_mut().net().poll(h);
+        let ev = with_normal(cx.fs.poll_listed(&e, &socket, true));
         let hit = ev & (e.events | POLLERR | POLLHUP) & !EPOLL_FLAGS;
         if hit != 0 {
-            out.push((hit, e.data, e.fd, e.events & EPOLLONESHOT != 0));
+            out.push((hit, e));
         }
     }
     if out.is_empty() {
@@ -501,7 +505,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         return 0;
     }
     // Refused before the cell sees any event.
-    if unseen > 0 || out.iter().any(|o| o.3) {
+    if unseen > 0 || out.iter().any(|(_, e)| e.events & EPOLLONESHOT != 0) {
         if cx.fs.is_shared() && !cx.own_tables() {
             return -ENOMEM;
         }
@@ -511,9 +515,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     }
     let (size, at) = arch.epoll_event();
     let mut bytes = vec![0u8; out.len() * size];
-    for (slot, &(events, data, _, _)) in bytes.chunks_exact_mut(size).zip(&out) {
+    for (slot, (events, e)) in bytes.chunks_exact_mut(size).zip(&out) {
         slot[..4].copy_from_slice(&events.to_le_bytes());
-        slot[at..at + 8].copy_from_slice(&data.to_le_bytes());
+        slot[at..at + 8].copy_from_slice(&e.data.to_le_bytes());
     }
     if cx.write(addr, &bytes).is_err() {
         return -EFAULT;
@@ -521,9 +525,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     if unseen > 0 {
         let _ = cx.fs.epoll_rotate(epfd as u32, unseen);
     }
-    for &(_, _, fd, oneshot) in &out {
-        if oneshot {
-            let _ = cx.fs.epoll_mask(epfd as u32, fd, EPOLL_FLAGS);
+    for (_, e) in &out {
+        if e.events & EPOLLONESHOT != 0 {
+            let _ = cx.fs.epoll_mask(epfd as u32, e, EPOLL_FLAGS);
         }
     }
     out.len() as i64

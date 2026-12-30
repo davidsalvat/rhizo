@@ -38,6 +38,14 @@ mod turns;
 mod unfinished;
 mod volume;
 mod watch;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "`rhizo web` comes with its page: task 3.2 of `add-web-chat`"
+    )
+)]
+mod web;
 
 use args::{Command, FileValue};
 use blake2::{Blake2b512, Digest};

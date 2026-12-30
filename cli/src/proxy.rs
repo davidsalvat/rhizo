@@ -583,7 +583,7 @@ fn verified(roots: &[String]) -> Result<ureq::config::Config, String> {
 }
 
 /// Reads from a client until a deadline, however often it sends.
-struct Until<'a>(&'a TcpStream, Instant);
+pub struct Until<'a>(pub &'a TcpStream, pub Instant);
 
 impl Read for Until<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -634,7 +634,7 @@ fn status_text(status: u16) -> &'static str {
 
 /// Writes to a client while `left` gives time, at most `idle` for each
 /// write.
-struct While<'a, F>(&'a TcpStream, Duration, F);
+pub struct While<'a, F>(pub &'a TcpStream, pub Duration, pub F);
 
 impl<F: Fn() -> io::Result<Duration>> Write for While<'_, F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

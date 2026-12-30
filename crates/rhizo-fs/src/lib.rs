@@ -118,6 +118,9 @@ pub enum Error {
     TooManyFiles,
     /// The cell holds as many sockets as its quota allows (`ENFILE`).
     TooManySockets,
+    /// The crew holds as many open files as the cell's quota allows
+    /// (`ENFILE`).
+    TooManyOpen,
     Busy,
     /// The cell holds [`DATA_MAX`] bytes of file data, or [`INODES_MAX`]
     /// files and directories.
@@ -177,7 +180,7 @@ impl Error {
             Error::NotDir => 20,
             Error::IsDir => 21,
             Error::Invalid => 22,
-            Error::TooManySockets => 23,
+            Error::TooManySockets | Error::TooManyOpen => 23,
             Error::TooManyFiles => 24,
             Error::TextBusy => 26,
             Error::TooBig => 27,
@@ -656,6 +659,11 @@ fn free_slot(free: &mut Vec<u32>, len: usize) -> usize {
     )
 }
 
+/// Set in the flags of a description no descriptor names: a process of the
+/// crew works in that directory or runs that program ([`Process`]). Above
+/// every `open` flag; in no snapshot.
+const PLACE: u32 = 1 << 30;
+
 /// What of a cell's [`Tables`] is each process's own; the processes of a crew
 /// share the rest (design D5 of `add-cell-processes`).
 #[derive(Debug, Clone)]
@@ -663,7 +671,7 @@ struct Own {
     /// Descriptor → description index, and the close-on-exec flag.
     fds: Vec<Option<(u32, bool)>>,
     /// Descriptors the cell may have open (its quota, at most [`FD_MAX`]).
-    fd_limit: usize,
+    fd_limit: u32,
     cwd: Ino,
     /// The working directory when it is in a live view (an index of the
     /// views' `open`); `cwd` is then the view's mount point.
@@ -671,6 +679,11 @@ struct Own {
     /// The file the cell was started from, held as if open (module
     /// `program`).
     program: Option<Ino>,
+    /// The process's number in its crew, the first one's 1; 0 in a cell that
+    /// never had another process.
+    crew: u32,
+    /// Whether the crew has other processes now.
+    others: bool,
 }
 
 /// The tables of a file system: inodes, open descriptions, descriptors,
@@ -777,10 +790,12 @@ impl Tables {
         Self {
             own: Own {
                 fds: vec![Some((0, false)); 3],
-                fd_limit: FD_MAX,
+                fd_limit: FD_MAX as u32,
                 cwd: ROOT,
                 view_cwd: None,
                 program: None,
+                crew: 0,
+                others: false,
             },
             inodes: vec![Some(Arc::new(root))],
             full: 0,
