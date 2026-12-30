@@ -40,7 +40,7 @@ impl Fs {
     /// encoding of these files holds.
     pub fn named_program(&self) -> Option<Ino> {
         let program = match self.program {
-            ROOT => self.tables.program,
+            ROOT => self.tables.own.program,
             NO_PROGRAM => None,
             waiting => Some(waiting),
         };
@@ -59,7 +59,7 @@ impl Fs {
     fn hold_program(&mut self, program: Option<Ino>) {
         match self.is_shared() {
             true => self.program = program.unwrap_or(NO_PROGRAM),
-            false => Arc::make_mut(&mut self.tables).program = program,
+            false => Arc::make_mut(&mut self.tables).own.program = program,
         }
     }
 }
@@ -73,14 +73,14 @@ impl Tables {
 
     /// See [`Fs::exec`].
     fn exec(&mut self, ino: Option<Ino>) -> Result<()> {
-        let marked: Vec<Fd> = (0..self.fds.len() as Fd)
-            .filter(|&fd| matches!(self.fds[fd as usize], Some((_, true))))
+        let marked: Vec<Fd> = (0..self.own.fds.len() as Fd)
+            .filter(|&fd| matches!(self.own.fds[fd as usize], Some((_, true))))
             .collect();
         let gone = |fd: Fd| marked.binary_search(&fd).is_ok();
         self.may_close_all(gone)?;
         // Held before a marked descriptor, all that may be left of a file
         // with no name, is closed.
-        if let Some(old) = core::mem::replace(&mut self.program, ino) {
+        if let Some(old) = core::mem::replace(&mut self.own.program, ino) {
             self.maybe_free(old);
         }
         self.forget_interests(gone);
@@ -91,14 +91,14 @@ impl Tables {
         if let Some(ino) = ino
             && self.is_written(ino)
         {
-            self.program = None;
+            self.own.program = None;
         }
         Ok(())
     }
 
     /// Opens the program's file, to read. `flags` is [`O_PATH_FLAG`] or 0.
     pub fn open_program(&mut self, flags: u32) -> Result<Fd> {
-        let ino = self.program.ok_or(Error::NotFound)?;
+        let ino = self.own.program.ok_or(Error::NotFound)?;
         let desc = self.new_desc(Target::Inode(ino), flags);
         self.new_fd(desc, 0, false)
             .inspect_err(|_| self.free_desc(desc))

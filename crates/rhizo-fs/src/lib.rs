@@ -654,18 +654,30 @@ fn free_slot(free: &mut Vec<u32>, len: usize) -> usize {
     )
 }
 
+/// What of a cell's [`Tables`] is each process's own; the processes of a crew
+/// share the rest (design D5 of `add-cell-processes`).
+#[derive(Debug, Clone)]
+struct Own {
+    /// Descriptor → description index, and the close-on-exec flag.
+    fds: Vec<Option<(u32, bool)>>,
+    /// Descriptors the cell may have open (its quota, at most [`FD_MAX`]).
+    fd_limit: usize,
+    cwd: Ino,
+    /// The file the cell was started from, held as if open (module
+    /// `program`).
+    program: Option<Ino>,
+}
+
 /// The tables of a file system: inodes, open descriptions, descriptors,
 /// other open objects and the working directory. Reached through an [`Fs`].
 #[derive(Debug, Clone)]
 pub struct Tables {
+    own: Own,
     inodes: Vec<Option<Arc<Inode>>>,
     /// No slot of `inodes` before this one is free, so that a new file does
     /// not look at every other.
     full: usize,
     descs: Vec<Option<Desc>>,
-    /// Descriptor → description index, and the close-on-exec flag.
-    fds: Vec<Option<(u32, bool)>>,
-    cwd: Ino,
     /// File blocks held (shared ones included), at most `DATA_MAX / BLOCK`.
     used: u64,
     /// Holes in the files' block lists, [`SLOT_COST`] each.
@@ -691,8 +703,6 @@ pub struct Tables {
     /// Socket handles whose last description closed, for the kernel to
     /// release ([`Tables::take_released`]); empty between system calls.
     released: Vec<u32>,
-    /// Descriptors the cell may have open (its quota, at most [`FD_MAX`]).
-    fd_limit: usize,
     /// Sockets (open socket descriptions) the cell may hold.
     socket_limit: usize,
     /// The pipe whose write end the host holds, outside the descriptors:
@@ -707,9 +717,6 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
-    /// The file the cell was started from, held as if open (module
-    /// `program`).
-    program: Option<Ino>,
     /// In a volume's tables, which hold what every cell has open there,
     /// suspended copies too, what is to be known of `fds` and `descs`
     /// without a search (issues #621, #650); no program sees their numbers.
@@ -763,11 +770,15 @@ impl Tables {
             refs: 3,
         };
         Self {
+            own: Own {
+                fds: vec![Some((0, false)); 3],
+                fd_limit: FD_MAX,
+                cwd: ROOT,
+                program: None,
+            },
             inodes: vec![Some(Arc::new(root))],
             full: 0,
             descs: vec![Some(console)],
-            fds: vec![Some((0, false)); 3],
-            cwd: ROOT,
             used: 0,
             holes: 0,
             kept: 0,
@@ -783,13 +794,11 @@ impl Tables {
             interests: 0,
             objects: Vec::new(),
             released: Vec::new(),
-            fd_limit: FD_MAX,
             socket_limit: SOCKETS_DEFAULT,
             input: None,
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
-            program: None,
             opened: None,
             views: None,
 

@@ -484,7 +484,7 @@ impl Tables {
             }
         }
         owned.sort_by_key(|o| o.0);
-        out.extend_from_slice(&self.cwd.to_le_bytes());
+        out.extend_from_slice(&self.own.cwd.to_le_bytes());
         out.extend_from_slice(&next.to_le_bytes());
         let grant = |ino: &Ino| {
             matches!(
@@ -625,8 +625,8 @@ impl Tables {
             out.extend_from_slice(&d.flags.to_le_bytes());
             out.extend_from_slice(&d.refs.to_le_bytes());
         }
-        out.extend_from_slice(&(self.fds.len() as u32).to_le_bytes());
-        for slot in &self.fds {
+        out.extend_from_slice(&(self.own.fds.len() as u32).to_le_bytes());
+        for slot in &self.own.fds {
             match slot {
                 Some((desc, cloexec)) => {
                     out.push(1);
@@ -978,12 +978,15 @@ impl Tables {
             })
             .sum();
         Ok(Tables {
-            program: None,
             inodes,
             full: 0,
             descs,
-            fds,
-            cwd,
+            own: Own {
+                fds,
+                fd_limit: FD_MAX,
+                cwd,
+                program: None,
+            },
             used,
             holes,
             kept: 0,
@@ -994,7 +997,6 @@ impl Tables {
             interests,
             objects,
             released: Vec::new(),
-            fd_limit: FD_MAX,
             socket_limit: crate::SOCKETS_DEFAULT,
             input,
             rhizo,
@@ -1034,12 +1036,12 @@ impl Tables {
             )
         };
         if !is_dir(ROOT)
-            || !(is_dir(self.cwd) || self.cwd == dev::DEV)
+            || !(is_dir(self.own.cwd) || self.own.cwd == dev::DEV)
             || self.rhizo == Some(ROOT)
             // Neither goes while it is one of these.
-            || (self.cwd != dev::DEV && self.links(self.cwd) != 1)
+            || (self.own.cwd != dev::DEV && self.links(self.own.cwd) != 1)
             || self.rhizo.is_some_and(|r| self.links(r) != 1)
-            || self.fds.len() > FD_MAX
+            || self.own.fds.len() > FD_MAX
             || self.used > DATA_MAX / BLOCK as u64
         {
             return false;
@@ -1073,7 +1075,7 @@ impl Tables {
         let mut open = vec![false; self.inodes.len()];
         let mut ends = vec![[0u32; 2]; self.objects.len()];
         let mut refs = vec![0u32; self.descs.len()];
-        for &(d, _) in self.fds.iter().flatten() {
+        for &(d, _) in self.own.fds.iter().flatten() {
             match refs.get_mut(d as usize) {
                 Some(r) if self.descs[d as usize].is_some() => *r += 1,
                 _ => return false,
@@ -1241,7 +1243,7 @@ impl Tables {
             && !views
                 .reopen
                 .iter()
-                .all(|r| self.is_received(r.at) && (r.desc.is_some() || r.at == self.cwd))
+                .all(|r| self.is_received(r.at) && (r.desc.is_some() || r.at == self.own.cwd))
         {
             return false;
         }

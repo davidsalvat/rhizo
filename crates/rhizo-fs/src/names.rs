@@ -55,7 +55,7 @@ impl Tables {
             return Ok(ROOT);
         }
         match dirfd {
-            None => Ok(self.cwd),
+            None => Ok(self.own.cwd),
             Some(fd) => match self.desc(fd)?.target {
                 Target::Inode(ino) if matches!(self.inode(ino).node, Node::Dir { .. }) => Ok(ino),
                 _ => Err(Error::NotDir),
@@ -215,7 +215,7 @@ impl Tables {
         if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
-        if (flags.write || flags.truncate) && self.program == Some(ino) {
+        if (flags.write || flags.truncate) && self.own.program == Some(ino) {
             return Err(Error::TextBusy);
         }
         if flags.truncate && flags.write {
@@ -425,7 +425,7 @@ impl Tables {
             (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
                 return Err(Error::NotEmpty);
             }
-            (Node::Dir { .. }, true) if ino == self.cwd => return Err(Error::Busy),
+            (Node::Dir { .. }, true) if ino == self.own.cwd => return Err(Error::Busy),
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
             (Node::Dir { .. }, true) => {}
             (_, true) => return Err(Error::NotDir),
@@ -553,7 +553,7 @@ impl Tables {
                 (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
                     return Err(Error::NotEmpty);
                 }
-                (Node::Dir { .. }, true) if target == self.cwd => return Err(Error::Busy),
+                (Node::Dir { .. }, true) if target == self.own.cwd => return Err(Error::Busy),
                 (Node::Dir { .. }, true) => {}
                 (_, true) => return Err(Error::NotDir),
                 _ => {}
@@ -582,7 +582,7 @@ impl Tables {
     /// if it takes [`PATH_MAX`] bytes or more, the zero byte at its end
     /// counted.
     pub fn getcwd(&self) -> Result<Vec<u8>> {
-        let mut path = self.path_of(self.cwd)?;
+        let mut path = self.path_of(self.own.cwd)?;
         match self.view_cwd().transpose()? {
             Some(inside) if inside != b"/" && path == b"/" => return Ok(inside),
             Some(inside) if inside != b"/" => path.extend_from_slice(&inside),
@@ -618,7 +618,7 @@ impl Tables {
             return Err(Error::NotFound); // removed since `fd` was opened
         }
         self.leave_view_cwd();
-        self.cwd = ino;
+        self.own.cwd = ino;
         Ok(())
     }
 

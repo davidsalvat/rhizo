@@ -1217,7 +1217,7 @@ impl Tables {
         let at = views.mount(m).at;
         let slot = views.add_open(file);
         let old = views.cwd.replace(slot);
-        self.cwd = at;
+        self.own.cwd = at;
         if let Some(old) = old {
             self.drop_view_slot(old);
         }
@@ -1640,7 +1640,7 @@ impl Tables {
         }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
-        tree.fd_limit = usize::MAX;
+        tree.own.fd_limit = usize::MAX;
         tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
@@ -1691,7 +1691,7 @@ impl Tables {
                 follow.push((Some(d), tree.new_fd(held, 0, false)?));
             }
         }
-        if let Some(n) = number.get(self.cwd as usize).copied().flatten() {
+        if let Some(n) = number.get(self.own.cwd as usize).copied().flatten() {
             let held = tree.new_desc(Target::Inode(n), 0);
             follow.push((None, tree.new_fd(held, 0, false)?));
         }
@@ -1740,7 +1740,7 @@ impl Tables {
                 Some(desc) => desc.target = Target::View(slot),
                 None => {
                     views.cwd = Some(slot);
-                    self.cwd = root;
+                    self.own.cwd = root;
                 }
             }
         }
@@ -1931,7 +1931,7 @@ impl Tables {
         if written {
             volume.set_written();
         }
-        let cwd_here = self.cwd == at;
+        let cwd_here = self.own.cwd == at;
         if owner {
             self.drop_snapshot(at);
         }
@@ -1945,7 +1945,7 @@ impl Tables {
                 locker: None,
             }),
         });
-        if cwd_here || self.cwd == at {
+        if cwd_here || self.own.cwd == at {
             self.chdir_view(m, None, b".")?;
         }
         self.reopen(at, m, volume);
@@ -2149,8 +2149,8 @@ impl Tables {
                 desc.target = Target::Revoked;
             }
         }
-        if gone.contains(&self.cwd) {
-            self.cwd = root;
+        if gone.contains(&self.own.cwd) {
+            self.own.cwd = root;
         }
         for &ino in &gone {
             match &self.inode(ino).node {
