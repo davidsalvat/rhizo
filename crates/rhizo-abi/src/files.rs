@@ -362,9 +362,22 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
             break;
         }
         let mut missing = at;
+        let crew = cx.fs.alone().is_none();
+        let mut again = false;
         let wrote = cx.copying(|cx| {
             let (pt, mem) = (&cx.pt, &mut *cx.mem);
+            if most > 0 || copies {
+                cx.fs.spare(1);
+            }
             cx.fs.on(|t| {
+                // Another process may have changed the file since the look.
+                again = crew && {
+                    let cost = t.write_cost(fd, start.wrapping_add(done));
+                    cost != (0, false) && cost != (most, copies)
+                };
+                if again {
+                    return Ok(None);
+                }
                 t.write_with(fd, start.wrapping_add(done), n, |dst| {
                     let copied = memory::copy_whole(pt, mem, at, dst);
                     copied.map_err(|fault| missing = fault.0).is_ok()
@@ -373,6 +386,10 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         });
         cx.end_copy(copy);
         cx.settle(most, before);
+        if again {
+            look = done;
+            continue;
+        }
         match wrote {
             Ok(Some(n)) => (done, faults, whole) = (done + n as u64, 0, true),
             Ok(None) => {
@@ -628,6 +645,7 @@ fn generation<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
     if !cx.store(most) {
         return Err(-ENOSPC);
     }
+    cx.fs.spare(1);
     let opened = cx
         .fs
         .on(|t| t.open_data(&cell.generation.to_le_bytes(), (flags & O_PATH) as u32));
@@ -717,20 +735,46 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
         Err(e) => err(e),
         Ok(Kind::File) if (len as i64) >= 0 => {
             let cost = |fs: &rhizo_fs::Tables| fs.truncate_cost(fd as u32, len);
-            let (most, copies) = cx.fs.look(cost);
-            let copy = cx.start_copy(|fs| cost(fs).1);
-            let room = match copy {
-                Some(copy) => copy.has_room(),
-                None if most > 0 => cx.store(most),
-                None => cx.reserved() || !copies || cx.copy_block(),
+            let crew = cx.fs.alone().is_none();
+            let mut rounds = 0;
+            let cut = loop {
+                let (most, copies) = cx.fs.look(cost);
+                let copy = cx.start_copy(|fs| cost(fs).1);
+                let room = match copy {
+                    Some(copy) => copy.has_room(),
+                    None if most > 0 => cx.store(most),
+                    None => cx.reserved() || !copies || cx.copy_block(),
+                };
+                if !room {
+                    return -ENOSPC;
+                }
+                let before = cx.held();
+                let mut again = false;
+                let cut = cx.copying(|cx| {
+                    if most > 0 || copies {
+                        cx.fs.spare(1);
+                    }
+                    cx.fs.on(|t| {
+                        // Another process may have changed it since the look.
+                        again = crew && {
+                            let cost = cost(t);
+                            cost != (0, false) && cost != (most, copies)
+                        };
+                        if again {
+                            return Ok(());
+                        }
+                        t.truncate(fd as u32, len)
+                    })
+                });
+                cx.end_copy(copy);
+                cx.settle(most, before);
+                rounds += 1;
+                match again {
+                    false => break cut,
+                    true if rounds < 16 => {}
+                    true => return -ENOSPC,
+                }
             };
-            if !room {
-                return -ENOSPC;
-            }
-            let before = cx.held();
-            let cut = cx.copying(|cx| cx.fs.on(|t| t.truncate(fd as u32, len)));
-            cx.end_copy(copy);
-            cx.settle(most, before);
             match cut {
                 Ok(()) => 0,
                 // As a write without memory.
