@@ -261,8 +261,10 @@ pub fn measure(
                         None => samples.add(format!("{name}_us"), "us", ns / 1000.0),
                     }
                 }
-                if let Some(ns) = field(&out.output, "rhizo-ops", "cow_fault_ns") {
-                    samples.add("cell.cow_fault_ns".into(), "ns", ns as f64);
+                for name in ["cow_fault_ns", "cow_fault_first_ns"] {
+                    if let Some(ns) = field(&out.output, "rhizo-ops", name) {
+                        samples.add(format!("cell.{name}"), "ns", ns as f64);
+                    }
                 }
             }
         }
@@ -883,11 +885,13 @@ mod tests {
 
     #[test]
     fn breakdown_and_lock_lines() {
-        let out = "rhizo-ops cow_fault_ns=1100\n\
+        let out = "rhizo-ops cow_fault_first_ns=1900 cow_fault_ns=1100\n\
             rhizo-breakdown fork_touch total_ns=1000 user_ns=10 entry_exit_ns=5 cow_ns=700\n\
             rhizo-breakdown-counts fork_touch traps=3 cow=2\n\
             rhizo-breakdown-calls fork_touch Write=1/7\n\
             rhizo-locks frames=2/50 sched=0/0\n";
+        assert_eq!(field(out, "rhizo-ops", "cow_fault_ns"), Some(1100));
+        assert_eq!(field(out, "rhizo-ops", "cow_fault_first_ns"), Some(1900));
         let b = breakdowns(out);
         assert_eq!(find(&b, "breakdown.fork_touch.total"), Some(1000.0));
         assert_eq!(find(&b, "breakdown.fork_touch.cow"), Some(700.0));
