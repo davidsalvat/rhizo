@@ -911,7 +911,13 @@ mod tests {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let system =
             r#"{"role": "system", "content": "You are an agent inside an isolated Rhizo cell."}"#;
-        let asked = format!(r#"{{"messages": [{system}, {{"role": "user", "content": "hi"}}]}}"#);
+        let hi = format!(r#"{{"messages": [{system}, {{"role": "user", "content": "hi"}}]"#);
+        let bare = chat(&mut s, &format!("{hi}}}"), false);
+        assert_eq!(
+            bare["choices"][0]["message"],
+            serde_json::json!({ "role": "assistant", "content": "No tools: message 1." })
+        );
+        let asked = format!(r#"{hi}, "tools": [{{}}]}}"#);
         let a = chat(&mut s, &asked, false);
         let call = &a["choices"][0]["message"]["tool_calls"][0];
         assert_eq!(call["function"]["name"], "run_python");
@@ -925,7 +931,7 @@ mod tests {
         let again = chat(&mut s, &asked, false);
         assert_eq!(again["choices"], a["choices"], "deterministic");
         let answered = format!(
-            r#"{{"messages": [{system}, {{"role": "user", "content": "hi"}}, {{"role": "tool", "tool_call_id": "c", "content": "a \"quoted\" 42\n"}}]}}"#
+            r#"{{"messages": [{system}, {{"role": "user", "content": "hi"}}, {{"role": "tool", "tool_call_id": "c", "content": "a \"quoted\" 42\n"}}], "tools": [{{}}]}}"#
         );
         let b = chat(&mut s, &answered, true);
         assert_eq!(
@@ -941,7 +947,7 @@ mod tests {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let ask = |words: &str| {
             format!(
-                r#"{{"messages": [{{"role": "system", "content": "You are an agent inside an isolated Rhizo cell."}}, {{"role": "user", "content": "{words}"}}]}}"#
+                r#"{{"messages": [{{"role": "system", "content": "You are an agent inside an isolated Rhizo cell."}}, {{"role": "user", "content": "{words}"}}], "tools": [{{}}]}}"#
             )
         };
         let a = chat(
