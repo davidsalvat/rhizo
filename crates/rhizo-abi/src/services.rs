@@ -28,10 +28,14 @@ pub trait Services: Console {
     /// Sets memory aside for a copy the cell is about to make, until
     /// [`release`](Self::release): `bytes`, if the cell may take them
     /// ([`can_store`](Self::can_store)), asked and held at once, so that no
-    /// other CPU is told yes for the same memory, and `counted` more, which
-    /// its memory limit has set aside for it and the caller counts next.
-    /// `holds` as in [`can_store`](Self::can_store).
-    fn set_aside(&mut self, bytes: u64, counted: u64, holds: u64) -> bool;
+    /// other CPU is told yes for the same memory, `own` more of what its
+    /// memory limit leaves, and `kept` more that is set aside for it beside
+    /// that (its queues'). `holds` as in [`can_store`](Self::can_store).
+    fn set_aside(&mut self, bytes: u64, own: u64, kept: u64, holds: u64) -> bool;
+    /// `frames` of the cell's own part of what is [set
+    /// aside](Self::set_aside) count against its limit now
+    /// ([`charge_own`](rhizo_mm::cow::Frames::charge_own)).
+    fn own_counted(&mut self, _frames: u64) {}
     /// The copy is made, or not: what is still [set
     /// aside](Self::set_aside) for it, if anything, goes back.
     fn release(&mut self);
