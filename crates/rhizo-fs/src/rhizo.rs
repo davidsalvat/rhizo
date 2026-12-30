@@ -202,7 +202,7 @@ impl Tables {
         }
         let empty =
             matches!(&self.inode(dir).node, Node::Dir { entries, .. } if entries.is_empty());
-        if Some(dir) != self.rhizo && empty && dir != self.cwd {
+        if Some(dir) != self.rhizo && empty && dir != self.own.cwd {
             let rhizo = self.rhizo.expect("a kept subdirectory is in /run/rhizo");
             self.unname_sub(rhizo, dir);
             let inode = self.inode_mut(dir);

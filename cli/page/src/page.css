@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+/* The page's ten colours, light and dark. No other is in it: Tailwind's own
+   are taken away here, and src/colours.test.ts looks for the rest. */
+@theme static {
+  --color-*: initial;
+  --color-bg: light-dark(#ffffff, #1c1c1c);
+  --color-panel: light-dark(#f7f7f7, #171717);
+  --color-hover: light-dark(#ededed, #2b2b2b);
+  --color-line: light-dark(#e4e4e4, #303030);
+  --color-edge: light-dark(#8a8a8a, #757575);
+  --color-text: light-dark(#1b1b1b, #ececec);
+  --color-muted: light-dark(#5f5f5f, #a3a3a3);
+  --color-accent: light-dark(#12795a, #4cc496);
+  --color-on-accent: light-dark(#ffffff, #0b2018);
+  --color-danger: light-dark(#b42318, #f58a80);
+}
+
+:root {
+  color-scheme: light dark;
+}

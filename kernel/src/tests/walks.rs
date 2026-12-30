@@ -1540,6 +1540,7 @@ fn a_cell_exiting_above_thousands_ends_them_by_parts() {
     }
     WALK_NS.store(ns, Ordering::Relaxed);
     assert_eq!(before, 0);
+    host.even_sooner(u64::MAX);
     assert!(!host.shares_by_weight(), "the CPU time is the root's again");
     assert_eq!(host.tree().own(root), own, "its budget");
     assert_eq!(memory::RESERVE.frames(), aside, "what was set aside");

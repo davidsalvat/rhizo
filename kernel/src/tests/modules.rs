@@ -953,7 +953,7 @@ fn approve(host: &mut Host, id: u32) -> bool {
 }
 
 /// A module budget for two children of 4 MiB.
-const TWO: Budget = Budget {
+pub(super) const TWO: Budget = Budget {
     children: 2,
     memory: 8 * MIB,
     cpu_ns: u64::MAX,
