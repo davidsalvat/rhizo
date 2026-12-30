@@ -25,8 +25,8 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 3. The account (after the open changes of `Meter`)
 
-- [ ] 3.1 The account in `crates/rhizo-cell/src/quota.rs`, and how a `Meter` leads to it (design D5); verify `cargo test -p rhizo-cell account` (property, with several threads: never above the limit, never below what is held, `RESERVE` never above the free frames nor short of what is promised, a carve and an end beside charges, zero at the end)
-- [ ] 3.2 Copies of shared pages charged to it in `kernel/src/cell/{fault,frames}.rs`; verify the in-kernel `a_crew_pays_for_its_copies` on both architectures and `cell.cow_fault_insns`, `cell.fork_insns`, `cell.resume_insns` and `cell.switch_insns` level
+- [x] 3.1 The account in `crates/rhizo-cell/src/quota.rs`, and how a `Meter` leads to it (design D5); verify `cargo test -p rhizo-cell account` (property, with several threads: never above the limit, never below what is held, `RESERVE` never above the free frames nor short of what is promised, a carve and an end beside charges, zero at the end)
+- [ ] 3.2 Copies of shared pages charged to it in `kernel/src/cell/{fault,frames}.rs`. A process's meter counts nothing and says it has no limit, so whatever asks a meter for its limit, its use or what it holds asks the account of a crew: the part of its own a cell has of what is set aside (`hold_own`, `set_aside`, `own_counted`, `own_is_back`), which a fork, a suspend or a save of a crew is to count once; the limits the host moves (`tree.rs`, `children.rs`, `admit.rs`), of which one below what is used is refused; whether it may take a page (`fault.rs`, `frames.rs`); and the end of the lead, which ends the account after the last process; verify the in-kernel `a_crew_pays_for_its_copies` on both architectures and `cell.cow_fault_insns`, `cell.fork_insns`, `cell.resume_insns` and `cell.switch_insns` level
 
 ## 4. The tree (after the kernel part of `tree-in-parts`)
 
@@ -39,10 +39,10 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 6. Processes in the kernel (after 1 to 5)
 
-- [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs
+- [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs. The crew's own numbers with it (design D8): the in-kernel `a_crew_numbers_its_processes` (a lead is 1 and stays so when it is moved, promoted, resumed and copied; a cell without `--procs` reads what it reads today) and the host test `numbers_do_not_wrap` (`EAGAIN` after 2^31 - 1); the change of `linux-abi`'s "Copies are told apart" and "Identifiers per domain" goes in this change's delta, with what the libraries of the packed workloads look at to notice a copy
 - [ ] 6.2 Ends, orphans, `wait4`, `SIGCHLD` (design D7); verify the in-kernel `wait_for_children`, `sigchld_and_wait`, `orphans_go_to_the_lead` and `a_crew_ends_with_its_lead`, likewise
 - [ ] 6.3 `vfork`, `posix_spawn`, `execve` in a cell with several threads, and a load in a crew that counts its files' blocks from its start (design D2, D4); verify `posix_spawn_static` (`cells/c/spawn.c`, natively too), `exec_ends_the_other_threads` and `a_load_counts_its_files` (a process removes and rewrites the program others are loading, over and over: the crew stays within its limit)
-- [ ] 6.4 Signals within a crew, groups and sessions (design D9); verify the in-kernel `any_process_signals_any_other`, `process_groups` and `group_kill`
+- [ ] 6.4 Signals within a crew, groups and sessions (design D9); verify the in-kernel `any_process_signals_any_other`, `process_groups`, `group_kill` and `a_number_names_only_a_process` (a cell of the domain, one below the lead and one the crew has a handle on: `ESRCH` for each)
 - [ ] 6.5 The hostile tests of design D10, and the random-calls test in a crew; verify each on both architectures
 
 ## 7. The host

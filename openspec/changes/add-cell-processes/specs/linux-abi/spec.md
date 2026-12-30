@@ -126,6 +126,22 @@ SHALL be woken.
 - **WHEN** a parent with a `SIGCHLD` handler sleeps while its child exits
 - **THEN** the handler runs, the sleep returns `EINTR`, and `wait4` with `WNOHANG` returns the child
 
+### Requirement: Numbers of a crew
+In a cell allowed processes, `getpid` SHALL return 1, and in the processes
+that come from it the numbers from 2 up in the order they are made. No
+number SHALL be used again: once 2^31 - 1 was given, `fork` SHALL fail with
+`EAGAIN`. They SHALL hold while the process lives, whatever domain the
+crew is moved to. A cell not allowed processes SHALL keep the identifier it
+has in its domain.
+
+#### Scenario: A crew that moves
+- **WHEN** a lead with two processes, which is a child cell, is promoted because its parent ends
+- **THEN** each of the three reads from `getpid` what it read before, and the lead reaps both by the numbers `fork` gave it
+
+#### Scenario: A cell without processes
+- **WHEN** a child cell that is not allowed processes calls `getpid` beside a crew
+- **THEN** it reads its identifier in the domain
+
 ### Requirement: Parents of processes
 `getppid` SHALL return the parent's number for a process and 0 for any
 other cell. When a process ends, the crew's lead SHALL become the parent
@@ -154,7 +170,8 @@ terminal: `TIOCGPGRP`, `TIOCSPGRP` and `TIOCSCTTY` SHALL return `ENOTTY`.
 Any process of a crew, its lead included, SHALL be able to signal any
 other by number. In a crew, `kill` SHALL reach with 0 the caller's group,
 with `-pgid` that group of the crew, and with -1 every process of the
-crew but the caller and the lead.
+crew but the caller and the lead. No number SHALL reach a cell that is no
+process of the crew, and one that names none SHALL give `ESRCH`.
 
 #### Scenario: A subshell signals its shell
 - **WHEN** a shell with a trap for `SIGUSR1` runs `(kill -USR1 $$)`
@@ -162,4 +179,4 @@ crew but the caller and the lead.
 
 #### Scenario: Every process
 - **WHEN** one of four processes under a lead calls `kill(-1, SIGTERM)`
-- **THEN** the other three end by `SIGTERM`, and the caller and the lead go on
+- **THEN** the other three end by `SIGTERM`, and the caller, the lead and the cells below it go on
