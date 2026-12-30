@@ -96,7 +96,8 @@ Commands:
       --output <file>        Write results as JSON
       --from <file>          Use stored results instead of measuring
                              (repeat to merge another architecture's)
-      --check                Fail if a metric regressed beyond its threshold
+      --check                Fail if a metric regressed beyond its threshold,
+                             or if --env stores no baseline to compare with
       --update-baseline      Store the results as the baseline for --env
       --class <key>          With --update-baseline: create the baselines of
                              a new runner class (the results' own class)

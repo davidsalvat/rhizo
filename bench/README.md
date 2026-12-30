@@ -492,7 +492,8 @@ expensive), so publishable numbers come from the `dedicated` environment below.
 
 `baseline.json` stores, per environment, the median of each Rhizo metric.
 `cargo xtask bench --env <env> --check` fails when a metric is worse than its
-baseline by more than its threshold:
+baseline by more than its threshold. It also fails when the environment stores
+no baseline of any figure of the run, as without `--env` (`local`):
 
 | Environment | Where | Timing threshold | Deterministic threshold |
 |---|---|---|---|
@@ -705,7 +706,7 @@ request waited for the whole 6-minute timing run. So CI splits them:
 
 | When | What runs | Gate |
 |---|---|---|
-| Pull request touching code | `cargo xtask bench --icount-only --check`: x86_64 (`icount-x86_64`, environment `ci`) and AArch64 (`icount-aarch64`, `ci-arm`), each figure counted once (they are deterministic: no medians) | Blocking: `-icount` metrics only, +2 % |
+| Pull request touching code | `cargo xtask bench --icount-only --env <env> --check`: x86_64 (`icount-x86_64`, environment `ci`) and AArch64 (`icount-aarch64`, `ci-arm`), each figure counted once (they are deterministic: no medians) | Blocking: `-icount` metrics only, +2 % |
 | Pull request touching code | `cargo xtask bench --cells-only --vmm qemu-microvm` (`icount-x86_64`): the timed cell benchmarks once with KVM, on one CPU and on four, and the dataset workload | Blocking: every figure measured; no time is gated |
 | Push to main, nightly, manual (`.github/workflows/bench.yml`) | `cargo xtask --arch x86_64 bench --env ci --check`: every metric, timings over `--runs` boots, the comparisons, and the metrics with no instruction count (density percentiles, network round trips, wall times on Firecracker and Cloud Hypervisor, deterministic sizes) | The full `ci` gate; a failure opens or updates the issue "bench: timing gate failing on main" with the metrics, the run and, for each metric, the merges between the class's last run within the limit and its first over it |
 | Push to main | The AArch64 instruction counts again (`icount-aarch64` in `ci.yml`), for the README | `ci-arm` |
