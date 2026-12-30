@@ -65,27 +65,26 @@ impl Host {
         let there = self.templates.iter().map(|(_, fs, _)| fs);
         let there = there.chain([&base]).collect();
         let mut templates = Templates::new(there, &self.published.files);
-        let new = live.fs.shares_with(&base);
-        let done = own_files(&mut live, new, at, &mut templates, late);
+        let done = own_files(&mut live, &base, at, &mut templates, late);
         self.requeue(live, wake);
         done
     }
 }
 
-/// [`Host::own_files`] of `live`; `new`: it has what new cells start with.
+/// [`Host::own_files`] of `live`; `base`: what new cells start with.
 fn own_files(
     live: &mut Live,
-    new: bool,
+    base: &Fs,
     at: &mut Leaving,
     templates: &mut Templates<'_>,
     late: impl Fn() -> bool,
 ) -> Owned {
     if templates.have_all(&live.fs) {
-        if !new {
+        if !live.fs.shares_with(base) {
             live.fs.inherit();
         }
     } else {
-        let done = own_changed(live, at, templates, late);
+        let done = own_changed(live, base, at, templates, late);
         if done != Owned::All {
             return done;
         }
@@ -99,6 +98,7 @@ fn own_files(
 /// [`own_files`] of a cell that has files `templates` do not.
 fn own_changed(
     live: &mut Live,
+    base: &Fs,
     at: &mut Leaving,
     templates: &mut Templates<'_>,
     late: impl Fn() -> bool,
@@ -142,8 +142,8 @@ fn own_changed(
     let left = is_limited(live).then(|| room.saturating_mul(FRAME_SIZE));
     // An end that promotes it may come while this CPU holds memory.
     let bits = memory::beside(|| {
-        let _aside = changes::hold_own(live.fs.inherited_cost(), left)?;
-        Some(live.fs.inherit_held())
+        let _aside = changes::hold_own(live.fs.held_cost(base), left)?;
+        Some(live.fs.inherit_held(base))
     });
     let Some(bits) = bits else {
         return Owned::NoMemory;

@@ -168,16 +168,28 @@ impl Inherited {
         Some(Box::new(Self { bits, inodes }))
     }
 
-    /// What others hold of `t`.
-    fn held(t: &Tables) -> Option<Box<Self>> {
-        fn shared<T>(slot: &Option<Arc<T>>) -> bool {
-            slot.as_ref()
-                .is_some_and(|held| Arc::strong_count(held) > 1)
+    /// Whether others hold each inode, and then each object, of `t`; not those
+    /// of `base`, which stay for good, so what a change of them counts does too.
+    fn shared<'a>(t: &'a Tables, base: &'a Tables) -> impl Iterator<Item = bool> + 'a {
+        fn shared<T>(
+            all: &[Option<Arc<T>>],
+            base: &[Option<Arc<T>>],
+        ) -> impl Iterator<Item = bool> {
+            all.iter().enumerate().map(|(at, slot)| {
+                let stays = |held| matches!(base.get(at), Some(Some(b)) if Arc::ptr_eq(b, held));
+                slot.as_ref()
+                    .is_some_and(|held| Arc::strong_count(held) > 1 && !stays(held))
+            })
         }
+        let inodes = shared(&t.inodes, &base.inodes);
+        inodes.chain(shared(&t.objects, &base.objects))
+    }
+
+    /// What others hold of `t`, but for what `base` has.
+    fn held(t: &Tables, base: &Tables) -> Option<Box<Self>> {
         let inodes = t.inodes.len();
         let mut bits = alloc::vec![0; (inodes + t.objects.len()).div_ceil(64)];
-        let held = t.inodes.iter().map(shared);
-        for (at, held) in held.chain(t.objects.iter().map(shared)).enumerate() {
+        for (at, held) in Self::shared(t, base).enumerate() {
             bits[at / 64] |= u64::from(held) << (at % 64);
         }
         Some(Box::new(Self { bits, inodes }))
@@ -604,12 +616,18 @@ impl Fs {
     }
 
     /// [`inherit`](Self::inherit) for a cell with tables of its own that left
-    /// its domain, for what others still hold. The bytes its tables take more.
+    /// its domain, for what others still hold and `base`, what new cells start
+    /// with, has not: none, no bit. The bytes its tables take more,
+    /// [`held_cost`](Tables::held_cost) at most.
     #[must_use = "bytes to count"]
-    pub fn inherit_held(&mut self) -> u64 {
+    pub fn inherit_held(&mut self, base: &Fs) -> u64 {
+        if self.held_cost(base) == 0 {
+            self.forget_others();
+            return 0;
+        }
         let t = Arc::make_mut(&mut self.tables);
         let had = t.inherited_bytes();
-        t.inherited = Inherited::held(t);
+        t.inherited = Inherited::held(t, base);
         let more = t.inherited_bytes().saturating_sub(had);
         t.own_bytes += more;
         self.forget_others();
@@ -1020,10 +1038,18 @@ impl Tables {
         self.inherited.as_deref().map_or(0, bytes) as u64
     }
 
-    /// Bytes [`Fs::inherit_held`] takes, and [`Fs::own`] for a copy of a
-    /// template.
-    pub fn inherited_cost(&self) -> u64 {
+    /// Bytes [`Fs::own`] takes for the bits of a copy of a template.
+    pub(crate) fn inherited_cost(&self) -> u64 {
         Inherited::size(self)
+    }
+
+    /// Bytes [`Fs::inherit_held`] takes: none if there is nothing to mark and
+    /// it has no bits, which one that has them keeps.
+    pub fn held_cost(&self, base: &Tables) -> u64 {
+        match self.inherited.is_some() || Inherited::shared(self, base).any(|held| held) {
+            true => Inherited::size(self),
+            false => 0,
+        }
     }
 
     /// Bytes a copy of the tables takes, what they refer to not included.

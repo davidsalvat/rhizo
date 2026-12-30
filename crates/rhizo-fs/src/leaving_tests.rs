@@ -54,8 +54,9 @@ fn leave(fs: &mut Fs, templates: &mut Templates<'_>) -> (usize, usize) {
             Next::More => {}
         }
     }
-    let (counted, cost) = (fs.own_bytes(), fs.inherited_cost());
-    assert_eq!(fs.inherit_held(), cost, "the bits");
+    let base = Fs::new();
+    let (counted, cost) = (fs.own_bytes(), fs.held_cost(&base));
+    assert_eq!(fs.inherit_held(&base), cost, "the bits");
     assert_eq!(fs.own_bytes(), counted + cost, "are of its tables");
     assert_eq!(said, blocks as u64, "what it said before");
     (records, blocks)
@@ -114,6 +115,7 @@ proptest! {
             prop_assert!(!copies::is_held(&fs.tables));
             prop_assert!(!fs.inodes.iter().flatten().any(copies::is_held));
             prop_assert!(!fs.objects.iter().flatten().any(copies::is_held));
+            prop_assert_eq!(fs.held_cost(&Fs::new()), 0, "and has no bits");
         }
     }
 }
@@ -212,5 +214,25 @@ fn who_left_and_who_stays_learn_nothing_more() {
             drop(source);
             assert_eq!((copy.lent_back(), copy.lent()), (0, 1000), "still counted");
         }
+    }
+}
+
+/// What new cells start with is never given back, so a cell that shares
+/// nothing else has no bits; one that shares a file with a template has.
+#[test]
+fn what_new_cells_start_with_gets_no_bits() {
+    let mut base = Fs::new();
+    base.write_file(b"/its", b"for good").unwrap();
+    for shares in [false, true] {
+        let mut template = base.clone();
+        template.own();
+        write(&mut template, b"/a", 0, 1);
+        let mut cell = if shares { &template } else { &base }.clone();
+        cell.own();
+        let there = vec![&template, &base];
+        let next = cell.next_shared(&mut Leaving::default(), &mut Templates::new(there, &[]));
+        assert!(matches!(next, None | Some(Next::More)), "nothing to copy");
+        assert_eq!(cell.held_cost(&base) > 0, shares);
+        assert_eq!(cell.inherit_held(&base) > 0, shares);
     }
 }

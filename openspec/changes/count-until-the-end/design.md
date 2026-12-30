@@ -21,7 +21,9 @@ it gets back, as it was. The bits take of what its limit leaves, which is set
 aside for it: with no other memory free it is moved as before. A cell that
 shares its tables with a template, there or
 ended, takes over the mark instead. A new cell that is placed gets neither: what
-new cells start with stays for good, so nothing of it was ever given back.
+new cells start with stays for good, so nothing of it was ever given back. For
+the same reason such files get no bit in any cell, and a cell that shares
+nothing else, as one that was suspended and resumed, gets no bits at all.
 
 **Rejected:** never to look again, for all cells. A cell that forks often and
 changes the same file between two forks would count one more each time.
