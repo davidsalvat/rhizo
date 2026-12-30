@@ -118,12 +118,15 @@ impl Host {
         }
         let plain = parent == HOST && crate::cell::shares::plain_root(&spec);
         let capped = usize::from(spec.cpu_max != u32::MAX);
+        let set = spec.cpus != 0;
         let ready = move |h: &mut Self, used| {
             h.ready(0, plain, move |h| Joins {
                 enter: 0,
                 to: h.joining(parent, 1),
                 capped,
+                top: id,
                 plain,
+                set,
                 own: h.left(parent, used),
                 within: false,
             })
@@ -180,7 +183,8 @@ impl Host {
             self.sync_networks(id);
             return Err(e);
         }
-        self.reshare(ready);
+        let told = [Told::Placed(id), Told::Left(old)];
+        self.reshare(ready, told.into_iter());
         let mut more = self.sync(id);
         self.sync_networks(id);
         more += self.sync_up(parent);
@@ -389,23 +393,27 @@ impl Host {
             Actor::Cell(cell) => cell,
             Actor::Host => id,
         };
-        // A cell without children promoted with its weight whole.
-        let plain = to == HOST
-            && cpus == 0
-            && !change.splits_weight()
-            && crate::cell::shares::plain_as_root(self.tree.get(), id);
+        // While round robin holds, every cell is a root that it suits.
+        let plain = to == HOST && cpus == 0;
+        let root = self.tree.get().root_of(id).unwrap_or(HOST);
         // Leaving its domain, its subtree first takes private copies of
         // what it shares there, or the move is refused (design D21).
         let room = self.handles_room_to_move();
         let ready = move |h: &mut Self| {
             h.ready(0, plain, move |h| {
                 let holds = h.usage(whose);
-                let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
+                let tree = h.tree.get();
+                let moved = tree.subtree(id).map_or(0, |s| s.len());
+                // They get the cap there, if there is one.
+                let there = tree.get(to).map(|n| tree.standing(n).cpu_max);
+                let capped = there.is_some_and(|cap| cap != u32::MAX);
                 Joins {
                     enter: 0,
                     to: h.joining(to, moved),
-                    capped: 0,
+                    capped: if capped { moved } else { 0 },
+                    top: id,
                     plain,
+                    set: cpus != 0,
                     own: h.left(whose, holds),
                     within: by != Actor::Host && h.is_limited(whose),
                 }
@@ -432,7 +440,8 @@ impl Host {
                 *counted = counted.saturating_sub(*paid);
             });
         }
-        self.reshare(ready);
+        let told = [Told::Placed(id), Told::Left(old), Told::Weighs(root)];
+        self.reshare(ready, told.into_iter());
         self.handles_moved(id);
         self.pause_if_stopped(id);
         self.adds_moved(id);

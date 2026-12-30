@@ -1033,9 +1033,26 @@ impl Tree {
         self.domains.iter().map(|d| (d.id, d.members as usize))
     }
 
+    /// How many cells domain `id` has.
+    pub fn members(&self, id: u32) -> usize {
+        let at = self.domain_at(id);
+        at.map_or(0, |at| self.domains[at].members as usize)
+    }
+
     /// Every node, by identifier.
-    pub fn iter(&self) -> impl Iterator<Item = &Node> {
+    pub fn iter(&self) -> impl Iterator<Item = &Node> + Clone {
         self.nodes.iter().filter(|n| !n.is_gone())
+    }
+
+    /// The cell after `at` in the subtree of `top`, which goes from `top`
+    /// over all of it, each parent before its children.
+    pub fn after(&self, top: u32, mut at: u32) -> Option<u32> {
+        let mut next = self.get(at)?.first_child;
+        while next == HOST && at != top {
+            let n = self.get(at)?;
+            (next, at) = (n.next_sibling, n.parent);
+        }
+        (next != HOST).then_some(next)
     }
 
     /// The module children numbered above `id`, in the order of their
@@ -2346,7 +2363,7 @@ impl Tree {
 
     /// The part of its domain's CPU time cell `id`'s subtree has, of
     /// [`WHOLE`]: each cell's is shared by it and its children by weight (as
-    /// `rhizo_sched::fair::flatten` does). `last` keeps the parent looked at
+    /// `rhizo_sched::fair::Fair` does). `last` keeps the parent looked at
     /// last, with its part and the weight it shares, for the next of its
     /// children.
     fn part(&self, id: u32, last: &mut Option<(u32, u128, u128)>) -> u128 {

@@ -4,12 +4,18 @@
 //! subtree, over periods of [`PERIOD_NS`].
 //!
 //! Domains, cells and capped nodes are plain identifiers: the tree is the
-//! caller's. [`Flat`] turns a tree into what the scheduler keeps per
-//! cell, when the tree changes, never when a cell runs.
+//! caller's, which tells what changed in it ([`Fair::tell`]): the shares are
+//! computed then, never when a cell runs.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut, Range};
+
+mod links;
+
+#[cfg(test)]
+use links::UNIT;
+pub use links::{Forest, Node, Told};
 
 /// A node's CPU weight when it sets none.
 pub const DEFAULT_WEIGHT: u32 = 100;
@@ -18,107 +24,12 @@ pub const DEFAULT_WEIGHT: u32 = 100;
 /// 150 ms of CPU time per period, for the whole subtree.
 pub const PERIOD_NS: u64 = 100_000_000;
 
-/// The share that each unit of a root's weight, or of a root's child's, is
-/// ([`Flat::place`]): a parent of so many children that all their weights
-/// are the greatest leaves their sum far from 64 bits.
-const UNIT: u64 = 1 << 24;
-
 /// A share for tests that place no tree.
 #[cfg(test)]
 pub const WHOLE: u64 = 1 << 32;
 
 /// The most cells from a cell up to its domain's root.
 pub const DEPTH: usize = 16;
-
-/// One node of a tree of cells, as [`Flat`] reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Node {
-    /// Its identifier.
-    pub key: u32,
-    /// Its parent's; `None` for a domain's root.
-    pub parent: Option<u32>,
-    /// Its CPU weight (1 to 10,000).
-    pub weight: u32,
-    /// Its CPU cap, in nanoseconds of CPU time per [`PERIOD_NS`].
-    pub cap_ns: Option<u64>,
-}
-
-/// A forest of trees, to place each of its nodes in. Its memory is taken
-/// at once ([`with_room`](Self::with_room)): what follows takes none.
-///
-/// A node's part is shared by the node itself and its children, in
-/// proportion to their weights: a root of weight 100 with two children of
-/// weight 100 runs a third of its domain's time, as each child does.
-#[derive(Debug)]
-pub struct Flat {
-    nodes: Vec<Node>,
-    /// The sum of the weights of each node's children.
-    children: Vec<u128>,
-}
-
-impl Flat {
-    /// Bytes per node of its room.
-    pub const NODE: usize = size_of::<Node>() + size_of::<u128>();
-
-    /// An empty forest with room for `n` nodes; `None` without memory.
-    pub fn with_room(n: usize) -> Option<Self> {
-        Some(Self {
-            nodes: with_room(n)?,
-            children: with_room(n)?,
-        })
-    }
-
-    /// Fills it with `nodes`, in the order of their identifiers.
-    pub fn fill(&mut self, nodes: impl Iterator<Item = Node>) {
-        self.nodes.extend(nodes);
-        self.children.resize(self.nodes.len(), 0);
-        for i in 0..self.nodes.len() {
-            let n = self.nodes[i];
-            if let Some(p) = n.parent.and_then(|p| self.at(p)) {
-                self.children[p] += u128::from(n.weight.max(1));
-            }
-        }
-    }
-
-    /// The position of node `key`.
-    pub fn at(&self, key: u32) -> Option<usize> {
-        self.nodes.binary_search_by_key(&key, |n| n.key).ok()
-    }
-
-    /// Node `i`'s share of its domain's CPU time, beside those of the
-    /// domain's other nodes (at least 1): its weight in [`UNIT`]s for the
-    /// root and its children; below, its part of what is its parent's
-    /// subtree's. So a child that comes to a root, or leaves it, changes no
-    /// other's share. `capped` gets the capped nodes its CPU time counts
-    /// against: itself and its ancestors that have a cap, nearest first.
-    pub fn place(&self, i: usize, capped: &mut Vec<u32>) -> u64 {
-        // The path from `i` up to the root (bounded: no cycle loops).
-        let mut path = [i; DEPTH];
-        let mut n = 1;
-        while n < DEPTH
-            && let Some(p) = self.nodes[path[n - 1]].parent.and_then(|p| self.at(p))
-        {
-            path[n] = p;
-            n += 1;
-        }
-        let path = &path[..n];
-        let weight = |i: usize| u128::from(self.nodes[i].weight.max(1));
-        // What a child of the root and all below it have, then each on the
-        // way down to `i`.
-        let mut part = u128::from(UNIT) * weight(path[n.max(2) - 2]);
-        for pair in path[..n - 1].windows(2).rev() {
-            let (child, parent) = (pair[0], pair[1]);
-            part = part * weight(child) / (weight(parent) + self.children[parent]);
-        }
-        let nodes = path.iter().map(|&n| self.nodes[n]);
-        capped.extend(nodes.filter(|n| n.cap_ns.is_some()).map(|n| n.key));
-        let share = match n {
-            1 => part, // the root's own
-            _ => part * weight(i) / (weight(i) + self.children[i]),
-        };
-        (share as u64).max(1)
-    }
-}
 
 /// An empty vector with room for `n`; `None` without memory.
 pub fn with_room<T>(n: usize) -> Option<Vec<T>> {
@@ -153,7 +64,8 @@ impl Room {
         (self.take && !self.short).then_some(n - len)
     }
 
-    pub(crate) fn vec<T>(&mut self, v: &mut Vec<T>, n: usize) {
+    /// `v` is to hold `n`.
+    pub fn vec<T>(&mut self, v: &mut Vec<T>, n: usize) {
         if let Some(more) = self.grows::<T>((v.len(), v.capacity()), n) {
             self.short |= v.try_reserve_exact(more).is_err();
         }
@@ -225,6 +137,21 @@ impl<T> Table<T> {
         let at = self.ids.partition_point(|e| e.0 < id);
         self.ids.insert(at, (id, place));
         place as usize
+    }
+
+    /// The entry known by `id` is not known any more: returns its place,
+    /// which is not free yet.
+    fn remove(&mut self, id: u32) -> Option<usize> {
+        let at = self.ids.binary_search_by_key(&id, |e| e.0).ok()?;
+        Some(self.ids.remove(at).1 as usize)
+    }
+
+    /// The entry known by `old` is known by `new`, which none is.
+    fn rekey(&mut self, old: u32, new: u32) -> Option<usize> {
+        let place = self.remove(old)?;
+        let at = self.ids.partition_point(|e| e.0 < new);
+        self.ids.insert(at, (new, place as u32));
+        Some(place)
     }
 
     #[cfg(test)]
@@ -454,6 +381,13 @@ struct Member {
     runs: u32,
     account: Account,
     capped: Vec<u32>,
+    /// Its parent's place in [`Fair::cells`], or [`NOWHERE`] for a root.
+    up: u32,
+    weight: u32,
+    /// The sum of its children's weights.
+    below: u32,
+    /// Whether it has a cap.
+    limited: bool,
 }
 
 impl Member {
@@ -1058,6 +992,9 @@ impl Share for Option<Fair> {
 pub struct Fair {
     domains: Table<Dom>,
     cells: Table<Member>,
+    /// How many of them are no roots, weigh otherwise than by default or
+    /// have a cap.
+    uneven: usize,
     caps: Vec<Cap>,
     clocks: Vec<Clock>,
     /// The longest slice charged so far, on any CPU: the slice a domain's
@@ -1103,6 +1040,7 @@ impl Share for Fair {
         Self {
             domains: Table::NEW,
             cells: Table::NEW,
+            uneven: 0,
             caps: Vec::new(),
             clocks: alloc::vec![Clock::default(); cpus.max(1)],
             longest: 0,
@@ -1497,7 +1435,7 @@ impl Fair {
 
     /// Sets the CPU weight of `domain` (1 to 10,000): domains share each
     /// CPU in proportion to their weights.
-    pub fn set_domain(&mut self, domain: u32, weight: u32) {
+    pub(crate) fn set_domain(&mut self, domain: u32, weight: u32) {
         let d = self.domain_at(domain);
         let weight = u64::from(weight.max(1)) * PARTS;
         if self.domains[d].weight != weight {
@@ -1507,56 +1445,93 @@ impl Fair {
     }
 
     /// Shares the cell known by `key` by weight: it belongs to `domain`,
-    /// has `share` of its domain's time, beside the domain's others (as
-    /// [`Flat`] places it), and counts against the caps of the `capped` nodes.
+    /// has `share` of its domain's time, beside the domain's others, and
+    /// counts against the caps of the `capped` nodes.
+    #[cfg(test)]
     pub fn set_cell(&mut self, key: u32, domain: u32, share: u64, capped: Vec<u32>) {
-        let (d, share) = (self.domain_at(domain), share.max(1));
+        let d = self.domain_at(domain);
         let Some(i) = self.cells.at(key) else {
-            let member = Member {
-                key,
-                dom: d as u32,
-                home: NOWHERE,
-                on: NOWHERE,
-                runs: NOWHERE,
-                account: Account::new(share),
-                capped,
-            };
-            self.cells.add(key, member);
-            self.domains[d].cells += 1;
-            return self.change(d);
+            return self.know(key, d, share, capped);
         };
+        self.cells[i].capped.reserve(capped.len());
+        self.set_capped(i, &capped);
+        match self.cells[i].dom == d as u32 {
+            true => self.set_share(i, share),
+            false => self.change_domain(i, d, share),
+        }
+    }
+
+    /// A cell comes to the domain at `d`.
+    fn know(&mut self, key: u32, d: usize, share: u64, capped: Vec<u32>) {
+        let member = Member {
+            key,
+            dom: d as u32,
+            home: NOWHERE,
+            on: NOWHERE,
+            runs: NOWHERE,
+            account: Account::new(share),
+            capped,
+            up: NOWHERE,
+            weight: DEFAULT_WEIGHT,
+            below: 0,
+            limited: false,
+        };
+        self.cells.add(key, member);
+        self.domains[d].cells += 1;
+        self.change(d);
+    }
+
+    /// The cell at `i` counts against the caps of `nodes`.
+    fn set_capped(&mut self, i: usize, nodes: &[u32]) {
+        if self.cells[i].capped == nodes {
+            return;
+        }
         // Out from under a stopped node, it does not wait for its end.
         let stop = |node: u32| {
             let at = self.caps.binary_search_by_key(&node, |c| c.node).ok()?;
             self.caps[at].until
         };
         for &node in &self.cells[i].capped {
-            if !capped.contains(&node)
+            if !nodes.contains(&node)
                 && let Some(until) = stop(node)
             {
                 ends_sooner(&mut self.sooner, until);
             }
         }
-        let m = &mut self.cells[i];
-        m.capped = capped;
-        let (from, on, queued) = (m.dom as usize, m.on, m.is_queued());
-        if (from, m.account.share) == (d, share) {
+        let capped = &mut self.cells[i].capped;
+        capped.clear();
+        capped.extend_from_slice(nodes);
+    }
+
+    /// The cell at `i` has `share` of its domain's time.
+    fn set_share(&mut self, i: usize, share: u64) {
+        let share = share.max(1);
+        let m = &self.cells[i];
+        let (d, on, queued) = (m.dom as usize, m.on, m.is_queued());
+        if m.account.share == share {
             return;
         }
         self.shift(i, on, NOWHERE);
         let m = &mut self.cells[i];
-        if from == d {
-            let lane = self.domains[d].lanes.get(m.home as usize);
-            match lane.map(|l| l.clock) {
-                Some(clock) => m.account.reweigh(share, clock),
-                None => m.account = Account::new(share),
-            }
-        } else {
-            (m.dom, m.home, m.account) = (d as u32, NOWHERE, Account::new(share));
-            self.domains[from].cells -= 1;
-            self.domains[d].cells += 1;
-            self.change(d);
+        let lane = self.domains[d].lanes.get(m.home as usize);
+        match lane.map(|l| l.clock) {
+            Some(clock) => m.account.reweigh(share, clock),
+            None => m.account = Account::new(share),
         }
+        self.shift(i, NOWHERE, on);
+        self.mix(d, queued);
+    }
+
+    /// The cell at `i` goes to another domain, at `d`, to have `share` there.
+    fn change_domain(&mut self, i: usize, d: usize, share: u64) {
+        let m = &self.cells[i];
+        let (from, on, queued) = (m.dom as usize, m.on, m.is_queued());
+        self.shift(i, on, NOWHERE);
+        let m = &mut self.cells[i];
+        (m.dom, m.home, m.account) = (d as u32, NOWHERE, Account::new(share));
+        self.domains[from].cells -= 1;
+        self.domains[d].cells += 1;
+        self.change(d);
         self.shift(i, NOWHERE, on);
         self.mix(from, queued);
     }
@@ -1580,7 +1555,7 @@ impl Fair {
     /// [`Scheduler::unhold`] follows.
     ///
     /// [`Scheduler::unhold`]: crate::Scheduler::unhold
-    pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+    fn retain(&mut self, keep: impl Fn(u32) -> bool) {
         // Taken out while it changes the rest, and put back.
         let mut ids = core::mem::take(&mut self.cells.ids);
         ids.retain(|&(key, i)| {
@@ -1615,6 +1590,8 @@ impl Fair {
         let Member { dom, on, .. } = self.cells[i];
         let queued = self.cells[i].is_queued();
         self.shift(i, on, NOWHERE);
+        self.set_link(i, NOWHERE, self.cells[i].weight);
+        self.uneven -= usize::from(!links::is_even(&self.cells[i]));
         let m = &mut self.cells[i];
         (m.key, m.on, m.runs) = (NOWHERE, NOWHERE, NOWHERE);
         m.capped = Vec::new();
@@ -1638,17 +1615,12 @@ impl Fair {
         self.change(d);
     }
 
-    /// Whether any node has a cap here.
-    pub fn has_caps(&self) -> bool {
-        !self.caps.is_empty()
-    }
-
     /// Sets or removes the CPU cap of `node`: at most `cap_ns` of CPU time
     /// per [`PERIOD_NS`] for the cells that name it. What it owes at `now`
     /// stays, unless the cap goes; [`Scheduler::unhold`] follows.
     ///
     /// [`Scheduler::unhold`]: crate::Scheduler::unhold
-    pub fn set_cap(&mut self, node: u32, cap_ns: Option<u64>, now: u64) {
+    pub(crate) fn set_cap(&mut self, node: u32, cap_ns: Option<u64>, now: u64) {
         let at = self.caps.binary_search_by_key(&node, |c| c.node);
         match (cap_ns, at) {
             (Some(budget), Ok(at)) if self.caps[at].budget != budget => {
@@ -1673,20 +1645,6 @@ impl Fair {
                 }
             }
             (None, Err(_)) => {}
-        }
-    }
-
-    /// The cap of node `old` is that of `new`, which the same cell is now
-    /// (suspended and resumed), with what it owes. Takes no memory.
-    pub fn rekey_cap(&mut self, old: u32, new: u32) {
-        let at = |f: &Self, node| f.caps.binary_search_by_key(&node, |c| c.node);
-        if let Ok(from) = at(self, old) {
-            let cap = Cap {
-                node: new,
-                ..self.caps.remove(from)
-            };
-            let to = at(self, new).unwrap_or_else(|to| to);
-            self.caps.insert(to, cap);
         }
     }
 
@@ -2638,36 +2596,349 @@ mod fair_shares {
         assert_eq!(per_domain(&got, 2), [100, 100]);
     }
 
+    /// A tree of cells, by key.
+    #[derive(Debug, Clone, Default)]
+    struct Nodes(BTreeMap<u32, Node>);
+
+    impl Nodes {
+        fn of(nodes: impl IntoIterator<Item = (u32, Option<u32>, u32)>) -> Self {
+            let mut tree = Self::default();
+            for (key, parent, weight) in nodes {
+                tree.set(key, parent, weight, None);
+            }
+            tree
+        }
+
+        /// Adds or changes a cell; its parent is there.
+        fn set(&mut self, key: u32, parent: Option<u32>, weight: u32, cap_ns: Option<u64>) {
+            let node = Node {
+                key,
+                parent,
+                domain: parent.map_or(key, |p| self.0[&p].domain),
+                weight,
+                cap_ns,
+            };
+            self.0.insert(key, node);
+        }
+
+        fn below(&self, top: u32) -> Vec<u32> {
+            Forest::below(self, top).map(|n| n.key).collect()
+        }
+
+        fn all(&self) -> impl Iterator<Item = Node> + Clone {
+            self.0.values().copied()
+        }
+
+        /// The scheduler learns all of it.
+        fn tell_all(&self, f: &mut Fair) {
+            let lists = &mut (self.all().map(|_| Vec::with_capacity(DEPTH))).collect();
+            f.room_below(
+                &mut Room {
+                    take: true,
+                    ..Room::default()
+                },
+                self.0.keys().copied(),
+                DEPTH,
+            );
+            f.tell_all(self.all(), |key| self.0.contains_key(&key), lists, 0);
+        }
+
+        /// The share of each cell, by key.
+        fn shares(&self) -> Vec<u64> {
+            let mut f = Fair::new(1);
+            self.tell_all(&mut f);
+            f.cells.iter().map(|m| m.account.share).collect()
+        }
+    }
+
+    impl Forest for Nodes {
+        fn node(&self, key: u32) -> Option<Node> {
+            self.0.get(&key).copied()
+        }
+
+        fn after(&self, top: u32, at: u32) -> Option<u32> {
+            let child = |p: u32, after: u32| {
+                let mut after = self.0.range(after..);
+                after.find(|n| n.1.parent == Some(p)).map(|n| *n.0)
+            };
+            if let Some(first) = child(at, 0) {
+                return Some(first);
+            }
+            let mut at = at;
+            while at != top {
+                let parent = self.0[&at].parent?;
+                if let Some(next) = child(parent, at + 1) {
+                    return Some(next);
+                }
+                at = parent;
+            }
+            None
+        }
+    }
+
+    /// A change of a tree, each number standing for one of its cells.
+    #[derive(Debug, Clone)]
+    enum Turn {
+        /// Cells come: below a cell or as roots, with a weight and a cap.
+        Come(Option<usize>, u32, Option<u64>, u32),
+        /// A cell ends; those of its children whose bit is set are kept, as
+        /// roots or below another cell, with a weight each and maybe a cap.
+        End(usize, u32, Option<usize>, u32, Option<u64>),
+        /// The same, without memory to tell the scheduler those kept.
+        EndUntold(usize, u32),
+        /// A cell moves with all below it, below another or as a root, which
+        /// may take of its old root's weight.
+        Move(usize, Option<usize>, Option<u32>),
+        /// A cell is suspended and resumed as another.
+        Resume(usize),
+        /// CPUs run so many slices.
+        Run(u32),
+    }
+
+    fn turns() -> impl Strategy<Value = Vec<Turn>> {
+        let cell = || any::<usize>();
+        let to = || proptest::option::weighted(0.8, any::<usize>());
+        let weight = || prop_oneof![Just(100), 1..=10_000u32];
+        let cap = || proptest::option::weighted(0.2, 1..=3 * PERIOD_NS);
+        let turn = prop_oneof![
+            4 => (to(), weight(), cap(), 1..4u32).prop_map(|(p, w, c, n)| Turn::Come(p, w, c, n)),
+            2 => (cell(), any::<u32>(), to(), weight(), cap())
+                .prop_map(|(c, k, to, w, cap)| Turn::End(c, k, to, w, cap)),
+            1 => (cell(), any::<u32>()).prop_map(|(c, k)| Turn::EndUntold(c, k)),
+            2 => (cell(), to(), proptest::option::of(weight()))
+                .prop_map(|(c, to, w)| Turn::Move(c, to, w)),
+            1 => cell().prop_map(Turn::Resume),
+            2 => (1..12u32).prop_map(Turn::Run),
+        ];
+        proptest::collection::vec(turn, 1..40)
+    }
+
+    /// A tree and the scheduler, told each change of it alone.
+    struct Kept {
+        tree: Nodes,
+        s: Scheduler<u32, Fair>,
+        next: u32,
+        now: u64,
+    }
+
+    impl Kept {
+        fn key(&self, at: usize) -> Option<u32> {
+            let n = self.tree.0.len().max(1);
+            self.tree.0.keys().nth(at % n).copied()
+        }
+
+        fn depth(&self, key: u32) -> usize {
+            let up = |key: &u32| self.tree.0[key].parent;
+            core::iter::successors(Some(key), up).count()
+        }
+
+        fn fits(&self, top: Option<u32>, under: u32) -> bool {
+            let height = top.map_or(1, |top| {
+                let below = self.tree.below(top);
+                let deepest = below.iter().map(|&c| self.depth(c)).max();
+                deepest.unwrap_or(0) + 1 - self.depth(top)
+            });
+            self.depth(under) + height <= DEPTH
+        }
+
+        /// Moves `top` in the tree, with all below it.
+        fn put(&mut self, top: u32, parent: Option<u32>, weight: u32, cap: Option<u64>) {
+            for key in self.tree.below(top) {
+                let n = self.tree.0[&key];
+                match key == top {
+                    true => self.tree.set(key, parent, weight, cap),
+                    false => self.tree.set(key, n.parent, n.weight, n.cap_ns),
+                }
+            }
+        }
+
+        /// The memory a change of the cells below `tops` needs, and no more
+        /// while the scheduler is told `told`.
+        fn tell(&mut self, tops: &[u32], new: u32, told: &[Told]) {
+            let below: Vec<Node> = (tops.iter())
+                .flat_map(|&top| Forest::below(&self.tree, top))
+                .collect();
+            let caps = below.iter().filter(|n| n.cap_ns.is_some()).count();
+            let f = self.s.shares();
+            let caps = f.caps() + caps;
+            let cells = |d: u32| self.tree.all().filter(|n| n.domain == d).count();
+            let domains: BTreeSet<u32> = below.iter().map(|n| n.domain).collect();
+            let domains: Vec<_> = domains.into_iter().map(|d| (d, cells(d))).collect();
+            let room = &mut Room {
+                take: true,
+                ..Room::default()
+            };
+            let cells = f.len() + new as usize;
+            f.room(room, (cells, caps), domains.into_iter(), (0, 0));
+            f.room_below(room, below.iter().map(|n| n.key), caps);
+            let mut lists = (0..new).map(|_| Vec::with_capacity(caps.min(DEPTH)));
+            let lists = &mut lists.by_ref().collect();
+            f.tell(&self.tree, told.iter().copied(), lists, self.now);
+        }
+
+        /// `top` ends: its children in `kept` go to `to`, all else below it
+        /// ends too. Returns those kept and those that end.
+        fn end(&mut self, top: u32, kept: u32) -> (Vec<u32>, Vec<u32>) {
+            let mut bit = 0;
+            let children = self.tree.below(top).into_iter().filter(|c| {
+                self.tree.0[c].parent == Some(top) && {
+                    bit += 1;
+                    kept >> (bit % 32) & 1 == 1
+                }
+            });
+            let children: Vec<u32> = children.collect();
+            let stay: BTreeSet<u32> = (children.iter())
+                .flat_map(|&c| self.tree.below(c))
+                .collect();
+            let gone = self.tree.below(top).into_iter();
+            let gone: Vec<u32> = gone.filter(|c| !stay.contains(c)).collect();
+            for &key in &gone {
+                self.s.remove(key);
+            }
+            (children, gone)
+        }
+
+        fn turn(&mut self, turn: &Turn) {
+            match *turn {
+                Turn::Come(to, weight, cap, n) => {
+                    let to = to.and_then(|at| self.key(at));
+                    let to = to.filter(|&to| self.fits(None, to));
+                    let keys: Vec<u32> = (self.next..self.next + n).collect();
+                    self.next += n;
+                    for &key in &keys {
+                        self.tree.set(key, to, weight, cap);
+                    }
+                    let told: Vec<Told> = keys.iter().map(|&k| Told::Placed(k)).collect();
+                    self.tell(&keys, n, &told);
+                    keys.iter().for_each(|&key| _ = self.s.place(key));
+                }
+                Turn::End(at, kept, to, weight, cap) => {
+                    let Some(top) = self.key(at) else { return };
+                    let parent = self.tree.0[&top].parent;
+                    let up = |key: &u32| self.tree.0[key].parent;
+                    let root = core::iter::successors(Some(top), up)
+                        .last()
+                        .expect("itself");
+                    let (kept, gone) = self.end(top, kept);
+                    // Below an ancestor, or a root of its own.
+                    let to = to.and(parent);
+                    for &k in &kept {
+                        let cap = cap.or(self.tree.0[&k].cap_ns);
+                        self.put(k, to, weight, cap);
+                    }
+                    gone.iter().for_each(|k| _ = self.tree.0.remove(k));
+                    let mut told: Vec<Told> = kept.iter().map(|&k| Told::Placed(k)).collect();
+                    told.extend(parent.map(Told::Left));
+                    if parent.is_some() && to.is_none() && !kept.is_empty() {
+                        let n = self.tree.0.get_mut(&root).expect("the root stays");
+                        n.weight = n.weight / 2 + 1; // it gave them some
+                        told.push(Told::Weighs(root));
+                    }
+                    self.s.shares().unlink(top);
+                    self.tell(&kept, 0, &told);
+                    gone.iter().for_each(|&k| self.s.shares().gone(k));
+                }
+                Turn::EndUntold(at, kept) => {
+                    let Some(top) = self.key(at) else { return };
+                    let (kept, gone) = self.end(top, kept);
+                    for k in kept {
+                        let n = self.tree.0[&k];
+                        self.put(k, None, n.weight, n.cap_ns);
+                    }
+                    gone.iter().for_each(|k| _ = self.tree.0.remove(k));
+                    let there = |key| self.tree.0.contains_key(&key);
+                    self.s.shares().keep(self.tree.all(), there);
+                    self.runs(3);
+                    self.tree.tell_all(self.s.shares());
+                }
+                Turn::Move(at, to, weight) => {
+                    let Some(top) = self.key(at) else { return };
+                    let to = to.and_then(|at| self.key(at));
+                    if to.is_some_and(|to| {
+                        self.tree.below(top).contains(&to) || !self.fits(Some(top), to)
+                    }) {
+                        return;
+                    }
+                    let n = self.tree.0[&top];
+                    self.put(top, to, weight.unwrap_or(n.weight), n.cap_ns);
+                    let mut told = alloc::vec![Told::Placed(top)];
+                    told.extend(n.parent.map(Told::Left));
+                    self.tell(&[top], 0, &told);
+                }
+                Turn::Resume(at) => {
+                    let Some(old) = self.key(at) else { return };
+                    self.s.remove(old);
+                    let new = self.next;
+                    self.next += 1;
+                    let n = self.tree.0.remove(&old).expect("there");
+                    self.tree.0.insert(new, Node { key: new, ..n });
+                    for n in self.tree.0.values_mut() {
+                        if n.parent == Some(old) {
+                            n.parent = Some(new);
+                        }
+                    }
+                    self.s.shares().rekey(&self.tree, old, new);
+                    self.s.place(new);
+                }
+                Turn::Run(slices) => self.runs(slices),
+            }
+            self.s.unhold();
+        }
+
+        /// Both CPUs run, one ahead of the other.
+        fn runs(&mut self, slices: u32) {
+            for i in 0..slices {
+                let cpu = (i % 2) as usize;
+                self.now += SLICE_NS / 2;
+                if let Some(key) = self.s.next(cpu, self.now) {
+                    self.s.charge(cpu, key, SLICE_NS, self.now);
+                    self.s.requeue(cpu, key);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// The scheduler, told only what each change of the tree changed,
+        /// keeps after every one what the whole tree gives: each cell's
+        /// domain, share and capped nodes, each domain's weight and each cap.
+        #[test]
+        fn shares_follow_what_changed(turns in turns()) {
+            let mut t = Kept {
+                tree: Nodes::default(),
+                s: Scheduler::fair(2),
+                next: 1,
+                now: 0,
+            };
+            for turn in &turns {
+                t.turn(turn);
+                prop_assert_eq!(t.s.shares().check(&t.tree.all()), Ok(()), "{:?}", turn);
+                let domains = t.s.shares().domains.iter().map(|d| d.id);
+                let there: BTreeSet<u32> = t.tree.all().map(|n| n.domain).collect();
+                prop_assert_eq!(domains.collect::<Vec<_>>(), Vec::from_iter(there));
+            }
+        }
+    }
+
     #[test]
     fn flattened_shares_split_each_part_by_weight() {
         // 0 (100) has children 1 (100, capped) and 2 (200); 1 has child 3
         // (100, capped); 4 is another domain's root.
-        let node = |key, parent, weight, cap_ns| Node {
-            key,
-            parent,
-            weight,
-            cap_ns,
-        };
-        let mut flat = Flat::with_room(5).unwrap();
-        flat.fill(
-            [
-                node(0, None, 100, None),
-                node(1, Some(0), 100, Some(5)),
-                node(2, Some(0), 200, None),
-                node(3, Some(1), 100, Some(7)),
-                node(4, None, 1, None),
-            ]
-            .into_iter(),
-        );
-        let mut capped = alloc::vec![Vec::new(); 5];
-        let shares: Vec<u64> = (0..5).map(|i| flat.place(i, &mut capped[i])).collect();
+        let mut tree = Nodes::default();
+        tree.set(0, None, 100, None);
+        tree.set(1, Some(0), 100, Some(5));
+        tree.set(2, Some(0), 200, None);
+        tree.set(3, Some(1), 100, Some(7));
+        tree.set(4, None, 1, None);
         assert_eq!(
-            shares,
+            tree.shares(),
             [100, 50, 200, 50, 1].map(|n| n * UNIT),
             "a quarter for 0 and for 1's subtree, half for 2"
         );
-        assert_eq!(capped[3], [3, 1], "nearest first");
-        assert!(capped[2].is_empty());
+        let mut f = Fair::new(1);
+        tree.tell_all(&mut f);
+        assert_eq!(f.cell(3).unwrap().capped, [3, 1], "nearest first");
+        assert!(f.cell(2).unwrap().capped.is_empty());
     }
 
     /// Once the room for them is taken, no number of cells in one queue,
@@ -3721,17 +3992,7 @@ mod fair_shares {
     /// changes, but those of its own children.
     #[test]
     fn a_child_of_a_root_changes_no_other_share() {
-        let shares = |weights: &[(u32, Option<u32>, u32)]| -> Vec<u64> {
-            let mut flat = Flat::with_room(weights.len()).unwrap();
-            flat.fill(weights.iter().map(|&(key, parent, weight)| Node {
-                key,
-                parent,
-                weight,
-                cap_ns: None,
-            }));
-            let places = 0..weights.len();
-            places.map(|i| flat.place(i, &mut Vec::new())).collect()
-        };
+        let shares = |nodes: &[(u32, Option<u32>, u32)]| Nodes::of(nodes.iter().copied()).shares();
         let mut tree = alloc::vec![(0, None, 100), (1, Some(0), 100), (2, Some(1), 300)];
         let before = shares(&tree);
         for weight in [1, 10_000] {
@@ -3775,7 +4036,7 @@ mod fair_shares {
     /// The cells of one domain, whose root 1 waits, and their scheduler.
     struct Family {
         s: Scheduler<u32, Fair>,
-        nodes: BTreeMap<u32, Node>,
+        tree: Nodes,
         next: u32,
     }
 
@@ -3784,30 +4045,18 @@ mod fair_shares {
         fn add(&mut self, key: u32, parent: u32, weight: u32) -> u32 {
             self.next += 1;
             let key = if key == 0 { self.next } else { key };
-            let node = Node {
-                key,
-                parent: (parent != 0).then_some(parent),
-                weight,
-                cap_ns: None,
-            };
-            self.nodes.insert(key, node);
+            self.tree
+                .set(key, (parent != 0).then_some(parent), weight, None);
             key
-        }
-
-        fn flat(&self) -> Flat {
-            let mut flat = Flat::with_room(self.nodes.len()).unwrap();
-            flat.fill(self.nodes.values().copied());
-            flat
         }
 
         /// Tells the scheduler the shares, as the kernel does.
         fn tell(&mut self) {
-            let flat = self.flat();
-            for (i, &key) in self.nodes.keys().enumerate() {
-                let share = flat.place(i, &mut Vec::new());
-                self.s.shares().set_cell(key, 1, share, Vec::new());
-            }
-            self.s.shares().retain(|key| flat.at(key).is_some());
+            self.tree.tell_all(self.s.shares());
+        }
+
+        fn share(&mut self, key: u32) -> f64 {
+            self.s.shares().cell(key).expect("there").account.share as f64
         }
 
         fn enter(&mut self, way: Way, weight: u32) -> Child {
@@ -3839,12 +4088,12 @@ mod fair_shares {
                     self.s.requeue(cpu, key);
                 }
                 Way::Ends(_) | Way::Grandchild => {
-                    self.nodes.retain(|&k, _| k != key && k != other);
+                    self.tree.0.retain(|&k, _| k != key && k != other);
                     self.tell();
                     return None;
                 }
                 Way::Resumes => {
-                    let node = self.nodes.remove(&key).expect("there");
+                    let node = self.tree.0.remove(&key).expect("there");
                     child.key = self.add(0, node.parent.unwrap_or(0), weight);
                     self.tell();
                     self.s.place(child.key);
@@ -3890,7 +4139,7 @@ mod fair_shares {
         let cpus = cpus.max(1);
         let mut f = Family {
             s: Scheduler::fair(if stepping { 2 } else { cpus }),
-            nodes: BTreeMap::new(),
+            tree: Nodes::default(),
             next: 1000,
         };
         f.add(1, 0, 100);
@@ -3901,7 +4150,6 @@ mod fair_shares {
             f.add(b, 1, 100);
             (0..idle).for_each(|_| _ = f.add(0, b, 100));
         }
-        f.s.shares().set_domain(1, 100);
         f.tell();
         (100..100 + busy).for_each(|b| _ = f.s.place(b));
         let mut ways = ways.iter().copied().cycle();
@@ -3919,11 +4167,9 @@ mod fair_shares {
                 let child = f.enter(ways.next().expect("some"), weight);
                 children.push(child);
             }
-            let flat = f.flat();
-            let share = |key| flat.place(flat.at(key).expect("there"), &mut Vec::new()) as f64;
-            let theirs: f64 = children.iter().map(|c| share(c.key)).sum();
+            let theirs: f64 = children.iter().map(|c| f.share(c.key)).sum();
             // The busy cells are alike.
-            let part = share(100) / (theirs + share(100) * f64::from(busy));
+            let part = f.share(100) / (theirs + f.share(100) * f64::from(busy));
             let part = (part * cpus as f64).min(1.0);
             due += part * f64::from(busy);
             let now = round * SLICE_NS;
