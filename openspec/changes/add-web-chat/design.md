@@ -174,8 +174,17 @@ site. The page's storage belongs to the address with its port, and another
 origin cannot send the header without a permission that is never given.
 
 Also checked, before anything else is read: `Host` is exactly the address and
-port served (which stops a name of somebody else's that points here), and
-`Origin` on each `POST` is exactly the page's. No `GET` changes anything.
+port served, or `localhost` and that port, and `Origin` on each `POST` is that
+of the same `Host`. That stops a name of somebody else's that points here. No
+`GET` changes anything.
+
+`localhost` is there for a browser on a Windows whose WSL2 runs `rhizo web`:
+that is the name by which Microsoft says it is reached, and 127.0.0.1 may not
+work. No one else can have the name, as browsers take it for this machine
+without asking a name server. A session is by the name it began with, and the
+other does not take it. The link has the address, and the name when the kernel
+says it is Microsoft's: over IPv6 another user's server could have the name.
+None of this was tried on a Windows.
 
 As `--publish` does, `rhizo web` refuses a port that an opening of the floor
 lets cells reach, on 127.0.0.1 and with `--lan` alike.

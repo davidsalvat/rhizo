@@ -125,16 +125,22 @@ port that cells can reach by an opening of the deny floor, with `--lan` too.
 Every request but those for the page's own files and for entering SHALL need
 both a cookie, `HttpOnly` and `SameSite=Strict`, and a token that only the
 page's own origin, port included, can read. A request SHALL be refused if its
-`Host` is not the address served, and a `POST` if its `Origin` is not the
-page's. No `GET` SHALL change anything.
+`Host` is neither the address served nor, without `--lan`, `localhost` with its
+port, and a `POST` if its `Origin` is not that of its `Host`. A session SHALL be
+taken only by the one of the two names it began with. No `GET` SHALL change
+anything.
 
 #### Scenario: A page open in the same browser
 - **WHEN** a page of another site, or of another port of 127.0.0.1, sends a command to the server from a browser that has a session
 - **THEN** it is refused, and that page reads nothing of the answer
 
 #### Scenario: A name that points here
-- **WHEN** a request comes with the `Host` of a name that resolves to 127.0.0.1
+- **WHEN** a request comes with the `Host` of a name, other than `localhost`, that resolves to 127.0.0.1
 - **THEN** it is refused
+
+#### Scenario: From Windows
+- **WHEN** `rhizo web` runs in WSL2
+- **THEN** its link has `localhost`, and a session begun by it is refused by 127.0.0.1
 
 #### Scenario: A stolen cookie
 - **WHEN** another server on 127.0.0.1 sends the cookie it was given, without the token
