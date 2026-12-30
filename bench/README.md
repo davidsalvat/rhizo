@@ -629,6 +629,11 @@ is a baseline change like any other.
 from the first 5, the later 3 passed, and a run with one metric made 10 %
 slower on every VMM failed (design of `bench-class-gates`).
 
+`workload.agent_fork_us` was raised by hand on this class by 2.8 %, what #632
+costs it. Another 2.4 % it lost before #632 has no commit named (issue #1027)
+and stays above the baseline on purpose, so the gate still goes red in some
+runs.
+
 Four of its metrics were changed by hand when the predictor barrier
 between domains arrived (change `contain-speculation`), which this CPU
 offers: `cell.switch_ns`, `cell.switch_untagged_ns`, `cell.run_us` and
