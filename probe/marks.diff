@@ -1,0 +1,1083 @@
+diff --git a/bench/README.md b/bench/README.md
+index 42c80b5..0902a0b 100644
+--- a/bench/README.md
++++ b/bench/README.md
+@@ -82,6 +82,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
+ | `workload.node_jit_cold_us/rhizo/<vmm>` | timing | `workload.node_cold_us` with V8's JIT (no `--jitless`): its code in write-or-execute pages, each changed between writing and running on a fault, never both (change `node-jit`) |
+ | `workload.node_jit_warm_us/rhizo/<vmm>` | timing | `workload.node_warm_us` with V8's JIT, from a template frozen after a warm-up with its JIT |
+ | `workload.node_jit_flips/rhizo/<vmm>` | rate | Write-or-execute pages made running by an instruction fetch in one cold run of Node.js with its JIT (each made writing by a write before: about twice as many faults in all), counted in a run of its own after the timed ones: what W^X costs the JIT, in faults |
++| `workload.node_advice_bytes/rhizo/<vmm>` | bytes | What the kernel read, in one warm turn of `workload.node_warm_us` counted after the timed ones, to know whether memory the turn gave up (`MADV_DONTNEED`, by each thread that ends) is zero already (change `mark-zero-pages`); no baseline yet, so not gated |
+ | `cell.switch_untagged_ns/rhizo/<vmm>` | timing | The same without tags (TLB flushed on every switch): the baseline the tags are measured against |
+ | `cell.switch_fp_ns/rhizo/<vmm>` | timing | The same between two `fp_regs` cells (`cells/c/fp_regs.c`, glibc) that hold values in every FP/SIMD register across each yield and check them: both run to their exit with 2000 yields each, minus the same run with none, over the 4000 switches. What switching FP/SIMD state costs a cell that uses it (change `lazy-fp-switch`) |
+ | `cell.switch_domains_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with the two `yielder` cells in two domains while cells share the CPUs by weight (an `idle` cell placed under the first by `adopt` makes the host pick a domain, then a cell of it, by virtual time): what sharing by weight costs a switch (design D23 of `add-cell-hierarchy`, which breaks it down). Its `-icount` count is gated; with every cell a root of the default weight and no cap the host stays round robin and `cell.switch_ns` pays nothing |
+@@ -101,6 +102,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
+ | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
+ | `cell.copy_rewrites_files_insns/rhizo/<vmm>-icount` | count | A copy of a cell, both with a memory limit, made, writing again the 4 MiB file it shares with its source, and ended (`count-inherited-memory` 3.1); no baseline yet, so not gated |
+ | `cell.make_file_insns/rhizo/<vmm>-icount` | count | Making a file (`open` with `O_CREAT`) in the files of a cell that holds 3,000 in 60 directories, the mean of 16: what it takes may not grow with them |
++| `cell.thread_end_insns/rhizo/<vmm>-icount` | count | A thread made, run and ended in a copy of a template whose zero pages are marked, on glibc's default stack of 8 MiB, which it gives up as it ends (`MADV_DONTNEED`); the mean of 8 (change `mark-zero-pages`); no baseline yet, so not gated |
+ | `cell.pipe_rtt_ns/rhizo/<vmm>` | timing | The `piper` cell writing one byte into a pipe and reading it back (two system calls), per round trip over 2000 |
+ | `cell.loopback_rtt_us/rhizo/<vmm>` | timing | The two threads of a `loopback pair` cell exchanging a 64-byte message over TCP on 127.0.0.1, per round trip over 200, counted from the moment its server thread waits in `accept` and the host wakes its client (each side blocks in `read`, wakes, and the other runs). Cells have no shared loopback network since `add-cell-hierarchy` (design D5): before it, the figure was two cells and included a switch between them |
+ | `cell.tcp_resume_us/rhizo/<vmm>` | timing | A `loopback pair PORT twice` cell suspended right after its client thread's first round trip with its server thread, both ends of the connection parked in the kernel: lazy resume until the client has made its second 64-byte round trip on the same connection and the cell exited (against `cell.resume_us` and `cell.loopback_rtt_us`; two cells before `add-cell-hierarchy`) |
+diff --git a/cells/src/bin/advice.rs b/cells/src/bin/advice.rs
+index 6e8ea4a..b784e8d 100644
+--- a/cells/src/bin/advice.rs
++++ b/cells/src/bin/advice.rs
+@@ -1,7 +1,10 @@
+ //! `MADV_DONTNEED` under writers (spec `linux-abi`, change
+ //! `add-bun-workload`). Fills three 2 MiB pages and prints `filled`; with
+ //! `stay` it then waits for a byte of input, for the host to make something
+-//! else share them. Then it gives the advice on the second, and over and
++//! else share them; with `late` it waits so before it fills them, still zero,
++//! and then a page of each 256 and those looked at, too few for a split page
++//! to be joined again.
++//! Then it gives the advice on the second, and over and
+ //! over on all but the first and last 4 KiB of the three, while two threads
+ //! on other CPUs write there: what no thread writes reads zero, also to
+ //! them, the two ends keep their bytes, and what a thread writes once the
+@@ -87,10 +90,18 @@ fn main() -> i32 {
+     BASE.store((at as usize).next_multiple_of(LARGE), Ordering::Release);
+     let fill = |page: usize| word(page).store(page as u64 + 1, Ordering::Relaxed);
+     let others = |round| advised(round).filter(|p| (0..THREADS).all(|i| !written(i).contains(p)));
+-    (0..PAGES).for_each(fill);
++    let input = || check(read_full(0, &mut [0]) == 1, "input");
++    let late = arg(1) == Some(b"late");
++    if late {
++        input();
++    }
++    let looked_at = |p: usize| p == PAGES - 1 || READ.iter().any(|&(page, _)| page == p);
++    (0..PAGES)
++        .filter(|&p| !late || p % 256 == 0 || looked_at(p))
++        .for_each(fill);
+     print(b"filled\n");
+     if arg(1) == Some(b"stay") {
+-        check(read_full(0, &mut [0]) == 1, "input");
++        input();
+     }
+     for (i, tid) in TIDS.iter().enumerate() {
+         // SAFETY: only the address is taken; each stack is one thread's.
+diff --git a/crates/rhizo-mm/src/cow.rs b/crates/rhizo-mm/src/cow.rs
+index f227bfa..fc0572a 100644
+--- a/crates/rhizo-mm/src/cow.rs
++++ b/crates/rhizo-mm/src/cow.rs
+@@ -763,7 +763,8 @@ impl<F: EntryFormat> PageTable<F> {
+             flags = flags | PageFlags::KEPT;
+         }
+         let leaf = F::leaf(page, PageSize::Small, flags);
+-        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE)) | entry & F::FILE;
++        let leaf = F::with_cow(leaf, flags.contains(PageFlags::COPY_ON_WRITE));
++        let leaf = leaf | entry & (F::FILE | F::ZERO);
+         // The address is the entry's low bits from bit 12: the next part's
+         // entry is the word plus 4 KiB.
+         for i in 0..ENTRIES {
+@@ -780,6 +781,7 @@ impl<F: EntryFormat> PageTable<F> {
+     /// returns where that part ends; `None`, with nothing changed, where there
+     /// is no page or a file's ([`is_file`](Self::is_file)).
+     ///
++    /// A page marked zero ([`mark_zeros`](Self::mark_zeros)) is not read.
+     /// A page that takes writes is this hierarchy's alone, with no mark: the
+     /// part is zeroed in it, entry and frame as they are. Any other is read
+     /// first, and left as it is if the part reads zero: nothing is copied,
+@@ -808,6 +810,9 @@ impl<F: EntryFormat> PageTable<F> {
+         let base = virt & !(size.bytes() - 1);
+         let old = F::address(entry) & !(size.bytes() - 1);
+         let to = end.min(base + size.bytes());
++        if entry & F::ZERO != 0 {
++            return Ok(Some(to));
++        }
+         let mut parts = (virt..to).step_by(FRAME_SIZE as usize);
+         let now = self.translate(mem, virt);
+         if now.is_some_and(|t| t.flags.is_writable()) {
+@@ -870,6 +875,59 @@ impl<F: EntryFormat> PageTable<F> {
+         Ok(Some(to))
+     }
+ 
++    /// One step of marking the pages of anonymous memory that hold only
++    /// zeros ([`EntryFormat::ZERO`], change `mark-zero-pages`), from `from`
++    /// on: reads 2 MiB of pages at most, and returns where the next step
++    /// starts, `None` after the last page (or with no bit for the mark). A
++    /// writable page marked is copy-on-write from then on.
++    ///
++    /// For a hierarchy that runs no more. Its tables may be shared: a page
++    /// it maps then takes no write anywhere (invariant), and nobody but a
++    /// table's only holder changes an entry of it, except to make it
++    /// copy-on-write as this does. One such change lost to another loses a
++    /// mark, or an accessed bit, never the page nor the refusal of writes.
++    pub fn mark_zeros(&self, mem: &mut impl PhysicalMemory, from: u64) -> Option<u64> {
++        if F::ZERO == 0 {
++            return None;
++        }
++        let (mut at, mut left) = (from, ENTRIES);
++        while at < LOWER_HALF_END {
++            if left == 0 {
++                return Some(at);
++            }
++            let Some((slot, entry, level)) = self.leaf_slot(mem, at) else {
++                at = self.hole_end(mem, at)?;
++                left -= 1;
++                continue;
++            };
++            let size = leaf_size(level).bytes();
++            let base = at & !(size - 1);
++            let flags = F::flags(entry);
++            let writes = flags.is_writable()
++                || flags.contains(PageFlags::COPY_ON_WRITE)
++                || F::is_clean(entry);
++            let skip = !writes
++                || size > crate::LARGE_PAGE_SIZE
++                || flags.contains(PageFlags::WRITE_OR_EXEC)
++                || entry & (F::FILE | F::ZERO) != 0;
++            if skip {
++                left -= 1;
++            } else {
++                let count = size / FRAME_SIZE;
++                if count > left {
++                    return Some(base); // the next step reads it
++                }
++                left -= count;
++                let page = F::address(entry) & !(size - 1);
++                if (0..count).all(|i| mem.is_zero_frame(page + i * FRAME_SIZE)) {
++                    mem.write_u64(slot, copy_on_write::<F>(entry) | F::ZERO);
++                }
++            }
++            at = base + size;
++        }
++        None
++    }
++
+     /// The slot of the entry for the last-level table on the way to `virt`,
+     /// an address of the user half, if there is one and it still counts
+     /// the copies made in it.
+@@ -1403,7 +1461,7 @@ fn split_large<F: EntryFormat>(
+     }
+     let written = index(virt, 0);
+     let leaf = F::leaf(page, PageSize::Small, F::flags(entry)) | entry & F::FILE;
+-    let read_only = F::with_cow(F::with_leaf_writable(leaf, false), true);
++    let read_only = F::with_cow(F::with_leaf_writable(leaf, false), true) | entry & F::ZERO;
+     // The address is the entry's low bits from bit 12: the next part's
+     // entry is the word plus 4 KiB.
+     for i in 0..ENTRIES {
+diff --git a/crates/rhizo-mm/src/cow/tests.rs b/crates/rhizo-mm/src/cow/tests.rs
+index 98b137d..309e5e3 100644
+--- a/crates/rhizo-mm/src/cow/tests.rs
++++ b/crates/rhizo-mm/src/cow/tests.rs
+@@ -1424,6 +1424,233 @@ fn zeroed_pages_in_both_formats() {
+     zeroed_pages_lose_their_marks::<X86_64>();
+ }
+ 
++/// Counts the frames asked whether they are zero.
++struct Looked<'a>(&'a mut FakePhysicalMemory, std::cell::Cell<u64>);
++
++impl PhysicalMemory for Looked<'_> {
++    fn read_u64(&self, phys: u64) -> u64 {
++        self.0.read_u64(phys)
++    }
++    fn write_u64(&mut self, phys: u64, value: u64) {
++        self.0.write_u64(phys, value);
++    }
++    fn is_zero_frame(&self, frame: u64) -> bool {
++        self.1.set(self.1.get() + 1);
++        self.0.is_zero_frame(frame)
++    }
++}
++
++/// [`PageTable::mark_zeros`] marks the zero pages of anonymous memory, 2
++/// MiB of them at most a step, and no other; a fork has the marks, and
++/// [`PageTable::zero_page`] reads none of those pages (spec
++/// `virtual-memory`, "Pages known to be zero").
++#[test]
++fn marked_pages_are_not_read() {
++    let small = LARGE + (2 << 20);
++    let end = small + 0x4000;
++    let mut w = World::<X86_64>::new();
++    let parent = w.table();
++    w.map(&parent, LARGE, PageSize::Large, RW);
++    for (i, flags) in [RW, CLEAN, WX, RW].into_iter().enumerate() {
++        w.map(&parent, small + i as u64 * 0x1000, PageSize::Small, flags);
++    }
++    w.map_file(&parent, end, PageSize::Small, RW);
++    w.map(&parent, end + 0x1000, PageSize::Small, RO);
++    assert!(w.write(&parent, small + 0x3ff8, 7));
++    // Shared already, as while copies are made.
++    let early = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
++    let held = w.frames.live();
++    let mut mem = Looked(&mut w.mem, 0.into());
++    let mut steps = 0;
++    let mut at = Some(0);
++    while let Some(from) = at {
++        mem.1.set(0);
++        at = parent.mark_zeros(&mut mem, from);
++        assert!(mem.1.get() <= 512, "{} frames in a step", mem.1.get());
++        steps += 1;
++    }
++    assert!(steps > 1, "the large page takes a step alone");
++    let zeros = vec![LARGE, small, small + 0x1000];
++    let late = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
++    assert_eq!(w.frames.live(), held + 1, "its root");
++    for pt in [&parent, &early, &late] {
++        assert_eq!(marked(&w, pt), zeros);
++        let mut mem = Looked(&mut w.mem, 0.into());
++        let (mut at, mut tlb) = (LARGE + 0x5000, RecordingTlb::default());
++        while at < small + 0x2000 {
++            let next = pt.zero_page(&mut mem, &mut w.frames, &mut tlb, at, small + 0x2000);
++            at = next.unwrap().expect("mapped");
++        }
++        assert_eq!(mem.1.get(), 0);
++    }
++    // A write takes the mark, of the part written alone in a page split.
++    assert!(w.write(&late, LARGE + 0x1008, 9) && w.write(&late, small + 0x1008, 9));
++    let left = marked(&w, &late);
++    assert_eq!((left.len(), left.contains(&(LARGE + 0x1000))), (512, false));
++    assert_eq!(marked(&w, &early), zeros);
++    // The advice after it reads and zeroes: never the bytes written.
++    for (at, end) in [(LARGE, small), (small + 0x1000, small + 0x2000)] {
++        let mut at = at;
++        while at < end {
++            let tlb = &mut RecordingTlb::default();
++            let next = late.zero_page(&mut w.mem, &mut w.frames, tlb, at, end);
++            at = next.unwrap().expect("mapped");
++        }
++    }
++    assert_eq!(
++        (w.read(&late, LARGE + 0x1008), w.read(&late, small + 0x1008)),
++        (0, 0)
++    );
++    for pt in [parent, early, late] {
++        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
++    }
++    assert_eq!(w.frames.live(), 0);
++}
++
++/// Where AArch64 has no bit for it, nothing is marked or read.
++#[test]
++fn nothing_is_marked_without_a_bit() {
++    let mut w = World::<Aarch64>::new();
++    let pt = w.table();
++    w.map(&pt, LARGE, PageSize::Small, RW);
++    let was = w.mem.read_u64(w.slot(&pt, LARGE));
++    let mut mem = Looked(&mut w.mem, 0.into());
++    assert_eq!(pt.mark_zeros(&mut mem, 0), None);
++    assert_eq!(mem.1.get(), 0);
++    assert_eq!(w.mem.read_u64(w.slot(&pt, LARGE)), was);
++}
++
++/// What [`marks_model`] does to one of up to four cells.
++#[derive(Debug, Clone)]
++enum MarkOp {
++    Write(usize, u64, u64),
++    /// Zeros so many pages from one on.
++    Zero(usize, u64, u64),
++    /// One step of the marking, from so many pages on.
++    Mark(usize, u64),
++    Split(usize),
++    Fork(usize),
++    Copy(usize),
++    RoundTrip(usize),
++    Destroy(usize),
++}
++
++/// Two 2 MiB pages of anonymous memory and 64 small ones, written, given
++/// back, marked, shared, split, joined, copied whole and parked in any
++/// order: every page reads what its cell last wrote, or zero if it was given
++/// back since, and one with the mark is zero in every byte.
++fn marks_model(ops: &[MarkOp]) {
++    const SMALL_FROM: u64 = LARGE + (4 << 20);
++    // Few enough to meet again, enough of one page to join it.
++    let page = |p: u64| match p {
++        0..48 => LARGE + p * 0x1000,
++        48..64 => LARGE + (2 << 20) + (p - 48) * 0x1_1000,
++        _ => SMALL_FROM + (p - 64) * 0x1000,
++    };
++    let mut w = World::<X86_64>::new();
++    let kernel = w.table();
++    let first = w.table();
++    for at in [LARGE, LARGE + (2 << 20)] {
++        w.map(&first, at, PageSize::Large, RW);
++    }
++    for p in 64..128 {
++        w.map(&first, page(p), PageSize::Small, RW);
++    }
++    let mut cells = vec![(first, BTreeMap::<u64, u64>::new())];
++    for op in ops {
++        let n = cells.len();
++        match *op {
++            MarkOp::Write(c, p, v) if c < n => {
++                assert!(w.write(&cells[c].0, page(p) + v % 512 * 8, v));
++                // One word a page: the others go back to zero.
++                let old = cells[c].1.insert(p, v);
++                if let Some(old) = old.filter(|old| old % 512 != v % 512) {
++                    assert!(w.write(&cells[c].0, page(p) + old % 512 * 8, 0));
++                }
++            }
++            MarkOp::Zero(c, p, len) if c < n => {
++                let pt = PageTable::<X86_64>::from_root(cells[c].0.root());
++                let (mut at, end) = (page(p), page(p) + len * 0x1000);
++                while at < end {
++                    let tlb = &mut RecordingTlb::default();
++                    let next = pt.zero_page(&mut w.mem, &mut w.frames, tlb, at, end);
++                    at = next.unwrap().unwrap_or(end);
++                }
++                let gone = page(p)..end;
++                cells[c].1.retain(|&p, _| !gone.contains(&page(p)));
++            }
++            MarkOp::Mark(c, p) if c < n => {
++                cells[c].0.mark_zeros(&mut w.mem, page(p));
++            }
++            MarkOp::Split(c) if c < n => {
++                let tlb = &mut RecordingTlb::default();
++                (cells[c].0.split_page(&mut w.mem, &mut w.frames, tlb, LARGE)).unwrap();
++            }
++            MarkOp::Fork(c) if c < n && n < 4 => {
++                let child = cells[c].0.fork_lower_half(&mut w.mem, &mut w.frames);
++                let model = cells[c].1.clone();
++                cells.push((child.unwrap(), model));
++            }
++            MarkOp::Copy(c) if c < n && n < 4 => {
++                let (mem, frames) = (&mut w.mem, &mut w.frames);
++                let copy = cells[c].0.copy_lower_half(mem, frames, &mut |_| false);
++                let model = cells[c].1.clone();
++                cells.push((copy.unwrap(), model));
++            }
++            MarkOp::RoundTrip(c) if c < n => {
++                let pt = PageTable::from_root(cells[c].0.root());
++                cells[c].0 = round_trip(&mut w, pt, &kernel);
++            }
++            MarkOp::Destroy(c) if c < n && n > 1 => {
++                cells
++                    .remove(c)
++                    .0
++                    .destroy_lower_half(&mut w.mem, &mut w.frames);
++            }
++            _ => {}
++        }
++        for (pt, model) in &cells {
++            assert_marked_pages_zero(&w, pt, op);
++            for p in 0..128 {
++                let t = pt.translate(&w.mem, page(p)).unwrap();
++                match model.get(&p) {
++                    Some(&v) => assert_eq!(w.mem.read_u64(t.phys + v % 512 * 8), v, "{op:?}"),
++                    None => assert!(w.mem.is_zero_frame(t.phys), "page {p} after {op:?}"),
++                }
++            }
++        }
++    }
++    for (pt, _) in cells {
++        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
++    }
++    kernel.destroy_lower_half(&mut w.mem, &mut w.frames);
++    assert_eq!(w.frames.live(), 0, "leaked frames");
++}
++
++fn mark_op() -> impl Strategy<Value = MarkOp> {
++    let page = || prop_oneof![0u64..48, 0u64..128];
++    prop_oneof![
++        8 => (0..4usize, page(), 1..5000u64).prop_map(|(c, p, v)| MarkOp::Write(c, p, v)),
++        4 => (0..4usize, page(), prop_oneof![1u64..20, Just(512), Just(1088)])
++            .prop_map(|(c, p, len)| MarkOp::Zero(c, p, len)),
++        4 => (0..4usize, prop_oneof![Just(0u64), page()]).prop_map(|(c, p)| MarkOp::Mark(c, p)),
++        1 => (0..4usize).prop_map(MarkOp::Split),
++        3 => (0..4usize).prop_map(MarkOp::Fork),
++        1 => (0..4usize).prop_map(MarkOp::Copy),
++        1 => (0..4usize).prop_map(MarkOp::RoundTrip),
++        1 => (0..4usize).prop_map(MarkOp::Destroy),
++    ]
++}
++
++proptest! {
++    #![proptest_config(ProptestConfig::with_cases(64))]
++
++    #[test]
++    fn marked_pages_read_zero(ops in proptest::collection::vec(mark_op(), 1..80)) {
++        marks_model(&ops);
++    }
++}
++
+ /// A split page of a file, one part of it replaced by anonymous memory,
+ /// is never made whole again, however many parts are written: a whole page
+ /// has one mark. The part stays unmarked, and the others marked. So do the
+@@ -2282,6 +2509,9 @@ enum Op {
+     Write(usize, usize, u64),
+     /// Zeros a page ([`PageTable::zero_page`]), unless it is a file's.
+     Zero(usize, usize),
++    /// Marks a cell's zero pages, from its first or in the step after it
++    /// ([`PageTable::mark_zeros`]).
++    Mark(usize),
+     Unmap(usize, usize),
+     /// Maps a 2 MiB page at [`LARGE`] (design D1 of `cow-small-pages`).
+     MapLarge(usize),
+@@ -2323,6 +2553,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
+         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Fetch(c, a)),
+         (0..4usize, 0..ADDRS.len(), 1..1000u64).prop_map(|(c, a, v)| Op::Write(c, a, v)),
+         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Zero(c, a)),
++        (0..4usize).prop_map(Op::Mark),
+         (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Unmap(c, a)),
+         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Protect(c, a)),
+         (0..4usize).prop_map(Op::Fork),
+@@ -2362,6 +2593,40 @@ fn assert_shared_pages_marked<F: EntryFormat>(w: &World<F>, pt: &PageTable<F>, o
+     }
+ }
+ 
++/// Marks the zero pages of `pt`, in as many steps as it takes.
++fn mark_all<F: EntryFormat>(w: &mut World<F>, pt: &PageTable<F>) {
++    let mut at = Some(0);
++    while let Some(from) = at {
++        at = pt.mark_zeros(&mut w.mem, from);
++    }
++}
++
++/// The addresses of the pages of `pt` that carry the zero mark.
++fn marked<F: EntryFormat>(w: &World<F>, pt: &PageTable<F>) -> Vec<u64> {
++    (w.leaves(pt).iter())
++        .filter(|(virt, ..)| pt.leaf_slot(&w.mem, *virt).unwrap().1 & F::ZERO != 0)
++        .map(|&(virt, ..)| virt)
++        .collect()
++}
++
++/// A page with the zero mark reads zero, whole, takes no write as it is and
++/// is no file's.
++fn assert_marked_pages_zero<F: EntryFormat>(
++    w: &World<F>,
++    pt: &PageTable<F>,
++    op: &impl std::fmt::Debug,
++) {
++    for virt in marked(w, pt) {
++        let t = pt.translate(&w.mem, virt).unwrap();
++        let zero = (0..t.size.bytes())
++            .step_by(0x1000)
++            .all(|at| w.mem.is_zero_frame(t.phys + at));
++        assert!(zero, "{virt:#x} is marked, not zero, after {op:?}");
++        let file = pt.is_file(&w.mem, virt);
++        assert!(!t.flags.is_writable() && !file, "{virt:#x} after {op:?}");
++    }
++}
++
+ /// Random sequences on up to four cells against a model of each cell's
+ /// memory: every read matches the model, a page held never changes, a page
+ /// with two holders is writable in no entry, no
+@@ -2410,6 +2675,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
+                     cells[c].1.insert(ADDRS[a], 0);
+                 }
+             }
++            Op::Mark(c) if c < n => mark_all(&mut w, &cells[c].0),
+             Op::Unmap(c, a) if c < n && cells[c].1.contains_key(&ADDRS[a]) => {
+                 let pt = PageTable::<F>::from_root(cells[c].0.root());
+                 w.unmap(&pt, ADDRS[a]);
+@@ -2528,6 +2794,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
+         for (pt, model) in &cells {
+             assert_never_wx(&w, pt);
+             assert_shared_pages_marked(&w, pt, op);
++            assert_marked_pages_zero(&w, pt, op);
+             for &a in &ADDRS {
+                 match model.get(&a) {
+                     Some(&v) => {
+diff --git a/crates/rhizo-mm/src/paging.rs b/crates/rhizo-mm/src/paging.rs
+index 1feefb8..394d3c9 100644
+--- a/crates/rhizo-mm/src/paging.rs
++++ b/crates/rhizo-mm/src/paging.rs
+@@ -145,7 +145,8 @@ pub trait EntryFormat {
+     fn table_writable(entry: u64) -> bool;
+     /// A table entry that allows (or forbids) writes below it.
+     fn with_table_writable(entry: u64, writable: bool) -> u64;
+-    /// A leaf entry that allows (or forbids) writes.
++    /// A leaf entry that allows (or forbids) writes. One that allows them
++    /// loses its [`ZERO`](Self::ZERO).
+     fn with_leaf_writable(entry: u64, writable: bool) -> u64;
+     /// A leaf entry that allows (or forbids) instruction fetches, at the
+     /// privilege its page is for (user pages: from the cell only).
+@@ -170,6 +171,13 @@ pub trait EntryFormat {
+     /// other page pays for it: whoever builds an entry again from its flags
+     /// takes it from the old one.
+     const FILE: u64;
++    /// The bit of a leaf entry that says its page holds only zeros (change
++    /// `mark-zero-pages`), 0 where there is none: a hint
++    /// [`PageTable::zero_page`] is spared reading the page by. The hardware
++    /// ignores it. An entry that takes writes never has it
++    /// ([`with_leaf_writable`](Self::with_leaf_writable)), nor one built
++    /// from its flags.
++    const ZERO: u64;
+ }
+ 
+ /// The software marks of a leaf: write-or-execute, clean and kept.
+@@ -230,26 +238,31 @@ mod x86 {
+     /// Ignored by the hardware in a leaf (Intel SDM volume 3A, 4.5: bits 58
+     /// to 52): the page is of a file.
+     pub const FILE: u64 = 1 << 53;
++    /// Ignored by the hardware in a leaf, as [`FILE`]: the page is zero.
++    pub const ZERO: u64 = 1 << 54;
+     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
++    const _: () = assert!(FILE & ZERO == 0);
+     const _: () = assert!(
+-        FILE & (PRESENT
+-            | WRITABLE
+-            | USER
+-            | WRITE_THROUGH
+-            | CACHE_DISABLE
+-            | HUGE
+-            | NO_EXECUTE
+-            | COW
+-            | WX
+-            | CLEAN
+-            | KEPT
+-            | ADDR)
++        (FILE | ZERO)
++            & (PRESENT
++                | WRITABLE
++                | USER
++                | WRITE_THROUGH
++                | CACHE_DISABLE
++                | HUGE
++                | NO_EXECUTE
++                | COW
++                | WX
++                | CLEAN
++                | KEPT
++                | ADDR)
+             == 0
+     );
+ }
+ 
+ impl EntryFormat for X86_64 {
+     const FILE: u64 = x86::FILE;
++    const ZERO: u64 = x86::ZERO;
+ 
+     fn table(frame: u64) -> u64 {
+         // Permissions are decided at the leaf.
+@@ -318,12 +331,18 @@ impl EntryFormat for X86_64 {
+     }
+ 
+     fn with_table_writable(entry: u64, writable: bool) -> u64 {
+-        Self::with_leaf_writable(entry, writable)
++        // Not `with_leaf_writable`: `ZERO` is a bit of the count of copies
++        // here.
++        if writable {
++            entry | x86::WRITABLE
++        } else {
++            entry & !x86::WRITABLE
++        }
+     }
+ 
+     fn with_leaf_writable(entry: u64, writable: bool) -> u64 {
+         if writable {
+-            entry | x86::WRITABLE
++            (entry | x86::WRITABLE) & !x86::ZERO
+         } else {
+             entry & !x86::WRITABLE
+         }
+@@ -427,6 +446,7 @@ mod a64 {
+ 
+ impl EntryFormat for Aarch64 {
+     const FILE: u64 = a64::FILE;
++    const ZERO: u64 = 0;
+ 
+     fn table(frame: u64) -> u64 {
+         frame | a64::VALID | a64::TABLE_OR_PAGE
+diff --git a/kernel/build.rs b/kernel/build.rs
+index ef48fc0..a664af3 100644
+--- a/kernel/build.rs
++++ b/kernel/build.rs
+@@ -14,7 +14,7 @@ const OPTIONAL: [&str; 7] = [
+ /// kernel too): elsewhere they read as not built, and take no memory from
+ /// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
+ /// benchmark needs most of it). The C cells here are those no benchmark
+-/// runs, but for `signals`.
++/// runs, but for `signals` and `thread_ends`.
+ const TEST_ONLY: [&str; 25] = [
+     "big",
+     "cpuview",
+@@ -118,12 +118,14 @@ fn embed_cells() {
+         let data = match &from {
+             // `peers` also in the control kernel, whose `control` step
+             // signals it from the host (task 3.2 of `add-signals`), and
+-            // `signals` in the benchmarks (task 5.1).
++            // `signals` in the benchmarks (task 5.1), as `thread_ends`
++            // (change `mark-zero-pages`).
+             Some(_)
+                 if TEST_ONLY.contains(&name.as_str())
+                     && !ktest
+                     && !(control && name == "peers")
+-                    && !(bench && matches!(name.as_str(), "replace" | "signals")) =>
++                    && !(bench
++                        && matches!(name.as_str(), "replace" | "signals" | "thread_ends")) =>
+             {
+                 Vec::new()
+             }
+diff --git a/kernel/src/cell/bench.rs b/kernel/src/cell/bench.rs
+index 2f5c2f9..749bc74 100644
+--- a/kernel/src/cell/bench.rs
++++ b/kernel/src/cell/bench.rs
+@@ -43,14 +43,14 @@ pub fn bench(console: &mut impl Console) {
+     // The Node.js kernel measures Node.js only (its VM has the memory).
+     if cfg!(feature = "node") {
+         let _ = match node(false) {
+-            Some((cold, warm, _)) => writeln!(
++            Some((cold, warm, _, looked)) => writeln!(
+                 rhizo_hal::ConsoleWriter(console),
+-                "rhizo-node cold_ns={cold} warm_ns={warm}"
++                "rhizo-node cold_ns={cold} warm_ns={warm} advice_bytes={looked}"
+             ),
+             None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-node not packed"),
+         };
+         // With its JIT (change `node-jit`).
+-        if let Some((cold, warm, flips)) = node(true) {
++        if let Some((cold, warm, flips, _)) = node(true) {
+             let _ = writeln!(
+                 rhizo_hal::ConsoleWriter(console),
+                 "rhizo-node-jit cold_ns={cold} warm_ns={warm} flips={flips}"
+@@ -439,6 +439,11 @@ fn benchmarks(console: &mut impl Console) {
+         "rhizo-file make_ns={}",
+         make_file()
+     );
++    let _ = writeln!(
++        rhizo_hal::ConsoleWriter(console),
++        "rhizo-thread end_ns={}",
++        thread_end()
++    );
+     // By the cell's own clock, so in timed runs only.
+     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+         let _ = writeln!(
+diff --git a/kernel/src/cell/bench/cells.rs b/kernel/src/cell/bench/cells.rs
+index 2f8019a..42646d7 100644
+--- a/kernel/src/cell/bench/cells.rs
++++ b/kernel/src/cell/bench/cells.rs
+@@ -242,6 +242,29 @@ pub(super) fn make_file() -> u64 {
+     bench_ns(made).unwrap_or(0) / 16
+ }
+ 
++/// `cell.thread_end`: a thread made, run and ended in a copy of a template,
++/// with the advice glibc gives on its stack as it ends, the mean of 8 (change
++/// `mark-zero-pages`). The host runs until it has marked the template.
++pub(super) fn thread_end() -> u64 {
++    let mut host = Host::new();
++    let mut files = Fs::new();
++    files.host_input().expect("standard input");
++    let argv: &[&[u8]] = &[b"thread_ends", b"8"];
++    let image = test_image("thread_ends");
++    let id = host.spawn_with_files(image, argv, files, false, false);
++    let id = id.expect("spawn");
++    host.run(|h| h.waits(id));
++    assert!(host.freeze(id));
++    host.run(|h| h.zeros_marked());
++    let copy = host.spawn_from_template(id, false, false).expect("copy");
++    assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
++    let t0 = bench_clock();
++    host.run(|h| h.finished(copy).is_some());
++    let took = bench_clock() - t0;
++    assert_eq!(host.finished[0].ending, Ending::Exit(0), "every thread ran");
++    bench_ns(took).unwrap_or(0) / 8
++}
++
+ /// Robust figures (see [`robust`]) of the time per round trip: `piper`
+ /// writing one byte into a pipe and reading it back, and the two threads
+ /// of a `loopback pair` cell exchanging a 64-byte message over TCP on
+diff --git a/kernel/src/cell/bench/workloads.rs b/kernel/src/cell/bench/workloads.rs
+index 11cdca4..7286d73 100644
+--- a/kernel/src/cell/bench/workloads.rs
++++ b/kernel/src/cell/bench/workloads.rs
+@@ -277,9 +277,10 @@ pub(super) fn python() -> Option<(u64, u64)> {
+ /// `node-jit`): spawned cold from its files (`ld.so`, Node's start-up,
+ /// warm-up, answer, exit), and forked from a template frozen after its
+ /// warm-up. Medians over 7 rounds, after a first spawn that fills the page
+-/// cache, and the changes of write-or-execute pages in one more cold run;
+-/// `None` when Node.js was not packed.
+-pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
++/// cache, the changes of write-or-execute pages in one more cold run, and
++/// the bytes read in one more fork to know whether they are zero already
++/// (change `mark-zero-pages`); `None` when Node.js was not packed.
++pub(super) fn node(jit: bool) -> Option<(u64, u64, u64, u64)> {
+     const ROUNDS: usize = 7;
+     let argv: &[&[u8]] = match jit {
+         false => &[b"/usr/bin/node", b"--jitless", b"/app/demo.js", b"wait"],
+@@ -321,8 +322,10 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
+     assert!(host.freeze(template));
+     // The pause (50 ms) ends before the first fork, as for a template made
+     // long before: a fork's `epoll_pwait` has timed out, but libuv compares
+-    // the timer's due time with the clock and would wait for the rest.
++    // the timer's due time with the clock and would wait for the rest. The
++    // host runs meanwhile, as one in service does.
+     let end = now_ns() + 50_000_000;
++    host.run_until(end, |_| false);
+     while now_ns() < end {}
+     for _ in 0..ROUNDS {
+         host.finished.clear();
+@@ -334,9 +337,13 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
+         warm.push(ns(t0, bench_clock()));
+         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
+     }
++    prof::start();
++    let id = host.spawn_from_template(template, true, false)?;
++    host.run(|h| h.finished(id).is_some());
++    let looked = prof::stop().count(Count::ZeroLooks) * FRAME_SIZE;
+     cold.sort_unstable();
+     warm.sort_unstable();
+-    Some((cold[ROUNDS / 2], warm[ROUNDS / 2], flips))
++    Some((cold[ROUNDS / 2], warm[ROUNDS / 2], flips, looked))
+ }
+ 
+ /// CPython answering one tool call (`cells/python/agent_demo.py`, design D3
+diff --git a/kernel/src/cell/host.rs b/kernel/src/cell/host.rs
+index 45612a9..de930c7 100644
+--- a/kernel/src/cell/host.rs
++++ b/kernel/src/cell/host.rs
+@@ -113,6 +113,9 @@ pub struct Host {
+     /// Frozen cells and their files: never run, only forked (spec `fork`,
+     /// templates).
+     pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
++    /// The templates whose zero pages are still to be marked, and from which
++    /// address on ([`mark_zeros`](Self::mark_zeros)).
++    pub(super) unmarked: Vec<(u32, u64)>,
+     /// The snapshot with the files of the cell being resumed, if a save reads
+     /// it ([`beside`](Self::beside)).
+     pub(super) lent: Option<Snapshot>,
+@@ -258,6 +261,7 @@ impl Host {
+             }),
+             finished: Vec::new(),
+             templates: Vec::new(),
++            unmarked: Vec::new(),
+             lent: None,
+             modules: Vec::new(),
+             approvals: None,
+@@ -978,7 +982,8 @@ impl Host {
+     /// or until the card wants polling (design D4 of `add-virtio-net`). While
+     /// the disk is busy it polls that too, whatever the cells wait for, and
+     /// lets the run look at its stop condition after the last answer (design
+-    /// D3 of `add-volumes`).
++    /// D3 of `add-volumes`). A step of the marking of zero pages takes the
++    /// place of a wait (design D2 of `mark-zero-pages`).
+     /// Without `wake` it waits for a wake-up, unless `done` (no deadline
+     /// anywhere) and no CPU runs a cell; in a run with a time limit, never
+     /// past it. Returns `false` when nothing can ever wake a cell.
+@@ -1004,6 +1009,15 @@ impl Host {
+                 wake = Some(wake.map_or(soon, |w| w.min(soon)));
+             }
+         }
++        if !self.unmarked.is_empty() {
++            // Only while no cell waits for a CPU, whichever may run it.
++            if !self.shared.with(|s| s.sched.has_runnable()) {
++                self.mark_zeros();
++                return true; // cells and the run's stop condition first
++            }
++            let soon = now.saturating_add(rhizo_sched::SLICE_NS);
++            wake = Some(wake.map_or(soon, |w| w.min(soon)));
++        }
+         // An add waiting for its approver is refused at its deadline.
+         if let Some(due) = self.approvals_due() {
+             wake = Some(wake.map_or(due, |w| w.min(due)));
+diff --git a/kernel/src/cell/snapshot/copy.rs b/kernel/src/cell/snapshot/copy.rs
+index c2715d6..ba039cd 100644
+--- a/kernel/src/cell/snapshot/copy.rs
++++ b/kernel/src/cell/snapshot/copy.rs
+@@ -45,9 +45,35 @@ impl Host {
+             }
+             self.held_aside.push((cell.id, frames));
+         }
++        self.unmarked.push((cell.id, 0));
+         self.templates.push((cell, fs, demand.wx));
+     }
+ 
++    /// Marks the zero pages of one 2 MiB of the template first in line, so
++    /// that a copy giving them up reads none (design D2 of
++    /// `mark-zero-pages`). For the boot CPU while no cell waits for one: with no lock held, and copies may be made, written
++    /// and ended on other CPUs meanwhile ([`PageTable::mark_zeros`]).
++    pub(in crate::cell) fn mark_zeros(&mut self) {
++        let Some(&(id, from)) = self.unmarked.first() else {
++            return;
++        };
++        let next = (self.templates.iter())
++            .find(|(c, ..)| c.id == id)
++            .and_then(|(c, ..)| {
++                PageTable::<Format>::from_root(c.root).mark_zeros(&mut DirectMap, from)
++            });
++        match next {
++            Some(at) => self.unmarked[0].1 = at,
++            None => drop(self.unmarked.remove(0)), // done, or it is gone
++        }
++    }
++
++    /// Whether every template has its zero pages marked.
++    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
++    pub fn zeros_marked(&self) -> bool {
++        self.unmarked.is_empty()
++    }
++
+     /// Makes the pages of template `id`, whose tables are at `root`, the
+     /// host's before it gets a copy with a memory limit, which would count
+     /// none of what it copies or gives back of them otherwise (design D3 of
+diff --git a/kernel/src/memory.rs b/kernel/src/memory.rs
+index 6574e44..b845b44 100644
+--- a/kernel/src/memory.rs
++++ b/kernel/src/memory.rs
+@@ -52,6 +52,14 @@ impl PhysicalMemory for DirectMap {
+         unsafe { mem::zero_page(Self::virt(frame) as *mut u8) }
+     }
+ 
++    fn is_zero_frame(&self, frame: u64) -> bool {
++        crate::prof::add(crate::prof::Count::ZeroLooks, 1);
++        (0..FRAME_SIZE).step_by(64).all(|line| {
++            let words = (0..64).step_by(8);
++            words.fold(0, |all, at| all | self.read_u64(frame + line + at)) == 0
++        })
++    }
++
+     fn zero(&mut self, phys: u64, len: u64) {
+         let _copy = copying();
+         // SAFETY: as for `write_u64`; the range is RAM owned by the caller.
+diff --git a/kernel/src/prof.rs b/kernel/src/prof.rs
+index fab50da..ab79528 100644
+--- a/kernel/src/prof.rs
++++ b/kernel/src/prof.rs
+@@ -59,13 +59,16 @@ pub enum Count {
+     /// Each is a scheduling latency, and starts again with them
+     /// ([`settle`]).
+     Requeued,
++    /// Frames read to know whether they are zero: for `MADV_DONTNEED`, and
++    /// to mark a template's (change `mark-zero-pages`).
++    ZeroLooks,
+     /// Interrupts taken while cell code ran that found the cell's timer due
+     /// (in-kernel tests).
+     #[cfg(feature = "ktest")]
+     DueTicks,
+ }
+ 
+-const COUNTS: usize = 13 + cfg!(feature = "ktest") as usize;
++const COUNTS: usize = 14 + cfg!(feature = "ktest") as usize;
+ static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+ /// When a system call last changed a socket (nanoseconds since boot).
+ static NET_CHANGED_AT: AtomicU64 = AtomicU64::new(0);
+diff --git a/kernel/src/tests/smp.rs b/kernel/src/tests/smp.rs
+index 2c7d5c2..00bc478 100644
+--- a/kernel/src/tests/smp.rs
++++ b/kernel/src/tests/smp.rs
+@@ -37,6 +37,7 @@ pub(super) const ALL: &[TestCase] = &[
+     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
+     ktest_case!(part_of_a_large_page_changes_on_every_cpu),
+     ktest_case!(memory_no_longer_needed_reads_zero_on_every_cpu),
++    ktest_case!(copies_made_while_zeros_are_marked),
+     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
+     ktest_case!(host_operations_leave_other_cells_running, 143),
+     ktest_case!(long_calls_and_the_host_that_waits),
+@@ -580,6 +581,55 @@ fn memory_no_longer_needed_reads_zero_on_every_cpu() {
+     assert_eq!(free_or_in_heap(), before, "every frame returned");
+ }
+ 
++/// Spec `linux-abi`, "Memory a cell no longer needs": copies of a template
++/// made, written and ended on other CPUs while the boot CPU marks its zero
++/// pages, and copies made after it. Each fills them and gives them up over
++/// and over, with threads that write there: none finds a byte of its own
++/// where it gave up memory, or zeros elsewhere, and every frame comes back.
++fn copies_made_while_zeros_are_marked() {
++    use rhizo_mm::paging::EntryFormat;
++    fn round() {
++        let mut host = Host::new();
++        let mut files = rhizo_fs::Fs::new();
++        files.host_input().expect("standard input");
++        let image = crate::cell::test_image("advice");
++        let argv: &[&[u8]] = &[b"advice", b"late"];
++        let id = host.spawn_with_files(image, argv, files, true, false);
++        let mut template = id.expect("spawn");
++        host.run(|h| h.waits(template));
++        assert!(host.freeze(template));
++        let snapshot = host.template_snapshot(template).expect("memory");
++        // Looks at the host with a copy alive and zeros still to mark.
++        let (mut beside, mut made) = (0, 0);
++        let marks = crate::arch::platform::Format::ZERO != 0;
++        while made < 3 || marks && beside < 6 {
++            made += 1;
++            for marked in [false, true] {
++                if marked {
++                    host.run(|h| h.zeros_marked());
++                }
++                let copy = host.spawn_from_template(template, true, false);
++                let copy = copy.expect("copy");
++                assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
++                host.run(|h| {
++                    beside += u64::from(!h.zeros_marked());
++                    h.finished(copy).is_some()
++                });
++                let (ending, out) = ended(&host, copy);
++                assert_eq!(ending, Ending::Exit(0), "{out}");
++                assert!(out.ends_with("advice ok\n"), "{out}");
++            }
++            assert!(host.drop_template(template));
++            let snapshot = snapshots::from_file(&snapshot);
++            template = host.load_template(snapshot).expect("memory");
++        }
++    }
++    round();
++    let before = free_or_in_heap();
++    in_both_table_modes(round);
++    assert_eq!(free_or_in_heap(), before, "every frame returned");
++}
++
+ /// `parsum` computing with 4 threads on every CPU, stopped after each slice
+ /// of the boot CPU (one for each cell if it did not run in the last), then
+ /// suspended and resumed from its snapshot's bytes, or once forked into two
+diff --git a/kernel/src/tests/snapshots.rs b/kernel/src/tests/snapshots.rs
+index f9bda1d..1bbd86b 100644
+--- a/kernel/src/tests/snapshots.rs
++++ b/kernel/src/tests/snapshots.rs
+@@ -47,7 +47,7 @@ pub(super) const ALL: &[TestCase] = &[
+ /// `snapshot` as a file read back: its pages held as bytes, restored lazily
+ /// (a snapshot the kernel took holds frames, mapped at resume, change
+ /// `incremental-suspend`).
+-fn from_file(snapshot: &Snapshot) -> Snapshot {
++pub(super) fn from_file(snapshot: &Snapshot) -> Snapshot {
+     let crc = crate::arch::mem::crc32c;
+     let bytes = snapshot.export(&DirectMap, crc);
+     Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")
+diff --git a/kernel/src/tests/threads.rs b/kernel/src/tests/threads.rs
+index 8c5ee7d..1c038b4 100644
+--- a/kernel/src/tests/threads.rs
++++ b/kernel/src/tests/threads.rs
+@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
+     ktest_case!(template_of_a_threaded_program),
+     ktest_case!(a_threaded_pause_is_seen_next_to_busy_cells),
+     ktest_case!(threads_that_end_take_no_memory_in_a_fork),
++    ktest_case!(threads_that_end_read_no_zeros_of_a_template),
+ ];
+ 
+ /// Raw `clone` and futexes (`threads`) and glibc's pthreads, mutexes and
+@@ -236,13 +237,7 @@ fn a_threaded_pause_is_seen_next_to_busy_cells() {
+ fn threads_that_end_take_no_memory_in_a_fork() {
+     let free = || memory::with_frames(|f| f.free_frames()).expect("frames");
+     let mut host = Host::new();
+-    let mut files = rhizo_fs::Fs::new();
+-    files.host_input().expect("standard input");
+-    let image = crate::cell::test_image("thread_ends");
+-    let argv: &[&[u8]] = &[b"thread_ends", b"3"];
+-    let id = host.spawn_with_files(image, argv, files, true, false);
+-    let id = id.expect("spawn");
+-    host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
++    let id = thread_ends(&mut host);
+     let copy = host.fork(id, 1).expect("fork")[0];
+     let (was, mut least) = (free(), usize::MAX);
+     assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+@@ -255,3 +250,64 @@ fn threads_that_end_take_no_memory_in_a_fork() {
+     assert!(took < 512, "the fork took {took} frames");
+     assert!(host.kill(id));
+ }
++
++/// A `thread_ends` that ran one thread and waits to be told to run three.
++fn thread_ends(host: &mut Host) -> u32 {
++    let mut files = rhizo_fs::Fs::new();
++    files.host_input().expect("standard input");
++    let image = crate::cell::test_image("thread_ends");
++    let argv: &[&[u8]] = &[b"thread_ends", b"3"];
++    let id = host.spawn_with_files(image, argv, files, true, false);
++    let id = id.expect("spawn");
++    host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
++    id
++}
++
++/// Threads that end in a copy of a template do not read the memory of their
++/// stacks known to be zero (spec `linux-abi`, "Memory a cell no longer
++/// needs"): also in a copy of a copy, frozen in its turn, of a template
++/// loaded from a snapshot, and with another template dropped half marked.
++fn threads_that_end_read_no_zeros_of_a_template() {
++    fn round() {
++        let mut host = Host::new();
++        let first = thread_ends(&mut host);
++        let copied = host.fork(first, 1).expect("fork")[0];
++        let gone = host.fork(first, 1).expect("fork")[0];
++        assert!(host.freeze(gone) && host.freeze(first) && host.freeze(copied));
++        host.step(); // one step of the first of them
++        assert!(!host.zeros_marked() || !marks());
++        assert!(host.drop_template(gone));
++        host.run(|h| h.zeros_marked());
++        assert!(host.zeros_marked(), "the run ends once they are");
++        let snapshot = host.template_snapshot(first).expect("memory");
++        let loaded = host.load_template(snapshot).expect("memory");
++        let again = host.spawn_from_template(first, true, false).expect("copy");
++        assert!(host.freeze(again));
++        host.run(|h| h.zeros_marked());
++        for template in [first, copied, again, loaded] {
++            let copy = host.spawn_from_template(template, true, false);
++            let copy = copy.expect("copy");
++            assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
++            crate::prof::start();
++            host.run(|h| h.finished(copy).is_some());
++            let read = crate::prof::stop().count(crate::prof::Count::ZeroLooks);
++            let (ending, out) = ended(&host, copy);
++            assert_eq!(ending, Ending::Exit(0));
++            assert!(out.ends_with("3 threads\n"), "{out}");
++            // Of three times 8 MiB, the last 2 MiB of each: a page the
++            // thread writes to.
++            assert!(!marks() || read < 3 * 600, "{read} frames read");
++            assert!(host.drop_template(template));
++        }
++    }
++    round();
++    let before = free_or_in_heap();
++    round();
++    assert_eq!(free_or_in_heap(), before, "every frame returned");
++}
++
++/// Whether this architecture has a bit to mark zero pages with.
++fn marks() -> bool {
++    use rhizo_mm::paging::EntryFormat;
++    crate::arch::platform::Format::ZERO != 0
++}
+diff --git a/xtask/src/bench.rs b/xtask/src/bench.rs
+index 8c9d1f5..d412857 100644
+--- a/xtask/src/bench.rs
++++ b/xtask/src/bench.rs
+@@ -1721,17 +1721,22 @@ fn parse_node_line(output: &str) -> Option<(u64, u64)> {
+ 
+ /// The metrics of the `rhizo-node-jit` line of a Node.js `bench-cell`
+ /// kernel: Node.js with its JIT, cold and warm, and the changes of
+-/// write-or-execute pages in one cold run (change `node-jit`).
++/// write-or-execute pages in one cold run (change `node-jit`). First what
++/// `rhizo-node` says one warm turn read of the memory it gave up (change
++/// `mark-zero-pages`).
+ fn parse_node_jit_line(output: &str) -> Vec<(&'static str, &'static str, f64)> {
++    let read = crate::profile::field(output, "rhizo-node", "advice_bytes");
+     let field = |key| crate::profile::field(output, "rhizo-node-jit", key);
+-    match (field("cold_ns"), field("warm_ns"), field("flips")) {
++    let jit = match (field("cold_ns"), field("warm_ns"), field("flips")) {
+         (Some(cold), Some(warm), Some(flips)) => vec![
+             ("workload.node_jit_cold_us", "us", cold as f64 / 1000.0),
+             ("workload.node_jit_warm_us", "us", warm as f64 / 1000.0),
+             ("workload.node_jit_flips", "flips", flips as f64),
+         ],
+         _ => Vec::new(),
+-    }
++    };
++    let read = read.map(|n| ("workload.node_advice_bytes", "bytes", n as f64));
++    read.into_iter().chain(jit).collect()
+ }
+ 
+ /// The module metrics the packages' kernel prints after numpy's (task 5.1
+@@ -5003,6 +5008,10 @@ mod tests {
+         );
+         assert_eq!(parse_node_line(jit), Some((9, 4)), "the jitless line");
+         assert!(parse_node_jit_line("rhizo-node cold_ns=9 warm_ns=4\n").is_empty());
++        assert_eq!(
++            parse_node_jit_line("rhizo-node cold_ns=9 warm_ns=4 advice_bytes=4096\n"),
++            vec![("workload.node_advice_bytes", "bytes", 4096.0)]
++        );
+     }
+ 
+     #[test]
+diff --git a/xtask/src/profile.rs b/xtask/src/profile.rs
+index 7a26159..dd9db02 100644
+--- a/xtask/src/profile.rs
++++ b/xtask/src/profile.rs
+@@ -40,6 +40,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
+         "cell.copy_rewrites_files",
+     ),
+     ("rhizo-file", "make_ns", "cell.make_file"),
++    ("rhizo-thread", "end_ns", "cell.thread_end"),
+     ("rhizo-net", "pipe_rtt_ns", "cell.pipe_rtt"),
+     ("rhizo-net", "loopback_rtt_ns", "cell.loopback_rtt"),
+     ("rhizo-net", "tcp_resume_ns", "cell.tcp_resume"),
+@@ -831,10 +832,11 @@ mod tests {
+     #[test]
+     fn a_copy_that_rewrites_files_is_counted() {
+         let c = counted(
+-            "rhizo-copy rewrites_files_ns=7\nrhizo-file make_ns=5\n",
++            "rhizo-copy rewrites_files_ns=7\nrhizo-file make_ns=5\nrhizo-thread end_ns=9\n",
+             "insns",
+         );
+         assert_eq!(find(&c, "cell.make_file_insns"), Some(5.0));
++        assert_eq!(find(&c, "cell.thread_end_insns"), Some(9.0));
+         assert_eq!(find(&c, "cell.copy_rewrites_files_insns"), Some(7.0));
+     }
+ 

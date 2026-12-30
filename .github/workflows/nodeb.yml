@@ -28,21 +28,15 @@ jobs:
           s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
           P
           }
-          for v in 919be2f.0 1438071.0 3fdf028.0 e70be2b.0 e70be2b.ignore; do c=${v%.*}; o=${v#*.};
-            (cd ../T && git checkout -q -f $c && git clean -qfd); fix
-            if [ $o = ignore ]; then python3 - <<'P'
-          p='../T/crates/rhizo-abi/src/lib.rs'; s=open(p).read(); a='MADV_DONTNEED'
-          print([l for l in s.splitlines() if a in l]); i=s.index(a); print(s[i-300:i+300])
-          p='../T/crates/rhizo-abi/src/maps.rs'; s=open(p).read()
-          a='    let mut at = part_start(addr, before.unwrap_or(0));\n    while at < end {\n        let to = part_end(at, end);\n        while at < to {\n            if cx.pager.is_pending(at)'; assert s.count(a)==1
-          open(p,'w').write(s.replace(a,'    if before.is_none() {\n        return Turn::Done(0);\n    }\n'+a))
-          P
-            fi
+          for v in 919be2f.bench ac11ff2.bench ac11ff2.marks ac11ff2.nomark ac11ff2.busy ac11ff2.probe ac11ff2.probebusy; do c=${v%.*}; o=${v#*.};
+            (cd ../T && git checkout -q -f $c && git clean -qfd)
+            [ $o = bench ] || (cd ../T && git apply --index "$GITHUB_WORKSPACE/probe/marks.diff")
+            python3 probe/nodefix.py ../T $o; fix
             (cd ../T && CARGO_TARGET_DIR=$PWD/target cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
-            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$c.$o"; echo "$c.$o $(sha256sum "out/$c.$o" | cut -c1-12) $SECONDS"; readelf -SW "out/$c.$o" | grep -E " .(rodata|data|bss) "; nm "out/$c.$o" | grep -E "__(kernel_phys_end|bss_end|rodata_start)"
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$v"; echo "$v $(sha256sum "out/$v" | cut -c1-12) $SECONDS"
           done
           cp ../T/target/debug/xtask out/xt
-          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 6
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 8
       - uses: actions/upload-artifact@v4
         with:
           name: nodeb-out
@@ -74,9 +68,11 @@ jobs:
           sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T d7485ea; mkdir res
           grep -m1 'model name' /proc/cpuinfo > host.txt; all=($(ls out | grep -v xt))
           export RHIZO_NODE=1
-          for i in $(seq 40); do for j in 0 1 2 3 4; do
-              k=${all[$(( (j * (i % 2 ? 1 : 4) + i) % 5 ))]}
-              [ $SECONDS -gt 1500 ] && continue
+          all=(919be2f.bench ac11ff2.bench ac11ff2.marks ac11ff2.nomark ac11ff2.busy ac11ff2.probe ac11ff2.probebusy)
+          for i in $(seq 40); do for j in 0 1 2 3 4 5 6; do
+              [ $j -gt 4 ] && [ $i -gt 5 ] && continue
+              k=${all[$j]}; [ $j -gt 4 ] || k=${all[$(( (j * (i % 2 ? 1 : 4) + i) % 5 ))]}
+              [ $SECONDS -gt 1800 ] && continue
               (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload node --vmm qemu-microvm --accel kvm --output "$GITHUB_WORKSPACE/res/$k-$i.json") > one.log 2>&1 || { echo "$k $i"; tail -5 one.log; }
           done; echo "$i $SECONDS"; done
           ls res | wc -l
