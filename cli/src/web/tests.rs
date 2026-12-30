@@ -1,0 +1,472 @@
+use super::*;
+use crate::floor::Options;
+use proptest::prelude::*;
+use std::io::{Read, Write};
+use std::net::Ipv4Addr;
+use std::sync::mpsc::{Receiver, channel};
+
+const FILES: &[File] = &[("/", "text/html", b"<title>the page</title>")];
+
+struct Site {
+    server: Arc<Server<Box<Inside>>>,
+    at: SocketAddrV4,
+    /// What got inside.
+    asked: Receiver<Asked>,
+}
+
+type Inside = dyn Fn(Asked) -> Reply + Send + Sync;
+
+/// A server whose inside tells what it is asked, then answers by `inside`.
+fn site_with(limit: Duration, inside: impl Fn() -> Reply + Send + Sync + 'static) -> Site {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    let (tell, asked) = channel();
+    let inside: Box<Inside> = Box::new(move |asked| {
+        let _ = tell.send(asked);
+        inside()
+    });
+    let server = Arc::new(Server::new(at, FILES, limit, inside));
+    let serving = Arc::clone(&server);
+    std::thread::spawn(move || serving.serve(&listener));
+    Site { server, at, asked }
+}
+
+fn site() -> Site {
+    site_with(LIMIT, || Reply::whole(200, "text/plain", &b"inside"[..]))
+}
+
+impl Site {
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(self.at).unwrap();
+        // A reply that never ends fails its test instead of holding it.
+        stream.set_read_timeout(Some(2 * LIMIT)).unwrap();
+        stream
+    }
+
+    /// What comes back for `request`, all of it.
+    fn raw(&self, request: &[u8]) -> String {
+        let mut stream = self.connect();
+        let _ = stream.write_all(request);
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        String::from_utf8(reply).unwrap()
+    }
+
+    /// A request with the right `Host` and `Origin`, and these `headers`.
+    fn request(&self, line: &str, headers: &str, body: &str) -> String {
+        let at = self.at;
+        format!(
+            "{line} HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\nContent-Length: {}\r\n\
+             {headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn ask(&self, line: &str, headers: &str, body: &str) -> String {
+        self.raw(self.request(line, headers, body).as_bytes())
+    }
+
+    fn enter(&self, secret: &str) -> String {
+        let body = json!({ "secret": secret }).to_string();
+        self.ask("POST /enter", "", &body)
+    }
+
+    /// Gets in: the headers that prove it, the cookie's and the token's.
+    fn session(&self) -> (String, String) {
+        let reply = self.enter(&self.server.door.link().unwrap());
+        assert_eq!(status(&reply), 200, "{reply}");
+        let set = reply.split("Set-Cookie: ").nth(1).unwrap();
+        let cookie = set.split(';').next().unwrap();
+        let body: Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let token = body["token"].as_str().unwrap();
+        (
+            format!("Cookie: {cookie}\r\n"),
+            format!("X-Rhizo-Token: {token}\r\n"),
+        )
+    }
+}
+
+fn status(reply: &str) -> u16 {
+    let code = reply.split(' ').nth(1);
+    code.unwrap_or_else(|| panic!("no reply: {reply:?}"))
+        .parse()
+        .unwrap()
+}
+
+/// Spec `web-chat`, "A link used twice". A wrong secret does not use it up,
+/// and a new link ends the one before.
+#[test]
+fn a_link_works_once() {
+    let site = site();
+    let old = site.server.door.link().unwrap();
+    let link = site.server.door.link().unwrap();
+    assert_eq!(link.len(), 32);
+    for wrong in ["", "0", &old, &link[1..]] {
+        assert_eq!(status(&site.enter(wrong)), 403, "{wrong}");
+    }
+    let first = site.enter(&link);
+    assert_eq!(status(&first), 200);
+    assert!(
+        first.contains("; Path=/; HttpOnly; SameSite=Strict\r\n"),
+        "{first}"
+    );
+    assert_eq!(status(&site.enter(&link)), 403);
+}
+
+/// Spec `web-chat`, "Every request proves its session".
+#[test]
+fn a_request_needs_both_secrets_of_one_session() {
+    let site = site();
+    let (cookie, token) = site.session();
+    let (cookie2, token2) = site.session();
+    for line in ["GET /events", "GET /task?id=1", "GET /files", "POST /do"] {
+        for headers in [
+            String::new(),
+            cookie.clone(),
+            token.clone(),
+            format!("{cookie}{token2}"),
+            format!("{cookie2}{token}"),
+            // Two tokens are none.
+            format!("{cookie}{token}{token}"),
+            format!("{}{token}", cookie.replace("rhizo-", "rhizo")),
+        ] {
+            assert_eq!(status(&site.ask(line, &headers, "{}")), 403, "{headers}");
+        }
+    }
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+
+    let both = format!("{cookie}{token}");
+    let reply = site.ask("GET /task?id=1", &both, "");
+    assert!(reply.ends_with("\r\n\r\ninside"), "{reply}");
+    assert_eq!(site.asked.recv().unwrap(), Asked::Task("id=1".into()));
+    site.ask("POST /do", &both, r#"{"stop":3}"#);
+    assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({"stop": 3})));
+    // One that another server of this address set does not get in the way.
+    let more = both.replace("Cookie: ", &format!("Cookie: rhizo-{}=x; ", site.at.port()));
+    assert_eq!(status(&site.ask("GET /events", &more, "")), 200);
+}
+
+/// Spec `web-chat`, "A page open in the same browser" and "A name that
+/// points here": refused with both secrets too.
+#[test]
+fn another_host_or_origin_is_refused() {
+    let site = site();
+    let (cookie, token) = site.session();
+    let (at, port) = (site.at.to_string(), site.at.port());
+    let good = site.request("POST /do", &format!("{cookie}{token}"), "{}");
+    let host = format!("Host: {at}\r\n");
+    for other in [
+        String::new(),
+        format!("Host: localhost:{port}\r\n"),
+        "Host: 127.0.0.1\r\n".into(),
+        format!("Host: evil.example:{port}\r\n"),
+        format!("{host}{host}"),
+    ] {
+        let request = good.replace(&host, &other);
+        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{other}");
+        let page = format!("GET / HTTP/1.1\r\n{other}\r\n");
+        assert_eq!(status(&site.raw(page.as_bytes())), 403, "{other}");
+    }
+    let origin = format!("Origin: http://{at}\r\n");
+    for other in [
+        String::new(),
+        "Origin: null\r\n".into(),
+        format!("Origin: https://{at}\r\n"),
+        format!("Origin: http://127.0.0.1:{}\r\n", port ^ 1),
+    ] {
+        let request = good.replace(&origin, &other);
+        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{other}");
+        let enter = request.replace("/do", "/enter");
+        assert_eq!(status(&site.raw(enter.as_bytes())), 403, "{other}");
+    }
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+    assert_eq!(status(&site.raw(good.as_bytes())), 200);
+}
+
+/// No `GET` changes anything.
+#[test]
+fn a_get_is_no_command() {
+    let site = site();
+    let (cookie, token) = site.session();
+    let both = format!("{cookie}{token}");
+    let link = site.server.door.link().unwrap();
+    let body = json!({ "secret": link }).to_string();
+    assert_eq!(status(&site.ask("GET /do", &both, "{}")), 405);
+    assert_eq!(status(&site.ask("GET /enter", &both, &body)), 404);
+    assert_eq!(status(&site.ask("PUT /do", &both, "{}")), 405);
+    assert_eq!(status(&site.ask("POST /events", &both, "{}")), 405);
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+    assert_eq!(status(&site.enter(&link)), 200);
+}
+
+/// A request refused for its `Host`, its `Origin` or its session is refused
+/// before anything else in it is looked at: what is wrong with the rest does
+/// not change the answer, and the body, which never comes, is not waited for.
+#[test]
+fn a_refused_request_is_read_no_further() {
+    let site = site();
+    let at = site.at;
+    let own = format!("Host: {at}\r\nOrigin: http://{at}\r\n");
+    for (line, headers) in [
+        // Not even the method, for another host.
+        ("nonsense", "Host: evil.example\r\n"),
+        ("POST /enter HTTP/1.1", &format!("Host: {at}\r\n")),
+        ("POST /do HTTP/1.1", &own),
+        ("POST /nowhere HTTP/1.1", &own),
+    ] {
+        for length in ["1000", "99999999999999999999999", "x"] {
+            let head = format!("{line}\r\n{headers}no colon\r\nContent-Length: {length}\r\n\r\n");
+            let reply = site.raw(head.as_bytes());
+            assert_eq!(status(&reply), 403, "{head}");
+        }
+    }
+}
+
+/// The page is served to anybody here, with the policy of design D7, which
+/// every other reply has too.
+#[test]
+fn every_reply_has_the_policy() {
+    let site = site();
+    let page = site.raw(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", site.at).as_bytes());
+    assert!(page.ends_with("\r\n\r\n<title>the page</title>"), "{page}");
+    for reply in [page, site.ask("GET /events", "", "")] {
+        for header in [
+            "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
+             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+             require-trusted-types-for 'script'; trusted-types 'none'",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+            "Cache-Control: no-store",
+            "Cross-Origin-Resource-Policy: same-origin",
+            "Cross-Origin-Opener-Policy: same-origin",
+        ] {
+            assert!(reply.contains(&format!("\r\n{header}\r\n")), "{header}");
+        }
+        assert!(!reply.contains("Access-Control"), "{reply}");
+    }
+}
+
+/// The bounds of a head and of a body: what fits is taken, one byte more
+/// is not.
+#[test]
+fn long_requests_are_refused() {
+    let site = site();
+    let (cookie, token) = site.session();
+    let both = format!("{cookie}{token}");
+    let head = |len: usize| {
+        let start = site.request("GET /events", &both, "");
+        let start = start.strip_suffix("\r\n").unwrap();
+        let fill = "x".repeat(len - start.len() - "X: \r\n\r\n".len());
+        format!("{start}X: {fill}\r\n\r\n")
+    };
+    assert_eq!(head(http::MAX_HEAD).len(), http::MAX_HEAD);
+    assert_eq!(status(&site.raw(head(http::MAX_HEAD).as_bytes())), 200);
+    // Without its last byte, which would come unread and reset the connection.
+    let long = head(http::MAX_HEAD + 1);
+    let long = &long.as_bytes()[..http::MAX_HEAD];
+    assert_eq!(status(&site.raw(long)), 431);
+
+    let body = |len: usize| format!("\"{}\"", "x".repeat(len - 2));
+    let reply = site.ask("POST /do", &both, &body(http::MAX_BODY));
+    assert_eq!(status(&reply), 200);
+    let long = site.request("POST /do", &both, &body(http::MAX_BODY + 1));
+    let (head, _) = long.split_once("\r\n\r\n").unwrap();
+    let reply = site.raw(format!("{head}\r\n\r\n").as_bytes());
+    assert_eq!(status(&reply), 413);
+    for bad in ["", "{", "nonsense"] {
+        assert_eq!(status(&site.ask("POST /do", &both, bad)), 400, "{bad}");
+    }
+}
+
+/// Spec `web-chat`, "Connections that say nothing": they do not keep those
+/// inside from being answered, and the oldest go first.
+#[test]
+fn silent_strangers_take_nobodys_place() {
+    let never = Duration::from_secs(3600);
+    let site = site_with(never, || Reply::status(200));
+    let (cookie, token) = site.session();
+    let mut silent: Vec<_> = (0..MAX_STRANGERS + 8).map(|_| site.connect()).collect();
+    for _ in 0..MAX_STRANGERS {
+        let reply = site.ask("GET /events", &format!("{cookie}{token}"), "");
+        assert_eq!(status(&reply), 200);
+    }
+    for stream in &mut silent[..8] {
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+/// A request that does not come whole in its time is closed, however far it
+/// came.
+#[test]
+fn a_request_has_its_time() {
+    let limit = Duration::from_millis(100);
+    let site = site_with(limit, || Reply::status(200));
+    let (cookie, token) = site.session();
+    let half = site.request("POST /do", &format!("{cookie}{token}"), "{}");
+    let half = half.strip_suffix('}').unwrap();
+    for sent in ["", "GET / HT", half] {
+        let start = Instant::now();
+        assert_eq!(site.raw(sent.as_bytes()), "");
+        assert!(start.elapsed() >= limit, "closed early: {sent}");
+    }
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+}
+
+/// Those inside have places of their own: with all taken one more is told
+/// so, the page is still served, and a place left is taken again.
+#[test]
+fn places_inside_are_bounded() {
+    let (release, held) = channel::<String>();
+    let held = Arc::new(Mutex::new(held));
+    let site = site_with(LIMIT, move || {
+        let held = Arc::clone(&held);
+        Reply::Lines(Box::new(std::iter::from_fn(move || {
+            lock(&held).recv().ok()
+        })))
+    });
+    let (cookie, token) = site.session();
+    let both = format!("{cookie}{token}");
+    let events = site.request("GET /events", &both, "");
+    let mut streams: Vec<_> = (0..MAX_GUESTS)
+        .map(|_| {
+            let mut stream = site.connect();
+            stream.write_all(events.as_bytes()).unwrap();
+            site.asked.recv().unwrap();
+            stream
+        })
+        .collect();
+    assert_eq!(status(&site.ask("GET /events", &both, "")), 503);
+    let page = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", site.at);
+    assert_eq!(status(&site.raw(page.as_bytes())), 200);
+
+    drop(release);
+    for stream in &mut streams {
+        stream.read_to_end(&mut Vec::new()).unwrap();
+    }
+    assert_eq!(status(&site.ask("GET /events", &both, "")), 200);
+}
+
+/// Lines go out as they come, and a browser that does not read them is cut
+/// off.
+#[test]
+fn a_slow_reader_is_cut_off() {
+    let (line, lines) = channel::<String>();
+    let lines = Mutex::new(Some(lines));
+    let site = site_with(Duration::from_millis(100), move || {
+        Reply::Lines(Box::new(lock(&lines).take().unwrap().into_iter()))
+    });
+    let (cookie, token) = site.session();
+    let mut stream = site.connect();
+    let events = site.request("GET /events", &format!("{cookie}{token}"), "");
+    stream.write_all(events.as_bytes()).unwrap();
+    line.send("{\"n\":1}".into()).unwrap();
+    let mut from = BufReader::new(stream);
+    let mut got = String::new();
+    while got != "{\"n\":1}\n" {
+        got.clear();
+        assert_ne!(from.read_line(&mut got).unwrap(), 0, "no line came");
+    }
+    // It reads no more: the server gives up, and what makes the lines with it.
+    while line.send("x".repeat(64 << 10)).is_ok() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn sessions_are_bounded() {
+    let door = Door::default();
+    for _ in 0..door::MAX_SESSIONS {
+        assert!(door.enter(&door.link().unwrap()).unwrap().is_some());
+    }
+    assert!(door.enter(&door.link().unwrap()).is_err());
+}
+
+/// Spec `web-chat`, "This computer only by default".
+#[test]
+fn a_port_cells_reach_is_refused() {
+    let floor = |flag: &str, value: &str| {
+        let mut options = Options::default();
+        assert!(options.take(flag, value).unwrap());
+        options.floor(Vmm::QemuMicrovm, &[]).unwrap()
+    };
+    let host = xtask::hostnet::host_address(Vmm::QemuMicrovm);
+    for (flag, value) in [
+        ("--allow-host-port", "7446"),
+        ("--model", "127.0.0.1:7446"),
+        ("--allow", &format!("tcp:{host}/32:7000-8000")),
+    ] {
+        let floor = floor(flag, value);
+        assert!(unreached(&floor, Vmm::QemuMicrovm, 7446).is_err(), "{flag}");
+        assert_eq!(unreached(&floor, Vmm::QemuMicrovm, 9000), Ok(()), "{flag}");
+    }
+}
+
+/// A piece of a request: the right one, or one of `others`.
+fn piece(right: &str, others: &[&str]) -> impl Strategy<Value = (bool, String)> + use<> {
+    let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
+    prop_oneof![
+        3 => Just((true, right.to_string())),
+        1 => proptest::sample::select(others).prop_map(|o| (false, o)),
+    ]
+}
+
+/// No bytes end the server, or get inside without the right `Host`,
+/// `Origin`, cookie and token.
+#[test]
+fn no_bytes_get_in_without_a_session() {
+    let site = site();
+    let (cookie, token) = site.session();
+    let at = site.at;
+    let host = format!("Host: {at}\r\n");
+    let origin = format!("Origin: http://{at}\r\n");
+    let requests = (
+        proptest::sample::select(vec![
+            "GET /events",
+            "GET /task",
+            "POST /do",
+            "GET /do",
+            "POST /enter",
+            "GET /",
+            "\0",
+            "",
+        ]),
+        piece(&host, &["", "Host: x\r\n", "host:\r\n"]),
+        piece(&origin, &["", "Origin: null\r\n"]),
+        piece(&cookie, &["", "Cookie: ;=\r\n", "Cookie: rhizo-1=\r\n"]),
+        piece(&token, &["", "X-Rhizo-Token:\r\n", "X-Rhizo-Token: 0\r\n"]),
+        piece(
+            "Content-Length: 2\r\n",
+            &["", "Content-Length: -1\r\n", ":\r\n"],
+        ),
+        proptest::collection::vec(any::<u8>(), 0..64),
+    );
+    let mut runner = proptest::test_runner::TestRunner::default();
+    runner
+        .run(
+            &requests,
+            |(line, host, origin, cookie, token, len, junk)| {
+                let head = [&host, &origin, &cookie, &token, &len].map(|(_, text)| text.as_str());
+                let whole = format!("{line} HTTP/1.1\r\n{}\r\n{{}}", head.concat());
+                let proved = host.0 && cookie.0 && token.0 && (origin.0 || line.starts_with("GET"));
+                // The junk alone, before the request, and inside its head.
+                for request in [
+                    junk.clone(),
+                    [&junk, whole.as_bytes()].concat(),
+                    [line.as_bytes(), &junk, &whole.as_bytes()[line.len()..]].concat(),
+                    whole.into_bytes(),
+                ] {
+                    let mut stream = site.connect();
+                    let _ = stream.write_all(&request);
+                    let _ = stream.shutdown(Shutdown::Write);
+                    let _ = stream.read_to_end(&mut Vec::new());
+                    let inside = site.asked.try_recv().is_ok();
+                    prop_assert!(proved || !inside, "{:?}", String::from_utf8_lossy(&request));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    let both = format!("{cookie}{token}");
+    assert_eq!(status(&site.ask("GET /events", &both, "")), 200);
+}
