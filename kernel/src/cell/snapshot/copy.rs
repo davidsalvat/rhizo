@@ -45,7 +45,34 @@ impl Host {
             }
             self.held_aside.push((cell.id, frames));
         }
+        self.unmarked.push((cell.id, 0));
         self.templates.push((cell, fs, demand.wx));
+    }
+
+    /// Marks the zero pages of one 2 MiB of the template first in line, so
+    /// that a copy giving them up reads none (design D2 of
+    /// `mark-zero-pages`). For the boot CPU while no cell waits for one: no
+    /// lock is held, and copies may be made, written and ended on other CPUs
+    /// meanwhile ([`PageTable::mark_zeros`]).
+    pub(in crate::cell) fn mark_zeros(&mut self) {
+        let Some(&(id, from)) = self.unmarked.first() else {
+            return;
+        };
+        let next = (self.templates.iter())
+            .find(|(c, ..)| c.id == id)
+            .and_then(|(c, ..)| {
+                PageTable::<Format>::from_root(c.root).mark_zeros(&mut DirectMap, from)
+            });
+        match next {
+            Some(at) => self.unmarked[0].1 = at,
+            None => drop(self.unmarked.remove(0)), // done, or it is gone
+        }
+    }
+
+    /// Whether every template has its zero pages marked.
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    pub fn zeros_marked(&self) -> bool {
+        self.unmarked.is_empty()
     }
 
     /// Makes the pages of template `id`, whose tables are at `root`, the
