@@ -553,6 +553,8 @@ fn a_stopped_cell_ends_at_once() {
         while cpu_of(&mut host, &[cell]) == 0 {
             host.step();
         }
+        // A hundred budgets: its first slice may be shorter than one.
+        host.charge_moved(cell, SLICE_NS);
         assert!(host.cap_holds(cell), "its cap holds it");
         match how {
             0 => {
