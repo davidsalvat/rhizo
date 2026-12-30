@@ -8,6 +8,7 @@
 //! - `pages:N`: takes and writes N KiB a page at a time, and keeps them;
 //! - `grows:N`: with `brk` in one request, written and kept;
 //! - `file:N`: writes a file of N KiB, and maps and writes a private copy;
+//! - `pipe:N`: writes N KiB into a pipe that nobody reads;
 //! - `again`: writes every page of the first `before:N` again;
 //! - `before:N`: as `keeps`, done before `ready`;
 //! - `over:N`: asks for N KiB with `MAP_FIXED` over its own page, which must be
@@ -66,21 +67,30 @@ fn over(len: usize) {
     check(word == at, "the page is as it was");
 }
 
-fn file(len: usize) {
+/// Writes `len` bytes to `fd`, a page at a time.
+fn write(fd: usize, len: usize) {
     static CHUNK: [u8; PAGE] = [7; PAGE];
+    for _ in 0..len / PAGE {
+        let n = syscall(nr::WRITE, [fd, CHUNK.as_ptr() as usize, PAGE, 0, 0, 0]);
+        check(n == PAGE as isize, "write");
+    }
+}
+
+fn file(len: usize) {
     let path = c"/asks".as_ptr() as usize;
     let fd = syscall(nr::OPENAT, [-100isize as usize, path, 0o102, 0o600, 0, 0]);
     check(fd >= 0, "open");
-    for _ in 0..len / PAGE {
-        let n = syscall(
-            nr::WRITE,
-            [fd as usize, CHUNK.as_ptr() as usize, PAGE, 0, 0, 0],
-        );
-        check(n == PAGE as isize, "write");
-    }
+    write(fd as usize, len);
     let at = map(0, len, 0, fd as usize);
     check(at > 0, "mmap of the file");
     touch(at as usize, len);
+}
+
+fn pipe(len: usize) {
+    let mut ends = [0i32; 2];
+    let r = syscall(nr::PIPE2, [ends.as_mut_ptr() as usize, 0, 0, 0, 0, 0]);
+    check(r == 0, "pipe2");
+    write(ends[1] as usize, len);
 }
 
 fn sleep(says: &[u8]) {
@@ -118,6 +128,7 @@ fn main() -> i32 {
                 touch(end.next_multiple_of(PAGE), len - PAGE);
             }
             b"file" => file(len),
+            b"pipe" => pipe(len),
             b"again" => touch(first.0, first.1),
             b"over" => over(len),
             b"wake" => sleep(b"more\n"),

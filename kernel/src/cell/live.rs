@@ -286,6 +286,14 @@ pub(super) fn count_held(root: u64, parked: Option<&rhizo_mm::cow::Parked>, shar
     own
 }
 
+impl Live {
+    /// Whether its first limit, were it given now, waits for
+    /// [`Host::count_first`].
+    pub(super) fn counts_first(&self) -> bool {
+        self.frames.limit() >= Quota::NONE.frames() && self.shares && !self.frames.is_family()
+    }
+}
+
 impl Host {
     /// Before the first limit of live cell `id` (design D2 of
     /// `count-inherited-memory`): what it shares with other cells becomes the
@@ -293,10 +301,7 @@ impl Host {
     /// It is out of the scheduler meanwhile, whose lock is free for the other
     /// CPUs, and goes back as it was, parked if it was.
     pub(super) fn count_first(&mut self, id: u32) {
-        let first = |live: &mut Live| {
-            live.shares && !live.frames.is_family() && live.frames.limit() >= Quota::NONE.frames()
-        };
-        if self.with_live(id, first) != Some(true) {
+        if self.with_live(id, |live| live.counts_first()) != Some(true) {
             return;
         }
         let Some((live, wake)) = self.take_to_end(id) else {

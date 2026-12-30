@@ -589,7 +589,7 @@ impl Host {
             // Its files come after its pages, which its limit may refuse.
             let begun = p.leaving.filter(|l| l.0 == id);
             let mut at = begun.map_or(Leaving::default(), |l| l.1);
-            let files = match begun.is_some() || self.unshare(id) {
+            let files = match begun.is_some() || self.unshare(id, Needs::Unasked) {
                 true => self.own_files(id, &mut at, || late(start)),
                 false => Owned::NoMemory,
             };
