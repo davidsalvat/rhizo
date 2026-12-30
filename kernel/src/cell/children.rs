@@ -167,10 +167,7 @@ impl Host {
             let whose = self.needs_of(Actor::Cell(by));
             let list = self.public_frames_for(child, t, whose);
             let mut public = list.ok_or(ENOMEM)?;
-            let copied = self.at_cost_of(Actor::Cell(by), |_| {
-                unshare_live(child, &mut CopyRoom::default(), &mut public)
-            });
-            if !copied {
+            if !unshare_live(child, &mut CopyRoom::default(), &mut public) {
                 return Err(ENOMEM);
             }
             if let Some(t) = template {

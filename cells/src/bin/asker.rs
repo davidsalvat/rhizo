@@ -548,6 +548,28 @@ fn flood() -> i32 {
     }
 }
 
+/// Mode `goes`: asks for a channel and ends without the answer, a little
+/// later.
+fn goes() -> i32 {
+    let k = open_kernel();
+    send(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+    for round in 0..200_000 {
+        core::hint::black_box(round);
+    }
+    0
+}
+
+/// Mode `each-wake`: each time it is woken, asks for a channel and prints
+/// `answered` once it has it.
+fn each_wake() -> i32 {
+    let k = kernel_now();
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let (e, ..) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+        line(b"answered", e);
+    }
+}
+
 fn denied() -> i32 {
     let k = open_kernel();
     let (e, _, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
@@ -1919,6 +1941,8 @@ fn main() -> i32 {
         Some(b"basics") => basics(),
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
+        Some(b"goes") => goes(),
+        Some(b"each-wake") => each_wake(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
         Some(b"retry") => retry(),

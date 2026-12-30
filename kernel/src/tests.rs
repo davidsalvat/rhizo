@@ -24,6 +24,7 @@ use rhizo_mm::heap::TRIM_AT;
 use rhizo_mm::paging::PageFlags;
 
 mod accel;
+mod answers;
 mod boot;
 mod budgets;
 mod cells;
@@ -120,6 +121,7 @@ const AREAS: &[&[TestCase]] = &[
     net::ALL,
     inbound::ALL,
     requests::ALL,
+    answers::ALL,
     cpython::ALL,
     dynamic::ALL,
     wasm::ALL,
