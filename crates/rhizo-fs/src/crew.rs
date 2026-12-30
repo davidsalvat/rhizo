@@ -14,6 +14,139 @@ pub trait CrewLock {
     fn into_inner(self) -> Crew;
 }
 
+/// A cell's files as its system calls reach them: the [`Fs`] of a cell of
+/// one process, or a [`Process`] of a crew. The kernel chooses for each call,
+/// which is compiled for both, so that a cell that is no crew asks nothing.
+///
+/// A piece holds the files for itself: none can be inside another.
+pub trait Files {
+    /// Runs `piece` on the tables, to read.
+    fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R;
+
+    /// Runs `piece` on the tables, to change them ([`Process::on`]).
+    fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R;
+
+    /// The files of a cell of one process, whose tables a copy of it may
+    /// share.
+    fn alone(&mut self) -> Option<&mut Fs>;
+
+    /// Whether the tables are to be made its own before a change
+    /// ([`Fs::is_shared`]). A crew's always are.
+    fn is_shared(&self) -> bool;
+
+    /// [`Fs::sockets_left`].
+    fn sockets_left(&mut self) -> usize;
+
+    /// [`Fs::exec`].
+    fn exec(&mut self, file: &HeldFile) -> Result<()>;
+
+    /// [`Fs::lend`].
+    fn lend(&mut self, paid: u64);
+
+    /// [`Fs::end_lend`].
+    fn end_lend(&mut self) -> u64;
+
+    /// [`Fs::may_have_back`].
+    fn may_have_back(&mut self, short: bool) -> bool;
+
+    /// [`Fs::lent_back`].
+    fn lent_back(&mut self) -> u64;
+}
+
+impl Files for Fs {
+    #[inline(always)]
+    fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R {
+        piece(self)
+    }
+
+    #[inline(always)]
+    fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
+        piece(self)
+    }
+
+    #[inline(always)]
+    fn alone(&mut self) -> Option<&mut Fs> {
+        Some(self)
+    }
+
+    #[inline(always)]
+    fn is_shared(&self) -> bool {
+        Fs::is_shared(self)
+    }
+
+    #[inline(always)]
+    fn sockets_left(&mut self) -> usize {
+        Fs::sockets_left(self)
+    }
+
+    #[inline(always)]
+    fn exec(&mut self, file: &HeldFile) -> Result<()> {
+        Fs::exec(self, file)
+    }
+
+    #[inline(always)]
+    fn lend(&mut self, paid: u64) {
+        Fs::lend(self, paid);
+    }
+
+    #[inline(always)]
+    fn end_lend(&mut self) -> u64 {
+        Fs::end_lend(self)
+    }
+
+    #[inline(always)]
+    fn may_have_back(&mut self, short: bool) -> bool {
+        Fs::may_have_back(self, short)
+    }
+
+    #[inline(always)]
+    fn lent_back(&mut self) -> u64 {
+        Fs::lent_back(self)
+    }
+}
+
+impl<L: CrewLock> Files for Process<L> {
+    fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R {
+        self.on(|t| piece(t))
+    }
+
+    fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
+        Process::on(self, piece)
+    }
+
+    fn alone(&mut self) -> Option<&mut Fs> {
+        None
+    }
+
+    fn is_shared(&self) -> bool {
+        false
+    }
+
+    fn sockets_left(&mut self) -> usize {
+        self.on(|t| t.sockets_left())
+    }
+
+    fn exec(&mut self, file: &HeldFile) -> Result<()> {
+        self.on(|t| t.exec(file))
+    }
+
+    fn lend(&mut self, paid: u64) {
+        self.crew.with(|crew| crew.fs.lend(paid));
+    }
+
+    fn end_lend(&mut self) -> u64 {
+        self.crew.with(|crew| crew.fs.end_lend())
+    }
+
+    fn may_have_back(&mut self, short: bool) -> bool {
+        self.crew.with(|crew| crew.fs.may_have_back(short))
+    }
+
+    fn lent_back(&mut self) -> u64 {
+        self.crew.with(|crew| crew.fs.lent_back())
+    }
+}
+
 /// What the processes of a crew share of their files: tables that are no
 /// other cell's, with nobody's descriptors in them between two calls.
 #[derive(Debug)]
@@ -27,11 +160,18 @@ pub struct Crew {
 }
 
 /// One process's hold on the files of its crew. It is no [`Fs`], and gives
-/// their tables only while it has the lock: between two pieces of a call nothing can
-/// take a process for a cell without files.
+/// their tables only while it has the lock: between two pieces of a call
+/// nothing can take a process for a cell without files.
 #[derive(Debug)]
 pub struct Process<L> {
     crew: Arc<L>,
+    mine: Mine,
+}
+
+/// What of the files is one process's: its half of the tables, in them while
+/// it has the lock.
+#[derive(Debug)]
+struct Mine {
     own: Own,
     /// The descriptions, named by no descriptor, that say to the others
     /// where this process works and what it runs: what is there stays while
@@ -60,6 +200,33 @@ impl Crew {
     /// the lock held and nothing counted.
     fn tables(&mut self) -> &mut Tables {
         Arc::get_mut(&mut self.fs.tables).expect("a crew's tables are its own")
+    }
+
+    /// Puts the half of a process in the tables; gives how often they
+    /// changed until now. In the code once, as [`leave`](Self::leave) is, and
+    /// not with each piece.
+    #[inline(never)]
+    fn enter(&mut self, mine: &mut Mine) -> u64 {
+        mine.own.others = self.members > 1;
+        let t = self.tables();
+        core::mem::swap(&mut t.own, &mut mine.own);
+        mine.works.iter().for_each(|&d| t.works_at(d));
+        t.changes
+    }
+
+    /// Takes the half of a process back after a piece, and says whom to wake
+    /// if the tables changed since `seen`.
+    #[inline(never)]
+    fn leave(&mut self, mine: &mut Mine, seen: u64) {
+        let t = self.tables();
+        let cwd = (t.own.view_cwd).map_or(Target::Inode(t.own.cwd), Target::View);
+        t.hold_place(&mut mine.works, Some(cwd));
+        t.hold_place(&mut mine.runs, t.own.program.map(Target::Inode));
+        core::mem::swap(&mut t.own, &mut mine.own);
+        if t.changes != seen {
+            self.woken.append(&mut self.waiting);
+        }
+        mine.wakes = !self.woken.is_empty();
     }
 }
 
@@ -114,10 +281,12 @@ impl<L: CrewLock> Process<L> {
         own.crew = 1;
         Self {
             crew: Arc::new(lock(crew)),
-            own,
-            works: None,
-            runs: None,
-            wakes: false,
+            mine: Mine {
+                own,
+                works: None,
+                runs: None,
+                wakes: false,
+            },
         }
     }
 
@@ -127,31 +296,11 @@ impl<L: CrewLock> Process<L> {
     /// process: it returns what is to be done. It gets the tables and not
     /// their [`Fs`], of which it could keep a copy that shares them.
     pub fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
-        let Self {
-            crew,
-            own,
-            works,
-            runs,
-            wakes,
-        } = self;
+        let Self { crew, mine } = self;
         crew.with(|crew| {
-            own.others = crew.members > 1;
-            let t = crew.tables();
-            core::mem::swap(&mut t.own, own);
-            works.iter().for_each(|&d| t.works_at(d));
-            let seen = t.changes;
-            let done = piece(t);
-            let cwd = t
-                .own
-                .view_cwd
-                .map_or(Target::Inode(t.own.cwd), Target::View);
-            t.hold_place(works, Some(cwd));
-            t.hold_place(runs, t.own.program.map(Target::Inode));
-            core::mem::swap(&mut t.own, own);
-            if t.changes != seen {
-                crew.woken.append(&mut crew.waiting);
-            }
-            *wakes = !crew.woken.is_empty();
+            let seen = crew.enter(mine);
+            let done = piece(crew.tables());
+            crew.leave(mine, seen);
             done
         })
     }
@@ -160,7 +309,7 @@ impl<L: CrewLock> Process<L> {
     /// counter or an `epoll` instance; or not, if there was one since `seen`
     /// ([`Tables::changes`]), and it looks again.
     pub fn wait(&mut self, seen: u64) -> bool {
-        let number = self.own.crew;
+        let number = self.mine.own.crew;
         self.crew.with(|crew| {
             let same = crew.tables().changes == seen && !crew.woken.contains(&number);
             if same && !crew.waiting.contains(&number) {
@@ -174,8 +323,8 @@ impl<L: CrewLock> Process<L> {
     /// until there is none.
     pub fn take_woken(&mut self) -> [u32; 32] {
         let mut some = [0; 32];
-        if self.wakes {
-            self.wakes = self.crew.with(|crew| {
+        if self.mine.wakes {
+            self.mine.wakes = self.crew.with(|crew| {
                 let first = crew.woken.len().min(some.len());
                 let to = some.iter_mut().zip(crew.woken.drain(..first));
                 to.for_each(|(to, number)| *to = number);
@@ -190,7 +339,7 @@ impl<L: CrewLock> Process<L> {
     /// program. `NoMemory`, and no process, without places for it among
     /// those that wait.
     pub fn fork(&mut self, number: u32) -> Result<Self> {
-        let mut own = self.own.clone();
+        let mut own = self.mine.own.clone();
         own.crew = number;
         self.crew.with(|crew| {
             let members = crew.members as usize + 1;
@@ -211,10 +360,12 @@ impl<L: CrewLock> Process<L> {
         });
         let mut child = Self {
             crew: self.crew.clone(),
-            own,
-            works: None,
-            runs: None,
-            wakes: false,
+            mine: Mine {
+                own,
+                works: None,
+                runs: None,
+                wakes: false,
+            },
         };
         child.on(|_| {});
         Ok(child)
@@ -238,13 +389,13 @@ impl<L: CrewLock> Process<L> {
     /// The last one gives the crew's files back; of two that leave at once,
     /// one is the last.
     pub fn leave(mut self) -> Option<Fs> {
-        let open = self.own.fds.iter().any(Option::is_some) || self.own.program.is_some();
+        let open = self.mine.own.fds.iter().any(Option::is_some) || self.mine.own.program.is_some();
         assert!(!open, "a process closes its files first");
         self.crew.with(|crew| {
-            crew.tables().hold_place(&mut self.works, None);
+            crew.tables().hold_place(&mut self.mine.works, None);
             crew.members -= 1;
-            crew.waiting.retain(|&n| n != self.own.crew);
-            crew.woken.retain(|&n| n != self.own.crew);
+            crew.waiting.retain(|&n| n != self.mine.own.crew);
+            crew.woken.retain(|&n| n != self.mine.own.crew);
         });
         Arc::into_inner(self.crew).map(|lock| lock.into_inner().fs)
     }

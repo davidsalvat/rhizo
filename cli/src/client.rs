@@ -280,10 +280,13 @@ impl Client {
                     if let Message::Output { data, .. } = &m.1 {
                         held += data.len();
                     }
+                    other.push_back(m);
                     if held > MAX_HELD {
+                        // A cell's end may be among them.
+                        other.append(&mut self.pending);
+                        self.pending = other;
                         return Err("cells print too much to wait for a reply".into());
                     }
-                    other.push_back(m);
                 }
             }
         };
@@ -459,6 +462,12 @@ mod tests {
         };
         let says = std::thread::spawn(move || {
             kernel.write_all(&[output(99), done(1)].concat()).unwrap();
+            let ended = Message::Ended {
+                cell: 1,
+                state: State::Exited(0),
+                signal: None,
+            };
+            kernel.write_all(&ended.encode(99)).unwrap();
             // Until the client gives up, which it does long before this.
             for _ in 0..4 * MAX_HELD / (32 << 10) {
                 if kernel.write_all(&output(99)).is_err() {
@@ -470,6 +479,19 @@ mod tests {
         assert!(matches!(client.next(), Ok((99, Message::Output { .. }))));
         let why = client.call(&Request::List).unwrap_err();
         assert!(why.contains("too much"), "{why}");
+        // Nothing of what came is lost, nor out of its place.
+        assert!(matches!(
+            client.next(),
+            Ok((99, Message::Ended { cell: 1, .. }))
+        ));
+        let mut held = 0;
+        while let Ok((99, Message::Output { data, .. })) = client.next() {
+            held += data.len();
+            if held > MAX_HELD {
+                break;
+            }
+        }
+        assert!(held > MAX_HELD);
         drop(client);
         says.join().unwrap();
     }

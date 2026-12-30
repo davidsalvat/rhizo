@@ -251,8 +251,8 @@ impl Services for KernelServices<'_> {
         signals::return_page()
     }
 
-    fn disk_wanted(&mut self, fs: &Fs) {
-        volumes::send(now_ns(), Some(fs));
+    fn disk_wanted(&mut self, files: &rhizo_fs::Tables) {
+        volumes::send(now_ns(), Some(files));
     }
 
     fn wanted(&mut self, cell: u32) -> bool {
