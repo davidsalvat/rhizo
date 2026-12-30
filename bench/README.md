@@ -94,6 +94,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.crowded_resume_us/rhizo/<vmm>` | timing | The same for resuming it lazily |
 | `cell.crowded_end_us/rhizo/<vmm>` | timing | Among the same grants and the crowd's 800 endpoint sockets, killing an `idle` cell that holds one end of a channel to another `idle` cell, which holds a handle on it, median of 21: the handle revoked at its end, its sockets (none) found by index instead of a walk of every socket (`Net::grant_gone`, change `grant-gone-index`) |
 | `cell.crowded_move_us/rhizo/<vmm>` | timing | The same for moving an `idle` child that holds a handle on a cell outside the crowd between two parents of its domain, median of 42: the move's handle check reads the moved cells' grants, not the table (change `grant-gone-index`) |
+| `cell.promote_files_us/rhizo/<vmm>` | timing | The end of a parent whose two children, a cell with 8 MiB of files of its own and its fork, are promoted: the first takes copies of the files, median of 5 (change `copy-files-on-move`) |
 | `sched.domain_share_pct/rhizo/<vmm>` | rate | One CPU stepping for 1 s through a domain of 16 spinning cells and a domain of one, with equal weights: the one cell's domain's share of the CPU time, in percent (50 is exact; round robin per cell would give 6). Reported, not gated |
 | `cell.file_write_read_us/rhizo/<vmm>` | timing | The `filer` cell creating a file, writing 1 MiB in 64 KiB writes and reading it back, spawn to exit |
 | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
@@ -173,7 +174,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.syscall_kpti_ns/rhizo/<vmm>` | timing | The same with KPTI forced on (spec `isolation`): two CR3 switches per call |
 | `cell.switch_kpti_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with KPTI forced on |
 | `cell.run_kpti_us/rhizo/<vmm>` | timing | `cell.run_us` with KPTI forced on |
-| `cell.cow_fault_ns/rhizo/<vmm>` | timing | The kernel's side of one copy-on-write fault of a 4 KiB page (frame, copy, entry, TLB flush; the trap itself is about `cell.syscall_ns`), accounted alone (`profile` build) while a fork of a cell holding 1 MiB writes every page |
+| `cell.cow_fault_ns/rhizo/<vmm>` | timing | The kernel's side of one copy-on-write fault of a 4 KiB page (frame, copy, entry, TLB flush; the trap itself is about `cell.syscall_ns`), accounted alone (`profile` build) while a fork of a cell holding 1 MiB writes every page, taken a second time in the same boot: the pages are in the CPU's caches. Figures from before change `settle-cow-fault` are the first taking and do not compare |
+| `cell.cow_fault_first_ns/rhizo/<vmm>` | timing, not gated | The same as the first taking of its boot (before change `settle-cow-fault` this was `cell.cow_fault_ns`): the pages come from memory, so it moves with the machine's caches from boot to boot |
 | `<metric>_insns/rhizo/<vmm>-icount` | instructions | Every timed figure above, and every breakdown, counted in retired instructions under QEMU with `-icount` (see below) |
 | `<metric>_insns/rhizo/<vmm>`, `<metric>_cycles/rhizo/<vmm>` | counts | Every single-CPU timed figure counted by the guest's PMU in retired instructions and core cycles, where the guest has one (see below) |
 | `breakdown.<workload>.<part>_us/rhizo/<vmm>` | timing, not gated | Where a workload's time goes (see below) |

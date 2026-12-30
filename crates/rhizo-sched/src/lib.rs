@@ -578,26 +578,28 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// period ends.
     #[inline(always)]
     fn push(&mut self, cpu: usize, key: u32, entry: T) {
+        if self.share.by_weight() {
+            return self.push_by_weight(cpu, key, entry);
+        }
         let cpu = match self.sets {
             Some(_) => self.fit(cpu, key),
             None => cpu,
         };
-        self.push_at(cpu, key, entry);
-    }
-
-    /// [`push`](Self::push) to `cpu`, which the entry may run on.
-    #[inline(always)]
-    fn push_at(&mut self, cpu: usize, key: u32, entry: T) {
-        if self.share.by_weight() {
-            return self.push_by_weight(cpu, key, entry);
-        }
         self.queue(cpu, key, entry);
     }
 
-    /// [`push`](Self::push) while entries share by weight.
+    /// [`push`](Self::push) while entries share by weight: on another CPU if
+    /// it would wait behind much more there.
     #[inline(never)]
     fn push_by_weight(&mut self, cpu: usize, key: u32, entry: T) {
         self.refresh();
+        let allowed = self.allowed(key);
+        let stays = self.queues[cpu].is_empty() && allowed & 1 << cpu != 0;
+        let cpu = match self.share.spreads(cpu, key) {
+            _ if stays => cpu,
+            true => self.share.after(cpu, key, allowed).0,
+            false => self.fit(cpu, key),
+        };
         self.enqueue(cpu, key, entry);
     }
 
@@ -656,11 +658,21 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     #[inline(always)]
     pub fn place(&mut self, entry: T) -> usize {
         let key = entry.key();
+        if self.share.by_weight() {
+            self.refresh();
+            let allowed = self.allowed(key);
+            let cpu = match self.share.spreads(0, key) {
+                true => self.share.lightest(allowed),
+                false => self.shortest_in(allowed),
+            };
+            self.enqueue(cpu, key, entry);
+            return cpu;
+        }
         let cpu = match self.sets {
             Some(_) => self.shortest_in(self.allowed(key)),
             None => self.shortest(),
         };
-        self.push_at(cpu, key, entry);
+        self.queue(cpu, key, entry);
         cpu
     }
 
@@ -671,8 +683,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     #[inline(always)]
     pub fn requeue(&mut self, cpu: usize, entry: T) -> usize {
         let key = entry.key();
+        if self.share.by_weight() {
+            self.refresh();
+            return self.back_by_weight(cpu, key, entry);
+        }
         let cpu = self.back_to(cpu, key);
-        self.push_at(cpu, key, entry);
+        self.queue(cpu, key, entry);
         cpu
     }
 
@@ -716,15 +732,59 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             }
         }
         self.refresh();
-        let to = self.back_to(cpu, key);
-        if self.share.charge_queued(cpu, to, key, ns, self.arrivals) {
-            self.queue(to, key, entry);
-            return to;
+        let (allowed, arrival) = (self.allowed(key), self.arrivals);
+        if self.share.put_back(cpu, key, ns, allowed, arrival) {
+            self.queue(cpu, key, entry);
+            return cpu;
+        }
+        self.look_by_weight(cpu, key, entry, (ns, now))
+    }
+
+    /// [`requeue_by_weight`](Self::requeue_by_weight) of an entry that may go
+    /// to another CPU, that a cap counts or whose domain has work alone.
+    #[cold]
+    #[inline(never)]
+    fn look_by_weight(&mut self, cpu: usize, key: u32, entry: T, (ns, now): (u64, u64)) -> usize {
+        let stays = !self.share.spreads(cpu, key) && self.back_to(cpu, key) == cpu;
+        if stays && self.share.stay(cpu, key, ns, self.arrivals) {
+            self.queue(cpu, key, entry);
+            return cpu;
         }
         self.charge_share(cpu, key, ns, now);
-        let to = self.back_to(cpu, key);
+        self.back_by_weight(cpu, key, entry)
+    }
+
+    /// [`requeue`](Self::requeue) while entries share by weight.
+    #[inline]
+    fn back_by_weight(&mut self, cpu: usize, key: u32, entry: T) -> usize {
+        let allowed = self.allowed(key);
+        let (to, crowded) = match self.share.spreads(cpu, key) {
+            true => self.share.after(cpu, key, allowed),
+            false => (self.back_to(cpu, key), false),
+        };
         self.enqueue(to, key, entry);
+        if crowded {
+            self.hand_over(cpu, allowed);
+        }
         to
+    }
+
+    /// `cpu` has too much: one entry that waits there goes to the least
+    /// loaded of the CPUs `allowed` to it ([`Share::hand_over`]).
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self, cpu: usize, allowed: u64) {
+        self.refresh();
+        let arrival = self.arrivals;
+        let Some((was, to)) = self.share.hand_over(cpu, allowed, arrival) else {
+            return;
+        };
+        let at = self.queues[cpu].partition_point(|e| e.0 < was);
+        let found = self.queues[cpu].remove(at);
+        debug_assert!(found.as_ref().is_some_and(|e| e.0 == was));
+        if let Some((_, key, entry)) = found {
+            self.queue(to, key, entry);
+        }
     }
 
     /// Where the entry known by `key`, which just ran on `cpu`, goes back:
