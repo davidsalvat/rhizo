@@ -124,6 +124,9 @@ pub struct Host {
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
     pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
+    /// Those of `templates` whose zero pages are still to be marked, and
+    /// from which address on ([`mark_zeros`](Self::mark_zeros)).
+    pub(super) unmarked: Vec<(u32, u64)>,
     /// The snapshot with the files of the cell being resumed, if a save reads
     /// it ([`beside`](Self::beside)).
     pub(super) lent: Option<Snapshot>,
@@ -269,6 +272,7 @@ impl Host {
             }),
             finished: Vec::new(),
             templates: Vec::new(),
+            unmarked: Vec::new(),
             lent: None,
             modules: Vec::new(),
             approvals: None,
@@ -995,7 +999,8 @@ impl Host {
     /// or until the card wants polling (design D4 of `add-virtio-net`). While
     /// the disk is busy it polls that too, whatever the cells wait for, and
     /// lets the run look at its stop condition after the last answer (design
-    /// D3 of `add-volumes`).
+    /// D3 of `add-volumes`). A step of the marking of zero pages takes the
+    /// place of a wait (design D2 of `mark-zero-pages`).
     /// Without `wake` it waits for a wake-up, unless `done` (no deadline
     /// anywhere) and no CPU runs a cell; in a run with a time limit, never
     /// past it. Returns `false` when nothing can ever wake a cell.
@@ -1020,6 +1025,15 @@ impl Host {
                 let soon = now.saturating_add(delay.max(1));
                 wake = Some(wake.map_or(soon, |w| w.min(soon)));
             }
+        }
+        if !self.unmarked.is_empty() {
+            // Only while no cell waits for a CPU, whichever may run it.
+            if !self.shared.with(|s| s.sched.has_runnable()) {
+                self.mark_zeros();
+                return true; // cells and the run's stop condition first
+            }
+            let soon = now.saturating_add(rhizo_sched::SLICE_NS);
+            wake = Some(wake.map_or(soon, |w| w.min(soon)));
         }
         // An add waiting for its approver is refused at its deadline.
         if let Some(due) = self.approvals_due() {

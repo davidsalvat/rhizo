@@ -52,6 +52,15 @@ impl PhysicalMemory for DirectMap {
         unsafe { mem::zero_page(Self::virt(frame) as *mut u8) }
     }
 
+    fn is_zero_frame(&self, frame: u64) -> bool {
+        #[cfg(feature = "cells")]
+        crate::prof::add(crate::prof::Count::ZeroLooks, 1);
+        (0..FRAME_SIZE).step_by(64).all(|line| {
+            let words = (0..64).step_by(8);
+            words.fold(0, |all, at| all | self.read_u64(frame + line + at)) == 0
+        })
+    }
+
     fn zero(&mut self, phys: u64, len: u64) {
         let _copy = copying();
         // SAFETY: as for `write_u64`; the range is RAM owned by the caller.

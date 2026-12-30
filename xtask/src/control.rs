@@ -28,6 +28,7 @@ mod timing;
 mod transfer;
 mod usage;
 mod volumes;
+mod web;
 
 use chat::*;
 pub use link::*;
@@ -2598,6 +2599,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             )?;
             for other in children[1..].iter().chain([&parent]) {
                 ok(&["kill", other])?;
+            }
+            let cells = web::a_page_talks_to_an_agent(rhizo, &state, &llm, &|| ok(&["ps"]))
+                .map_err(|e| fail(&e, "a conversation through `rhizo web`"))?;
+            for cell in &cells {
+                ok(&["kill", cell])?;
             }
             // Snapshots as files (spec `snapshots`, change
             // `snapshots-on-disk`): a conversation frozen into a template

@@ -5,25 +5,26 @@
 //! python`) answers on its output and
 //! ends each answer with a line giving its times, which this splits into
 //! the model's time and Rhizo's. Commands fork the conversation, switch
-//! between its branches, suspend or end it. The kernel only executes: which
+//! between its branches, suspend or end it. The conversation itself is in
+//! [`session`], without the terminal. The kernel only executes: which
 //! branch receives input is decided here. Lines are read on a thread of
 //! their own, so that one typed while a turn runs is seen at once: it
 //! waits for the turn to end, and the chat says so (change
 //! `fix-chat-tools`).
 
-use crate::client::{Client, Reply, duration};
-use crate::unfinished::Unfinished;
-use crate::{agent, args, describe, screen};
-use rhizo_control::cell::{Allow, Modules, allow};
-use rhizo_control::{Body, Egress, Limits, MAX_INPUT, Message, Request, Run, State};
-use std::collections::{HashMap, HashSet};
+pub mod session;
+
+use crate::client::{Client, duration};
+use crate::{args, describe, screen};
+use rhizo_control::MAX_INPUT;
+use session::{Event, Session};
+pub use session::{PYTHON_MEMORY, PYTHON_SOCKETS};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use xtask::control::{CHAT_READY, ChatTurn};
-use xtask::vmm::Vmm;
+use xtask::control::ChatTurn;
 
 pub const HELP: &str = "\
 Type a message and press Enter: the agent answers, calling its tools (Python
@@ -181,289 +182,68 @@ fn typed_lines(queue: Arc<Mutex<Queue>>) -> Receiver<Result<Option<String>, Stri
     rx
 }
 
-struct Session<'a> {
-    client: &'a mut Client,
+/// The conversation on the terminal.
+struct Chat<'a> {
+    session: Session<'a>,
     /// The branch receiving input.
     current: u32,
-    /// The branches known to this session, in the order met.
-    branches: Vec<u32>,
-    /// Cells whose output this session streams.
-    watched: HashSet<u32>,
-    /// Each cell's output after its last full line.
-    partial: HashMap<u32, Vec<u8>>,
 }
 
 /// `rhizo chat`: starts or resumes the conversation, then talks.
 pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
-    let mut session = match chat {
-        args::Chat::New { llm, model, python } => start(client, llm, model, *python)?,
-        args::Chat::Cell(id) => {
-            let mut session = Session::new(client, *id);
-            let resumed = session.wake(*id)?;
-            session.watch(*id)?;
-            say(&format!(
-                "talking to cell {id}{resumed}; /help for commands"
-            ));
-            session
-        }
-    };
-    session.talk()
-}
-
-/// What the `python` module the static agent adds needs at least, and
-/// the module budget `rhizo chat` gives the agent: room for one. A module
-/// child shares its template's frames (published) and holds little of its
-/// own.
-pub const PYTHON_MEMORY: u64 = 32 << 20;
-/// Its sockets: the channel to its agent, and one more.
-pub const PYTHON_SOCKETS: u32 = 2;
-/// The static agent's limits: its module budget, and as much again for
-/// itself and its conversation; a module budget needs limited memory,
-/// sockets and descendants (one: its module child).
-const STATIC_LIMITS: Limits = Limits {
-    memory: 2 * PYTHON_MEMORY,
-    cpu_ns: u64::MAX,
-    sockets: 8,
-    cells: 1,
-};
-/// The version `rhizo chat` loads it as: the kernel's CPython's.
-const PYTHON_VERSION: &str = "3.13";
-
-/// Makes sure the module table holds a `python` module for the static
-/// agent's snippets: when none is loaded, the CPython the kernel holds
-/// serving `repl:python` (`rhizo_module.py`), frozen where it prints
-/// `warm` and loaded unsigned (design D6 of
-/// `add-cell-modules`). It comes from no file, so its digest is zero.
-fn python_module(client: &mut Client) -> Result<(), String> {
-    if crate::module_cmd::table(client)?
-        .iter()
-        .any(|m| m.name == b"python")
-    {
-        return Ok(());
-    }
-    let server = Unfinished::new(&client.dir);
-    let run = Request::Run(Run {
-        image: b"cpython".to_vec(),
-        files_from: b"cpython-files".to_vec(),
-        argv: [
-            "/usr/bin/python3",
-            "/app/rhizo_module.py",
-            "serve",
-            "repl:python",
-        ]
-        .iter()
-        .map(|a| a.as_bytes().to_vec())
-        .collect(),
-        watch: true,
-        ..Run::default()
-    });
-    let (id, watch) = server.start(|| match client.call(&run)? {
-        Reply {
-            id: watch,
-            body: Body::Cell(id),
-            ..
-        } => Ok((id, watch)),
-        other => Err(format!("unexpected reply {:?}", other.body)),
-    })?;
-    crate::build::until(client, id, watch, None, "warm", None)
-        .and_then(|_| client.call(&Request::Freeze(id)))
-        .and_then(|_| {
-            client.call(&Request::LoadModule {
-                template: id,
-                name: b"python".to_vec(),
-                version: PYTHON_VERSION.as_bytes().to_vec(),
-                digest: [0; 64],
-                unsigned: true,
-                egress: Egress::None,
-                min: Limits {
-                    memory: PYTHON_MEMORY,
-                    cpu_ns: u64::MAX,
-                    sockets: PYTHON_SOCKETS,
-                    cells: 0,
-                },
-            })
-        })
-        .map_err(|e| format!("cannot load module python: {e}"))?;
-    server.keep();
-    say(&format!(
-        "loaded module python {PYTHON_VERSION} (unsigned) as template {id}, for the agent's \
-         snippets"
-    ));
-    Ok(())
-}
-
-fn start<'a>(
-    client: &'a mut Client,
-    llm: &str,
-    model: &str,
-    python: bool,
-) -> Result<Session<'a>, String> {
-    let t0 = Instant::now();
-    let endpoint = agent::guest_endpoint(llm, Vmm::parse(&client.info.vmm)?)?;
-    let url = format!("http://{endpoint}");
-    let placement = agent::agent_placement(client, &endpoint)?;
-    let run = if python {
-        Run {
-            image: b"cpython".to_vec(),
-            files_from: b"cpython-files".to_vec(),
-            argv: ["/usr/bin/python3", "/app/agent_chat.py", &url, model]
-                .iter()
-                .map(|a| a.as_bytes().to_vec())
-                .collect(),
-            input: true,
-            placement,
-            ..Run::default()
-        }
-    } else {
-        python_module(client)?;
-        // The agent may add `python`, unsigned as `rhizo chat` loads it,
-        // one at a time, approved by no one.
-        let policy = Modules {
-            children: 1,
-            memory: PYTHON_MEMORY,
-            cpu_ns: u64::MAX,
-            sockets: PYTHON_SOCKETS,
-            host: true,
-            entries: vec![Allow {
-                module: b"python".to_vec(),
-                version: Vec::new(),
-                memory: u64::MAX,
-                cpu_ns: u64::MAX,
-                sockets: u32::MAX,
-                flags: allow::UNSIGNED,
-            }],
-        };
-        let placement = rhizo_control::Placement {
-            limits: STATIC_LIMITS,
-            ..placement
-        };
-        Run {
-            image: b"chat".to_vec(),
-            argv: ["chat", &url, model]
-                .iter()
-                .map(|a| a.as_bytes().to_vec())
-                .collect(),
-            input: true,
-            placement,
-            modules: Some(Box::new(policy)),
-            ..Run::default()
-        }
-    };
-    let reply = client.call(&Request::Run(run))?;
-    let &Body::Cell(id) = &reply.body else {
-        return Err(format!("unexpected reply {:?}", reply.body));
-    };
-    say(&format!(
-        "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
-        if python {
-            "CPython with `agent_chat.py`"
-        } else {
-            "the static agent"
-        },
-        reply.timing()
-    ));
-    let mut session = Session::new(client, id);
-    session.watch(id)?;
-    if session.wait(|l| (l == CHAT_READY).then_some(()))?.is_none() {
-        return Err(format!("the agent in cell {id} ended before it was ready"));
-    }
-    say(&format!(
-        "ready {} after the request; type a message, /help for commands",
-        duration(t0.elapsed().as_nanos() as u64)
-    ));
-    Ok(session)
-}
-
-impl<'a> Session<'a> {
-    fn new(client: &'a mut Client, id: u32) -> Self {
-        Session {
-            client,
-            current: id,
-            branches: vec![id],
-            watched: HashSet::new(),
-            partial: HashMap::new(),
-        }
-    }
-
-    /// Streams cell `id`'s output, once.
-    fn watch(&mut self, id: u32) -> Result<(), String> {
-        if self.watched.insert(id) {
-            self.client.send(&Request::Output(id))?;
-        }
-        Ok(())
-    }
-
-    /// The state of cell `id`, as the kernel lists it.
-    fn state(&mut self, id: u32) -> Result<State, String> {
-        let reply = self.client.list(&Request::List)?;
-        let Body::List(cells) = reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
-        };
-        cells
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.state)
-            .ok_or_else(|| format!("no cell {id}"))
-    }
-
-    /// Makes cell `id` run: resumes it if suspended; returns what to say
-    /// about that.
-    fn wake(&mut self, id: u32) -> Result<String, String> {
-        match self.state(id)? {
-            State::Running => Ok(String::new()),
-            State::Suspended { .. } => {
-                let reply = self.client.call(&Request::Resume(id))?;
-                Ok(format!(", resumed in {}", reply.timing()))
+    let mut session = Session::new(client);
+    match chat {
+        args::Chat::New { llm, model, python } => {
+            let t0 = Instant::now();
+            let current = session.start(llm, model, *python, say)?;
+            let mut chat = Chat { session, current };
+            if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
+                return Err(format!(
+                    "the agent in cell {current} ended before it was ready"
+                ));
             }
-            ended => Err(format!("cell {id} {}: nothing to talk to", describe(ended))),
+            say(&format!(
+                "ready {} after the request; type a message, /help for commands",
+                duration(t0.elapsed().as_nanos() as u64)
+            ));
+            chat.talk()
+        }
+        &args::Chat::Cell(current) => {
+            let resumed = session.join(current)?;
+            say(&format!(
+                "talking to cell {current}{resumed}; /help for commands"
+            ));
+            Chat { session, current }.talk()
         }
     }
+}
 
-    /// Shows the current branch's output until `done` takes one of its
-    /// lines; `None` if the branch ended first. Lines of other branches
-    /// are shown with their cell; the agent's marker lines are not shown.
-    fn wait<T>(&mut self, mut done: impl FnMut(&str) -> Option<T>) -> Result<Option<T>, String> {
+impl Chat<'_> {
+    /// Shows what the branches do until the current one does what `done`
+    /// looks for, which is returned; `None` if it ended first. Lines of
+    /// other branches are shown with their cell.
+    fn show(&mut self, done: impl Fn(&Event) -> bool) -> Result<Option<Event>, String> {
         let mut out = std::io::stdout();
         loop {
-            match self.client.next()?.1 {
-                Message::Output { cell, data } => {
-                    let buf = self.partial.entry(cell).or_default();
-                    buf.extend_from_slice(&data);
-                    let mut lines = Vec::new();
-                    while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=end).collect();
-                        lines.push(String::from_utf8_lossy(&line[..end]).into_owned());
-                    }
-                    for line in lines {
-                        if cell == self.current
-                            && let Some(found) = done(&line)
-                        {
-                            return Ok(Some(found));
-                        }
-                        if line.starts_with('\x1e') {
-                            continue;
-                        }
-                        let name = (cell != self.current).then(|| format!("[cell {cell}]"));
-                        let line = screen::line(name.as_deref(), &line, screen::stdout());
-                        let _ = writeln!(out, "{line}");
-                    }
+            let event = self.session.next()?;
+            match &event {
+                Event::Line { cell, text } => {
+                    let name = (*cell != self.current).then(|| format!("[cell {cell}]"));
+                    let line = screen::line(name.as_deref(), text, screen::stdout());
+                    let _ = writeln!(out, "{line}");
                     let _ = out.flush();
                 }
-                Message::Ended { cell, state, .. } => {
-                    self.watched.remove(&cell);
-                    say(&format!("cell {cell} {}", describe(state)));
-                    if cell == self.current {
+                Event::Ended { cell, state } => {
+                    say(&format!("cell {cell} {}", describe(*state)));
+                    if *cell == self.current {
                         return Ok(None);
                     }
                 }
-                Message::Failed { error, message, .. } => {
-                    return Err(format!(
-                        "{}: {}",
-                        error.as_str(),
-                        String::from_utf8_lossy(&message)
-                    ));
+                Event::Ready { cell } | Event::Turn { cell, .. } => {
+                    if *cell == self.current && done(&event) {
+                        return Ok(Some(event));
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -491,8 +271,8 @@ impl<'a> Session<'a> {
                 if typed {
                     println!();
                 }
-                self.client.call(&Request::CloseInput(self.current))?;
-                self.wait(|_| None::<()>)?;
+                self.session.close(self.current)?;
+                self.show(|_| false)?;
                 return Ok(());
             };
             queue.lock().unwrap().take();
@@ -509,28 +289,26 @@ impl<'a> Session<'a> {
                 Ok(Line::Branches) => self.list(),
                 Ok(Line::Switch(id)) => self.switch(id),
                 Ok(Line::Suspend) => {
-                    let reply = self.client.call(&Request::Suspend(self.current))?;
-                    let kib = match reply.body {
-                        Body::Bytes(b) => b / 1024,
-                        _ => 0,
-                    };
+                    let (bytes, reply) = self.session.suspend(self.current)?;
                     say(&format!(
-                        "suspended cell {} ({kib} KiB snapshot) in {}; `rhizo chat {}` resumes it",
+                        "suspended cell {} ({} KiB snapshot) in {}; `rhizo chat {}` resumes it",
                         self.current,
+                        bytes / 1024,
                         reply.timing(),
                         self.current
                     ));
                     return Ok(());
                 }
                 Ok(Line::Exit) => {
-                    let reply = self.client.call(&Request::Kill(self.current))?;
+                    let reply = self.session.end(self.current)?;
                     say(&format!(
                         "ended cell {} in {}",
                         self.current,
                         reply.timing()
                     ));
                     let others: Vec<u32> = self
-                        .branches
+                        .session
+                        .branches()
                         .iter()
                         .copied()
                         .filter(|&b| b != self.current)
@@ -556,32 +334,16 @@ impl<'a> Session<'a> {
     /// line that announces its end, for `talk` to print once the step is
     /// done; `None` if the branch ended.
     fn turn(&mut self, text: &str) -> Result<Option<String>, String> {
-        let t0 = Instant::now();
-        self.client.call(&Request::Input {
-            cell: self.current,
-            data: format!("{text}\n").into_bytes(),
-        })?;
-        Ok(self
-            .wait(ChatTurn::parse)?
-            .map(|turn| rhizo(&turn_line(t0.elapsed().as_nanos() as u64, turn))))
+        self.session.send(self.current, text)?;
+        let end = self.show(|e| matches!(e, Event::Turn { .. }))?;
+        Ok(end.map(|e| match e {
+            Event::Turn { total, times, .. } => rhizo(&turn_line(total.as_nanos() as u64, times)),
+            _ => String::new(),
+        }))
     }
 
     fn fork(&mut self, k: u32) -> Result<Option<String>, String> {
-        let reply = self
-            .client
-            .call(&Request::fork(self.current, k))
-            .map_err(
-                |e| match e.starts_with(rhizo_control::Error::NoMemory.as_str()) {
-                    true => {
-                        format!("{e}: make fewer branches, or a larger VM (`rhizo up --memory`)")
-                    }
-                    false => e,
-                },
-            )?;
-        let Body::Cells(children) = &reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
-        };
-        self.branches.extend(children);
+        let (children, reply) = self.session.fork(self.current, k)?;
         Ok(Some(rhizo(&format!(
             "forked cell {} into {children:?} (copy-on-write, the conversation shared) in {}; \
              still on {}",
@@ -592,31 +354,21 @@ impl<'a> Session<'a> {
     }
 
     fn list(&mut self) -> Result<Option<String>, String> {
-        let reply = self.client.list(&Request::List)?;
-        let Body::List(cells) = &reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
-        };
-        for &b in &self.branches {
-            let state = cells
-                .iter()
-                .find(|c| c.id == b)
-                .map_or("forgotten".to_string(), |c| describe(c.state));
+        let (states, reply) = self.session.states()?;
+        for (&b, state) in self.session.branches().iter().zip(&states) {
+            let state = state.map_or("forgotten".to_string(), describe);
             let mark = if b == self.current { '*' } else { ' ' };
             say(&format!("{mark} {b:<6} {state}"));
         }
         Ok(Some(rhizo(&format!(
             "{} branches, listed in {}",
-            self.branches.len(),
+            states.len(),
             reply.timing()
         ))))
     }
 
     fn switch(&mut self, id: u32) -> Result<Option<String>, String> {
-        let resumed = self.wake(id)?;
-        if !self.branches.contains(&id) {
-            self.branches.push(id);
-        }
-        self.watch(id)?;
+        let resumed = self.session.join(id)?;
         self.current = id;
         Ok(Some(rhizo(&format!("now talking to cell {id}{resumed}"))))
     }

@@ -35,6 +35,7 @@ jobs:
       class: ${{ steps.classify.outputs.class }}
       changes: ${{ steps.classify.outputs.changes }}
       images: ${{ steps.classify.outputs.images }}
+      page: ${{ steps.classify.outputs.page }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,11 +61,14 @@ jobs:
           changes=$(sed -n 's|^openspec/changes/\([^/]*\)/.*|\1|p' changed.txt | grep -vx archive | sort -u | tr '\n' ' ' || true)
           images=false
           if grep -qE '\.svg$|^docs/img/' changed.txt; then images=true; fi
-          echo "$(wc -l < changed.txt) changed paths: class $class; changes: ${changes:-none}; images: $images"
+          page=false
+          if [ "$EVENT" != pull_request ] || grep -qE '^cli/page/|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
+          echo "$(wc -l < changed.txt) changed paths: class $class; changes: ${changes:-none}; images: $images; page: $page"
           {
             echo "class=$class"
             echo "changes=$changes"
             echo "images=$images"
+            echo "page=$page"
           } >> "$GITHUB_OUTPUT"
 
   docs:
@@ -100,6 +104,35 @@ jobs:
           npm install --global playwright@1.63.0
           npx playwright install --with-deps chromium
           NODE_PATH=$(npm root --global) node docs/img/check.js
+
+  page:
+    # `cargo` uses the built files as they are (design D10 of `add-web-chat`),
+    # so only this job sees one that its source does not give.
+    name: Page of `rhizo web` (types, lint, tests, built files)
+    needs: changes
+    if: needs.changes.outputs.page == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: cli/page
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Bun (pinned)
+        run: npm install --global bun@1.5.0
+      - name: Install the packages of the lock file
+        run: bun install --frozen-lockfile
+      - name: Install the browser of the locked Playwright
+        run: bunx playwright install --with-deps chromium
+      - name: Types, lint, format, tests, build
+        run: bun run verify
+      - name: The built files are what the source gives
+        run: |
+          git add --all dist
+          git diff --cached --stat --exit-code dist || {
+            echo "::error title=page::cli/page/dist is not what its source gives: run \`bun run build\` in cli/page and commit it"
+            exit 1
+          }
 
   quick:
     name: Quick checks (fmt, clippy, host tests, dependency rules)
@@ -183,6 +216,8 @@ jobs:
       # Downloads and packs the pinned Node.js build (xtask/src/tools.rs)
       # and runs its tests and benchmarks (change `add-node-workload`).
       RHIZO_NODE: "1"
+      # The same for the pinned Bun build (change `add-bun-workload`).
+      RHIZO_BUN: "1"
     steps:
       - uses: actions/checkout@v4
       - id: setup
@@ -379,7 +414,7 @@ jobs:
     # leaves that failure in this list, so it cannot pass unnoticed. A draft
     # has no result: it was not tested in full.
     name: ci-ok
-    needs: [changes, docs, quick, policy, control-plane, ci, vmm, icount-x86_64, miri, busy]
+    needs: [changes, docs, page, quick, policy, control-plane, ci, vmm, icount-x86_64, miri, busy]
     if: always() && needs.changes.outputs.class != 'draft'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

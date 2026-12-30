@@ -1,0 +1,24 @@
+{
+  "name": "rhizo-page",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --hot dev/serve.ts",
+    "build": "bun build.ts",
+    "fmt": "bun fmt --no-script --ignore-pattern=dist",
+    "lint": "bun lint --no-script --ignore-pattern=dist --max-warnings=0",
+    "verify": "bun check && bun run lint && bun run fmt --check && bun test --timeout 30000 && bun run build"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "bun-plugin-tailwind": "0.1.2",
+    "playwright": "1.63.0",
+    "tailwindcss": "4.3.5"
+  }
+}

@@ -5,7 +5,8 @@
 //! `RHIZO_REFERENCE_KERNEL` point at local files instead of downloading.
 //! Node.js is downloaded only when `RHIZO_NODE` is set (change
 //! `add-node-workload`), llama.cpp's server only when
-//! `RHIZO_LLAMA` is (change `add-accelerators`), actionlint only when
+//! `RHIZO_LLAMA` is (change `add-accelerators`), Bun only when `RHIZO_BUN`
+//! is (change `add-bun-workload`), actionlint only when
 //! `RHIZO_ACTIONLINT` is.
 
 use crate::Result;
@@ -122,6 +123,46 @@ pub fn node() -> Result<PathBuf> {
         let _ = fs::remove_dir_all(dir.join(top));
     }
     Ok(binary)
+}
+
+/// The pinned Bun release (MIT; it links JavaScriptCore, LGPL-2: a test
+/// input, never shipped), as npm publishes its x86_64 Linux build.
+pub const BUN_VERSION: &str = "1.5.0";
+
+/// The `bun` executable of [`BUN_VERSION`], unmodified from its archive.
+pub fn bun() -> Result<PathBuf> {
+    let artifact = Artifact {
+        file: "bun-linux-x64-1.5.0.tgz",
+        url: "https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.5.0.tgz",
+        sha256: "ad27ca7de655a39872dbc6827bb41cd1bdc321eeeacb6d84861d28908784f7b6",
+    };
+    let name = format!("bun-{BUN_VERSION}-x86_64");
+    Tools::lock(dir()?)?.unpacked(&artifact, &name, "package/bin/bun")
+}
+
+/// `script` compiled ahead of time by [`bun`], without the parts of the
+/// runtime it never calls. No two builds are the same bytes, so one is kept
+/// for each text of the script.
+pub fn bun_compiled(script: &Path) -> Result<PathBuf> {
+    let bun = bun()?;
+    let tools = Tools::lock(dir()?)?;
+    let text = sha256(script)?;
+    let name = format!("bun-{BUN_VERSION}-{}", text.get(..16).unwrap_or(&text));
+    let program = tools.dir.join(&name);
+    if !program.exists() {
+        // Aside, then renamed: a run that is killed leaves no half of it.
+        let partial = tools.dir.join(format!("{name}.partial"));
+        run(Command::new(bun)
+            .args(["compile", "--trim", "--outfile"])
+            .arg(&partial)
+            .arg(script)
+            .env_clear()
+            .env("HOME", &tools.dir)
+            .current_dir(&tools.dir))?;
+        fs::rename(&partial, &program)
+            .map_err(|e| format!("cannot store {}: {e}", program.display()))?;
+    }
+    Ok(program)
 }
 
 /// The pinned llama.cpp release (MIT): its CPU build of `llama-server`,

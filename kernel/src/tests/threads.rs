@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_of_a_threaded_program),
     ktest_case!(a_threaded_pause_is_seen_next_to_busy_cells),
     ktest_case!(threads_that_end_take_no_memory_in_a_fork),
+    ktest_case!(threads_that_end_read_no_zeros_of_a_template),
 ];
 
 /// Raw `clone` and futexes (`threads`) and glibc's pthreads, mutexes and
@@ -236,13 +237,7 @@ fn a_threaded_pause_is_seen_next_to_busy_cells() {
 fn threads_that_end_take_no_memory_in_a_fork() {
     let free = || memory::with_frames(|f| f.free_frames()).expect("frames");
     let mut host = Host::new();
-    let mut files = rhizo_fs::Fs::new();
-    files.host_input().expect("standard input");
-    let image = crate::cell::test_image("thread_ends");
-    let argv: &[&[u8]] = &[b"thread_ends", b"3"];
-    let id = host.spawn_with_files(image, argv, files, true, false);
-    let id = id.expect("spawn");
-    host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
+    let id = thread_ends(&mut host);
     let copy = host.fork(id, 1).expect("fork")[0];
     let (was, mut least) = (free(), usize::MAX);
     assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
@@ -254,4 +249,73 @@ fn threads_that_end_take_no_memory_in_a_fork() {
     let took = was.saturating_sub(least);
     assert!(took < 512, "the fork took {took} frames");
     assert!(host.kill(id));
+}
+
+/// A `thread_ends` that ran one thread and waits to be told to run three.
+fn thread_ends(host: &mut Host) -> u32 {
+    let mut files = rhizo_fs::Fs::new();
+    files.host_input().expect("standard input");
+    let image = crate::cell::test_image("thread_ends");
+    let argv: &[&[u8]] = &[b"thread_ends", b"3"];
+    let id = host.spawn_with_files(image, argv, files, true, false);
+    let id = id.expect("spawn");
+    host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
+    id
+}
+
+/// Threads that end in a copy of a template do not read the memory of their
+/// stacks known to be zero (spec `linux-abi`, "Memory a cell no longer
+/// needs"): also in a copy of a copy, frozen in its turn, of a template
+/// loaded from a snapshot, and with another template dropped half marked.
+fn threads_that_end_read_no_zeros_of_a_template() {
+    fn round() {
+        let mut host = Host::new();
+        let first = thread_ends(&mut host);
+        let copied = host.fork(first, 1).expect("fork")[0];
+        // A host never idle that makes and drops templates keeps none.
+        let dropped = host.fork(first, 3).expect("fork");
+        assert!(dropped.iter().all(|&id| host.freeze(id)));
+        assert!(dropped.iter().all(|&id| host.drop_template(id)));
+        assert!(host.zeros_marked(), "no step was run, and none waits");
+        let gone = host.fork(first, 1).expect("fork")[0];
+        assert!(host.freeze(gone) && host.freeze(first) && host.freeze(copied));
+        host.step(); // one step of the first of them
+        assert!(!host.zeros_marked() || !marks());
+        assert!(host.drop_template(gone));
+        host.step(); // one step of `first`
+        assert!(!host.zeros_marked() || !marks());
+        assert!(host.suspend(first).is_none(), "a template stays one");
+        let snapshot = host.template_snapshot(first).expect("memory");
+        host.run(|h| h.zeros_marked());
+        assert!(host.zeros_marked(), "the run ends once they are");
+        let loaded = host.load_template(snapshot).expect("memory");
+        let again = host.spawn_from_template(first, true, false).expect("copy");
+        assert!(host.freeze(again));
+        host.run(|h| h.zeros_marked());
+        for template in [first, copied, again, loaded] {
+            let copy = host.spawn_from_template(template, true, false);
+            let copy = copy.expect("copy");
+            assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+            crate::prof::start();
+            host.run(|h| h.finished(copy).is_some());
+            let read = crate::prof::stop().count(crate::prof::Count::ZeroLooks);
+            let (ending, out) = ended(&host, copy);
+            assert_eq!(ending, Ending::Exit(0));
+            assert!(out.ends_with("3 threads\n"), "{out}");
+            // Of three times 8 MiB, the last 2 MiB of each: a page the
+            // thread writes to.
+            assert!(!marks() || read < 3 * 600, "{read} frames read");
+            assert!(host.drop_template(template));
+        }
+    }
+    round();
+    let before = free_or_in_heap();
+    round();
+    assert_eq!(free_or_in_heap(), before, "every frame returned");
+}
+
+/// Whether this architecture has a bit to mark zero pages with.
+fn marks() -> bool {
+    use rhizo_mm::paging::EntryFormat;
+    crate::arch::platform::Format::ZERO != 0
 }

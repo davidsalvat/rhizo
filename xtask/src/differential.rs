@@ -12,8 +12,9 @@ mod expected {
     include!("../../cells/expected.rs");
 }
 use expected::{
-    AGENT_TRANSCRIPT, AGENT_TURNS, CHAT_MESSAGES, CHAT_TRANSCRIPT, CPYTHON_ARGV, CPYTHON_STDOUT,
-    DYNAMIC, Ending, NODE_ARGV, NODE_MODEL_LINE, NODE_STDOUT, NUMPY_ARGV, NUMPY_STDOUT, PROGRAMS,
+    AGENT_TRANSCRIPT, AGENT_TURNS, BUN_ARGV, BUN_ENVP, BUN_JIT_ARGV, BUN_SERVE_ARGV,
+    BUN_SERVE_STDOUT, CHAT_MESSAGES, CHAT_TRANSCRIPT, CPYTHON_ARGV, CPYTHON_STDOUT, DYNAMIC,
+    Ending, NODE_ARGV, NODE_MODEL_LINE, NODE_STDOUT, NUMPY_ARGV, NUMPY_STDOUT, PROGRAMS,
     PYTHON_COMMAND, PYTHON_STDOUT, REQUESTS_ARGV, REQUESTS_STDOUT, WASM_REQUEST,
     WASM_REQUEST_STDOUT, WASM_SESSION_STDOUT,
 };
@@ -78,7 +79,7 @@ pub fn check(dir: &Path) -> Result {
     check_python(dir, &scratch)?;
     check_cpython(&scratch)?;
     check_dynamic()?;
-    check_node()?;
+    check_javascript()?;
     check_packages()
 }
 
@@ -129,58 +130,76 @@ fn check_wasm(dir: &Path) -> Result {
     Ok(())
 }
 
-/// Node.js, when packed (`RHIZO_NODE`): from its tree laid out as in a cell,
-/// with an empty environment, it prints [`NODE_STDOUT`], then, given the
-/// URL of the host's fake model, [`NODE_MODEL_LINE`], and nothing on
-/// standard error (change `add-node-workload`).
-fn check_node() -> Result {
-    let root = &crate::dynamic::roots()[2];
-    let node = root.join(crate::dynamic::NODE);
+/// Node.js and Bun, when packed (`RHIZO_NODE`, `RHIZO_BUN`): from their trees
+/// laid out as in a cell, with their cell's environment, they print
+/// [`NODE_STDOUT`], then, given the URL of the host's fake model,
+/// [`NODE_MODEL_LINE`], and nothing on standard error (changes
+/// `add-node-workload` and `add-bun-workload`).
+fn check_javascript() -> Result {
+    let [_, _, node, bun, bun_jit] = crate::dynamic::roots();
     if !node.exists() {
         crate::report::text("[xtask] Node.js not packed (RHIZO_NODE unset): skipped");
-        return Ok(());
+    }
+    if let Some(why) = crate::bun_unavailable_reason() {
+        crate::report::text(&format!("[xtask] Bun not packed ({why}): skipped"));
     }
     let url = format!(
         "http://127.0.0.1:{}",
         crate::hostnet::llm_server("127.0.0.1", 0)?
     );
-    let script = root.join(NODE_ARGV[1].trim_start_matches('/'));
-    for (url, stdout) in [
-        (None, NODE_STDOUT.to_string()),
-        (Some(url), format!("{NODE_STDOUT}{NODE_MODEL_LINE}")),
+    let model = format!("{NODE_STDOUT}{NODE_MODEL_LINE}");
+    for (root, argv, envp) in [
+        (&node, &NODE_ARGV[..], &[][..]),
+        (&bun, &BUN_ARGV[..], &BUN_ENVP[..]),
+        (&bun_jit, &BUN_JIT_ARGV[..], &BUN_ENVP[..]),
     ] {
-        let out = Command::new(&node)
-            .arg(&script)
-            .args(&url)
-            .env_clear()
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", node.display()))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() || text != stdout || !out.stderr.is_empty() {
-            return Err(
-                Failure::new("differential", "Node.js behaves differently on Linux")
-                    .location("cells/node/demo.js")
-                    .expected(format!(
-                        "exit 0, stdout {stdout:?} (cells/expected.rs), no stderr"
-                    ))
-                    .actual(format!(
-                        "{:?}, stdout {text:?}, stderr {:?}",
-                        out.status,
-                        String::from_utf8_lossy(&out.stderr)
-                    ))
-                    .hint("Linux is the reference: fix the script or the expectation")
-                    .reproduce(format!(
-                        "env -i {} {} {}",
-                        node.display(),
-                        script.display(),
-                        url.unwrap_or_default()
-                    ))
-                    .into_error(),
-            );
+        if root.exists() {
+            check_script(root, argv, envp, NODE_STDOUT)?;
+            check_script(root, &[argv, &[&url]].concat(), envp, &model)?;
         }
     }
-    Ok(())
+    match bun_jit.exists() {
+        true => check_script(&bun_jit, &BUN_SERVE_ARGV, &BUN_ENVP, BUN_SERVE_STDOUT),
+        false => Ok(()),
+    }
+}
+
+/// `argv`, with paths of the tree `root` as in its cell, run in it with the
+/// environment `envp` alone, prints `stdout` and nothing on standard error.
+fn check_script(root: &Path, argv: &[&str], envp: &[&str], stdout: &str) -> Result {
+    let argv: Vec<String> = argv
+        .iter()
+        .map(|arg| match arg.strip_prefix('/') {
+            Some(path) => root.join(path).display().to_string(),
+            None => arg.to_string(),
+        })
+        .collect();
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .envs(envp.iter().filter_map(|e| e.split_once('=')))
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", argv[0]))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && text == stdout && out.stderr.is_empty() {
+        return Ok(());
+    }
+    Err(
+        Failure::new("differential", "a script behaves differently on Linux")
+            .location(argv.join(" "))
+            .expected(format!(
+                "exit 0, stdout {stdout:?} (cells/expected.rs), no stderr"
+            ))
+            .actual(format!(
+                "{:?}, stdout {text:?}, stderr {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ))
+            .hint("Linux is the reference: fix the script or the expectation")
+            .reproduce(format!("env -i {} {}", envp.join(" "), argv.join(" ")))
+            .into_error(),
+    )
 }
 
 /// The packages' CPython (`crate::packages`), when built: run natively from

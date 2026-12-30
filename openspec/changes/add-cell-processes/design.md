@@ -332,8 +332,8 @@ taking the lock swaps it into the shared tables, and letting go swaps it back, a
 words each way and nothing allocated. The tables behind the lock are reached only
 through a function that is given the piece of the call to make (as a volume's are),
 so there is one way out. A process is of a type of its own (`rhizo_fs::Process`), not
-an `Fs`: between two pieces nothing can read it as a cell without files, for there is
-no `Fs` to read.
+an `Fs`: between two pieces nothing can read it as a cell without files, for there are
+no tables to read.
 
 
 - A piece never ends the process: it returns what is to happen, and the process
@@ -343,11 +343,31 @@ no `Fs` to read.
 - A panic in the kernel stops the machine (`panic = "abort"`), so nobody reads the
   shared tables afterwards.
 
+**Where the others work and what they run.** A call finds only its own half in the
+tables, but must not free the directory another process works in, nor write the
+program it runs. So each process of a crew holds both as descriptions that no
+descriptor names, marked as such. Then what looks at the open descriptions sees them
+already: a removed directory or program stays while it is held, and a view made or
+taken away under a process puts it where it puts any other open file (back at the
+mount point, when the view goes). A process reads its working directory from there as
+its piece begins, and moves it as the piece ends. They do not count among the crew's
+open files, and `write` to a file that has one is `ETXTBSY`. A directory another
+process works in can be removed, as on Linux; that process then finds nothing there,
+and `getcwd` is `ENOENT`. Its own it still cannot remove (`EBUSY`, as today).
+
+**An `epoll` entry names a description,** beside the number, as on Linux: a process
+that closes its number takes nobody's interest away, and the entry goes with the
+description. In a cell of one process an entry goes when its number is closed, as
+today, also after a second process came and went.
+
+**A record lock** (`F_SETLK`) is held by the cell and the process; `flock` and
+`F_OFD_SETLK` locks by the description, as before.
+
 **How many descriptors.** What the host allows (`Quota::files`) is the cell's, not
-each process's: N processes would hold N times as much. The number stays with the
-shared half and bounds the **open descriptions** of the crew, as its sockets are
-bounded already; past it, what makes one fails with `ENFILE`. In `Own` the same
-number bounds a process's descriptors, as `RLIMIT_NOFILE` says (`EMFILE`). Descriptors
+each process's: N processes would hold N times as much. The number is
+the same in every process's half, and bounds too the **open descriptions** of the crew, as its sockets are
+bounded already; past it, what makes one fails with `ENFILE`. It also
+bounds each process's descriptors, as `RLIMIT_NOFILE` says (`EMFILE`). Descriptors
 are not added up over the crew: one more for the same description is
 12 bytes of the crew's memory, and a sum would refuse the `fork` of a program with
 many files open, which Linux does not. No program can lower its own number today; if
@@ -365,10 +385,13 @@ close a low descriptor and open again, and it goes on so. A crew in that state g
 
 **Pipes stay in `rhizo-fs`.** All processes reach the same buffer, so none moves
 to `rhizo-net`. End of file, `EPIPE` and `SIGPIPE` come from the count of
-descriptions, as today. What is missing is waking another cell: the shared part
-keeps the numbers of the processes that wait on it, and a change hands them to
-the sockets' list of woken cells (`Net::drain_woken`), which the scheduler reads
-already.
+descriptions, as today. What is missing is waking another cell: beside the
+shared tables are the numbers of the processes that wait. The next change of any pipe,
+event counter or `epoll` instance names them all, once, and each looks again, as the
+threads of a cell do today. The names are taken after the lock and handed to the
+sockets' list of woken cells (`Net::drain_woken`), which the scheduler reads already.
+A process waits only if nothing changed since it looked, which is asked in one hold
+with entering its number; both lists have places for all from the `fork`.
 
 **The lock** is one spinlock for the shared part. It is not the one of the process
 records (D7): there are two, and no path holds both. The order of all of them:
@@ -401,6 +424,7 @@ go. The rules of this one:
   | `getdents` after a seek into the middle | 16,384 names walked | 0.35 ms |
   | `getcwd`, the whole call | 16,384 names walked | 36 µs |
   | A path resolved | 4,095 bytes, and 16 KiB of links' targets followed | 0.45 ms |
+  | The tables copied for a copy of the crew | 16,384 names, 1,000 descriptors | 0.1 ms |
 
   The first two are of the release kernel, counted under `-icount`; the others are of
   a release build on a loaded host. `getcwd` looks through each directory of the path
@@ -409,10 +433,40 @@ go. The rules of this one:
   is resolved; a call with two paths holds the lock for both
   (`rename` of a directory at the end of two such paths: 0.21 ms). What takes longer goes after the lock: the blocks
   of a file that was truncated or removed leave the table in one step, and freeing
-  250 MiB of them takes 10 ms. A snapshot takes the table by reference and copies
-  outside.
+  250 MiB of them takes 10 ms.
 - **It is held for one piece of one call, never across a wait** or a return to
   the scheduler.
+
+**How a system call reaches the files.** `rhizo-abi` gets one more type from the
+kernel, as for sockets and pages: the cell's files, with `look`, which gives a piece
+the tables to read, and `on`, to change. For a cell without `--procs` they are its
+`Fs`, as today; for a process they take the lock. The kernel chooses once for each
+call, and the calls are compiled for both, so no access of a cell that is no crew has
+a test in it.
+
+- *Not one in the other.* Both borrow the process's files for themselves, so a piece
+  that takes the lock again does not compile.
+- *Two holds are not one.* Between a check and what it decides another process may
+  come. The two go in one piece; where they cannot, the second looks again.
+- *Sockets are asked outside.* `poll` and `epoll_wait` ask the sockets while they walk
+  the files, which in a crew is the wrong order. A process takes from the files what
+  to ask, lets go, and asks. It joins the sockets' queues with the look at them, under
+  their lock, as today; and it goes among those that wait for the files only if they
+  did not change since the first hold. So what gets ready in between is seen.
+
+**A copy of a crew's files has tables of its own.** A cell alone is copied by
+reference: source and copy share the tables until one changes them, and that one makes
+its own. In a crew that would be the next piece of any process, with the lock held and
+nothing counted. So a crew's tables are never shared:
+
+- A piece is given the tables and not their `Fs`. The reference that could be copied
+  is not in its reach, so the compiler refuses such a copy.
+- Whoever copies the crew (a snapshot, a copy of the cell, a template) does it by a
+  function of the crew. It asks what tables of that size take, counts that for the
+  copy, makes them in one hold and lets go. The crew pays nothing and copies nothing.
+  Its processes are stopped then (D11), so what was counted is what is copied.
+- What the tables refer to (records of files, objects, blocks) is shared, and copied
+  before it is changed, as after any copy today: counted, and blocks before the lock.
 
 **A call of several pieces keeps its turn.** On Linux a `read` or `write` at the
 offset of a description excludes the others there for the whole call, and so do two

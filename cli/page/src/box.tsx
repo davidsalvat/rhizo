@@ -1,0 +1,89 @@
+import { useEffect, useRef } from "react";
+import { type Mine, NEW, type Store } from "./store.ts";
+import type { Task } from "./server.ts";
+
+export function focusBox() {
+  // After what was asked for with it is drawn.
+  setTimeout(() => document.getElementById("message")?.focus());
+}
+
+/** Messages of a new task that did not arrive: there is no task to show
+ * them in. */
+function Lost({ store, mine }: { store: Store; mine: Mine }) {
+  return (
+    <div className="mb-3 rounded-lg bg-hover px-3.5 py-2">
+      <p className="wrap-anywhere whitespace-pre-wrap">{mine.text}</p>
+      <Unsent why={mine.failed} again={() => store.say(NEW, mine.text, mine)} />
+    </div>
+  );
+}
+
+/** Says that a message was not sent, with a way to send it. */
+export function Unsent({ why, again }: { why?: string; again?: () => void }) {
+  if (why === undefined) return null;
+  return (
+    <p className="text-sm text-danger compact:text-xs">
+      Not sent: {why}.{" "}
+      {again && (
+        <button className="cursor-pointer underline" onClick={again}>
+          Send again
+        </button>
+      )}
+    </p>
+  );
+}
+
+export function Box({ store, task }: { store: Store; task?: Task }) {
+  const open = store.open(store.current);
+  const text = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (store.current === NEW) text.current?.focus();
+  }, [store]);
+  if (task?.state === "ended") return null;
+  return (
+    <div className="mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-none compact:px-2">
+      {!task && open.mine.map((mine) => <Lost key={mine.key} store={store} mine={mine} />)}
+      <form
+        className="flex items-end gap-1.5 rounded-xl border border-line p-1.5 focus-within:border-edge compact:rounded-md compact:p-0.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          store.send();
+          text.current?.focus();
+        }}
+      >
+        <textarea
+          ref={text}
+          id="message"
+          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none px-2.5 py-1.5 outline-none placeholder:text-muted compact:min-h-6.5 compact:px-2 compact:py-0.5"
+          rows={1}
+          aria-label="Message"
+          placeholder="Message"
+          value={open.draft}
+          onChange={(e) => store.write(store.current, e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            store.send();
+          }}
+        />
+        <button
+          className="grid size-9 cursor-pointer place-items-center rounded-lg bg-accent text-on-accent compact:size-6.5 compact:rounded"
+          aria-label="Send"
+        >
+          <svg
+            className="size-4"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" />
+          </svg>
+        </button>
+      </form>
+    </div>
+  );
+}

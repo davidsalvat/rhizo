@@ -1,0 +1,14 @@
+[install]
+# The versions of package.json and bun.lock, and no script of a package.
+exact = true
+ignoreScripts = true
+
+[serve.static]
+plugins = ["bun-plugin-tailwind"]
+
+[fmt]
+printWidth = 100
+
+[lint.rules]
+# What a cell says is text (design D7 of `add-web-chat`).
+"react/no-danger" = "error"

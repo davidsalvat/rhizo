@@ -470,6 +470,7 @@ fn test_steps() -> Vec<&'static str> {
         "ktest-icount",
         "ktest-node",
         "ktest-packages",
+        "ktest-bun",
         "control",
     ];
     if arch::current() == arch::Arch::X86_64 {
@@ -719,6 +720,31 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
             )),
         }
     }
+    if args.wants("ktest-bun") {
+        match bun_unavailable_reason() {
+            Some(why) => report::text(&format!("[xtask] Bun tests not run: {why}")),
+            None => jobs.push(Job::vm(
+                args.vmm,
+                format!("Bun in cells on {} CPUs", NODE_CPUS),
+                keep_kernel(
+                    "ktest-bun",
+                    &build_kernel(Profile::Debug, &["ktest", "bun"])?,
+                )?,
+                RunOptions {
+                    network: true,
+                    cpus: NODE_CPUS,
+                    memory_mib: BUN_TEST_MEMORY_MIB,
+                    leave_free: true,
+                    ..opts
+                },
+                Check::Ktest {
+                    cpus: NODE_CPUS,
+                    egress: false,
+                },
+                args.reproduce("ktest-bun"),
+            )),
+        }
+    }
     if args.wants("ktest-packages") {
         match packages_unavailable_reason() {
             Some(why) => report::text(&format!("[xtask] package tests not run: {why}")),
@@ -800,6 +826,23 @@ pub(crate) fn node_unavailable_reason() -> Option<String> {
     env::var_os("RHIZO_NODE")
         .is_none()
         .then(|| "RHIZO_NODE is not set".into())
+}
+
+/// Memory of the VM that tests Bun (change `add-bun-workload`): as Node.js's
+/// ([`NODE_MEMORY_MIB`]) for each of two programs, 44 and 152 MiB.
+const BUN_TEST_MEMORY_MIB: u32 = 2048;
+
+/// Why the Bun kernels are not built, if they are not: Bun is downloaded
+/// only with `RHIZO_BUN` set, and compiles only for its own platform
+/// (design D5 of `add-bun-workload`).
+pub(crate) fn bun_unavailable_reason() -> Option<String> {
+    if env::var_os("RHIZO_BUN").is_none() {
+        return Some("RHIZO_BUN is not set".into());
+    }
+    if arch::current() != arch::Arch::X86_64 {
+        return Some("on x86_64 only for now".into());
+    }
+    differential::unavailable_reason()
 }
 
 /// Memory of the VMs that run the packages' CPython (design D4 of

@@ -96,6 +96,9 @@ pub fn spoken(protocol: u8) -> bool {
     protocol == VERSION || protocol == PREVIOUS
 }
 
+/// Most output of cells held while a reply is waited for.
+const MAX_HELD: usize = 16 << 20;
+
 /// Longest `rhizo down` waits for the answer of a kernel whose protocol it
 /// does not speak.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
@@ -269,10 +272,19 @@ impl Client {
         t0: Instant,
     ) -> Result<Result<Reply, (rhizo_control::Error, String)>, String> {
         let mut other = VecDeque::new();
+        let mut held = 0;
         let reply = loop {
             match self.next()? {
                 (got, message) if got == id => break message,
-                m => other.push_back(m),
+                m => {
+                    if let Message::Output { data, .. } = &m.1 {
+                        held += data.len();
+                    }
+                    if held > MAX_HELD {
+                        return Err("cells print too much to wait for a reply".into());
+                    }
+                    other.push_back(m);
+                }
             }
         };
         let round_trip = t0.elapsed();
@@ -415,6 +427,51 @@ mod tests {
             left_out: 0,
             body,
         }
+    }
+
+    /// Output that comes while a reply is waited for is kept for later, up to
+    /// a bound.
+    #[test]
+    fn output_held_for_a_reply_is_bounded() {
+        let (stream, mut kernel) = UnixStream::pair().unwrap();
+        let info = Info::decode(
+            "pid=1\nvmm_pid=1\nvmm=qemu-microvm\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n",
+        );
+        let mut client = Client {
+            stream,
+            decoder: Decoder::any_version(),
+            next_id: 1,
+            pending: VecDeque::new(),
+            info: info.unwrap(),
+            protocol: VERSION,
+            dir: Dir("/nowhere".into()),
+        };
+        let output = |id| {
+            let data = vec![b'x'; 32 << 10];
+            Message::Output { cell: 1, data }.encode(id)
+        };
+        let done = |id| {
+            Message::Done {
+                ns: 0,
+                body: Body::None,
+            }
+            .encode(id)
+        };
+        let says = std::thread::spawn(move || {
+            kernel.write_all(&[output(99), done(1)].concat()).unwrap();
+            // Until the client gives up, which it does long before this.
+            for _ in 0..4 * MAX_HELD / (32 << 10) {
+                if kernel.write_all(&output(99)).is_err() {
+                    break;
+                }
+            }
+        });
+        client.call(&Request::List).unwrap();
+        assert!(matches!(client.next(), Ok((99, Message::Output { .. }))));
+        let why = client.call(&Request::List).unwrap_err();
+        assert!(why.contains("too much"), "{why}");
+        drop(client);
+        says.join().unwrap();
     }
 
     /// What `list` returns from a kernel that gives `parts` in turn, with

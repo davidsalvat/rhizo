@@ -497,6 +497,13 @@ by reading; task 3.1 tests it).
   its blocks, so it can only look: what a copy gives up meanwhile on another
   CPU may be taken twice, one frame a block, and a later file write of the
   family counts a new block instead.
+- A child that runs a program of its parent's files counts the file data its
+  parent counts, as a fork does, and shares the pot, though not its pages:
+  so `spawn` may refuse it with `ENOMEM`. The room comes out of the limit the
+  parent lends it, looked at before the program is loaded. What the parent
+  counts beside file data (names, tables, queues) is known and left out, so
+  that a parent that wrote little asks for little. A program file the parent
+  wrote itself counts as file data and again as the pages the child maps.
 - Bytes no copy can hold (thread records, queued signals, channel rooms,
   lockfiles) and blocks nobody shares are credited as today, at once. A
   cell that never forks sees no difference.
