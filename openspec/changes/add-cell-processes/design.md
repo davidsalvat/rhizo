@@ -476,11 +476,12 @@ looks first:
 | Copies of a group of parts, or of a whole 2 MiB page (`cow.rs`) | `alloc_spare`, `alloc_large` | The group ends there, or the page is copied by its parts |
 | `store`, `store_queue`, a new channel, a connection from the host | They count first and look after | Nothing to undo |
 | `lent_back`, `sysinfo` | None | |
-| `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` | **Not safe for a crew**: the hold counts on frames another process may have, and the part not charged (`list`) is never asked for again. 3.2b charges all of it first |
-| `has_room` before a change of `/run/rhizo` (`changes.rs`) | `bring`, which refuses nothing | **Passes the limit**. 3.2b charges first |
-| `hold_own` when a cell leaves its files (`leaving.rs`) or is suspended (`snapshot.rs`) | None: the hold itself | **Not safe for a crew**, as `take`. 3.2b and 3.2c |
-| A KV block shared again (`accel.rs`) | `set_used` | **Writes the total into one meter**. 3.2b takes one frame |
-| Room for a new limit (`admit.rs`) | `move_limit` | 3.2b: the account refuses, before the tree changes |
+| `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` of all of it, before any is used: the part that does not stay counted too, until the copy is made | The hold is let go of and the call is refused, nothing changed |
+| `has_room` before a module's files are mounted (`modules.rs`), and before a change of `/run/rhizo` where no crew is | In a crew, `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed but tables the cell shared, which it has of its own from then on, as after its own calls. Directories made for a mount stay, counted |
+| `hold_own` when a cell leaves its files (`leaving.rs`) | In a crew, `charge_own` until it is let go of (`hold_live`) | It looks again, and asks the kernel for what is no longer left |
+| `hold_own` when a cell is suspended (`snapshot.rs`) | None: the hold itself | **Not safe beside other processes**. 3.2c, where only a lead alone is suspended |
+| A KV block shared again (`accel.rs`) | `count_again`, an exchange for each frame | The block is unmapped, as past any limit |
+| Room for a new limit (`admit.rs`) | `move_limit` | 3.2d: the account refuses, before the tree changes |
 
 **What only a crew's meter is kept from**, each with the task that settles it:
 
@@ -492,7 +493,8 @@ looks first:
   back in. A process is not parked, as a cell with a limit is not when memory is
   low: its tables could go to another process. 3.2c.
 - The end of a cell (`sched.rs`) walks what it maps, as for any limit. The limit goes
-  back with the last process. 3.2b.
+  back with the last meter that leads to the account, the lead's (`Meter::end`); a
+  process gives none back.
 - `counts_first`, `restore_at` and `unmapped` (`live.rs`) ask whether there is a
   limit: yes. Pages not restored yet are a resumed lead's. 3.2c.
 - Suspending (`snapshot.rs`) moves the whole account, of a lead alone. 3.2c.

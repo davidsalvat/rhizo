@@ -157,17 +157,20 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// cell counts of them against its memory. What a cell with a memory
     /// limit counts is set aside for it already, a pipe's longer buffer with
     /// the pipe, and so is the room its limit leaves: only the rest is asked
-    /// of the kernel (design D2 of `bound-file-copies`). Returns the bytes counted that others hold, or
-    /// `None` without the memory.
-    pub(super) fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<u64> {
+    /// of the kernel (design D2 of `bound-file-copies`). All that comes out of
+    /// that room is counted before any of it is taken, for in a crew another
+    /// process may have had it since the look (design D5 of
+    /// `add-cell-processes`). Returns the bytes counted that others hold, and
+    /// those counted only until `release`, or `None` without the memory.
+    pub(super) fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<(u64, u64)> {
         let bytes = c.bytes;
         self.lent_back(c.names + c.lent + c.list);
-        let (counted, own, kept, holds) = match self.limit_left() {
+        let ((counted, list), own, kept, holds) = match self.limit_left() {
             Some(left) => {
-                let (counted, own, kept) = c.paid_of(left);
-                (counted, own, kept, 0)
+                let (paid, own, kept) = c.paid_of(left);
+                (paid, own, kept, 0)
             }
-            None => (c.names, 0, 0, self.copied_with(bytes)),
+            None => ((c.names, 0), 0, 0, self.copied_with(bytes)),
         };
         if own + kept > 0 {
             self.services.make_room();
@@ -177,9 +180,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
             return None;
         }
         let charged = match own.div_ceil(FRAME_SIZE) {
-            0 => self.frames.charge(counted),
+            0 => self.frames.charge(counted + list),
             own => {
-                let own = self.frames.charge_own(counted, own);
+                let own = self.frames.charge_own(counted + list, own);
                 own.map(|n| self.services.own_counted(n)).is_some()
             }
         };
@@ -188,7 +191,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         } else if !self.reserved() {
             self.frames.copied(bytes / FRAME_SIZE);
         }
-        charged.then_some(counted - c.names)
+        charged.then_some((counted - c.names, list))
     }
 
     /// [`files_hold`] of the cell's files, how much of it is for queues, and
@@ -279,10 +282,11 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     pub(super) fn own_tables(&mut self) -> bool {
-        let Some(lent) = self.take_copy(self.fs.own_copies()) else {
+        let Some((lent, list)) = self.take_copy(self.fs.own_copies()) else {
             return false;
         };
         self.fs.own_lent(lent);
+        self.frames.credit(list);
         self.services.release();
         true
     }
@@ -312,16 +316,16 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         &mut self,
         mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
     ) -> rhizo_fs::Result<R> {
-        let mut given = false;
+        let mut given = None;
         // One call of `op` in the code, so that it is inlined, and its
         // success looked at first: most calls copy nothing.
         loop {
             match op(self) {
-                Ok(done) if !given => return Ok(done),
+                Ok(done) if given.is_none() => return Ok(done),
                 Err(rhizo_fs::Error::NoMemory) if self.next_copies(&mut given) => {}
                 done => {
-                    if given {
-                        self.end_copies();
+                    if let Some(list) = given {
+                        self.end_copies(list);
                     }
                     return done;
                 }
@@ -330,24 +334,25 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     }
 
     /// Ends what is `given`, which was not enough, and gives what the last
-    /// operation would copy. Returns whether it is given.
+    /// operation would copy. Returns whether it is given: `given` is then what
+    /// it counts only until [`end_copies`](Self::end_copies).
     #[cold]
     #[inline(never)]
-    pub(super) fn next_copies(&mut self, given: &mut bool) -> bool {
-        if *given {
-            self.end_copies();
+    pub(super) fn next_copies(&mut self, given: &mut Option<u64>) -> bool {
+        if let Some(list) = *given {
+            self.end_copies(list);
         }
         *given = self.give_copies();
-        *given
+        given.is_some()
     }
 
     /// What [`give_copies`](Self::give_copies) held and gave is over.
     #[cold]
     #[inline(never)]
-    pub(super) fn end_copies(&mut self) {
+    pub(super) fn end_copies(&mut self, list: u64) {
         self.fs.end_grant();
         let back = self.fs.end_lend();
-        self.frames.credit(back);
+        self.frames.credit(back + list);
         self.services.release();
     }
 
@@ -355,13 +360,11 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// run.
     #[cold]
     #[inline(never)]
-    pub(super) fn give_copies(&mut self) -> bool {
-        let Some(lent) = self.take_copy(self.fs.copies()) else {
-            return false;
-        };
+    pub(super) fn give_copies(&mut self) -> Option<u64> {
+        let (lent, list) = self.take_copy(self.fs.copies())?;
         self.fs.grant();
         self.fs.lend(lent);
-        true
+        Some(list)
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
