@@ -2417,8 +2417,9 @@ fn least_left_by<R>(op: impl FnOnce() -> R) -> (u64, R) {
 
 /// Spec `cells`, "A cell's own part counts once": a cell with a limit writes a
 /// file, is copied, writes beside what it shares, is suspended and resumed, by
-/// the host and by its own calls, also without the memory for it. What comes out of its limit is not promised to it as well
-/// meanwhile, nor is any of it taken for granted afterwards.
+/// the host and by its own calls, also without the memory for it. What comes
+/// out of its limit is not promised to it as well meanwhile, nor is any of it
+/// taken for granted afterwards.
 fn the_cells_own_part_counts_once() {
     // What the kernel takes for itself: tables, records and its heap's pages.
     const KERNEL: u64 = 64;

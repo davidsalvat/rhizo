@@ -232,6 +232,7 @@ impl Tables {
                     });
                     self.drop_record(ino);
                     self.inodes[ino as usize] = Some(empty);
+                    self.is_new(copies::Held::Inode(ino));
                 }
                 Node::Stored(_) => self.empty_stored(ino),
                 _ => {}
