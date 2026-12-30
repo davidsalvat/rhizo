@@ -3,7 +3,7 @@
 Each task is one small pull request. The steps are those of design D13, with what
 each waits for. Hotspots: `kernel/src/cell/snapshot.rs` in 8.2,
 `bench/baseline.json` in 9.2 and `docs/security.md` in 9.3; `host.rs` and
-`sched.rs` do not change, and `slice.rs` gets one arm in 1.3, after `charge-slices-whole`. Snapshot format 24 and control protocol 18 are reserved
+`sched.rs` do not change, and `slice.rs` gets one arm in 1.3, after `charge-slices-whole`. Snapshot format 24 and control protocol 20 are reserved
 for this change. Every task that touches code all cells run shows, with
 `cargo xtask bench --icount-only`, no gated count worse on either architecture.
 
@@ -30,7 +30,7 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 4. The tree (after the kernel part of `tree-in-parts`)
 
-- [ ] 4.1 `rhizo-cap`: the flag `procs`, mode `crew`, the party of a cell, and grants held by the party (design D1, D6); verify `cargo test -p rhizo-cap crew` (property: a crew's nodes are children of its lead, reserve nothing and hold no grant of their own; a reserved sibling is never refused for the crew's use)
+- [x] 4.1 `rhizo-cap`: the flag `procs`, mode `crew`, the party of a cell, and grants held by the party (design D1, D6); verify `cargo test -p rhizo-cap crew` (property: a crew's nodes are children of its lead, reserve nothing and hold no grant of their own; a reserved sibling is never refused for the crew's use)
 
 ## 5. The files (after `bound-file-copies`' work in `Tables`)
 
@@ -47,11 +47,12 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 7. The host
 
-- [ ] 7.1 Control protocol 18, `rhizo run --procs` with its defaults and its refusal of `unlimited`, `ps --tree`, `EBUSY` for one process and, until 8.2, for a crew with processes, Ctrl-C to the group (design D9, D11); verify `cargo test -p rhizo-control procs`, `cargo test -p rhizo-cli procs`, and the `control` step running a shell with a child
+- [ ] 7.1 Control protocol 20, `rhizo run --procs` with its defaults and its refusal of `unlimited`, `ps --tree`, `EBUSY` for one process and, until 8.2, for a crew with processes, Ctrl-C to the group (design D9, D11); verify `cargo test -p rhizo-control procs`, `cargo test -p rhizo-cli procs`, and the `control` step running a shell with a child
 
 ## 8. Snapshots (after 7 and the marks of `tree-in-parts`)
 
 - [ ] 8.1 Snapshot format 24: records, the shared half once, with the members' `F_SETLK` ranges (after `add-file-locks`), the checks of decoding, the step from 23 and a recorded file of that version, and each cell's executable (design D12); verify `cargo test -p rhizo-snapshot procs`, with hostile bytes, and `an_executable_written_over_is_saved` (a cell whose program was written over, and one whose was removed, saved and loaded: `/proc/self/exe` reads the old bytes, equal blocks stored once)
+- [ ] 8.1b The page records' bit of a private file mapping (after 8.1 and `PageFlags::FILE` of `add-bun-workload`): kept by a page restored as clean, and 512 records join only if they agree on it; verify `cargo test -p rhizo-snapshot file_pages`, a write-or-execute page of a file and a file of version 23 (no page has it) among its cases
 - [ ] 8.2 A whole crew suspended, resumed, saved, loaded and forked (design D11); verify the in-kernel `a_crew_across_suspend` (a pipeline waiting on a full pipe, a parent in `vfork`, a member kept out of a range another holds; eager and lazy resume) and `a_forked_crew_keeps_its_numbers`, and the `control` step, on both architectures
 
 ## 9. Benchmarks, documents, workloads (after 6 and 7)
