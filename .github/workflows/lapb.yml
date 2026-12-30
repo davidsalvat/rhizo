@@ -26,9 +26,16 @@ jobs:
           s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
           P
           }
-          for c in e778f30 a589c42 ae6790b b37fc04; do for o in 0 1; do
+          for c in e778f30 a589c42 ae6790b; do for o in 0 swap; do
             (cd ../T && git checkout -q -f $c && git clean -qfd); fix
-            case $o in 0) ;; al) python3 - <<'P'
+            case $o in 0) ;; swap) python3 - $c <<'P'
+          import re,subprocess,sys
+          if sys.argv[1]=='a589c42':
+              open('../T/cells/c/links.c','wb').write(subprocess.check_output(['git','show','ae6790b:cells/c/links.c']))
+          else:
+              p='../T/kernel/build.rs'; s=open(p).read(); n=re.sub(r'(const TEST_ONLY: \[&str; )(\d+)(\] = \[\n)',lambda m:m[1]+str(int(m[2])+1)+m[3]+'    "links",\n',s); assert n!=s; open(p,'w').write(n)
+          P
+            ;; al) python3 - <<'P'
           p='../T/.cargo/config.toml'; s=open(p).read(); a='[target.x86_64-unknown-none]\n# The kernel is loaded at a fixed physical address by the hypervisor.\nrustflags = ["-C", "relocation-model=static"'
           assert s.count(a)==1; open(p,'w').write(s.replace(a,a+', "-C", "llvm-args=--align-all-functions=6"'))
           P
@@ -37,7 +44,7 @@ jobs:
             cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$c.$o"; echo "$c.$o $(sha256sum "out/$c.$o" | cut -c1-12) $SECONDS"
           done; done
           cp ../T/target/debug/xtask out/xt
-          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" -ge 7
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 7
       - uses: actions/upload-artifact@v4
         with:
           name: lapb-out
@@ -68,8 +75,8 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
           sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T d7485ea; mkdir res
           grep -m1 'model name' /proc/cpuinfo > host.txt; all=($(ls out | grep -v xt))
-          for i in $(seq 40); do for j in $(seq 0 7); do
-              k=${all[$(( (j * (i % 2 ? 1 : 7) + i) % 8 ))]}
+          for i in $(seq 40); do for j in $(seq 0 5); do
+              k=${all[$(( (j * (i % 2 ? 1 : 5) + i) % 6 ))]}
               [ $SECONDS -gt 1500 ] && continue
               (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload laptop --vmm qemu-microvm --accel kvm --output "$GITHUB_WORKSPACE/res/$k-$i.json") > one.log 2>&1 || { echo "$k $i"; tail -5 one.log; }
               (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload laptop --vmm qemu-q35 --accel kvm --output "$GITHUB_WORKSPACE/res/$k-q$i.json") > one.log 2>&1 || true
