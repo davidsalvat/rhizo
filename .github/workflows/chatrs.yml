@@ -25,7 +25,7 @@ jobs:
           set -o pipefail
           mkdir pairs; grep -m1 "model name" /proc/cpuinfo | tee pairs/host.txt
           for t in base head; do
-            case $t in base) c=ad20f2291fdc2d338de8134b7cd8b9e96c4f1746 ;; *) c=19506c9188cab238e6159ed57941c6b2444f6e39 ;; esac
+            case $t in base) c=00ea438c314cf772527e23d473ca70b162722ace ;; *) c=61b9e945ea3562a7e7819efdf81805da242b1384 ;; esac
             git worktree add --quiet --detach "../$t" "$c"
             mkdir "../$t/target"; cp -R target/cpython target/tools "../$t/target/" 2>/dev/null || true
           done
