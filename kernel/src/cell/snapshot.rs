@@ -161,6 +161,7 @@ impl Host {
                 &mut KernelFrames,
                 release,
                 true,
+                pages,
             )
         });
         drop(aside);

@@ -154,7 +154,7 @@ impl Host {
         };
         // Design D3 of `bound-file-copies`.
         let handles = any_handles() && self.holds_handles(id);
-        let aside = hold_for_copies(&parent.fs, handles, n);
+        let aside = hold_for_copies(&parent.fs, handles, n, limited && !siblings);
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             if aside.is_none() || !may_copy(&parent.cell) {
@@ -337,9 +337,14 @@ impl Host {
         if let Some(s) = cell.signals.as_deref_mut() {
             s.keep_for_copy();
         }
-        let mut bytes = 0;
-        PageTable::<Format>::from_root(cell.root)
-            .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
+        let (mut bytes, mut pages) = (0, 0);
+        PageTable::<Format>::from_root(cell.root).for_each_lower_leaf(
+            &DirectMap,
+            &mut |_, _, size, _| {
+                bytes += size.bytes();
+                pages += 1;
+            },
+        );
         // The snapshot and its export each hold its pages and its files.
         let _aside = hold(2 * (bytes + fs.encoded_len() as u64))?;
         let family = (self.held_aside.iter())
@@ -365,6 +370,7 @@ impl Host {
                 &mut KernelFrames,
                 release_frame,
                 false,
+                pages,
             )
         });
         if let Some(meter) = family {
@@ -489,7 +495,7 @@ impl Host {
         if limited {
             self.give_pages(id, self.templates[index].0.root);
         }
-        let aside = hold_for_copies(&self.templates[index].1, handles, 1);
+        let aside = hold_for_copies(&self.templates[index].1, handles, 1, false);
         let copy = (aside.is_some())
             .then(|| self.copy_template(id, index, true, out))
             .flatten();
@@ -630,9 +636,12 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell, room: u64) -> bool {
+        let Some(mut public) = self.public_frames(Needs::Open) else {
+            self.leave_restored(cell, snapshot.origin());
+            return false;
+        };
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
-        let mut public = self.public_frames();
         // One a save reads as well is shared with no cell for that.
         let others = u32::from(self.lent.is_some());
         let mut keep = |phys, size| !frames::has_more(phys, size, others) || public(phys);

@@ -1568,6 +1568,7 @@ fn a_copy_wipes_pages_within_its_limit() {
     crate::cell::drop_images();
     let mut copied = |cell: u32, free: u64| {
         let mut held = Vec::new();
+        crate::heap::trim();
         while memory::free_for_cells() > free {
             held.push(memory::alloc_for_cell(1).expect("free"));
         }

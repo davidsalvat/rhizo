@@ -245,7 +245,12 @@ pub struct Metric {
 /// or between them. Their baselines hold the lowest boot's value and the
 /// gate compares it with the run's. A metric that is only noisy does not
 /// belong here (bench/README.md, "Figures with two levels").
-const LOWEST_OF_BOOTS: [&str; 2] = ["cell.switch_untagged_ns", "chat.turn_us"];
+const LOWEST_OF_BOOTS: [&str; 4] = [
+    "cell.switch_untagged_ns",
+    "chat.turn_us",
+    "workload.agent_cpython_model_us",
+    "workload.agent_cpython_turn_us",
+];
 
 impl Metric {
     /// The value the gate compares: the median, or the lowest boot's for a
@@ -575,16 +580,42 @@ pub fn cmd(opts: &Options) -> Result {
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         report::text(&format!("results written to {}", path.display()));
     }
-    if opts.update_baseline {
+    let sound = no_panics(&results);
+    if opts.update_baseline && sound.is_ok() {
         update_baseline(&opts.env, opts.class.as_deref(), &results)?;
     }
-    if opts.readme {
+    if opts.readme && sound.is_ok() {
         update_readme(&results)?;
     }
-    if opts.check {
-        check_baseline(&opts.env, &results)?;
+    let gate = match opts.check {
+        true => check_baseline(&opts.env, &results),
+        false => Ok(()),
+    };
+    match (sound, gate) {
+        (Err(panics), Err(gate)) => Err(format!("{panics}\n{gate}")),
+        (sound, gate) => sound.and(gate),
     }
-    Ok(())
+}
+
+/// Fails if a step was skipped because its guest panicked: that is the
+/// kernel's failure, whatever the gate says of the figures it lost.
+fn no_panics(results: &Results) -> Result {
+    let panics: Vec<String> = results
+        .skipped
+        .iter()
+        .filter_map(|(what, console)| {
+            let (at, why) = match report::panic_location(console) {
+                Some(found) => found,
+                None => report::exception_location(console).map(|(why, at)| (at, why))?,
+            };
+            let failure = Failure::new("bench", format!("the guest panicked: {what}"));
+            Some(failure.location(at).actual(why).into_error())
+        })
+        .collect();
+    match panics.is_empty() {
+        true => Ok(()),
+        false => Err(panics.join("\n")),
+    }
 }
 
 fn load_results(path: &std::path::Path) -> Result<Results> {
@@ -946,6 +977,7 @@ fn measure_cells(
         let (mut switch_same_domain, mut switch_barrier) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
+        let mut promote_files = Vec::new();
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
         let (mut image_run, mut image_published) = (Vec::new(), Vec::new());
@@ -1163,6 +1195,9 @@ fn measure_cells(
                             v.push(ns as f64 / 1000.0);
                         }
                     }
+                    if let Some(ns) = field("rhizo-promote", "files_ns") {
+                        promote_files.push(ns as f64 / 1000.0);
+                    }
                     for (v, key) in viewed.iter_mut().zip(VIEW_KEYS) {
                         if let Some(ns) = field("rhizo-view", key) {
                             v.push(ns as f64 / 1000.0);
@@ -1315,6 +1350,7 @@ fn measure_cells(
             ("cell.crowded_resume_us", "us", crowd_resume),
             ("cell.crowded_end_us", "us", crowd_end),
             ("cell.crowded_move_us", "us", crowd_move),
+            ("cell.promote_files_us", "us", &mut promote_files),
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
@@ -3948,6 +3984,21 @@ mod tests {
             missing(&baseline, "ci", &results),
             ["cell.fork_us/rhizo/qemu-microvm"]
         );
+    }
+
+    #[test]
+    fn a_panic_of_the_guest_is_a_failure() {
+        let skipped = |why: &str| Results {
+            skipped: vec![("cells/qemu-microvm".into(), why.into())],
+            ..results(Vec::new())
+        };
+        assert_eq!(no_panics(&skipped("no KVM clock")), Ok(()));
+        let console = "no `rhizo-cell` line (Failed); output:\nPANIC at kernel/src/a.rs:4:2: x\n";
+        let why = no_panics(&skipped(console)).unwrap_err();
+        assert!(why.contains("cells/qemu-microvm"), "{why}");
+        assert!(why.contains("kernel/src/a.rs:4:2"), "{why}");
+        let console = "the run failed; output:\nEXCEPTION: page fault (vector 14) at rip 0xf00\n";
+        assert!(no_panics(&skipped(console)).unwrap_err().contains("0xf00"));
     }
 
     #[test]

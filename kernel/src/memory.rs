@@ -436,6 +436,42 @@ pub fn cell_may_hold(bytes: u64, holds: u64) -> bool {
     with_frames(|f| leaves_plenty(f, count) || leaves_enough(f, count, holds)).unwrap_or(false)
 }
 
+/// The frames free beside those set aside: with none left for cells, what is
+/// left of the kernel's reserve.
+#[cfg(feature = "ktest")]
+pub fn reserve_left() -> u64 {
+    with_frames(|f| (f.free_frames() as u64).saturating_sub(RESERVE.frames())).unwrap_or(0)
+}
+
+/// The frames that must come free before cells may take `bytes` more, one of
+/// them then holding `holds` ([`cell_may_hold`]).
+#[cfg(feature = "cells")]
+pub fn missing(bytes: u64, holds: u64) -> u64 {
+    let left = holds.div_ceil(3).min(PLENTY.load(Ordering::Relaxed));
+    let count = bytes.div_ceil(FRAME_SIZE).saturating_add(left);
+    with_frames(|f| (kept_frames(f).saturating_add(count)).saturating_sub(f.free_frames() as u64))
+        .unwrap_or(0)
+}
+
+/// The frames that must come free before `counted` bytes, set aside already,
+/// leave the kernel a quarter of its reserve ([`set_aside`]).
+#[cfg(feature = "cells")]
+pub fn missing_counted(counted: u64) -> u64 {
+    let count = counted.div_ceil(FRAME_SIZE);
+    with_frames(|f| (count + reserve_frames(f) as u64 / 4).saturating_sub(f.free_frames() as u64))
+        .unwrap_or(0)
+}
+
+/// The frames that must come free before frames set aside can be taken with
+/// a quarter of the kernel's reserve kept ([`alloc_set_aside`]).
+#[cfg(feature = "cells")]
+pub fn missing_aside() -> u64 {
+    with_frames(|f| {
+        (reserve_frames(f) as u64 / 4 + RESERVE.promised()).saturating_sub(f.free_frames() as u64)
+    })
+    .unwrap_or(0)
+}
+
 /// Sets `bytes` aside in [`RESERVE`] for a root or a volume, under one hold of
 /// the allocator's lock, if cells may take them: no other CPU takes them
 /// between the check and what counts them.
@@ -464,15 +500,15 @@ static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// takes them for its heap or calls [`release_aside`]. One at a time on a
 /// CPU.
 ///
-/// `counted` alone is refused only where it would take half of the kernel's
-/// reserve: what a cell holds beyond its count must not end in an
+/// `counted` alone is refused only where it would leave less than a quarter of
+/// the kernel's reserve: what a cell holds beyond its count must not end in an
 /// allocation of the kernel that cannot fail.
 #[cfg(feature = "cells")]
 pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
     let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
     with_frames(|f| {
         let fits = match bytes {
-            0 if (f.free_frames() as u64) < counted + reserve_frames(f) as u64 / 2 => {
+            0 if (f.free_frames() as u64) < counted + reserve_frames(f) as u64 / 4 => {
                 BROKEN.fetch_add(1, Ordering::Relaxed);
                 false
             }
@@ -511,10 +547,26 @@ pub fn set_aside_step(bytes: u64, spare: bool) -> bool {
             let held = ASIDE[cpu::index()].swap(count, Ordering::Relaxed);
             debug_assert_eq!(held, 0, "set aside before");
         }
+        #[cfg(feature = "ktest")]
+        if !fits && spare {
+            let has = |a: &AtomicU64| a.load(Ordering::Relaxed) > 0;
+            let holders = ASIDE.iter().zip(&TAKEN).filter(|(a, t)| has(a) || has(t));
+            HOLDERS.fetch_min(holders.count() as u64, Ordering::Relaxed);
+        }
         fits
     })
     .unwrap_or(false)
 }
+
+/// The frames a test has on each CPU of those [`set_aside_step`] gave it, by
+/// its own count, kept under the allocator's lock.
+#[cfg(feature = "ktest")]
+pub static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// The fewest CPUs that had frames set aside or [`TAKEN`] as
+/// [`set_aside_step`] refused one the kernel's reserve.
+#[cfg(feature = "ktest")]
+pub static HOLDERS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The copy this CPU [set memory aside](set_aside) for is made, or not:
 /// what it did not take goes back.
@@ -663,22 +715,23 @@ pub fn alloc_spare(holds: u64) -> Option<u64> {
 /// Allocates `count` contiguous frames set aside for a reserved cell
 /// (design D4 of `add-cell-hierarchy`), which leave `aside` under the same
 /// lock, so that no other CPU sees them free (design D5 of
-/// `count-inherited-memory`). Without `keep`, the kernel's own reserve may
-/// serve them: the kernel heap draws on that reserve for what no meter
-/// counts (a cell's output, the kernel's tables, the rounding of each meter
-/// to whole frames), and those frames are not the reserved cell's to lose
-/// (finding S30 in `docs/security.md`).
+/// `count-inherited-memory`). They leave the kernel's reserve as it is, which
+/// falls by what the kernel takes; with `keep`, a quarter of it must be left
+/// (design D5 of `drop-only-what-serves`). Without, none need be: the kernel
+/// heap draws on it for what no meter counts (a cell's output, the kernel's
+/// tables, the rounding of each meter to whole frames), and those frames are
+/// not the reserved cell's to lose (finding S30 in `docs/security.md`).
 #[cfg(feature = "cells")]
 pub fn alloc_set_aside(count: usize, aside: &AtomicU64, keep: bool) -> Option<u64> {
     with_frames(|f| {
         // The `count` frames are among those kept. Queues that filled are
         // both taken and kept: they refuse nothing here.
         let promised = RESERVE.promised();
-        let (free, kept) = (f.free_frames() as u64, reserve_frames(f) as u64 + promised);
-        if free < kept + WATERMARK {
+        let (free, reserve) = (f.free_frames() as u64, reserve_frames(f) as u64);
+        if free < reserve + promised + WATERMARK {
             LOW.store(true, Ordering::Relaxed);
         }
-        if free < if keep { kept } else { promised } {
+        if free < promised + if keep { reserve / 4 } else { 0 } {
             return None;
         }
         let phys = match count {

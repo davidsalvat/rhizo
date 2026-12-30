@@ -413,6 +413,7 @@ impl Host {
             capped: usize::from(capped) * n,
             plain: true,
             own: self.left(parent, used),
+            within: false,
         };
         let Ok(ready) = self.ready_for(joins) else {
             return false;
@@ -434,6 +435,12 @@ impl Host {
             Some(domain) => To::Domain(domain, n),
             None => To::New(1, n),
         }
+    }
+
+    /// Whether cell `id` has a memory limit.
+    pub(in crate::cell) fn is_limited(&self, id: u32) -> bool {
+        let own = self.tree.get().own(id);
+        own.is_some_and(|own| own.memory != u64::MAX)
     }
 
     /// What cell `id`, using `used`, may still use of its memory limit,

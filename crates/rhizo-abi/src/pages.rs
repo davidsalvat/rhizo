@@ -43,6 +43,9 @@ pub struct PageCache {
     pages: BTreeMap<(usize, usize), Published>,
     /// The page of each frame kept.
     frames: BTreeMap<u64, (usize, usize)>,
+    /// The frame from which on [`give`](Self::give) looks: frames before it
+    /// were looked at last.
+    next: u64,
 }
 
 /// A frame of the caller's own holding `page`'s bytes, the rest zero.
@@ -63,6 +66,7 @@ impl PageCache {
         Self {
             pages: BTreeMap::new(),
             frames: BTreeMap::new(),
+            next: 0,
         }
     }
 
@@ -86,19 +90,41 @@ impl PageCache {
     /// pressure from one cell never drops the pages another uses. Returns
     /// whether one was freed.
     pub fn trim(&mut self, frames: &mut impl Frames) -> bool {
-        let before = self.len();
-        let pages = &mut self.pages;
-        self.frames.retain(|&phys, key| {
-            let mapped = frames.is_shared(phys, PageSize::Small);
-            if !mapped {
-                frames.free(phys, PageSize::Small);
-                match pages.get_mut(key) {
-                    Some(page) if page.pins > 0 => page.phys = None,
-                    _ => drop(pages.remove(key)),
-                }
+        self.give(u64::MAX, frames) > 0
+    }
+
+    /// How many frames kept no mapping uses, counted up to `most`.
+    pub fn unused(&self, most: u64, frames: &impl Frames) -> u64 {
+        (self.in_turn().map(|(&phys, _)| phys))
+            .filter(|&phys| !frames.is_shared(phys, PageSize::Small))
+            .take(usize::try_from(most).unwrap_or(usize::MAX))
+            .count() as u64
+    }
+
+    /// The frames kept, those looked at last at the end.
+    fn in_turn(&self) -> impl Iterator<Item = (&u64, &(usize, usize))> {
+        (self.frames.range(self.next..)).chain(self.frames.range(..self.next))
+    }
+
+    /// Frees up to `most` of the frames that [`trim`](Self::trim) would, and
+    /// returns how many. The next call goes on after them, so that many
+    /// small ones look at each frame once.
+    pub fn give(&mut self, most: u64, frames: &mut impl Frames) -> u64 {
+        let mut given = 0;
+        while given < most {
+            let unused = |&(&phys, _): &(&u64, _)| !frames.is_shared(phys, PageSize::Small);
+            let Some((&phys, &key)) = self.in_turn().find(unused) else {
+                break;
+            };
+            self.next = phys + 1;
+            self.frames.remove(&phys);
+            frames.free(phys, PageSize::Small);
+            match self.pages.get_mut(&key) {
+                Some(page) if page.pins > 0 => page.phys = None,
+                _ => drop(self.pages.remove(&key)),
             }
-            mapped
-        });
+            given += 1;
+        }
         // Emptied maps give back their last nodes.
         if self.frames.is_empty() {
             self.frames = BTreeMap::new();
@@ -106,7 +132,7 @@ impl PageCache {
         if self.pages.is_empty() {
             self.pages = BTreeMap::new();
         }
-        self.len() < before
+        given
     }
 
     /// Builds the maps anew from their entries, all of which stay, and
@@ -386,6 +412,44 @@ mod tests {
         assert!(cache.pages.is_empty(), "nothing left of it");
         assert_eq!(cache.share(&late, &mut mem, &mut frames), None);
         assert_eq!(frames.outstanding(), 0);
+    }
+
+    /// Design D2 of `drop-only-what-serves`: of the frames kept, as many go
+    /// as are asked for, never one a cell maps, and one filled again can go
+    /// again.
+    #[test]
+    fn as_many_pages_go_as_are_asked_for() {
+        let mut set = rhizo_fs::Fs::new();
+        for i in 0..8u8 {
+            set.put_file(&[b'/', b'a' + i], &[i; 4096]).unwrap();
+        }
+        set.publish();
+        let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+        let mut cache = PageCache::new();
+        let pages: Vec<Page> = set
+            .files()
+            .map(|(ino, _)| set.page(ino, 0).unwrap())
+            .collect();
+        for page in &pages {
+            cache.publish(page, &mut mem, &mut frames).unwrap();
+        }
+        let mapped = [1, 4].map(|i| cache.share(&pages[i], &mut mem, &mut frames).unwrap().0);
+
+        assert_eq!([0, 5, 6, 9].map(|n| cache.unused(n, &frames)), [0, 5, 6, 6]);
+        assert_eq!((cache.give(0, &mut frames), cache.len()), (0, 8));
+        assert_eq!((cache.give(4, &mut frames), cache.len()), (4, 4));
+        let gone = |cache: &PageCache| {
+            pages
+                .iter()
+                .position(|p| cache.pages[&p.key().unwrap()].phys.is_none())
+        };
+        let again = gone(&cache).unwrap();
+        let (phys, _) = cache.share(&pages[again], &mut mem, &mut frames).unwrap();
+        frames.free(phys, PageSize::Small);
+        assert_eq!(cache.unused(9, &frames), 3);
+        assert_eq!(cache.give(9, &mut frames), 3, "no more than there are");
+        assert_eq!(cache.len(), 2);
+        assert!(mapped.iter().all(|&phys| cache.holds(phys)));
     }
 
     #[derive(Debug, Clone)]

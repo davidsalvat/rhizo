@@ -61,6 +61,7 @@ mod host;
 mod image;
 #[cfg(any(feature = "ktest", feature = "control"))]
 mod inbound;
+mod leaving;
 mod live;
 mod load;
 mod modules;
@@ -115,6 +116,8 @@ pub use bench::*;
 pub use budgets::deadline_due;
 #[cfg(feature = "ktest")]
 pub use budgets::{charged, next_deadline};
+#[cfg(feature = "ktest")]
+pub(crate) use changes::hold_past_limit;
 use changes::*;
 #[cfg(feature = "control")]
 pub(crate) use changes::{exported, hold, recorded_handles};
@@ -134,7 +137,7 @@ use gang::*;
 pub use handles::input_waits;
 use handles::*;
 pub use host::*;
-pub use image::*;
+pub(crate) use image::*;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use inbound::{Inbound, Refusal};
 #[cfg(feature = "control")]

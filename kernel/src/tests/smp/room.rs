@@ -38,6 +38,73 @@ pub(super) fn memory_set_aside_is_given_once() {
     }
 }
 
+/// How often each CPU is given what it asks of the reserve.
+const GIVEN: u64 = 100;
+
+/// [`a_quarter_of_the_reserve_stays_whoever_asks`]: asks for `bytes`, as the
+/// children of cells with a limit do, and takes them, until it was given them
+/// [`GIVEN`] times or a CPU was refused with fewer than two others holding
+/// theirs. However long the host keeps a CPU that holds some from running, the
+/// others only ask more often. How often they were given.
+fn ask_of_the_reserve(bytes: u64) -> u64 {
+    let taken = &memory::TAKEN[crate::arch::cpu::index()];
+    let mut given = 0;
+    while given < GIVEN && memory::HOLDERS.load(Ordering::Relaxed) >= 2 {
+        let Some(aside) = crate::cell::hold_past_limit(bytes) else {
+            core::hint::spin_loop();
+            continue;
+        };
+        let mut held = 0;
+        for _ in 0..bytes / FRAME_SIZE {
+            let frame = memory::with_frames(|f| {
+                memory::heap_took(1);
+                taken.fetch_add(1, Ordering::Relaxed);
+                f.alloc()
+            });
+            chain(&mut held, frame.flatten().expect("set aside"));
+        }
+        LEAST.fetch_min(memory::reserve_left(), Ordering::Relaxed);
+        drop(aside);
+        while let Some(frame) = unchain(&mut held) {
+            memory::with_frames(|f| {
+                f.free_contiguous(frame, 1);
+                taken.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+        given += 1;
+    }
+    given
+}
+
+/// The least left of the kernel's reserve that [`ask_of_the_reserve`] saw.
+static LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// With no other frame free, every CPU asks at once for what the children of
+/// cells with a limit need, two sevenths of the kernel's reserve each: two fit,
+/// a third would leave a seventh. None is refused but beside two that hold
+/// theirs, a quarter of the reserve is there throughout, and all of it comes
+/// back (spec `cells`, "Past the reserve").
+pub(super) fn a_quarter_of_the_reserve_stays_whoever_asks() {
+    let cpus = crate::smp::count();
+    crate::cell::drop_images();
+    let full = super::super::shares::Full::new(true);
+    let whole = memory::reserve_left();
+    let bytes = whole * 2 / 7 * FRAME_SIZE;
+    LEAST.store(u64::MAX, Ordering::Relaxed);
+    memory::HOLDERS.store(u64::MAX, Ordering::Relaxed);
+    for cpu in 1..cpus {
+        crate::smp::post(cpu, ask_of_the_reserve, bytes);
+    }
+    let given = ask_of_the_reserve(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
+    let holders = memory::HOLDERS.load(Ordering::Relaxed);
+    let (least, now) = (LEAST.load(Ordering::Relaxed), memory::reserve_left());
+    full.free();
+    assert!(holders >= 2, "refused with {holders} holding theirs");
+    assert_eq!(given, GIVEN * cpus as u64);
+    assert!(least >= whole / 4, "{least} of {whole} left");
+    assert_eq!(now, whole, "all of it back");
+}
+
 /// Holds memory as a copy does and, within it, as a queue does: refused what
 /// the copy holds, given the rest, then given a little, of which the heap
 /// takes a frame. 0 if what is set aside is right after each step.

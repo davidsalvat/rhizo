@@ -63,6 +63,7 @@ pub(super) fn exported<F: EntryFormat>(
         frames,
         release,
         false,
+        0,
     );
     let bytes = snap.export(mem, crc32c);
     drop(snap);

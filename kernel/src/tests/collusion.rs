@@ -372,6 +372,7 @@ fn with_many_names(host: &mut Host) -> u32 {
 pub(super) fn with_spare<R>(spare: u64, f: impl FnOnce() -> R) -> R {
     // Blocks a report holds would come back as `f` asks for more.
     crate::balloon::paused(|| {
+        crate::heap::trim();
         let held = memory::free_for_cells().saturating_sub(spare / FRAME_SIZE);
         memory::RESERVE.hold(held);
         let r = f();

@@ -41,6 +41,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_forked_often_goes_on),
     ktest_case!(giving_back_what_others_hold_gives_nothing),
     ktest_case!(copies_given_back_do_not_count),
+    ktest_case!(idle_heap_pages_serve_a_request),
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
     ktest_case!(groups_stop_at_the_low_mark),
@@ -61,6 +62,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_full_copy_of_a_template_resumes_beside_a_hog),
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
+    ktest_case!(a_first_limit_as_it_moves),
     ktest_case!(a_first_limit_while_parked),
     ktest_case!(a_first_limit_while_copies_run),
     ktest_case!(what_a_first_limit_counts_comes_back),
@@ -601,6 +603,41 @@ impl Drop for LeaveFree {
 /// Bytes free for cells.
 fn free_for_cells() -> u64 {
     memory::free_for_cells() * rhizo_mm::FRAME_SIZE
+}
+
+/// Spec `cells`, "Idle pages of the kernel": no frame is free but those the
+/// kernel's heap keeps idle, and they serve cells before a request is
+/// refused, or the kernel's reserve gives it. Asked again and again in vain,
+/// the heap is looked through once at most.
+fn idle_heap_pages_serve_a_request() {
+    const IDLE: u64 = 64;
+    let trims = || crate::heap::TRIMS.load(core::sync::atomic::Ordering::Relaxed);
+    let reserved = |bytes| {
+        let given = memory::set_aside_step(bytes, false);
+        memory::release_aside();
+        given
+    };
+    crate::cell::drop_images();
+    for beside_a_limit in [false, true] {
+        // More than an eighth of what lives, which is when the heap looks.
+        let idle = IDLE.max(crate::heap::stats().live as u64 / 16);
+        let blocks: Vec<_> = (0..4 * idle)
+            .map(|_| alloc::vec![0u8; FRAME_SIZE as usize / 4])
+            .collect();
+        let full = super::shares::Full::new(true);
+        drop(blocks);
+        let bytes = idle / 2 * FRAME_SIZE;
+        let served = match beside_a_limit {
+            false => crate::cell::cells_may_take(bytes),
+            true => crate::cell::hold_past_limit(bytes).is_some() && reserved(bytes),
+        };
+        let before = trims();
+        let asked = (0..1_000).any(|_| crate::cell::cells_may_take(4 * idle * FRAME_SIZE));
+        let looked = trims() - before;
+        full.free();
+        assert!(served, "beside a limit: {beside_a_limit}");
+        assert!(!asked && looked <= 1, "looked through {looked} times");
+    }
 }
 
 /// Starts a `hog` with `args` and runs it until it is refused; it keeps
@@ -2044,6 +2081,47 @@ fn a_first_limit_while_running() {
     takes(&mut host, promised, 32);
 }
 
+/// Spec `isolation`, "First limit beside a copy": a root that gave back part
+/// of what it shared, and gets its first limit as it moves below a parent,
+/// counts what it holds, and the same after a further move.
+fn a_first_limit_as_it_moves() {
+    use rhizo_cap::Actor;
+    let mut host = Host::new();
+    let parents = [(); 2].map(|()| {
+        let id = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 32 << 20,
+            sockets: 32,
+            ..Quota::NONE
+        };
+        assert!(host.set_limits(id, quota, 4));
+        id
+    });
+    for ends in [false, true] {
+        let source = spawn(&mut host, "ballast", &[b"half", b"8", b"hold"]);
+        until_said(&mut host, source, b"filled\n");
+        let id = host.fork(source, 1).expect("a copy")[0];
+        assert!(host.wake(id));
+        until_said(&mut host, id, b"checked\n");
+        if ends {
+            assert!(host.kill(source));
+        }
+        let spec = super::hierarchy::child(16, 0);
+        host.adopt(id, parents[0], spec, Actor::Host)
+            .expect("it fits");
+        for to in [parents[1], parents[0]] {
+            aside_is_free();
+            let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+            let counts = host.charged_frames(id).expect("live") - heap;
+            assert_eq!(Some(counts), host.held_frames(id), "source ended: {ends}");
+            host.reparent(id, to, Actor::Host).expect("moved");
+        }
+        assert!(host.kill(id));
+        assert!(ends || host.kill(source));
+        aside_is_free();
+    }
+}
+
 /// Spec `isolation`, "First limit while parked": a parked cell counts what
 /// a live one does at its first limit, alone or beside a copy, also while a
 /// notice waits for it, and wakes beside a full machine.
@@ -2071,11 +2149,16 @@ fn a_first_limit_while_parked() {
                 assert!(host.is_parked(id), "the notice waits");
                 free(taken);
             }
-            // Set, lifted and set again: it counts the same.
+            // Set, lifted and set again, and each time told once more what it
+            // has already: it counts the same.
             let limit = 32 * (1 << 20) / FRAME_SIZE;
             for frames in [limit, u64::MAX, limit] {
                 first_limit(&mut host, id, frames);
                 aside_is_free();
+                let count = host.counted_frames(id);
+                first_limit(&mut host, id, frames);
+                aside_is_free();
+                assert_eq!(host.counted_frames(id), count, "told again");
             }
             *count = host.counted_frames(id).expect("live");
             if !parked {

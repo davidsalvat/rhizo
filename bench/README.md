@@ -62,8 +62,8 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `workload.cpython_save_step_us/rhizo/<vmm>` | timing | The CPython agent suspended once warm and saved as `rhizo save` does, a step at a time, but with nowhere to send: the longest that one step held the CPU, which no cell runs on meanwhile. Median over 7 saves (change `speed-up-snapshot-transfers`) |
 | `workload.cpython_save_beside_us/rhizo/<vmm>` | timing | What a resume during that save does first, in one hold: a second snapshot for the cell, one more reference for each frame |
 | `workload.cpython_save_sum_us/rhizo/<vmm>` | timing | One pass over that save's file for its checksum, all steps together; a save takes it twice |
-| `workload.agent_cpython_turn_us/rhizo/<vmm>` | timing | One turn of the CPython agent (`cells/python/agent_loop.py`) as it times itself: the conversation sent over a kept-alive HTTP connection to the host's fake model (`llm=` on the command line, answering at once), the JSON answer parsed, the tool run (a computation, a file written and read back), the result appended. Median of turns 2 to 8 of 3 runs (the first turn connects and runs cold code). Needs CPython and a network card |
-| `workload.agent_cpython_model_us/rhizo/<vmm>` | timing | The part of those turns spent on the model: from sending the request to having read the whole answer (network card, TCP, the host's server), as the agent times it |
+| `workload.agent_cpython_turn_us/rhizo/<vmm>` | timing | One turn of the CPython agent (`cells/python/agent_loop.py`) as it times itself: the conversation sent over a kept-alive HTTP connection to the host's fake model (`llm=` on the command line, answering at once), the JSON answer parsed, the tool run (a computation, a file written and read back), the result appended. Median of turns 2 to 8 of 3 runs (the first turn connects and runs cold code). The gate compares the lowest boot ("Figures with two levels"). Needs CPython and a network card |
+| `workload.agent_cpython_model_us/rhizo/<vmm>` | timing | The part of those turns spent on the model: from sending the request to having read the whole answer (network card, TCP, the host's server), as the agent times it. The gate compares the lowest boot too |
 | `workload.agent_suspend_resume_us/rhizo/<vmm>` | timing | In the same runs, the agent suspended in its pause after a turn and resumed eagerly (every page back, nothing left to page faults), its connection to the model parked in the kernel meanwhile |
 | `workload.agent_fork_us/rhizo/<vmm>` | timing | In the same runs, the agent frozen at its decision point as a template and three cells started from it, each told its branch in `/branch`, until every branch has printed its first line |
 | `workload.dynamic_run_us/rhizo/<vmm>` | timing | The dynamically linked `hello` (`cells/c/dynamic/hello.c`, glibc) started from the cell's files and run to its exit: the kernel maps it and `ld.so`, `ld.so` maps `libc.so.6` with `mmap` of files, relocates and runs `main`; file pages come from frames kept by content after a first run (change `add-dynamic-linking`). Robust figure over 25 runs; compare with `cell.run_us` (a static `hello`). Its count (`workload.dynamic_run_insns`) is what a start pays to find its file pages in the page cache |
@@ -94,6 +94,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.crowded_resume_us/rhizo/<vmm>` | timing | The same for resuming it lazily |
 | `cell.crowded_end_us/rhizo/<vmm>` | timing | Among the same grants and the crowd's 800 endpoint sockets, killing an `idle` cell that holds one end of a channel to another `idle` cell, which holds a handle on it, median of 21: the handle revoked at its end, its sockets (none) found by index instead of a walk of every socket (`Net::grant_gone`, change `grant-gone-index`) |
 | `cell.crowded_move_us/rhizo/<vmm>` | timing | The same for moving an `idle` child that holds a handle on a cell outside the crowd between two parents of its domain, median of 42: the move's handle check reads the moved cells' grants, not the table (change `grant-gone-index`) |
+| `cell.promote_files_us/rhizo/<vmm>` | timing | The end of a parent whose two children, a cell with 8 MiB of files of its own and its fork, are promoted: the first takes copies of the files, median of 5 (change `copy-files-on-move`) |
 | `sched.domain_share_pct/rhizo/<vmm>` | rate | One CPU stepping for 1 s through a domain of 16 spinning cells and a domain of one, with equal weights: the one cell's domain's share of the CPU time, in percent (50 is exact; round robin per cell would give 6). Reported, not gated |
 | `cell.file_write_read_us/rhizo/<vmm>` | timing | The `filer` cell creating a file, writing 1 MiB in 64 KiB writes and reading it back, spawn to exit |
 | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
@@ -671,13 +672,17 @@ A boot can sit on one of two levels for a reason outside the kernel. The
 median of a run's boots then falls on either level, or between them. The
 gate compares the lowest boot instead, on every VMM alike, and the baseline
 holds that value too. A loss in the kernel is in every boot, so the lowest
-one shows it. A metric is on this list (`LOWEST_OF_BOOTS` in
+one shows it. What only some boots have, a loss in the kernel among it, no
+longer fails the gate: it shows in the printed boots and in the report
+described below. A metric is on this list (`LOWEST_OF_BOOTS` in
 `xtask/src/bench.rs`) only when its cause has been shown, never for noise:
 
 | Metric | Boots | Why it has two levels |
 |---|---|---|
 | `cell.switch_untagged_ns` | 5 | Cloud Hypervisor gives its vCPU a core of its own, so the vCPU waits while anything else of the host runs on the sibling CPU. 17 % of the boots on `amd-epyc-7763` and `9V74` read 900 ns or more, the others about 260 to 350 (issue #259) |
 | `chat.turn_us` | 3 | The same, the other way round: when the client's thread sits on the sibling CPU, it waits until the vCPU stops: 1.67 ms, every second turn, in 16 % of the boots on `amd-epyc-7763` (issue #259). A user's client on such a host meets the same |
+| `workload.agent_cpython_model_us` | 5 | As for `chat.turn_us`, with the thread of the host's fake model: 0.8 to 1.85 ms in place of 0.1 to 0.3 for the median request of a boot, in 18 of 191 boots on five classes, in none of 59 on `intel-xeon-6975p-c`, and in none on Firecracker or QEMU. In 16 traced boots, every request over 0.7 ms had that thread ready to run and put off a CPU whose sibling ran the vCPU (issue #259). A user's model server on the same host can meet the same |
+| `workload.agent_cpython_turn_us` | 5 | It holds the request of the row above |
 
 `--check` prints what every boot read and how many are over the limit. When
 most of them are, in two finished runs in a row of a class, the

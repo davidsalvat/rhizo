@@ -595,6 +595,15 @@ fn benchmarks(console: &mut impl Console) {
             held.bytes
         );
     }
+    // In timed runs only, and after the figures above, which its memory
+    // could move.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-promote files_ns={}",
+            promote_files()
+        );
+    }
     // Memory a busy VM keeps backed after a burst (design D3 of
     // `report-what-stays-free`), in the first pass only, last but one: the
     // host reads the VMM's memory at its two marks.

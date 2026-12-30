@@ -176,6 +176,9 @@ const RECORD: usize = 24;
 /// label, in lists that grow, then in the snapshot
 /// ([`Snapshot::capture_room`]).
 const HELD_ROOM: usize = 2048;
+/// The most bytes after the pages that a capture makes room for before it
+/// knows whether it copies any.
+const REST_AT_ONCE: usize = 16 << 10;
 /// Threads restored without asking: their table (under 60 KiB) fits in what
 /// the kernel keeps free for itself.
 pub const FEW_THREADS: usize = 64;
@@ -630,6 +633,9 @@ impl Snapshot {
     /// dropped. Short of frames for the tables, or with a frame's count
     /// full, it copies instead. The cell's memory is left mapped; the
     /// caller frees it.
+    ///
+    /// `most` is how many pages the cell has, as the caller counted them:
+    /// room for their records, which grows if there are more.
     #[allow(clippy::too_many_arguments)]
     pub fn capture<F: EntryFormat>(
         machine: Machine,
@@ -644,6 +650,7 @@ impl Snapshot {
         frames: &mut impl Frames,
         release: Release,
         ending: bool,
+        most: usize,
     ) -> Self {
         let pt = PageTable::<F>::from_root(cell.root);
         let own = pt.unshare_tables(mem, frames).is_ok();
@@ -654,34 +661,9 @@ impl Snapshot {
             let end = virt + size.bytes();
             wx.wiped().iter().any(|&(s, e)| virt < e && s < end)
         };
-        let (mut refers, mut data_len) = (Vec::new(), 0usize);
-        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
-            // The AArch64 return page of signal handlers is the kernel's,
-            // mapped again when a handler needs it (design D5 of
-            // `add-signals`): never in a snapshot.
-            if virt >= USER_END {
-                return;
-            }
-            // A frame the cell holds alone is no one else's to change once
-            // the cell ends: with `ending`, referred to. One it shares is
-            // referred to read-only only. With every table its own, a
-            // writable entry is the frame's only one (copy-on-write
-            // invariant): without `ending` it is copied, unasked.
-            let refer = own
-                && !wiped(virt, size)
-                && match flags.is_writable() {
-                    true => ending && !frames.is_shared(phys, size),
-                    false => ending || frames.is_shared(phys, size),
-                }
-                && frames.try_share(phys, size);
-            if !refer {
-                data_len += size.bytes() as usize;
-            }
-            refers.push(refer);
-        });
-        let (pages, threads) = (refers.len(), cell.threads.len());
+        let threads = cell.threads.len();
         let ranges = wx.ranges();
-        let data_start = HEADER + STATE + threads * THREAD + ranges.len() * RANGE + pages * RECORD;
+        let records_start = HEADER + STATE + threads * THREAD + ranges.len() * RANGE;
         // Encoded in place below: a vector of its own would grow to twice
         // the files, then be copied (a cell's files reach 256 MiB). Their
         // length makes room for them; the section's length is what was
@@ -720,24 +702,69 @@ impl Snapshot {
             },
             &mut tree,
         );
-        // Allocated at its final size and zeroed once (this crate is
-        // always optimized: one `memset`), then filled in place: no copy of
-        // the pages when it grows. With room for the largest tree section
-        // without a module policy, so that `set_tree` rewrites it in place:
-        // growing the vector would copy every page held here, and leave the
-        // kernel heap holding the snapshot twice. Only a cell with a module
-        // policy, which few have, grows it, by exactly what the policy
-        // needs: room for the largest one (about 10 KiB) in every snapshot
-        // cost a scenario of 45 cells 400 KiB (`laptop.memory_bytes`). The
-        // room is capacity only, never zeroed.
+        // Allocated at its final size, but for the pages it copies, which
+        // the walk finds, and filled in place. With room for the largest
+        // tree section without a module policy, so that `set_tree` rewrites
+        // it in place: growing the vector would copy every page held here,
+        // and leave the kernel heap holding the snapshot twice. Only a cell
+        // with a module policy, which few have, grows it, by exactly what
+        // the policy needs: room for the largest one (about 10 KiB) in every
+        // snapshot cost a scenario of 45 cells 400 KiB
+        // (`laptop.memory_bytes`). The room is capacity only, never zeroed.
+        let rest = 16 + files_len + records.len() + held.len() + tree.len().max(tree::ROOM);
+        // What follows the pages is there twice while the snapshot grows:
+        // in the first allocation only if it is small, as it is but for
+        // files and many handles.
+        let after = if rest <= REST_AT_ONCE { rest } else { 0 };
+        let mut b = Vec::with_capacity(records_start + most * RECORD + after);
+        b.resize(records_start, 0u8);
+        // The record of every page, in one walk. That of a page to copy has
+        // its frame until it is copied below, its reference the cell's.
+        let (mut data_len, mut frames_held) = (0usize, 0);
+        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
+            // The AArch64 return page of signal handlers is the kernel's,
+            // mapped again when a handler needs it (design D5 of
+            // `add-signals`): never in a snapshot.
+            if virt >= USER_END {
+                return;
+            }
+            let wiped = wiped(virt, size);
+            // A frame the cell holds alone is no one else's to change once
+            // the cell ends: with `ending`, referred to. One it shares is
+            // referred to read-only only. With every table its own, a
+            // writable entry is the frame's only one (copy-on-write
+            // invariant): without `ending` it is copied, unasked.
+            let refer = own
+                && !wiped
+                && match flags.is_writable() {
+                    true => ending && !frames.is_shared(phys, size),
+                    false => ending || frames.is_shared(phys, size),
+                }
+                && frames.try_share(phys, size);
+            match refer {
+                true => frames_held += 1,
+                false => data_len += size.bytes() as usize,
+            }
+            let mut r = [0; RECORD];
+            r[..8].copy_from_slice(&virt.to_le_bytes());
+            r[8..16].copy_from_slice(&phys.to_le_bytes());
+            r[16] = (size == PageSize::Large) as u8;
+            r[17] = encode_flags(flags);
+            r[REFERS] = refer as u8;
+            // A page of the wipe ranges is zeros here, whatever the last
+            // tracked save holds: never "the same as the base".
+            r[CLEAN_AT] = (flags.contains(PageFlags::CLEAN) && !wiped) as u8;
+            b.extend_from_slice(&r);
+        });
+        let data_start = b.len();
+        let pages = (data_start - records_start) / RECORD;
         let data_end = data_start + data_len;
-        let len = data_end + 16 + files_len + records.len() + held.len() + tree.len();
-        let mut b = Vec::with_capacity(len - tree.len() + tree.len().max(tree::ROOM));
+        b.reserve_exact(data_len + rest);
         b.resize(data_end + 8, 0u8);
-        let mut rec = 0;
+        let mut at = 0;
         let mut put = |bytes: &[u8]| {
-            b[rec..rec + bytes.len()].copy_from_slice(bytes);
-            rec += bytes.len();
+            b[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
         };
         put(MAGIC);
         put(&VERSION.to_le_bytes());
@@ -771,37 +798,28 @@ impl Snapshot {
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
         }
-        // Records and data in one walk: both places are known now.
-        let (mut offset, mut i) = (0u64, 0);
-        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
-            if virt >= USER_END {
-                return; // the return page, as above
-            }
-            let r = &mut b[rec..rec + RECORD];
-            r[..8].copy_from_slice(&virt.to_le_bytes());
-            if refers[i] {
-                r[8..16].copy_from_slice(&phys.to_le_bytes());
-                r[REFERS] = 1;
-            } else {
-                r[8..16].copy_from_slice(&offset.to_le_bytes());
-                let (at, n) = (data_start + offset as usize, size.bytes() as usize);
-                if !wiped(virt, size) {
-                    mem.read_pages(phys, &mut b[at..at + n]);
-                } else if size != PageSize::Small {
-                    read_unwiped(mem, phys, virt, wx.wiped(), &mut b[at..at + n]);
+        if data_len > 0 {
+            let (head, data) = b.split_at_mut(data_start);
+            let mut offset = 0;
+            for r in head[records_start..].chunks_exact_mut(RECORD) {
+                if r[REFERS] == 1 {
+                    continue;
                 }
-                offset += size.bytes();
+                let (virt, phys) = (u64_at(r, 0), u64_at(r, 8));
+                let size = match r[16] {
+                    1 => PageSize::Large,
+                    _ => PageSize::Small,
+                };
+                r[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+                let to = &mut data[offset..offset + size.bytes() as usize];
+                if !wiped(virt, size) {
+                    mem.read_pages(phys, to);
+                } else if size != PageSize::Small {
+                    read_unwiped(mem, phys, virt, wx.wiped(), to);
+                }
+                offset += to.len();
             }
-            b[rec + 16] = (size == PageSize::Large) as u8;
-            b[rec + 17] = encode_flags(flags);
-            // A page of the wipe ranges is zeros here, whatever the last
-            // tracked save holds: never "the same as the base".
-            if flags.contains(PageFlags::CLEAN) && !wiped(virt, size) {
-                b[rec + CLEAN_AT] = 1;
-            }
-            rec += RECORD;
-            i += 1;
-        });
+        }
         // The rest is appended within the capacity, unless a volume grew.
         files.encode(&mut b);
         let written = (b.len() - data_end - 8) as u64;
@@ -814,10 +832,10 @@ impl Snapshot {
         b.extend_from_slice(&tree); // with its length
         Self {
             bytes: b,
-            frames: refers.iter().map(|&r| u32::from(r)).sum(),
+            frames: frames_held,
             release,
             meter: None,
-            records: data_start - pages * RECORD,
+            records: records_start,
             origin: cell.id,
             domain: cell.domain,
             files: data_end,
@@ -1185,9 +1203,10 @@ impl Snapshot {
     /// records, `files` with their sockets, and `handles` handles besides
     /// those.
     pub fn capture_room(cell: &Cell, pages: usize, files: &Fs, handles: usize) -> u64 {
-        // A record, and what is noted of the page, in a list that grows.
-        let pages = pages * (RECORD + 3);
-        let fixed = HEADER + STATE + 2 * tree::ROOM + cell.threads.len() * THREAD;
+        // Twice what the capture allocates before it knows whether it copies
+        // a page: that then grows into the snapshot.
+        let pages = pages * 2 * RECORD + REST_AT_ONCE;
+        let fixed = 2 * (HEADER + STATE + tree::ROOM + cell.threads.len() * THREAD);
         let held = (files.sockets_held() as usize + handles) * HELD_ROOM;
         // Written into a list that grows, then into the snapshot.
         let signals = cell.signals.as_ref().map_or(0, |s| 4 * s.bytes());
@@ -2862,3 +2881,5 @@ mod tests;
 mod view_tests;
 #[cfg(test)]
 mod volume_tests;
+#[cfg(test)]
+mod walk_tests;

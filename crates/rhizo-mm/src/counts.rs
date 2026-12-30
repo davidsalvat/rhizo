@@ -26,7 +26,10 @@ pub fn count_down(counts: &mut [u32]) -> Bits {
         // Neighbours nearly always have the same count: eight at a time.
         // SAFETY: any two `u32` are a `u64` and the other way round.
         let (head, words, _) = unsafe { counts[at..].align_to_mut::<u64>() };
-        if head.is_empty() {
+        // One by one: up to where words start, or the next eight.
+        let mut singles = head.len();
+        if singles == 0 {
+            singles = 8;
             let mut same = 0;
             for eight in words.as_chunks_mut::<4>().0 {
                 let [a, b, c, d] = *eight;
@@ -38,8 +41,7 @@ pub fn count_down(counts: &mut [u32]) -> Bits {
             }
             at += same;
         }
-        // The next eight one by one, or up to where words start.
-        let end = counts.len().min(at + 8 - at % 2);
+        let end = counts.len().min(at + singles);
         for n in &mut counts[at..end] {
             match n.checked_sub(1) {
                 Some(less) => *n = less,

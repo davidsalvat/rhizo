@@ -336,6 +336,13 @@ impl Meter {
         self.files.is_some()
     }
 
+    /// The pot of that data, for checks: which it is, and the frames in it.
+    pub fn file_pot(&self) -> Option<(usize, u64)> {
+        let pot = self.files.as_ref()?;
+        let frames = pot.0.load(Ordering::Relaxed) % FilePot::COPYING;
+        Some((Arc::as_ptr(pot) as usize, frames))
+    }
+
     /// Counts `blocks` of file data fewer, which the cell gave up and others
     /// still hold: as many as the pot has.
     pub fn gave_up_files(&self, blocks: u64) {
@@ -368,6 +375,16 @@ impl Meter {
     /// The cell goes on as `to`, whose files then are the cell's.
     pub fn hand_files(&mut self, to: &mut Self) {
         to.files = self.files.take();
+    }
+
+    /// The cell has copies of its own of what it shared with other cells, and
+    /// `blocks` that a template holds: it goes on with what the pot has for
+    /// those, and shares it with no cell.
+    pub fn part_files(&mut self, blocks: u64) {
+        if let Some(pot) = self.files.take() {
+            let kept = pot.take(blocks);
+            self.files = (kept > 0).then(|| Arc::new(FilePot(kept.into())));
+        }
     }
 
     /// The cell's files are gone, and others hold `blocks` of them: what the pot
@@ -1119,6 +1136,10 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
 }
 
 impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
+    fn over_limit(&mut self) {
+        self.frames.over_limit();
+    }
+
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
         self.take(PageSize::Small, 1)
@@ -1387,6 +1408,32 @@ mod tests {
         m.free(own[0], PageSize::Small);
         m.free_run(own[1], 2);
         assert_eq!(used.used(), 0, "all of it did");
+    }
+
+    /// At its limit a cell is told so, with memory left or none, and memory is
+    /// not asked; below it, without memory, its limit refused nothing.
+    #[test]
+    fn a_limit_that_refuses_says_so_whatever_memory_is_left() {
+        let _serial = serial();
+        for none_left in [false, true] {
+            let used = Meter::new(0, 2);
+            let mut m = Metered::<_> {
+                frames: CountingFrames::new(64),
+                meter: &used,
+            };
+            let first = m.alloc().expect("within the limit");
+            m.frames.limit = 1;
+            assert_eq!(m.alloc(), None, "no memory");
+            assert_eq!(m.frames.over_limit, 0, "not by the limit");
+            m.frames.limit = 2;
+            let second = m.alloc().expect("within the limit");
+            m.frames.limit = if none_left { 2 } else { usize::MAX };
+            assert_eq!(m.alloc(), None, "at the limit");
+            assert_eq!(m.frames.over_limit, 1, "none left: {none_left}");
+            for page in [first, second] {
+                m.free(page, PageSize::Small);
+            }
+        }
     }
 
     /// Finding S30: a reference to a frame the kernel keeps (a page of
