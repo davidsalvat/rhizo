@@ -26,22 +26,21 @@ jobs:
           s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
           P
           }
-          for c in e778f30 a589c42 ae6790b; do for o in 0 swap; do
+          for c in e778f30; do for o in main base end784 end2m files804 files2m; do
             (cd ../T && git checkout -q -f $c && git clean -qfd); fix
-            case $o in 0) ;; swap) python3 - $c <<'P'
-          import re,subprocess,sys
-          if sys.argv[1]=='a589c42':
-              open('../T/cells/c/links.c','wb').write(subprocess.check_output(['git','show','ae6790b:cells/c/links.c']))
-          else:
-              p='../T/kernel/build.rs'; s=open(p).read(); n=re.sub(r'(const TEST_ONLY: \[&str; )(\d+)(\] = \[\n)',lambda m:m[1]+str(int(m[2])+1)+m[3]+'    "links",\n',s); assert n!=s; open(p,'w').write(n)
+            python3 - $o <<'P'
+          import sys
+          N=803720; M=2<<20
+          links,post={'main':(None,0),'base':(0,0),'end784':(0,784<<10),'end2m':(0,M),'files804':(N,M-N),'files2m':(M,0)}[sys.argv[1]]
+          def sub(p,a,b):
+              s=open(p).read(); assert s.count(a)==1,(p,a); open(p,'w').write(s.replace(a,b))
+          if links is not None:
+              sub('../T/kernel/build.rs','            Some(_) if name == "chat" && !control => Vec::new(),\n','            Some(_) if name == "links" => vec![0u8; %d],\n            Some(_) if name == "chat" && !control => Vec::new(),\n'%links)
+          if post:
+              sub('../T/kernel/linker.ld','        *(.rodata .rodata.*)\n','        *(.rodata .rodata.*)\n        . += %d;\n'%post)
           P
-            ;; al) python3 - <<'P'
-          p='../T/.cargo/config.toml'; s=open(p).read(); a='[target.x86_64-unknown-none]\n# The kernel is loaded at a fixed physical address by the hypervisor.\nrustflags = ["-C", "relocation-model=static"'
-          assert s.count(a)==1; open(p,'w').write(s.replace(a,a+', "-C", "llvm-args=--align-all-functions=6"'))
-          P
-            ;; *) python3 probe/shuffle.py ../T $o;; esac
             (cd ../T && CARGO_TARGET_DIR=$PWD/target cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
-            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$c.$o"; echo "$c.$o $(sha256sum "out/$c.$o" | cut -c1-12) $SECONDS"
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$c.$o"; echo "$c.$o $(sha256sum "out/$c.$o" | cut -c1-12) $SECONDS"; readelf -SW "out/$c.$o" | grep -E " .(rodata|data|bss) "; nm "out/$c.$o" | grep -E "__(kernel_phys_end|bss_end|rodata_start)"
           done; done
           cp ../T/target/debug/xtask out/xt
           test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 7
@@ -58,7 +57,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4, 5, 6]
     steps:
       - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"; grep -qE '6975P-C|EPYC 7763' /proc/cpuinfo && echo go=1 >> "$GITHUB_ENV" || true
       - uses: actions/checkout@v4
