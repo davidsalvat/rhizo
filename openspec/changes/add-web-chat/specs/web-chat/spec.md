@@ -66,7 +66,8 @@ and the page SHALL say so.
 ### Requirement: What the user does shows at once
 A message SHALL be shown before the server has it, and marked with a way to
 send it again if it does not arrive. A draft SHALL stay with its task while
-the page is open. The page SHALL show the agent's step only as the agent
+the page is open; what is written or sent while a new task begins SHALL be
+that task's. The page SHALL show the agent's step only as the agent
 printed it. It SHALL have a comfortable and a compact mode, with the same
 functions, and be usable by keyboard alone; single-key shortcuts SHALL do
 nothing while one types.
@@ -78,6 +79,10 @@ nothing while one types.
 #### Scenario: A draft
 - **WHEN** a message is half written in one task and an answer comes in another, which is opened and left
 - **THEN** the half message is still there
+
+#### Scenario: Typing on while a task begins
+- **WHEN** a first message is sent, and a second is sent and a third half written before its task has begun
+- **THEN** one task has the first two in that order, and the third is in its box, where typing goes on
 
 ### Requirement: Built files that anybody can check
 The page's built files SHALL be in the repository, and CI SHALL build them
