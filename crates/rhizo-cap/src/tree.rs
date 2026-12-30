@@ -806,6 +806,9 @@ pub struct Tree {
     /// none, no look up the parents is needed (design D1 of
     /// `tree-in-parts`).
     tops: u32,
+    /// Whether a cell that may have processes ever entered: without one, who
+    /// asks for them pays one test.
+    leads: bool,
     /// Promoted subtrees waiting for their walk, by top (design D2).
     lags: Vec<Lag>,
     /// The domain cells last left for another ([`take_left`](Self::take_left)).
@@ -934,6 +937,7 @@ impl Tree {
             room: u32::MAX,
             policed: Policed::default(),
             tops: 0,
+            leads: false,
             lags: Vec::new(),
             left: HOST,
         }
@@ -1028,6 +1032,12 @@ impl Tree {
     /// Cell `id`'s node.
     pub fn get(&self, id: u32) -> Option<&Node> {
         self.index(id).map(|i| &self.nodes[i])
+    }
+
+    /// Whether cell `id` may have processes.
+    #[inline]
+    pub fn has_procs(&self, id: u32) -> bool {
+        self.leads && self.get(id).is_some_and(Node::procs)
     }
 
     fn node(&self, id: u32) -> &Node {
@@ -1406,6 +1416,7 @@ impl Tree {
         let (pid, next_pid) = first_numbers(skip);
         node.pid = pid;
         self.policed.tally(&node.policy, true);
+        self.leads |= node.procs();
         self.nodes.insert(i, node);
         self.touch(id);
         self.unreserved += free;
@@ -1685,6 +1696,7 @@ impl Tree {
             }
         };
         self.policed.tally(&node.policy, true);
+        self.leads |= node.procs();
         node.next_sibling = self.first_of(parent, id);
         self.nodes.insert(i, node);
         self.touch(id);
@@ -3148,6 +3160,9 @@ impl Tree {
             if w[0].id >= w[1].id {
                 return Err("identifiers out of order");
             }
+        }
+        if !self.leads && self.iter().any(Node::procs) {
+            return Err("a cell with processes the tree does not know of");
         }
         if self.nodes.iter().filter(|n| n.is_gone()).count() != self.gone {
             return Err("gone nodes miscounted");

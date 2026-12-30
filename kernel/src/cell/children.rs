@@ -263,9 +263,8 @@ impl Host {
         let own = parent.frames.limit();
         let limited = own < Quota::NONE.frames();
         if limited {
-            let left = own.saturating_sub(parent.frames.counted());
-            let lent = left.min(limit / FRAME_SIZE);
-            memory::RESERVE.add(parent.frames.move_limit(own - lent) + used.move_limit(lent));
+            // Set aside for it already.
+            let _ = used.move_limit(parent.frames.lend(limit / FRAME_SIZE));
         }
         let cell = rhizo_abi::exec::<Format, _, _>(
             id,

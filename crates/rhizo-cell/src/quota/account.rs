@@ -223,12 +223,24 @@ impl Account {
     /// changes, for the caller to [add](Reserve::add): with another holder's
     /// part, as the limit goes to a cell below the lead or comes back from
     /// one. What a higher limit adds is set aside before the call. `None`,
-    /// changing nothing, if more frames are used than the new one.
+    /// changing nothing, if it is no higher and more frames are used.
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> Option<i64> {
-        let fits = |used, _| (used <= limit && limit <= u32::MAX.into()).then_some((used, limit));
+        let fits = |used, was| {
+            let fits = (used <= limit || limit > was) && limit <= u32::MAX.into();
+            fits.then_some((used, limit))
+        };
         let (used, was) = self.change(fits)?;
         Some(held(used, limit) as i64 - held(used, was) as i64)
+    }
+
+    /// Lowers the limit by what it leaves, `most` frames at most, and returns
+    /// by how many: they stay set aside, as another holder's.
+    #[must_use]
+    pub fn lend(&self, most: u64) -> u64 {
+        let of = |used: u64, limit: u64| limit.saturating_sub(used).min(most);
+        let was = self.change(|used, limit| Some((used, limit - of(used, limit))));
+        was.map_or(0, |(used, limit)| of(used, limit))
     }
 
     /// The crew has ended: its processes gave back what they had. Returns its
