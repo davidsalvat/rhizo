@@ -10,7 +10,7 @@ top of the one before.
 ## 2. The server, on this computer
 
 - [ ] 2.1 The HTTP server with its bounds (D3). Verify: host tests for each bound, and a property test that no bytes sent make it panic or pass a request without a session.
-- [ ] 2.2 The way in (D4). Verify: host tests that a link works once; that the cookie without the token, the token without the cookie, another `Host`, another `Origin` and a `GET` of a command are refused; and that a port cells reach is refused.
+- [ ] 2.2 The way in (D4). Verify: host tests that a link works once; that the cookie without the token, the token without the cookie, another `Host`, another `Origin` and a `GET` of a command are refused, with no more of the request read than the refusal needs; and that a port cells reach is refused.
 
 ## 3. The page
 
@@ -22,7 +22,7 @@ top of the one before.
 ## 4. Ideas and Stop
 
 - [ ] 4.1 Several ideas, use, bring back and delete (D2). Verify: the `control` step does each through HTTP and `rhizo ps` agrees; a cell of no task is refused; a task ended or suspended from a terminal shows so, and a message wakes the second; the seventeenth set aside ends the first.
-- [ ] 4.2 Stop (D2). Verify: the `control` step stops a turn whose model never answers, and the task goes on with the files and the conversation from before it; no copy is left after a turn ends; the time and memory of the copy in the pull request; with no room for it the message is sent and the page says so.
+- [ ] 4.2 Stop (D2). First the time and memory of the copy before a message, for a branch with a module child and for one with 40 MiB touched, to the coordinator: past some tens of milliseconds, whether every message gets a copy is decided again. Verify: the `control` step stops a turn whose model never answers, and the task goes on with the files and the conversation from before it; no copy is left after a turn ends; those figures in the pull request; with no room for it the message is sent and the page says so.
 
 ## 5. The local network
 
