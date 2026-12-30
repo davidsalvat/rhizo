@@ -792,6 +792,9 @@ impl Tables {
     /// Drops the interests of the descriptors `gone`, about to close, from
     /// every list ([`interests_gone`](Self::interests_gone)).
     pub(crate) fn forget_interests(&mut self, gone: impl Fn(Fd) -> bool) {
+        if self.interests == 0 {
+            return;
+        }
         let gone = self.interests_gone(gone);
         for i in 0..self.objects.len() {
             let listed = matches!(

@@ -675,11 +675,10 @@ impl Tables {
         let Some(file) = self.views().and_then(|v| v.file(slot)) else {
             return;
         };
-        let process = self.process();
         if let Some(Locker { cell, .. }) = self.live(file.mount()).locker {
+            let by = Holder::Process.of((cell, self.process()), 0);
             file.locks(|t, l, fd| {
                 if let Ok((_, ino)) = t.lockable(fd) {
-                    let by = Holder::Process.of((cell, process), 0);
                     l.leave(|l| l.ino == ino && l.by == by);
                 }
             });
