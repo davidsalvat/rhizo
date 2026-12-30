@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_that_come_and_go_get_no_more, 25),
     ktest_case!(every_cell_of_every_domain_runs, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
+    ktest_case!(a_cell_already_at_its_pause_waits_for_no_step),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
     ktest_case!(a_cap_holds_over_time, 45),
@@ -319,6 +320,21 @@ fn every_cell_of_every_domain_runs() {
         }
         assert!(host.tree().is_empty());
     }
+}
+
+/// A cell that got to its pause while the host ran others is there when the
+/// host asks for it: no other cell runs first, and none is waited for.
+fn a_cell_already_at_its_pause_waits_for_no_step() {
+    let mut host = Host::new();
+    let (cell, other) = (spawn(&mut host, "idle", &[]), spawn(&mut host, "spin", &[]));
+    parent(&mut host, other, 0);
+    host.run(|h| h.asleep(cell));
+    let used = host.cpu_ns(other);
+    for pause in [Pause::Waits, Pause::Slice] {
+        host.run_to_pause(cell, b"idle", pause).expect("there");
+        assert_eq!(host.cpu_ns(other), used, "nothing ran before {pause:?}");
+    }
+    assert!(host.kill(cell) && host.kill(other));
 }
 
 /// While cells share by weight, a cell the host runs slice after slice to
@@ -1697,6 +1713,8 @@ fn shares_without_memory_are_refused() {
     };
     part("refused");
     moves_with_nothing_left_are_refused();
+    part("capped");
+    a_move_under_a_cap_takes_all_its_room_first();
     part("uncopied");
     a_move_the_scheduler_has_no_room_for_copies_nothing();
     part("asked");
@@ -1746,6 +1764,41 @@ fn moves_with_nothing_left_are_refused() {
     assert_eq!(*host.tree(), before, "a refused move changes nothing");
     host.kill_tree(asker, Actor::Host).expect("ended");
     host.crowd(0);
+}
+
+/// With no memory free, the host's move of several cells under a parent with
+/// a CPU cap, which each of them gets then, is refused, and changes nothing:
+/// it takes the room for everything it changes before it changes anything.
+fn a_move_under_a_cap_takes_all_its_room_first() {
+    let mut host = Host::new();
+    let top = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 84 * MIB,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 80), "a budget");
+    let capped = spinner_under(&mut host, top, child(42, 1 << 60, 40, 500));
+    let moved = spinner_under(&mut host, top, child(36, 1 << 50, 32, u32::MAX));
+    for _ in 0..32 {
+        let id = spawn(&mut host, "idle", &[]);
+        let spec = child(1, 1 << 40, 0, u32::MAX);
+        host.adopt(id, moved, spec, Actor::Host).expect("placed");
+    }
+    let before = host.tree().clone();
+    let full = Full::new(false);
+    let refused = host.reparent(moved, capped, Actor::Host);
+    full.free();
+    assert_eq!(refused, Err(TreeError::NoMemory));
+    assert_eq!(*host.tree(), before, "a refused move changes nothing");
+    assert_eq!(host.reparent(moved, capped, Actor::Host), Ok(()));
+    let cap = |id| {
+        host.tree()
+            .standing(host.tree().get(id).expect("there"))
+            .cpu_max
+    };
+    assert!(host.tree().children(moved).all(|id| cap(id) == 500));
+    host.kill_tree(top, Actor::Host).expect("ended");
 }
 
 /// A cell with nothing left of its limit, and no memory free but what is set

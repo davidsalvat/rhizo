@@ -506,9 +506,8 @@ impl Host {
             enter: n,
             to: self.joining(source, n),
             capped: usize::from(capped) * n,
-            plain: true,
             own: self.left(parent, used),
-            within: false,
+            ..Joins::ROOT
         };
         let Ok(ready) = self.ready_for(joins) else {
             return false;
@@ -518,7 +517,7 @@ impl Host {
             .inspect_err(|e| told(*e, source))
             .is_ok();
         if entered {
-            self.reshare(ready);
+            self.reshare(ready, ids.iter().map(|&id| Told::Placed(id)));
         }
         entered
     }

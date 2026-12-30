@@ -57,11 +57,14 @@ pub(super) struct Walks {
     promoted: VecDeque<Promoted>,
     /// The promoted top whose cells end, not admitted ([`HOST`]: none).
     ending: u32,
-    /// A part runs: how cells share the CPUs, computed from the whole tree,
-    /// follows once a walk is over, not each part. What a walk ends does
-    /// not run, and what it promoted keeps its part of what it left.
+    /// The top of the walk that ends cells in the part that runs, all below
+    /// it ([`HOST`]: none).
+    pub(super) killing: u32,
     pub(super) in_part: bool,
-    /// The shares wait for that.
+    /// Cells were promoted, or the scheduler was not told of all that ended:
+    /// it learns the whole tree once a walk is over, not at each part. What
+    /// a walk ends does not run, and what it promoted keeps its part of what
+    /// it left.
     pub(super) unshared: bool,
 }
 
@@ -144,6 +147,7 @@ impl Walks {
             promoted: VecDeque::new(),
             ending: HOST,
             in_part: false,
+            killing: HOST,
             unshared: false,
         }
     }
@@ -325,8 +329,8 @@ impl Host {
             self.ask_again();
         }
         self.walks.in_part = false;
-        if over && core::mem::take(&mut self.walks.unshared) {
-            self.reshare_ended();
+        if over && core::mem::take(&mut self.walks.unshared) && self.by_weight {
+            self.reshare_without();
         }
         let now = now_ns();
         self.walks.due = now + (now - start);
@@ -368,6 +372,14 @@ impl Host {
             }
             Stage::Unmarked(_) | Stage::Marked => {}
         }
+        self.walks.killing = open.walk.top();
+        let done = self.end_below(open, start, ended);
+        self.walks.killing = HOST;
+        done
+    }
+
+    /// Ends the cells of walk `open`: `true` once all have.
+    fn end_below(&mut self, open: &mut Open, start: u64, ended: &mut usize) -> bool {
         while let Some(act) = open.walk.next(self.tree.get()) {
             match act {
                 Act::End(id) => {
@@ -448,6 +460,7 @@ impl Host {
         if self.by_weight && !ended.owed.is_empty() {
             self.hand_down(&ended.owed);
         }
+        self.walks.unshared |= !ended.promoted.is_empty();
         self.handles_admit_promoted(&ended.promoted, &mut ended.refused);
         ended.refused.sort_unstable();
         for &p in &ended.promoted {

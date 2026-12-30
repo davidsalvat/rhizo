@@ -27,7 +27,9 @@ impl Host {
     /// may start while another of its threads can still run (Node.js's
     /// 50 ms timer, armed while a V8 worker it woke is runnable), and the
     /// pause must not end while that thread waits behind other cells'
-    /// slices. An error says why the cell cannot pause there (it ended, or
+    /// slices. A cell already there takes no step; its line out before the
+    /// call, the slice that printed it is over ([`Pause::Slice`]). An error
+    /// says why the cell cannot pause there (it ended, or
     /// printed past the line) with what it printed, so a caller reports it
     /// as it is.
     pub fn run_to_pause(&mut self, id: u32, line: &[u8], pause: Pause) -> Result<(), String> {
@@ -38,9 +40,8 @@ impl Host {
         // The line is out and nothing after it: the cell heads to its pause.
         let mut settling = false;
         loop {
-            if !(settling && self.step_held(id)) {
-                self.step();
-            }
+            // Looked at before any step: it may have got to its pause while
+            // the host ran others, and nothing else need run or wake then.
             let after = {
                 let Some(out) = self.output(id) else {
                     return Err(match self.finished(id) {
@@ -67,6 +68,9 @@ impl Host {
                         String::from_utf8_lossy(out)
                     ));
                 }
+            }
+            if !(settling && self.step_held(id)) {
+                self.step();
             }
         }
         self.with_live(id, |live| live.hold = false);
