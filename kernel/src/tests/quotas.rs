@@ -216,10 +216,12 @@ fn groups_stop_at_the_low_mark() {
 /// Spec `isolation`, "A copy counts the pages it writes", for random writes;
 /// run again, every frame comes back.
 fn a_copy_counts_the_pages_it_writes() {
-    crate::cell::counts_follow_writes(1..=8);
-    let before = memory::free_bytes();
-    crate::cell::counts_follow_writes(1..=2);
-    assert_eq!(memory::free_bytes(), before, "every frame returned");
+    for processes in [1, 2] {
+        crate::cell::counts_follow_writes(1..=8, processes);
+        let before = memory::free_bytes();
+        crate::cell::counts_follow_writes(1..=2, processes);
+        assert_eq!(memory::free_bytes(), before, "every frame returned");
+    }
 }
 
 /// A `hog` that holds 16 MiB, most of it in 2 MiB pages, of which each of
