@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
 mod budgets;
+mod crews;
 mod families;
 mod lag;
 mod promote;
@@ -168,12 +169,15 @@ pub(crate) fn cpu(ns: u64) -> Limits {
 }
 
 /// How a child's limits come from its parent's: only `Reserved`, in full,
-/// at creation (the user's decision 1). The field leaves room for other
-/// modes, which a later change would add with its own analysis.
+/// at creation (the user's decision 1), except a process's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
     Reserved,
+    /// A process (design D1 of `add-cell-processes`): it has no limits,
+    /// policies or grants of its own, but its lead's, its parent
+    /// ([`Tree::party`]). It takes one descendant of that one's limits.
+    Crew,
 }
 
 /// What happens to a cell when its parent ends (design D3).
@@ -215,6 +219,9 @@ impl Label {
 pub struct Spec {
     pub limits: Limits,
     pub on_parent_end: OnParentEnd,
+    /// Whether it may have processes, the lead of a crew (design D1 of
+    /// `add-cell-processes`): decided here for good, and for its copies.
+    pub procs: bool,
     pub egress: Egress,
     /// Its exposure ceiling (design D8); `None` takes the egress policy.
     pub ceiling: Option<Egress>,
@@ -241,6 +248,7 @@ impl Default for Spec {
         Self {
             limits: Limits::UNLIMITED,
             on_parent_end: OnParentEnd::Cascade,
+            procs: false,
             egress: Egress::None,
             ceiling: None,
             label: Label::default(),
@@ -296,9 +304,10 @@ pub struct Node {
     /// takes no memory (design D4 of `share-narrowed-policies`).
     cpu_max: u32,
     children: u16,
-    /// Its depth, or [`GONE`], and [`PROMOTES`]: read and written through
-    /// [`level`](Self::level), [`on_parent_end`](Self::on_parent_end) and
-    /// their setters only.
+    /// Its depth, or [`GONE`], with [`PROMOTES`], [`PROCS`] and [`CREW`]:
+    /// read and written through [`level`](Self::level),
+    /// [`on_parent_end`](Self::on_parent_end), their setters,
+    /// [`procs`](Self::procs) and [`mode`](Self::mode) only.
     place: u8,
     /// [`MODULE`], [`MODULED`], and the bits of the walks over a subtree
     /// ([`SEALED`], [`CLOSING`], [`PENDING`], [`DEAD`]).
@@ -363,7 +372,14 @@ impl Node {
         self.limits
     }
     pub fn mode(&self) -> Mode {
-        Mode::Reserved
+        match self.place & CREW {
+            0 => Mode::Reserved,
+            _ => Mode::Crew,
+        }
+    }
+    /// Whether it may have processes; every process may.
+    pub fn procs(&self) -> bool {
+        self.place & PROCS != 0
     }
     pub fn on_parent_end(&self) -> OnParentEnd {
         match self.place & PROMOTES {
@@ -372,15 +388,15 @@ impl Node {
         }
     }
     fn set_on_parent_end(&mut self, policy: OnParentEnd) {
-        self.place = place(self.level(), policy);
+        self.place = self.place & !PROMOTES | place(0, policy);
     }
     /// Its depth as stored, which a promotion may still have to lower
     /// ([`Tree::standing`]).
     fn level(&self) -> u8 {
-        self.place & !PROMOTES
+        self.place & LEVEL
     }
     fn set_level(&mut self, depth: u8) {
-        self.place = place(depth, self.on_parent_end());
+        self.place = self.place & !LEVEL | place(depth, OnParentEnd::Cascade);
     }
     fn is_gone(&self) -> bool {
         self.place == GONE // [`Tree::bury`] leaves no other bit
@@ -832,7 +848,13 @@ fn unreserved(n: &Node) -> bool {
 }
 
 /// The depth of a gone node, which no cell has.
-const GONE: u8 = PROMOTES - 1;
+const GONE: u8 = LEVEL;
+/// The bits of [`Node::place`] that hold the depth.
+const LEVEL: u8 = PROCS - 1;
+/// The bit of [`Node::place`] of a cell that may have processes.
+const PROCS: u8 = 1 << 5;
+/// The bit of [`Node::place`] of a process.
+const CREW: u8 = 1 << 6;
 /// The bit of [`Node::place`] of a cell promoted when its parent ends.
 const PROMOTES: u8 = 1 << 7;
 /// Nodes moved at once rather than leaving a gone node: as cheap (1 KiB)
@@ -1145,6 +1167,7 @@ impl Tree {
         Some(Spec {
             limits: n.limits,
             on_parent_end: n.on_parent_end(),
+            procs: n.procs(),
             egress: p.egress.clone(),
             ceiling: Some(p.ceiling.clone()),
             label: p.label.clone(),
@@ -1622,6 +1645,7 @@ impl Tree {
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
             || spec.cpu_max > p.cpu_max
+            || (spec.procs && !self.may_give_procs(by))
             || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
             return Err(Error::Denied);
@@ -1629,7 +1653,9 @@ impl Tree {
         // Room first: a policy whose budget is past what is left is refused
         // for its budget, one naming what the parent's lacks for that
         // (design D3a of `add-cell-modules`).
-        self.room_for(parent, module, spec.limits.charge(), 1, usage)?;
+        // A process has room for no child: only a refusal looks what it is.
+        let room = self.room_for(parent, module, spec.limits.charge(), 1, usage);
+        room.map_err(|e| self.whole(parent).err().unwrap_or(e))?;
         if !spec.modules.is_empty() && !spec.modules.within(p.modules()) {
             return Err(Error::Denied);
         }
@@ -1659,8 +1685,8 @@ impl Tree {
             }
         };
         self.policed.tally(&node.policy, true);
+        node.next_sibling = self.first_of(parent, id);
         self.nodes.insert(i, node);
-        self.link(id, parent);
         self.touch(id);
         if module {
             self.start_spending(parent);
@@ -1706,6 +1732,9 @@ impl Tree {
         if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&spec.weight) {
             return Err(Error::Invalid);
         }
+        if spec.procs && !spec.limits.bounded() {
+            return Err(Error::Unlimited);
+        }
         let modules = spec.modules.less(spec.modules_spent)?;
         if !modules.is_empty() {
             let budget = modules.budget();
@@ -1740,7 +1769,7 @@ impl Tree {
             pid: 0,
             cpu_max: spec.cpu_max,
             children: 0,
-            place: place(depth, spec.on_parent_end),
+            place: place(depth, spec.on_parent_end) | (u8::from(spec.procs) * PROCS),
             flags: if policy.modules.is_empty() {
                 0
             } else {
@@ -1849,12 +1878,18 @@ impl Tree {
 
     /// Links node `id` under `parent` (a cell) and counts its reservation.
     fn link(&mut self, id: u32, parent: u32) {
-        let p = self.node_mut(parent);
-        let first = core::mem::replace(&mut p.first_child, id);
-        p.children += 1;
+        let first = self.first_of(parent, id);
         let n = self.node_mut(id);
         n.parent = parent;
         n.next_sibling = first;
+    }
+
+    /// Makes `id` the first of `parent`'s children, one more now, and returns
+    /// which was: `id`'s next sibling.
+    fn first_of(&mut self, parent: u32, id: u32) -> u32 {
+        let p = self.node_mut(parent);
+        p.children += 1;
+        core::mem::replace(&mut p.first_child, id)
     }
 
     /// Unlinks node `id` from its parent's children (a root: nothing).
@@ -1942,6 +1977,9 @@ impl Tree {
         // Copies of a root without a memory limit are such roots too.
         let free = if unreserved(s) { count } else { 0 };
         if parent != HOST {
+            if s.mode() == Mode::Crew {
+                return Err(Error::Process);
+            }
             self.room_for(parent, s.is_module(), s.limits.charge(), count, usage)?;
             if !self.net_copies(source, count) {
                 return Err(Error::Budget);
@@ -2121,7 +2159,7 @@ impl Tree {
             self.family_room()?; // and the count it will share
             reserve(&mut self.extras, 1)?; // and its budget, deadline and lender
         }
-        let n = self.get(id).ok_or(Error::NotFound)?;
+        let n = self.whole(id)?;
         self.unsealed(id)?;
         if self.tops != 0 && self.walks_below(id) {
             return Err(Error::Closing); // it comes after that walk (D5)
@@ -2136,7 +2174,7 @@ impl Tree {
             return Err(Error::Denied);
         }
         if to != HOST {
-            let t = self.get(to).ok_or(Error::NotFound)?;
+            let t = self.whole(to)?;
             if n.moduled() && !n.modules().within(t.modules()) {
                 return Err(Error::Denied);
             }
@@ -2904,14 +2942,14 @@ impl Tree {
         by: Actor,
         usage: Usage,
     ) -> Result<(), Error> {
-        let n = self.get(id).ok_or(Error::NotFound)?;
+        let n = self.whole(id)?;
         self.unsealed(id)?;
         if !self.controls(by, id) {
             return Err(Error::Denied);
         }
         // As `set_modules`: no budget without limits to carve it from.
         let budgeted = n.moduled() && n.modules().budget() != modules::Budget::ZERO;
-        if (n.children > 0 || budgeted) && !limits.bounded() {
+        if (n.children > 0 || budgeted || n.procs()) && !limits.bounded() {
             return Err(Error::Unlimited);
         }
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
@@ -2969,7 +3007,7 @@ impl Tree {
         by: Actor,
         hold: Room,
     ) -> Result<Change, Error> {
-        let n = self.get(id).ok_or(Error::NotFound)?;
+        let n = self.whole(id)?;
         self.unsealed(id)?;
         if !self.controls(by, id) {
             return Err(Error::Denied);
@@ -3017,7 +3055,7 @@ impl Tree {
     /// (control protocol version 5). Whether the set fits the machine and
     /// the other roots' sets is the host's to check.
     pub fn set_cpus(&mut self, id: u32, set: u64) -> Result<(), Error> {
-        let n = self.get(id).ok_or(Error::NotFound)?;
+        let n = self.whole(id)?;
         self.unsealed(id)?;
         if !n.is_root() {
             return Err(Error::Invalid); // exclusive sets go to roots
@@ -3047,6 +3085,7 @@ impl Tree {
                 Error::Denied
             });
         }
+        self.whole(id)?;
         self.unsealed(id)?;
         if policy == OnParentEnd::Promote && self.in_module(id) {
             return Err(Error::Denied);
@@ -3066,7 +3105,7 @@ impl Tree {
         by: Actor,
         usage: Usage,
     ) -> Result<(), Error> {
-        let n = self.get(id).ok_or(Error::NotFound)?;
+        let n = self.whole(id)?;
         if by != Actor::Host {
             return Err(Error::Denied);
         }
@@ -3207,6 +3246,7 @@ impl Tree {
             return Err("walks' tops miscounted");
         }
         self.check_lags()?;
+        self.check_crews()?;
         if self.iter().any(|n| n.is_closing() && n.flags & SEALED == 0) {
             return Err("a closing top not sealed");
         }

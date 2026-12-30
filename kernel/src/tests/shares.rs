@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_that_come_and_go_get_no_more, 25),
     ktest_case!(every_cell_of_every_domain_runs, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
+    ktest_case!(a_cell_already_at_its_pause_waits_for_no_step),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
     ktest_case!(a_cap_holds_over_time, 45),
@@ -319,6 +320,21 @@ fn every_cell_of_every_domain_runs() {
         }
         assert!(host.tree().is_empty());
     }
+}
+
+/// A cell that got to its pause while the host ran others is there when the
+/// host asks for it: no other cell runs first, and none is waited for.
+fn a_cell_already_at_its_pause_waits_for_no_step() {
+    let mut host = Host::new();
+    let (cell, other) = (spawn(&mut host, "idle", &[]), spawn(&mut host, "spin", &[]));
+    parent(&mut host, other, 0);
+    host.run(|h| h.asleep(cell));
+    let used = host.cpu_ns(other);
+    for pause in [Pause::Waits, Pause::Slice] {
+        host.run_to_pause(cell, b"idle", pause).expect("there");
+        assert_eq!(host.cpu_ns(other), used, "nothing ran before {pause:?}");
+    }
+    assert!(host.kill(cell) && host.kill(other));
 }
 
 /// While cells share by weight, a cell the host runs slice after slice to

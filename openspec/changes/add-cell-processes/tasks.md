@@ -3,7 +3,7 @@
 Each task is one small pull request. The steps are those of design D13, with what
 each waits for. Hotspots: `kernel/src/cell/snapshot.rs` in 8.2,
 `bench/baseline.json` in 9.2 and `docs/security.md` in 9.3; `host.rs` and
-`sched.rs` do not change, and `slice.rs` gets one arm in 1.3, after `charge-slices-whole`. Snapshot format 24 and control protocol 18 are reserved
+`sched.rs` do not change, and `slice.rs` gets one arm in 1.3, after `charge-slices-whole`. Snapshot format 24 and control protocol 20 are reserved
 for this change. Every task that touches code all cells run shows, with
 `cargo xtask bench --icount-only`, no gated count worse on either architecture.
 
@@ -25,12 +25,14 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 3. The account (after the open changes of `Meter`)
 
-- [ ] 3.1 The account in `crates/rhizo-cell/src/quota.rs`, and how a `Meter` leads to it (design D5); verify `cargo test -p rhizo-cell account` (property, with several threads: never above the limit, never below what is held, `RESERVE` never above the free frames nor short of what is promised, a carve and an end beside charges, zero at the end)
-- [ ] 3.2 Copies of shared pages charged to it in `kernel/src/cell/{fault,frames}.rs`; verify the in-kernel `a_crew_pays_for_its_copies` on both architectures and `cell.cow_fault_insns`, `cell.fork_insns`, `cell.resume_insns` and `cell.switch_insns` level
+- [x] 3.1 The account in `crates/rhizo-cell/src/quota.rs`, and how a `Meter` leads to it (design D5); verify `cargo test -p rhizo-cell account` (property, with several threads: never above the limit, never below what is held, `RESERVE` never above the free frames nor short of what is promised, a carve and an end beside charges, zero at the end)
+- [x] 3.2 Copies of shared pages charged to it, and a cell of a crew that asks what it has left, or whether it may take a page, answered with the figures of the account by its own meter (design D5, "The meter answers for the account"); verify the in-kernel `a_crew_pays_for_its_copies` and `a_crew_forks_and_ends_on_every_cpu` on both architectures and `cell.cow_fault_insns`, `cell.fork_insns`, `cell.resume_insns` and `cell.switch_insns` level (done on x86_64; AArch64 is frozen, #867)
+- [ ] 3.2b A lead with its account under what the host and its parent do to limits (`tree.rs`, `children.rs`, `admit.rs`): a limit below what is used is refused before the tree changes, a child cell is carved from it, and the end of the lead ends the account after the last process; its files, channels and KV blocks (`changes.rs`, `held.rs`, `leaving.rs`, `signals.rs`, `accel.rs`), charged before the memory is held (design D5's table); verify the in-kernel `a_lead_and_its_limits`, with what is set aside looked at after every step, and with three processes under a parent: the parent's sum and room are those of one cell with the same pages
+- [ ] 3.2c A lead alone parked, suspended and resumed (`park.rs`, `snapshot.rs`, `snapshot/restore.rs`): the account goes whole into what is held for it and comes back whole, and the part of its own a cell has of what is set aside (`hold_own`, `own_is_back`) counts once; a crew with processes and a copy of a lead are refused with `EBUSY`; verify the in-kernel `a_lead_is_captured_once` and the counts of 3.2 level
 
 ## 4. The tree (after the kernel part of `tree-in-parts`)
 
-- [ ] 4.1 `rhizo-cap`: the flag `procs`, mode `crew`, the party of a cell, and grants held by the party (design D1, D6); verify `cargo test -p rhizo-cap crew` (property: a crew's nodes are children of its lead, reserve nothing and hold no grant of their own; a reserved sibling is never refused for the crew's use)
+- [x] 4.1 `rhizo-cap`: the flag `procs`, mode `crew`, the party of a cell, and grants held by the party (design D1, D6); verify `cargo test -p rhizo-cap crew` (property: a crew's nodes are children of its lead, reserve nothing and hold no grant of their own; a reserved sibling is never refused for the crew's use)
 
 ## 5. The files (after `bound-file-copies`' work in `Tables`)
 
@@ -39,26 +41,31 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 6. Processes in the kernel (after 1 to 5)
 
-- [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs
+- [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs. The crew's own numbers with it (design D8): the in-kernel `a_crew_numbers_its_processes` (a lead is 1 and stays so when it is moved, promoted, resumed and copied; a cell without `--procs` reads what it reads today) and the host test `numbers_do_not_wrap` (`EAGAIN` after 2^31 - 1); the change of `linux-abi`'s "Identifiers per domain" goes in this change's delta
+
+  **Condition:** before the first crew is made, no setter of a `Meter` is left that a crew's meter only avoids by a debug assertion (design D5): each handles the account, or refuses in a release build too.
+
+  **Condition:** copies of a lead (host fork, template, saved file) are refused until the in-kernel `copies_of_a_lead_draw_other_numbers` passes: a program linked with OpenSSL, CPython (`secrets`, `ssl.RAND_bytes`) and Node.js (`crypto.randomBytes`), each with its generator already used, copied by a fork, twice from one template, and twice from one saved file, and a copy copied again. What source and copies draw next all differs, each from each. The same test takes a root loaded from a file beside its running source, both without `--procs`, where today's rule holds by the number skipped. By test, not by reading (design D8). How a copy of a lead is counted (`copies`, `fork_meter`, `freeze`, `file_template`, saves) comes with it. With it `a_copy_answers_a_new_number` (`getpid` new in its line, `kill` and `tgkill` by both numbers, `raise`, `abort` and `pthread_kill` of glibc in a copy, `$!` still good, a suspend and resume changing neither)
 - [ ] 6.2 Ends, orphans, `wait4`, `SIGCHLD` (design D7); verify the in-kernel `wait_for_children`, `sigchld_and_wait`, `orphans_go_to_the_lead` and `a_crew_ends_with_its_lead`, likewise
 - [ ] 6.3 `vfork`, `posix_spawn`, `execve` in a cell with several threads, and a load in a crew that counts its files' blocks from its start (design D2, D4); verify `posix_spawn_static` (`cells/c/spawn.c`, natively too), `exec_ends_the_other_threads` and `a_load_counts_its_files` (a process removes and rewrites the program others are loading, over and over: the crew stays within its limit)
-- [ ] 6.4 Signals within a crew, groups and sessions (design D9); verify the in-kernel `any_process_signals_any_other`, `process_groups` and `group_kill`
+- [ ] 6.4 Signals within a crew, groups and sessions (design D9); verify the in-kernel `any_process_signals_any_other`, `process_groups`, `group_kill` and `a_number_names_only_a_process` (a cell of the domain, one below the lead and one the crew has a handle on: `ESRCH` for each)
 - [ ] 6.5 The hostile tests of design D10, and the random-calls test in a crew; verify each on both architectures
 
 ## 7. The host
 
-- [ ] 7.1 Control protocol 18, `rhizo run --procs` with its defaults and its refusal of `unlimited`, `ps --tree`, `EBUSY` for one process and, until 8.2, for a crew with processes, Ctrl-C to the group (design D9, D11); verify `cargo test -p rhizo-control procs`, `cargo test -p rhizo-cli procs`, and the `control` step running a shell with a child
+- [ ] 7.1 Control protocol 20, `rhizo run --procs` with its defaults and its refusal of `unlimited`, `ps --tree`, `EBUSY` for one process and, until 8.2, for a crew with processes, Ctrl-C to the group (design D9, D11); verify `cargo test -p rhizo-control procs`, `cargo test -p rhizo-cli procs`, and the `control` step running a shell with a child
 
 ## 8. Snapshots (after 7 and the marks of `tree-in-parts`)
 
 - [ ] 8.1 Snapshot format 24: records, the shared half once, with the members' `F_SETLK` ranges (after `add-file-locks`), the checks of decoding, the step from 23 and a recorded file of that version, and each cell's executable (design D12); verify `cargo test -p rhizo-snapshot procs`, with hostile bytes, and `an_executable_written_over_is_saved` (a cell whose program was written over, and one whose was removed, saved and loaded: `/proc/self/exe` reads the old bytes, equal blocks stored once)
+- [ ] 8.1b The page records' bit of a private file mapping (after 8.1 and `PageFlags::FILE` of `add-bun-workload`): kept by a page restored as clean, and 512 records join only if they agree on it; verify `cargo test -p rhizo-snapshot file_pages`, a write-or-execute page of a file and a file of version 23 (no page has it) among its cases
 - [ ] 8.2 A whole crew suspended, resumed, saved, loaded and forked (design D11); verify the in-kernel `a_crew_across_suspend` (a pipeline waiting on a full pipe, a parent in `vfork`, a member kept out of a range another holds; eager and lazy resume) and `a_forked_crew_keeps_its_numbers`, and the `control` step, on both architectures
 
 ## 9. Benchmarks, documents, workloads (after 6 and 7)
 
 - [ ] 9.1 `proc.fork_us`, `proc.spawn_us` and `proc.shell_us`, and `rhizo fork` of a 50 MiB lead with and without `--procs`, time and memory (design D11, D14); verify `cargo xtask bench` reports them on QEMU on both architectures, and the last two figures are in design D11
 - [ ] 9.2 Baselines of the new metrics in `bench/baseline.json` (hotspot), from runs of main; verify `cargo xtask bench --env ci --check`
-- [ ] 9.3 The text for `docs/security.md` (hotspot): a crew is one party, its account and lock, what is inherited, what a snapshot holds; verify by review
+- [ ] 9.3 The text for `docs/security.md` (hotspot): a crew is one party, its account and lock, what is inherited, what a snapshot holds; and for users, that a copy of a cell goes on with the same series of CPython's `random` unless the program seeds it again; verify by review
 - [ ] 9.4 `bash` with the coreutils its scripts call, checked against Linux (design D15), and what loading private programs again costs it (D4); verify `cargo xtask test --only ktest` where the cells' architecture is the host's, and that it is reported as not run elsewhere
 - [ ] 9.5 `git` with a hook; verify as 9.4
 - [ ] 9.6 CPython's `subprocess` (design D15), natively too; verify with CPython built

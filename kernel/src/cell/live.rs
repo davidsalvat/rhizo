@@ -290,7 +290,7 @@ impl Live {
     /// Whether its first limit, were it given now, waits for
     /// [`Host::count_first`].
     pub(super) fn counts_first(&self) -> bool {
-        self.frames.limit() >= Quota::NONE.frames() && self.shares && !self.frames.is_family()
+        !self.frames.is_limited() && self.shares && !self.frames.is_family()
     }
 }
 
@@ -361,7 +361,7 @@ impl Lazy {
     /// Restores page `i` of the snapshot if it is still pending.
     #[inline]
     fn restore_at(&mut self, pt: &PageTable<Format>, meter: &Meter, i: usize) -> bool {
-        match meter.limit() < Quota::NONE.frames() {
+        match meter.is_limited() {
             false => {
                 let mut frames = Metered::<_, true> {
                     frames: KernelFrames,
@@ -534,7 +534,7 @@ impl Lazy {
     /// it held no other page of the snapshot; one emptied by several calls
     /// stays counted until the last page is restored or dropped.
     pub(super) fn unmapped(&mut self, meter: &Meter, addr: u64, len: u64) {
-        if meter.limit() >= Quota::NONE.frames() {
+        if !meter.is_limited() {
             return self.discard(addr, len);
         }
         let first = self.snapshot.first_from(addr);

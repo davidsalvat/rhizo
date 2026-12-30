@@ -21,6 +21,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
     ktest_case!(the_meter_counts_split_pages),
+    ktest_case!(a_crew_pays_for_its_copies),
+    ktest_case!(a_crew_forks_and_ends_on_every_cpu),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
@@ -133,6 +135,17 @@ fn the_meter_counts_split_pages() {
     let before = memory::free_bytes();
     crate::cell::meter_balances_through_splits();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// Design D5 of `add-cell-processes`: the frames that the processes of a crew
+/// share and copy count once each against their lead's limit.
+fn a_crew_pays_for_its_copies() {
+    crate::cell::a_crew_pays_for_its_copies();
+}
+
+/// [`crate::cell::a_crew_forks_and_ends_on_every_cpu`].
+fn a_crew_forks_and_ends_on_every_cpu() {
+    crate::cell::a_crew_forks_and_ends_on_every_cpu();
 }
 
 /// Design D4 of `cow-groups`: a group copies its parts only above the
