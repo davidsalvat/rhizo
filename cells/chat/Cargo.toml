@@ -6,6 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "chat"
+path = "src/main.rs"
+
+[dependencies]
+rhizo-control = { path = "../../crates/rhizo-control" }
 
 [dev-dependencies]
 proptest = "1"
