@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_crew_forks_and_ends_on_every_cpu),
     ktest_case!(a_crew_counts_before_it_relies_on_a_look),
     ktest_case!(a_lead_and_its_limits),
+    ktest_case!(a_lead_is_captured_once),
     ktest_case!(a_leads_limit_moves_beside_its_processes),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
@@ -188,6 +189,31 @@ fn a_lead_and_its_limits() {
     let [lead, plain] = [true, false].map(|procs| under_a_parent(&mut host, procs));
     let spare = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
     crate::cell::a_lead_and_its_limits(&mut host, lead, plain, spare);
+}
+
+/// [`crate::cell::a_lead_is_captured_once`], and then both run on.
+fn a_lead_is_captured_once() {
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let both = [(); 2].map(|()| limited(&mut host, &[b"inherits", b"4", b"2"], 12));
+    let say = |host: &mut Host, id, line: &[u8]| until_said(host, id, line);
+    for id in both {
+        say(&mut host, id, b"filled\n");
+    }
+    let both = crate::cell::a_lead_is_captured_once(&mut host, both[0], both[1]);
+    for id in both {
+        assert!(host.write_file(id, b"/0", b""));
+        host.run(|h| {
+            h.output(id)
+                .is_some_and(|o| o.ends_with(b"dropped\nfilled\n"))
+        });
+    }
+    let used = both.map(|id| host.charged_frames(id));
+    assert_eq!(used[0], used[1]);
+    for id in both {
+        assert!(host.kill(id));
+    }
+    assert_eq!(memory::RESERVE.frames(), before);
 }
 
 /// [`crate::cell::a_leads_limit_moves_beside_its_processes`].

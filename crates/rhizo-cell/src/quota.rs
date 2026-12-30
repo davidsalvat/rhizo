@@ -318,6 +318,28 @@ impl Meter {
         true
     }
 
+    /// The lead has no process left, and counts for itself again what its
+    /// account did, as before [`start_crew`](Self::start_crew): `large` 2 MiB
+    /// pages of the cell are not the host's, and each has the page table a
+    /// split needs set aside. `false`, changing nothing, if a process is left.
+    #[cold]
+    #[inline(never)]
+    pub fn end_crew(&mut self, large: u64) -> bool {
+        let Some(pot) = self.pot.as_mut().and_then(Arc::get_mut) else {
+            return false;
+        };
+        let Some(account) = pot.1.take() else {
+            return false;
+        };
+        let (used, limit, heap, queues) = account.close();
+        self.used.set(used);
+        self.heap.set(heap);
+        self.queues.set(queues);
+        self.put_limit(limit);
+        self.set_shared(used + large, large as i64);
+        true
+    }
+
     /// The meter of one more process of this one's crew, if it is of one.
     pub fn process(&self) -> Option<Self> {
         self.account()?;

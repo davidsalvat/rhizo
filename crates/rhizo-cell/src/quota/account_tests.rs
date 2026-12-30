@@ -153,6 +153,21 @@ fn a_cell_becomes_a_lead_with_what_it_has() {
     assert_eq!(account(&cell).frames(), (1 + LARGE + 3, LARGE + 20));
     assert_eq!(account(&cell).bytes(), (2 * PAGE + 1, PAGE));
 
+    // Without a process left it counts for itself again, and becomes one again.
+    let process = cell.process().expect("a crew's");
+    assert!(!cell.end_crew(1), "a process is left");
+    assert!(process.charge(2 * PAGE));
+    assert_eq!(process.end(), 0);
+    drop(process);
+    assert!(cell.end_crew(1) && !cell.end_crew(1));
+    assert_eq!((RESERVE.frames(), promised()), (before.0 - 2, before.1 - 2));
+    assert_eq!((cell.used(), cell.limit()), (1 + LARGE + 1 + 5, LARGE + 20));
+    assert_eq!((cell.heap(), cell.queues()), (4 * PAGE + 1, PAGE));
+    assert_eq!(cell.pot().map(|p| p.1), Some(1));
+    cell.credit(2 * PAGE);
+    assert_eq!((RESERVE.frames(), promised()), before);
+    assert!(cell.start_crew());
+
     // None that a cell outside the crew would count too.
     assert!(cell.fork().is_none() && cell.refer(1).is_none());
     cell.credit(PAGE + 1);

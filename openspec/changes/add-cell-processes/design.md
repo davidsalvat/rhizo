@@ -479,7 +479,7 @@ looks first:
 | `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` of all of it, before any is used: the part that does not stay counted too, until the copy is made | The hold is let go of and the call is refused, nothing changed |
 | `has_room` before a module's files are mounted (`modules.rs`), and before a change of `/run/rhizo` where no crew is | In a crew, `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed but tables the cell shared, which it has of its own from then on, as after its own calls. Directories made for a mount stay, counted |
 | `hold_own` when a cell leaves its files (`leaving.rs`) | In a crew, `charge_own` until it is let go of (`hold_live`) | It looks again, and asks the kernel for what is no longer left |
-| `hold_own` when a cell is suspended (`snapshot.rs`) | None: the hold itself | **Not safe beside other processes**. 3.2c, where only a lead alone is suspended |
+| `hold_own` when a cell is suspended (`snapshot.rs`) | None: the hold itself | No other process takes meanwhile: a lead is suspended only without any, and counts for itself by then |
 | A KV block shared again (`accel.rs`) | `count_again`, an exchange for each frame | The block is unmapped, as past any limit |
 | What the tree gives out of a lead's limit: a lower limit, a child cell, a copy of one, a cell moved under it, a budget for modules (`tree.rs`, `operate.rs`, `admit.rs`) | `narrow`: the account's limit is lowered first, by an exchange | `Budget`, as from the tree, which has not changed. If the tree refuses, the limit is what it was again (`widen`) |
 | What a child's program is loaded with (`children.rs`) | `lend`: what is left, up to the child's limit, in one exchange | It is lent less, and loading it fails for want of memory |
@@ -492,14 +492,21 @@ looks first:
 - `child_of` (`snapshot/copy.rs`) counts the root of a host's copy. A lead's is
   refused until 6.1; the root of a process's own copy is charged there.
 - `sync_with` (`tree.rs`) takes the tables of a parked cell out of its count and
-  back in. A process is not parked, as a cell with a limit is not when memory is
-  low: its tables could go to another process. 3.2c.
+  back in. A cell with a limit is not parked when memory is low, and a lead with
+  processes never is: its tables could go to another process.
 - The end of a cell (`sched.rs`) walks what it maps, as for any limit. The limit goes
   back with the last meter that leads to the account, the lead's (`Meter::end`); a
   process gives none back.
 - `counts_first`, `restore_at` and `unmapped` (`live.rs`) ask whether there is a
-  limit: yes. Pages not restored yet are a resumed lead's. 3.2c.
-- Suspending (`snapshot.rs`) moves the whole account, of a lead alone. 3.2c.
+  limit: yes. Pages not restored yet are of a cell that has no account (below).
+- Suspending (`snapshot.rs`) and parking (`park.rs`) end the account of a lead
+  alone (`end_crew`): its meter counts what the account did, as before its first
+  process, and what is set aside stays. The snapshot, the hold for a suspended cell
+  and the resume are then those of any cell, and its part counts once. Resumed, it
+  counts for itself until its next process, which makes the account again once its
+  pages are restored (6.1). While a process is left, both are refused.
+- Copies (`snapshot/copy.rs`): a cell with an account is not forked, by the host or
+  by itself, nor made a template, even alone (6.1).
 - **The budget for modules** stays in the lead's meter. It is set aside beside the
   limit, no process takes from it, and it goes back with the lead.
 
