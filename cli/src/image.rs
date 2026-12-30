@@ -5,6 +5,9 @@ mod ask;
 #[cfg(test)]
 mod ask_tests;
 mod layers;
+mod name;
+pub mod pull;
+mod registry;
 pub mod run;
 mod saved;
 #[cfg(test)]

@@ -485,6 +485,18 @@ with `rhizo registry login`, a file of the state directory with mode 0600,
 read by the parent of D4's child, never by the child. `~/.docker/config.json`
 is not read: it can name programs to run.
 
+**Names** (phase 4) are read as `docker pull` reads them: without a registry
+they are Docker's, without a tag `latest`. `rhizo image pull` fetches what the
+name stands for now and keeps it in `<state>/images/` as an OCI layout in a tar
+archive, under the digest the name stood for, so one reader serves both ways
+in. `pins.json` beside it says which digest each name is; only `pull` changes
+it, and an image no name stands for any more is removed. Every part is asked
+for by its digest and refused if it is another, and the archive takes its name
+only once whole. A request sent on goes to `https://` only, five times at most,
+and has the token on the registry itself and nowhere else. An address it was
+sent on to can hold a signature, so errors name its host only. `run --image`
+takes a name once the reader has its child (task 4.2).
+
 ## D6. Dependencies of `cli`
 
 - `flate2` with `miniz_oxide` (permissive licenses, checked by `cargo deny`):

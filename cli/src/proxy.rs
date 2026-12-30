@@ -265,7 +265,7 @@ impl Lock {
 }
 
 /// The origin (`host:port`) of an `https://` URL.
-fn origin(url: &str) -> Option<String> {
+pub fn origin(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
@@ -281,7 +281,7 @@ fn origin(url: &str) -> Option<String> {
 }
 
 /// `link` of the page at `base`, made absolute.
-fn resolve(base: &str, link: &str) -> String {
+pub fn resolve(base: &str, link: &str) -> String {
     if link.contains("://") {
         return link.into();
     }
@@ -507,7 +507,7 @@ fn accept(listener: TcpListener, inner: &Arc<Inner>) {
 
 /// The certificates to verify upstream with (DER, base64): the configured
 /// CA file's, or the system's.
-fn roots(config: &Config) -> Result<Vec<String>, String> {
+pub fn roots(config: &Config) -> Result<Vec<String>, String> {
     use ureq::tls::PemItem;
     let encode = crate::module::base64_encode;
     let roots: Vec<String> = match &config.ca {
@@ -532,9 +532,24 @@ fn roots(config: &Config) -> Result<Vec<String>, String> {
     Ok(roots)
 }
 
-/// The HTTPS client: verified against `roots`, over connections of
-/// `broker`'s, no redirect followed by itself, no proxy.
+/// The HTTPS client over connections of `broker`'s ([`verified`]).
 fn agent(roots: &[String], broker: child::Broker) -> Result<ureq::Agent, String> {
+    let connector = child::connector(broker);
+    Ok(ureq::Agent::with_parts(
+        verified(roots)?,
+        connector,
+        child::Nowhere,
+    ))
+}
+
+/// An HTTPS client that opens its own connections ([`verified`]).
+pub fn direct(roots: &[String]) -> Result<ureq::Agent, String> {
+    Ok(ureq::Agent::new_with_config(verified(roots)?))
+}
+
+/// Of an HTTPS client: verified against `roots`, no redirect followed by
+/// itself, no proxy, no HTTP.
+fn verified(roots: &[String]) -> Result<ureq::config::Config, String> {
     use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
     let roots: Vec<Certificate<'static>> = roots
         .iter()
@@ -556,17 +571,13 @@ fn agent(roots: &[String], broker: child::Broker) -> Result<ureq::Agent, String>
         .root_certs(RootCerts::Specific(Arc::new(roots)))
         .unversioned_rustls_crypto_provider(Arc::new(provider))
         .build();
-    let config = ureq::Agent::config_builder()
+    Ok(ureq::Agent::config_builder()
         .tls_config(tls)
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .build();
-    Ok(ureq::Agent::with_parts(
-        config,
-        child::connector(broker),
-        child::Nowhere,
-    ))
+        .https_only(true)
+        .build())
 }
 
 /// Reads from a client until a deadline, however often it sends.
@@ -1244,13 +1255,35 @@ pub mod tests {
     const CERT: &[u8] = include_bytes!("../testdata/proxy/upstream.pem");
     const KEY: &[u8] = include_bytes!("../testdata/proxy/upstream.key");
 
+    /// A status, headers and a body.
+    pub type Answer = (u16, Vec<(String, String)>, Vec<u8>);
     type Routes = HashMap<String, (u16, Vec<(String, String)>, Vec<u8>)>;
 
     /// A fake index over HTTPS on 127.0.0.1, answering `routes` by path.
     fn upstream(routes: impl FnOnce(u16) -> Routes) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let routes = routes(listener.local_addr().unwrap().port());
+        serve_tls(listener, move |head| {
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let none = || (404, Vec::new(), Vec::new());
+            routes.get(path).cloned().unwrap_or_else(none)
+        })
+    }
+
+    /// An HTTPS client that knows the test CA.
+    pub fn client() -> ureq::Agent {
+        let ca = CertificateDer::from_pem_slice(CA).unwrap();
+        direct(&[crate::module::base64_encode(&ca)]).unwrap()
+    }
+
+    /// An HTTPS server on `listener`, of 127.0.0.1, that answers as `answer`
+    /// says for the head of each request; its port.
+    pub fn serve_tls(
+        listener: TcpListener,
+        answer: impl Fn(&str) -> Answer + Send + Sync + 'static,
+    ) -> u16 {
         let port = listener.local_addr().unwrap().port();
-        let routes = Arc::new(routes(port));
+        let answer = Arc::new(answer);
         let certs = vec![CertificateDer::from_pem_slice(CERT).unwrap()];
         let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
         #[allow(deprecated, reason = "the same provider as the proxy's")]
@@ -1265,7 +1298,7 @@ pub mod tests {
         );
         std::thread::spawn(move || {
             for tcp in listener.incoming().flatten() {
-                let (config, routes) = (Arc::clone(&config), Arc::clone(&routes));
+                let (config, answer) = (Arc::clone(&config), Arc::clone(&answer));
                 std::thread::spawn(move || {
                     let conn = rustls::ServerConnection::new(config).unwrap();
                     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -1278,12 +1311,7 @@ pub mod tests {
                         head.push(byte[0]);
                     }
                     let head = String::from_utf8_lossy(&head).into_owned();
-                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let (status, headers, body) =
-                        routes
-                            .get(&path)
-                            .cloned()
-                            .unwrap_or((404, Vec::new(), Vec::new()));
+                    let (status, headers, body) = answer(&head);
                     let mut out = format!(
                         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
                         body.len()

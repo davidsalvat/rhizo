@@ -32,7 +32,7 @@ pub(super) fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
 
 /// The files of a layout, by name.
 #[derive(Clone, Default)]
-pub(super) struct Layout(Vec<(String, Vec<u8>)>);
+pub(super) struct Layout(pub Vec<(String, Vec<u8>)>);
 
 impl Layout {
     /// Adds a part and returns what names it.
@@ -49,7 +49,7 @@ impl Layout {
     }
 
     /// Adds an image of `layers`, and returns what names its manifest.
-    fn image(&mut self, arch: &str, layers: &[(&str, Vec<u8>)]) -> Value {
+    pub(super) fn image(&mut self, arch: &str, layers: &[(&str, Vec<u8>)]) -> Value {
         self.image_saying(arch, layers, &json!({}))
     }
 
@@ -99,7 +99,7 @@ fn config(arch: &str, ids: &[String]) -> Value {
     })
 }
 
-fn layers() -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn layers() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         (OCI, tar(&[file("etc/motd", "1"), link("bin", "usr/bin")])),
         (
@@ -137,7 +137,7 @@ fn files(name: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
     list(&Saved::open(&file.0, "amd64")?)
 }
 
-fn list(image: &Saved) -> Result<Vec<String>, String> {
+pub(super) fn list(image: &Saved) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     shown(image.tree()?.root(), "", &mut out);
     Ok(out)

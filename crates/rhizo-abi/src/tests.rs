@@ -83,7 +83,7 @@ impl Services for FakeServices {
             Some(_) => false,
         }
     }
-    fn set_aside(&mut self, bytes: u64, _: u64, holds: u64) -> bool {
+    fn set_aside(&mut self, bytes: u64, _: u64, _: u64, holds: u64) -> bool {
         assert_eq!(self.aside, None, "released before");
         let ok = !(self.no_copies && bytes > 0) && self.can_store(bytes, holds);
         self.aside = ok.then_some(bytes);

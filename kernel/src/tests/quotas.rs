@@ -70,6 +70,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_a_copy_still_holds_are_not_set_aside),
     ktest_case!(files_copies_write_are_theirs),
     ktest_case!(files_of_a_suspended_copy_are_its_own),
+    ktest_case!(the_cells_own_part_counts_once),
     ktest_case!(a_resume_without_room_for_its_files_is_refused),
     ktest_case!(a_template_without_room_for_its_files_is_refused),
     ktest_case!(a_suspend_without_room_for_its_files_is_refused),
@@ -1326,7 +1327,7 @@ fn memory_set_aside_counts_at_once() {
         let low = memory::LOW.swap(false, Ordering::Relaxed);
         let room = memory::cell_may_hold(rhizo_mm::FRAME_SIZE, holds);
         assert!(!memory::LOW.load(Ordering::Relaxed), "asking parks nobody");
-        let copy = memory::set_aside(rhizo_mm::FRAME_SIZE, 0, holds);
+        let copy = memory::set_aside(rhizo_mm::FRAME_SIZE, 0, 0, holds);
         memory::release_aside();
         let frame = memory::alloc_unlimited(1, holds);
         let noted = memory::LOW.swap(low, Ordering::Relaxed);
@@ -2401,6 +2402,85 @@ fn files_of_a_suspended_copy_are_its_own() {
         assert!(host.kill(id));
     }
     assert_eq!(memory::RESERVE.frames(), before, "nothing stays set aside");
+}
+
+/// The most frames fewer that `op` left free beside those promised to cells,
+/// at any time, than there were before it.
+fn least_left_by<R>(op: impl FnOnce() -> R) -> (u64, R) {
+    let left = memory::with_frames(|f| f.free_frames() as i64 - memory::RESERVE.promised() as i64);
+    memory::LEAST_LEFT.store(i64::MAX, Ordering::Relaxed);
+    let done = op();
+    let least = memory::LEAST_LEFT.load(Ordering::Relaxed);
+    let fewer = left.expect("frames").saturating_sub(least).max(0);
+    (fewer as u64, done)
+}
+
+/// Spec `cells`, "A cell's own part counts once": a cell with a limit writes a
+/// file, is copied, writes beside what it shares, is suspended and resumed, by
+/// the host and by its own calls, also without the memory for it. What comes out of its limit is not promised to it as well
+/// meanwhile, nor is any of it taken for granted afterwards.
+fn the_cells_own_part_counts_once() {
+    // What the kernel takes for itself: tables, records and its heap's pages.
+    const KERNEL: u64 = 64;
+    // Its limit leaves room for a snapshot of all its files besides.
+    const MIB: u64 = 48;
+    let data = alloc::vec![7; 8 << 20];
+    let mut host = Host::new();
+    let marked = || memory::RESERVE.frames() - memory::RESERVE.promised();
+    let before = marked();
+    let id = limited(&mut host, &[b"wait", b"write"], MIB);
+    host.run(|h| h.asleep(id));
+    let mut took = Vec::with_capacity(16);
+    let (n, wrote) = least_left_by(|| host.write_file(id, b"/a", &data));
+    assert!(wrote);
+    took.push(("written", n, marked()));
+    let (n, copies) = least_left_by(|| host.fork(id, 1));
+    let copy = copies.expect("a copy")[0];
+    // Its limit is promised to it as well from here on.
+    took.push((
+        "copied",
+        n.saturating_sub((MIB << 20) / FRAME_SIZE),
+        marked(),
+    ));
+    let (n, wrote) = least_left_by(|| host.write_file(copy, b"/b", &data));
+    assert!(wrote);
+    took.push(("written beside what it shares", n, marked()));
+    let (n, snapshot) = least_left_by(|| host.suspend(copy));
+    took.push(("suspended", n, marked()));
+    let snapshot = snapshot.expect("suspended");
+    // No memory is left for any of it, not even the kernel's reserve.
+    let full = super::shares::Full::new(false);
+    let refused = host.resume(snapshot, Resume::Lazy, true, false);
+    let snapshot = refused.expect_err("no room for its files");
+    took.push(("resume refused", 0, marked()));
+    assert!(host.suspend(id).is_none(), "no room for a snapshot");
+    took.push(("suspend refused", 0, marked()));
+    assert!(!host.write_file(id, b"/c", &data));
+    took.push(("write refused", 0, marked()));
+    full.free();
+    let (n, back) = least_left_by(|| host.resume(snapshot, Resume::Lazy, true, false));
+    took.push(("resumed", n, marked()));
+    let back = back.unwrap_or_else(|_| panic!("not resumed"));
+    // Its own calls copy what it shares, and go on until its limit refuses.
+    let (n, ()) = least_left_by(|| {
+        assert!(host.write_file(back, b"/go", b""));
+        host.run(|h| {
+            h.output(back)
+                .is_some_and(|o| o.windows(9).any(|w| w == b"exhausted"))
+        });
+    });
+    took.push(("written by itself", n, marked()));
+    let (n, snapshot) = least_left_by(|| host.suspend(id));
+    took.push(("source suspended", n, marked()));
+    let snapshot = snapshot.expect("suspended");
+    let (n, id) = least_left_by(|| host.resume(snapshot, Resume::Eager, true, false));
+    took.push(("source resumed", n, marked()));
+    let id = id.unwrap_or_else(|_| panic!("not resumed"));
+    assert!(host.kill(id) && host.kill(back));
+    for (what, n, marks) in &took {
+        assert_eq!(*marks, before, "{what}: nothing stays marked");
+        assert!(*n <= KERNEL, "{what}: {n} frames, of {took:?}");
+    }
 }
 
 /// The files of the cells below, in MiB: half in each of two.

@@ -419,7 +419,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
     }
 
-    /// Tells the share the queues again if its weights changed.
+    /// Tells the share what is queued if its weights changed.
     #[inline]
     fn refresh(&mut self) {
         if self.share.dirty() {
@@ -504,15 +504,17 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
                 let key = self.queues[cpu][i].1;
                 if self.allowed(key) & 1 << cpu == 0 {
                     if let Some((_, key, entry)) = self.queues[cpu].remove(i) {
+                        self.share.dequeued(cpu, key);
                         let to = self.shortest_in(self.allowed(key));
+                        let arrival = self.arrivals;
                         self.queue(to, key, entry);
+                        self.share.queued(to, key, arrival);
                     }
                 } else {
                     i += 1;
                 }
             }
         }
-        self.relearn();
     }
 
     /// Whether a used-up cap holds the entry known by `key`, wherever it is:
