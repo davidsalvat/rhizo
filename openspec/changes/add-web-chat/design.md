@@ -61,6 +61,12 @@ ring that it works. "New task" is there if `rhizo web` got `--llm` and `--model`
 can name another endpoint from the page. A task whose cell was suspended from
 a terminal is resumed by its next message.
 
+An agent opened with `rhizo web CELL` may be in the middle of an answer, which
+the kernel does not know. The rest of it is then under the first message, whose
+time ends with it, and the answer to that message comes after, with no time of
+its own and no green dot. No message is lost, and all is in step again once the
+agent has nothing left to answer.
+
 **Stop.** A turn cannot be interrupted, so the way out of one is another cell.
 The session forks the cell before each message it gives it, and ends that copy
 when the turn ends. Stop ends the stuck cell instead, and the task goes on in

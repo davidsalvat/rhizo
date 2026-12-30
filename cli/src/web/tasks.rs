@@ -584,6 +584,31 @@ mod tests {
         assert!(tasks.say(id, "more", now).is_err());
     }
 
+    /// An agent joined in the middle of an answer: its end counts for the
+    /// first message, no message is lost, and after a pause all is in step.
+    #[test]
+    fn a_task_joined_in_an_answer_gets_in_step() {
+        let (mut tasks, id, now) = joined();
+        assert!(tasks.say(id, "first", now).unwrap().1.is_some());
+        let rest = output(7, &format!("rest\n{TURN}"));
+        assert_eq!(tasks.hear(id, rest, now), None);
+        assert_eq!(state(&tasks, id), "idle");
+        let own = output(7, &format!("to first\n{TURN}"));
+        assert_eq!(tasks.hear(id, own, now), None);
+        assert!(tasks.say(id, "second", now).unwrap().1.is_some());
+        let own = output(7, &format!("to second\n{TURN}"));
+        assert_eq!(tasks.hear(id, own, now), None);
+        assert_eq!(state(&tasks, id), "idle");
+        let kinds: Vec<_> = shown(&tasks, id)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            ["you", "text", "turn", "text", "you", "text", "turn"]
+        );
+    }
+
     /// The oldest lines go first, of the task and of all, and the page is
     /// told.
     #[test]
