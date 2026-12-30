@@ -86,7 +86,7 @@ pub(super) fn relieve(s: &mut Shared, id: u32) {
 /// has a memory limit, design D4 of `add-cell-hierarchy`): tables it gave
 /// back would go to the others, and it could not take them again.
 fn yields(live: &mut Live) -> bool {
-    live.frames.limit() >= Quota::NONE.frames() && park(live)
+    !live.frames.is_limited() && park(live)
 }
 
 /// Parks `live`, a cell in the scheduler that no CPU runs (see
@@ -102,7 +102,7 @@ pub(super) fn park(live: &mut Live) -> bool {
     // them once freed; the next entry loads the cell's new root.
     user::leave_user();
     let pt = PageTable::<Format>::from_root(live.cell.root);
-    let limited = live.frames.limit() < Quota::NONE.frames();
+    let limited = live.frames.is_limited();
     let list = match live.frames.is_family() || limited {
         // Its end takes what it still counts for pages others hold.
         true => pt.park(&mut DirectMap, &mut cell_frames(&live.frames)),
@@ -129,7 +129,7 @@ pub(super) fn tables(live: &Live) -> u64 {
 /// not credited as it is parked, nor counted as it is unparked. One with a
 /// limit has them set aside, and a family counts them only as they are taken.
 pub(super) fn counted_tables(live: &Live) -> u64 {
-    match live.frames.is_family() || live.frames.limit() < Quota::NONE.frames() {
+    match live.frames.is_family() || live.frames.is_limited() {
         true => 0,
         false => tables(live),
     }
@@ -171,7 +171,7 @@ fn unpark_with_room(live: &mut Live) -> Unparked {
 /// bytes, and the frames it then holds, if its meter says so. None where a
 /// limit has set them aside.
 pub(super) fn needs(live: &Live) -> (u64, u64) {
-    let count = match live.frames.limit() < Quota::NONE.frames() {
+    let count = match live.frames.is_limited() {
         true => 0,
         false => tables(live),
     };
@@ -194,7 +194,7 @@ pub(super) fn unpark_at_once(live: &mut Live, last: bool) -> Unparked {
     let mut frames = ImageFrames::new(last);
     let half = user::cell_kernel_half();
     let meter = &live.frames;
-    let limited = meter.limit() < Quota::NONE.frames();
+    let limited = meter.is_limited();
     let built = match limited || meter.is_family() {
         true => {
             let mut frames = Metered::<_> { frames, meter };
@@ -238,7 +238,7 @@ static LAST_TRY: AtomicU64 = AtomicU64::new(0);
 /// same whatever the size of the cell. If another CPU takes it first, the cell
 /// waits for its next try. What a limit set aside is there.
 pub(super) fn unpark_to_run(live: &mut Live) -> Unparked {
-    if live.tries_at.get() == 0 || live.frames.limit() < Quota::NONE.frames() {
+    if live.tries_at.get() == 0 || live.frames.is_limited() {
         return unpark(live);
     }
     let (bytes, holds) = needs(live);

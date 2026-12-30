@@ -431,7 +431,7 @@ impl Host {
 }
 
 fn limited(meter: &Meter) -> bool {
-    meter.limit() < Quota::NONE.frames()
+    meter.is_limited()
 }
 
 /// Whether cells may take `frames` more, which are then set aside.
