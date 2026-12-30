@@ -22,6 +22,23 @@ impl Host {
         self.own_files(id, &mut Leaving::default(), || false) == Owned::All
     }
 
+    /// Whether live cell `id` shares anything of its files but what every
+    /// cell starts with, no template counted.
+    #[cfg(feature = "ktest")]
+    pub fn files_shared(&mut self, id: u32) -> Option<bool> {
+        self.with_live(id, |l| {
+            let base = no_files();
+            let mut templates = Templates::new(alloc::vec![&base], &[]);
+            let mut at = Leaving::default();
+            loop {
+                match l.fs.next_shared(&mut at, &mut templates) {
+                    Some(Next::More) => {}
+                    found => return l.fs.is_shared() || found.is_some(),
+                }
+            }
+        })
+    }
+
     /// Goes on from `at` with the copies cell `id`, which does not run, takes
     /// of what it shares of its files, until `late`. Not inlined: an end that
     /// promotes no cell does without its stack.
@@ -89,6 +106,18 @@ fn own_changed(
         live.fs.own();
         live.frames.bring(c.names);
     }
+    // All blocks fit before one is copied. For a cell with a limit they are
+    // set aside.
+    if !live.frames.shares_files() && *at == Leaving::default() {
+        let blocks = live.fs.blocks_to_copy(templates);
+        let holds = match is_limited(live) {
+            true => 0,
+            false => live.frames.copied() + blocks,
+        };
+        if blocks > 0 && !image::cell_may_hold(blocks * BLOCK as u64, holds) {
+            return Owned::NoMemory;
+        }
+    }
     while let Some(next) = live.fs.next_shared(at, templates) {
         let own = match next {
             Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
@@ -107,13 +136,20 @@ fn own_changed(
     Owned::All
 }
 
+fn is_limited(live: &Live) -> bool {
+    live.frames.limit() < Quota::NONE.frames()
+}
+
 /// Copies the block at `at` out of what is set aside for it, as a write of
 /// the cell would.
 fn own_block(live: &mut Live, at: &Leaving) -> bool {
     if !live.frames.shares_files() {
         // Counted already. Without a limit it holds what it copies besides.
-        let limited = live.frames.limit() < Quota::NONE.frames();
-        let holds = if limited { 0 } else { live.frames.copied() + 1 };
+        let holds = if is_limited(live) {
+            0
+        } else {
+            live.frames.copied() + 1
+        };
         if !image::cell_may_hold(BLOCK as u64, holds) {
             return false;
         }
