@@ -265,6 +265,11 @@ Commands:
                              Give running cell <holder> volume <name> as
                              directory <path>; rights: read (default), write;
                              the label is the name unless given (protocol 16)
+  image pull <name>          Fetch a container image from its registry, over
+                             TLS, by its digests: `python:3.13-slim` is
+                             Docker's, `ghcr.io/a/b:1` another's. The name
+                             stands for it until it is pulled again
+  image ls                   List the images pulled, with their digests
   volume create <name> --size <size> [--max-size <size>] [--files <n>]
                 [--cache <size>]
                              Make an empty volume in the VM's store: room for
@@ -616,6 +621,7 @@ pub enum Command {
         tree: bool,
     },
     Volume(crate::volume::Volume),
+    Image(crate::image::pull::Do),
     /// Moves a cell under `to` (0: makes it a root, with the exclusive
     /// CPU set `cpus`, 0 for none).
     Reparent {
@@ -1046,6 +1052,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         }
         "grant" => parse_grant(args)?,
         "volume" => Command::Volume(crate::volume::parse(args)?),
+        "image" => Command::Image(crate::image::pull::parse(args)?),
         "revoke" => Command::Revoke(match args {
             [g] => number("grant", g)?,
             _ => return Err("usage: rhizo revoke <grant>".into()),
