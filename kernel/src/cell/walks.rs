@@ -571,7 +571,7 @@ impl Host {
         let more = self.sync(id);
         memory::RESERVE.add(more);
         let to = self.tree.get().get(p.top).map_or(HOST, |n| n.parent());
-        if to == HOST && !self.unshare(id) {
+        if to == HOST && !self.unshare(id, Needs::Unasked) {
             if self.walks.open.iter().any(|w| w.walk.top() == p.from) {
                 return false;
             }

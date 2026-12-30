@@ -454,11 +454,11 @@ pub fn missing(bytes: u64, holds: u64) -> u64 {
 }
 
 /// The frames that must come free before `counted` bytes, set aside already,
-/// leave the kernel half of its reserve ([`set_aside`]).
+/// leave the kernel a quarter of its reserve ([`set_aside`]).
 #[cfg(feature = "cells")]
 pub fn missing_counted(counted: u64) -> u64 {
     let count = counted.div_ceil(FRAME_SIZE);
-    with_frames(|f| (count + reserve_frames(f) as u64 / 2).saturating_sub(f.free_frames() as u64))
+    with_frames(|f| (count + reserve_frames(f) as u64 / 4).saturating_sub(f.free_frames() as u64))
         .unwrap_or(0)
 }
 
@@ -500,15 +500,15 @@ static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// takes them for its heap or calls [`release_aside`]. One at a time on a
 /// CPU.
 ///
-/// `counted` alone is refused only where it would take half of the kernel's
-/// reserve: what a cell holds beyond its count must not end in an
+/// `counted` alone is refused only where it would leave less than a quarter of
+/// the kernel's reserve: what a cell holds beyond its count must not end in an
 /// allocation of the kernel that cannot fail.
 #[cfg(feature = "cells")]
 pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
     let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
     with_frames(|f| {
         let fits = match bytes {
-            0 if (f.free_frames() as u64) < counted + reserve_frames(f) as u64 / 2 => {
+            0 if (f.free_frames() as u64) < counted + reserve_frames(f) as u64 / 4 => {
                 BROKEN.fetch_add(1, Ordering::Relaxed);
                 false
             }
