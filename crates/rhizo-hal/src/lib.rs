@@ -70,6 +70,14 @@ pub trait PhysicalMemory {
         }
     }
 
+    /// Whether the 4 KiB frame starting at `frame` holds only zeros.
+    fn is_zero_frame(&self, frame: u64) -> bool {
+        (0..4096).step_by(64).all(|line| {
+            let words = (0..64).step_by(8);
+            words.fold(0, |all, at| all | self.read_u64(frame + line + at)) == 0
+        })
+    }
+
     /// Fills the `len` bytes at physical address `phys`, both multiples of
     /// 8, with zeros: for less than a frame.
     fn zero(&mut self, phys: u64, len: u64) {
@@ -644,6 +652,11 @@ pub mod testing {
             while let Some((&at, _)) = self.words.range(frame..frame + 4096).next() {
                 self.words.remove(&at);
             }
+        }
+
+        fn is_zero_frame(&self, frame: u64) -> bool {
+            assert_eq!(frame % 8, 0, "unaligned physical read at {frame:#x}");
+            self.words.range(frame..frame + 4096).all(|(_, &w)| w == 0)
         }
 
         /// Word by word, the words written only: copying 2 MiB pages

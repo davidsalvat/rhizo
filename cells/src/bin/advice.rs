@@ -1,10 +1,11 @@
 //! `MADV_DONTNEED` under writers (spec `linux-abi`, change
 //! `add-bun-workload`). Fills three 2 MiB pages and prints `filled`; with
 //! `stay` it then waits for a byte of input, for the host to make something
-//! else share them. Then it gives the advice on the second, and over and over
-//! on all but the first and last 4 KiB of the three, while two threads on other CPUs write there:
-//! what no thread writes reads zero, also to them, the two ends keep their
-//! bytes, and what a thread writes once the call returned stays. It prints `advice ok`.
+//! else share them. Then it gives the advice on the second, and over and
+//! over on all but the first and last 4 KiB of the three, while two threads
+//! on other CPUs write there: what no thread writes reads zero, also to
+//! them, the two ends keep their bytes, and what a thread writes once the
+//! call returned stays. It prints `advice ok`.
 #![no_std]
 #![no_main]
 

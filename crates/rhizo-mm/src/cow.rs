@@ -768,42 +768,57 @@ impl<F: EntryFormat> PageTable<F> {
         Ok(())
     }
 
-    /// Makes the page of anonymous memory `virt` lies in read as zero (design
-    /// D8 of `add-bun-workload`) and returns its size; `None`, with nothing
-    /// changed for the cell, where there is no page or a file's
-    /// ([`is_file`](Self::is_file)). It keeps its permissions and loses its
-    /// clean and kept marks; a write-or-execute page is writing afterwards.
+    /// Makes the part of `virt..end` in the page `virt` lies in read as zero
+    /// (design D8 of `add-bun-workload`; both are multiples of 4 KiB) and
+    /// returns where that part ends; `None`, with nothing changed, where there
+    /// is no page or a file's ([`is_file`](Self::is_file)).
     ///
-    /// Held by this hierarchy alone, it keeps its frame. Held by others too, a
-    /// new one takes its place, break-before-make and flushed through `tlb`;
-    /// a 2 MiB page is split first if there is no whole one to take, and only
-    /// the part `virt` lies in is replaced. `OutOfFrames`: the page is as it
-    /// was.
+    /// A page that takes writes is this hierarchy's alone, with no mark: the
+    /// part is zeroed in it, entry and frame as they are. Any other is read
+    /// first, and left as it is if the part reads zero: nothing is copied,
+    /// split or taken for it. Else a 2 MiB page the part does not cover is
+    /// split, and the page keeps its permissions and loses its clean and kept
+    /// marks; a write-or-execute page is writing afterwards. Alone, it keeps
+    /// its frame. Held by others too, a new one takes its
+    /// place, break-before-make and flushed through `tlb`; a 2 MiB page is
+    /// split if there is no whole one to take. `OutOfFrames`: the page reads
+    /// as it did.
     pub fn zero_page(
         &self,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
         tlb: &mut impl Tlb,
         virt: u64,
-    ) -> Result<Option<PageSize>, MapError> {
-        let flush = || tlb.flush_page(virt & !(FRAME_SIZE - 1));
-        let Some((slot, level, _)) = self.walk_private(mem, frames, virt, flush)? else {
+        end: u64,
+    ) -> Result<Option<u64>, MapError> {
+        let Some((_, entry, level)) = self.leaf_slot(mem, virt) else {
             return Ok(None);
         };
-        let entry = mem.read_u64(slot);
         if entry & F::FILE != 0 {
             return Ok(None);
         }
         let size = leaf_size(level);
-        let (base, old) = (
-            virt & !(size.bytes() - 1),
-            F::address(entry) & !(size.bytes() - 1),
-        );
-        let zero = |mem: &mut _, page| {
-            (0..size.bytes())
-                .step_by(FRAME_SIZE as usize)
-                .for_each(|at| PhysicalMemory::zero_frame(mem, page + at));
+        let base = virt & !(size.bytes() - 1);
+        let old = F::address(entry) & !(size.bytes() - 1);
+        let to = end.min(base + size.bytes());
+        let mut parts = (virt..to).step_by(FRAME_SIZE as usize);
+        let now = self.translate(mem, virt);
+        if now.is_some_and(|t| t.flags.is_writable()) {
+            parts.for_each(|at| mem.zero_frame(old + (at - base)));
+            return Ok(Some(to));
+        }
+        let Some(first) = parts.find(|at| !mem.is_zero_frame(old + (at - base))) else {
+            return Ok(Some(to));
         };
+        if to - virt != size.bytes() {
+            self.split_page(mem, frames, tlb, virt)?;
+            return self.zero_page(mem, frames, tlb, first, end);
+        }
+        let flush = || tlb.flush_page(base);
+        let Some((slot, ..)) = self.walk_private(mem, frames, virt, flush)? else {
+            return Ok(None);
+        };
+        let entry = mem.read_u64(slot);
         let flags = F::flags(entry);
         let wx = flags.contains(PageFlags::WRITE_OR_EXEC);
         let mut kept = PageFlags::USER;
@@ -822,26 +837,30 @@ impl<F: EntryFormat> PageTable<F> {
             kept = kept | PageFlags::WRITE_OR_EXEC;
         }
         if !frames.is_shared(old, size) {
-            zero(mem, old);
+            for at in (first..to).step_by(FRAME_SIZE as usize) {
+                mem.zero_frame(old + (at - base));
+            }
             mem.write_u64(slot, F::leaf(old, size, kept));
             if wx && flags.is_executable() {
                 tlb.flush_page(base);
             }
-            return Ok(Some(size));
+            return Ok(Some(to));
         }
         let Some(new) = frames.alloc_copy(old, size) else {
             if size == PageSize::Small {
                 return Err(MapError::OutOfFrames);
             }
             self.split_page(mem, frames, tlb, virt)?;
-            return self.zero_page(mem, frames, tlb, virt);
+            return self.zero_page(mem, frames, tlb, first, end);
         };
-        zero(mem, new);
+        for at in (0..size.bytes()).step_by(FRAME_SIZE as usize) {
+            mem.zero_frame(new + at);
+        }
         mem.write_u64(slot, 0);
         tlb.flush_page(base);
         mem.write_u64(slot, F::leaf(new, size, kept));
         frames.free_copied(old, size);
-        Ok(Some(size))
+        Ok(Some(to))
     }
 
     /// The slot of the entry for the last-level table on the way to `virt`,

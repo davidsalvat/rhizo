@@ -202,11 +202,19 @@ The call goes over the range page by page, in the parts and turns of
   new zeroed one, which is asked for before the old one goes. Without memory
   the call is `ENOMEM` and that page keeps its bytes. For a 2 MiB page it then
   tries 4 KiB parts, as a write does.
+- **Shared memory that reads zero already is left as it is**, found by reading
+  it through the tables as they are: a fork that never touched the memory
+  keeps sharing it, tables included, and no 2 MiB page is split. glibc gives
+  this advice on the stack of a thread that ends, 8 MiB by default, nearly all
+  of it untouched; without this rule such a thread took 2,048 frames in a fork.
+  A page the cell may write now is its own: zeroed without looking, as reading
+  it takes no less time than writing it.
 - **Permissions stay, marks go.** A page that only reads stays so. The marks
   of a tracked save go: the page changed. A write-or-execute page is writing
   afterwards, so that the CPU's instruction cache is made to follow before the
   cell runs it again.
-- **Part of a 2 MiB page** is split first (D6).
+- **Part of a 2 MiB page** is zeroed alone in a page the cell may write; any
+  other is split first (D6), if the part does not read zero.
 - **A page of a file is refused** with `EINVAL` and keeps its bytes. Pages of
   the range before it read zero already; on Linux too, a call that fails may
   have worked on part of its range.
@@ -219,8 +227,28 @@ The call goes over the range page by page, in the parts and turns of
 **What it does not do is give memory back.** On Linux the advice frees the
 pages; here a cell holds as much as before, and one that shared the pages
 holds more. That comes with backing on first touch (D4). The price is time:
-the call writes the whole range. glibc gives this advice on the stack of a
-thread that ends, 8 MiB by default, where Linux only frees the few pages the
-thread used.
+the call writes the whole range, or reads it, where Linux only frees the pages
+in use. Each thread that ends on glibc's default stack pays it, for 8 MiB: an
+estimated half a millisecond on a real CPU (writing 8 MiB took 0.41 ms and
+reading it 0.50 ms on the development machine, outside the kernel). A program
+that reads old bytes where Linux gives zeros is wrong, and that is not kept for
+this cost. Backing on first touch (D4) takes it away, and brings the metric
+that shows it.
+
+A cell and its fork share a stack, and one of them runs twenty threads on it,
+one after another; one run each, under emulation:
+
+| | Frames taken | Time per thread |
+|---|---|---|
+| Advice ignored | 18 | 0.7 ms |
+| Every page zeroed | 2,065 | 7.1 ms |
+| Shared pages read first | 19 | 15.7 ms |
+
+A cell that was never forked takes no frames and 4.2 ms per thread.
+
+The CPU's dirty bit alone cannot say which pages were never written. The
+kernel writes to a cell's memory through its own mapping, a resume and a copy
+on write fill pages, and entries are changed by a read and a write while other
+threads of the cell run, which can lose a bit the CPU sets in between.
 
 `MADV_FREE` stays ignored: Linux also lets such memory keep its bytes.

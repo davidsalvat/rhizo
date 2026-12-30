@@ -103,6 +103,10 @@ fail and leave that page's bytes; pages before it may read zero already.
 - **WHEN** a cell writes memory and is forked, and the fork calls `madvise(MADV_DONTNEED)` on it
 - **THEN** the fork reads zero and the cell still reads what it wrote
 
+#### Scenario: Untouched memory in a fork
+- **WHEN** a fork gives the advice on memory it shares and that reads zero already
+- **THEN** the call returns 0 and the fork takes no memory
+
 #### Scenario: A file's pages
 - **WHEN** a cell maps a file privately, writes to the mapping and calls `madvise(MADV_DONTNEED)` on it
 - **THEN** it receives `EINVAL` and reads what it wrote

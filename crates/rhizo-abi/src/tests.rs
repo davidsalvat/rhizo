@@ -2721,7 +2721,7 @@ fn madvise_dontneed_gives_zeros() {
     assert_eq!(w.call(226, &[ro, FRAME_SIZE, 1]).0, 0);
     let (first, inner) = (at + FRAME_SIZE, len - 2 * FRAME_SIZE);
     let held = {
-        // Its two ends split the 2 MiB pages: no more frames after that.
+        // `mprotect` split its 2 MiB page: no more frames after that.
         assert_eq!(w.call(MADVISE, &[first, inner, MADV_DONTNEED]).0, 0);
         w.frames.outstanding()
     };

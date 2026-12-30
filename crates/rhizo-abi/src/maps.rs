@@ -439,7 +439,6 @@ pub(super) fn cut_ends<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: 
         for at in [addr, end] {
             let inside = if at == addr { at } else { at - 1 };
             if !at.is_multiple_of(LARGE_PAGE_SIZE)
-                && cx.pager.is_pending(inside)
                 && let Paged::NoMemory(PageSize::Large) =
                     cx.pager.page_in(&cx.pt, cx.mem, inside, false)
             {
@@ -554,10 +553,6 @@ pub(super) fn dontneed<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: 
         return Turn::Done(-ENOMEM);
     }
     let mut at = part_start(addr, before.unwrap_or(0));
-    // Also when it goes on, as in `unmap_parts`.
-    if cut_ends(cx, at, end.saturating_sub(at)).is_err() {
-        return Turn::Done(-ENOMEM);
-    }
     while at < end {
         let to = part_end(at, end);
         while at < to {
@@ -566,8 +561,8 @@ pub(super) fn dontneed<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: 
             {
                 return Turn::Done(-ENOMEM);
             }
-            at = match cx.pt.zero_page(cx.mem, cx.frames, cx.tlb, at) {
-                Ok(Some(size)) => at + size.bytes(),
+            at = match cx.pt.zero_page(cx.mem, cx.frames, cx.tlb, at, to) {
+                Ok(Some(next)) => next,
                 Ok(None) if cx.pt.is_file(cx.mem, at) => return Turn::Done(-EINVAL),
                 Ok(None) if cx.pager.has_pending() => at + FRAME_SIZE,
                 Ok(None) => cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE),

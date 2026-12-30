@@ -262,11 +262,13 @@ impl<F: EntryFormat> World<F> {
         true
     }
 
-    /// Zeros the page at `virt`; whether there was one to zero.
+    /// Zeros the page at `virt`, of 2 MiB from there on; whether there was
+    /// one to zero.
     fn zero(&mut self, pt: &PageTable<F>, virt: u64) -> Result<bool, MapError> {
         let tlb = &mut RecordingTlb::default();
-        pt.zero_page(&mut self.mem, &mut self.frames, tlb, virt)
-            .map(|size| size.is_some())
+        let (at, end) = (virt & !0xfff, virt + (2 << 20));
+        pt.zero_page(&mut self.mem, &mut self.frames, tlb, at, end & !0xfff)
+            .map(|next| next.is_some())
     }
 
     /// The page `virt` lies in.
@@ -1352,8 +1354,9 @@ fn zeroed_pages_lose_their_marks<F: EntryFormat>() {
         let page = w.page(&pt, at);
         w.mem.write_u64(page + 8, 7);
         let mut tlb = RecordingTlb::default();
-        let size = pt.zero_page(&mut w.mem, &mut w.frames, &mut tlb, at + 8);
-        assert_eq!(size, Ok(Some(PageSize::Small)));
+        let next = at + 0x1000;
+        let done = pt.zero_page(&mut w.mem, &mut w.frames, &mut tlb, at, next);
+        assert_eq!(done, Ok(Some(next)));
         assert_eq!((w.page(&pt, at), w.mem.read_u64(page + 8)), (page, 0));
         assert_eq!(!tlb.flushed.is_empty(), at == code, "{at:#x}");
         let entry = w.mem.read_u64(w.slot(&pt, at));
@@ -1365,8 +1368,56 @@ fn zeroed_pages_lose_their_marks<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0);
 }
 
+/// What reads zero already is left as it is, of any size and with any mark:
+/// a holder that shares its tables and pages takes no frame, splits nothing
+/// and flushes nothing (design D8 of `add-bun-workload`). A word written in
+/// what the call covers takes one page, beside it none.
+fn zero_pages_stay_shared<F: EntryFormat>() {
+    let small = LARGE + (2 << 20);
+    let end = small + 0x3000;
+    let mut w = World::<F>::new();
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    for (i, flags) in [RW, CLEAN, WX].into_iter().enumerate() {
+        w.map(&parent, small + i as u64 * 0x1000, PageSize::Small, flags);
+    }
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    let held = w.frames.live();
+    let zero = |w: &mut World<F>, from: u64| {
+        let (mut at, mut tlb) = (from, RecordingTlb::default());
+        while at < end {
+            let next = child.zero_page(&mut w.mem, &mut w.frames, &mut tlb, at, end);
+            at = next.unwrap().expect("mapped");
+        }
+        tlb.flushed.len()
+    };
+    let slots = [LARGE, small, small + 0x1000, small + 0x2000];
+    let entries = |w: &World<F>| slots.map(|at| w.mem.read_u64(w.slot(&child, at)));
+    let was = entries(&w);
+    for from in [LARGE, LARGE + 0x5000] {
+        assert_eq!((zero(&mut w, from), w.frames.live()), (0, held));
+    }
+    assert_eq!(entries(&w), was);
+    // Beside the part covered.
+    let page = w.page(&parent, LARGE);
+    w.mem.write_u64(page, 7);
+    assert_eq!((zero(&mut w, LARGE + 0x5000), w.frames.live()), (0, held));
+    // In it, in the last word.
+    w.mem.write_u64(page + 0x1f_fff8, 7);
+    assert!(zero(&mut w, LARGE + 0x5000) > 0);
+    assert_eq!(w.read(&child, LARGE + 0x1f_fff8), 0);
+    assert_eq!(w.read(&parent, LARGE + 0x1f_fff8), 7);
+    assert_eq!((w.read(&child, LARGE), w.page(&child, LARGE)), (7, page));
+    for pt in [parent, child] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.live(), 0);
+}
+
 #[test]
 fn zeroed_pages_in_both_formats() {
+    zero_pages_stay_shared::<Aarch64>();
+    zero_pages_stay_shared::<X86_64>();
     a_shared_large_page_zeroed::<Aarch64>();
     a_shared_large_page_zeroed::<X86_64>();
     zeroed_pages_lose_their_marks::<Aarch64>();
