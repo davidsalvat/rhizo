@@ -150,13 +150,9 @@ impl Host {
     /// Returns the frames its limit was, for [`widen`](Self::widen); the
     /// tree's refusal if they use too much of it.
     pub(super) fn narrow(&mut self, id: u32, bytes: u64) -> Result<Option<u64>, TreeError> {
-        // Nothing, or no limit: only a cell without one gives that.
-        if bytes == 0 || bytes == u64::MAX {
-            return Ok(None);
-        }
-        match self.tree.get().get(id).is_some_and(|n| n.procs()) {
-            true => self.narrow_lead(id, bytes),
-            false => Ok(None),
+        match self.tree.get().has_procs(id) {
+            true if bytes > 0 => self.narrow_lead(id, bytes),
+            _ => Ok(None),
         }
     }
 
@@ -550,7 +546,7 @@ impl Host {
             Some(own) if own.memory != u64::MAX => own.memory.saturating_sub(used.memory),
             _ => return 0,
         };
-        match tree.get(id).is_some_and(|n| n.procs()) {
+        match tree.has_procs(id) {
             true => left.min(1),
             false => left,
         }
