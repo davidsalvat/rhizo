@@ -33,7 +33,7 @@ take the rest of that requirement as it stands in main when 1.2 opens.
 Not before section 3 is in: until then the cells of one image share `AT_RANDOM` (D1).
 
 - [x] 4.1 Names, the token service, manifests and layers over verified TLS, redirects without credentials, the pin and `rhizo image pull` and `ls`. Verify: host tests against a fake registry that redirects, moves a tag and sends a wrong layer.
-- [ ] 4.2 The reader in a confined child (D4). Verify: the proxy's confinement tests, for this child.
+- [x] 4.2 The reader in a confined child (D4). Verify: the proxy's confinement tests, for this child.
 - [ ] 4.3 `rhizo registry login` (D5). Verify: the fake registry sees the credential, and no other host, log or snapshot does.
 
 ## 5. After `add-cell-processes`

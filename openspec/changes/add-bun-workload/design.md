@@ -144,15 +144,14 @@ The wipe marks still refuse part of a whole 2 MiB page.
 
 ## D7. A mark on the pages of a file
 
-`madvise(MADV_DONTNEED)` is ignored and answers 0, so private anonymous
-memory keeps its bytes where Linux gives zeros. They are the cell's own bytes,
+`madvise(MADV_DONTNEED)` was ignored and answered 0, so private anonymous
+memory kept its bytes where Linux gives zeros. They were the cell's own bytes,
 never another's. Bun relies on the zeros: its allocator takes such memory for
 zeroed when the call succeeds. On Linux with every `madvise` made to do
 nothing, Bun 1.5.0 gave out new `Uint8Array`s and `Buffer.alloc`s with old
 bytes in them, then crashed, in a test that allocates and frees much. The demo
-never gives this advice and ran as usual. The call is to be answered as on
-Linux (task 2.5); until then Bun in a cell is only right for programs as small
-as the demo.
+never gives this advice and ran as usual. The call is answered as on Linux
+since task 2.5 (D8).
 
 On Linux the same advice on a private *file* mapping brings back the file's
 bytes, which the kernel no longer has at hand once the cell wrote to the page.
@@ -187,4 +186,69 @@ of a library would change it.
 ### Known limit: resumed cells
 
 A snapshot has no place for the mark until version 24, so the pages of a cell
-resumed from one count as anonymous. Task 2.6 takes the limit away.
+resumed from one count as anonymous: `MADV_DONTNEED` gives zeros there where
+Linux gives the file's bytes. Task 2.6 takes the limit away.
+
+## D8. `MADV_DONTNEED`
+
+The call goes over the range page by page, in the parts and turns of
+`bound-long-calls`, and stops at the first page it cannot answer for.
+
+- **A page of the cell alone is zeroed where it is.** The kernel backs
+  writable memory at once (D4), so a page given back would have to be mapped
+  again before the call returns; and taking no memory, the call cannot fail
+  for want of it.
+- **A page others hold too** (a fork, a template, a snapshot) is replaced by a
+  new zeroed one, which is asked for before the old one goes. Without memory
+  the call is `ENOMEM` and that page keeps its bytes. For a 2 MiB page it then
+  tries 4 KiB parts, as a write does.
+- **Shared memory that reads zero already is left as it is**, found by reading
+  it through the tables as they are: a fork that never touched the memory
+  keeps sharing it, tables included, and no 2 MiB page is split. glibc gives
+  this advice on the stack of a thread that ends, 8 MiB by default, nearly all
+  of it untouched; without this rule such a thread took 2,048 frames in a fork.
+  A page the cell may write now is its own: zeroed without looking, as reading
+  it takes no less time than writing it.
+- **Permissions stay, marks go.** A page that only reads stays so. The marks
+  of a tracked save go: the page changed. A write-or-execute page is writing
+  afterwards, so that the CPU's instruction cache is made to follow before the
+  cell runs it again.
+- **Part of a 2 MiB page** is zeroed alone in a page the cell may write; any
+  other is split first (D6), if the part does not read zero.
+- **A page of a file is refused** with `EINVAL` and keeps its bytes. Pages of
+  the range before it read zero already; on Linux too, a call that fails may
+  have worked on part of its range.
+- **Addresses with no page** answer 0 and stay so: reserved ones, a
+  write-or-execute range not touched yet, the stack still to grow. An address
+  never mapped is `ENOMEM` on Linux; telling it from a reserved one needs a
+  list of areas the kernel does not keep.
+- **Pages still in a snapshot** (lazy resume) are brought in, then zeroed.
+
+**What it does not do is give memory back.** On Linux the advice frees the
+pages; here a cell holds as much as before, and one that shared the pages
+holds more. That comes with backing on first touch (D4). The price is time:
+the call writes the whole range, or reads it, where Linux only frees the pages
+in use. Each thread that ends on glibc's default stack pays it, for 8 MiB: an
+estimated half a millisecond on a real CPU (writing 8 MiB took 0.41 ms and
+reading it 0.50 ms on the development machine, outside the kernel). A program
+that reads old bytes where Linux gives zeros is wrong, and that is not kept for
+this cost. Backing on first touch (D4) takes it away, and brings the metric
+that shows it.
+
+A cell and its fork share a stack, and one of them runs twenty threads on it,
+one after another; one run each, under emulation:
+
+| | Frames taken | Time per thread |
+|---|---|---|
+| Advice ignored | 18 | 0.7 ms |
+| Every page zeroed | 2,065 | 7.1 ms |
+| Shared pages read first | 19 | 15.7 ms |
+
+A cell that was never forked takes no frames and 4.2 ms per thread.
+
+The CPU's dirty bit alone cannot say which pages were never written. The
+kernel writes to a cell's memory through its own mapping, a resume and a copy
+on write fill pages, and entries are changed by a read and a write while other
+threads of the cell run, which can lose a bit the CPU sets in between.
+
+`MADV_FREE` stays ignored: Linux also lets such memory keep its bytes.

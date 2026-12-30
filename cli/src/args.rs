@@ -150,10 +150,11 @@ Commands:
                              Lets --publish take an address other machines
                              reach (0.0.0.0:8080:80): nothing encrypts or
                              authenticates what they send
-  run --image <file> [options] [-- args...]
-                             Start a cell of a container image saved in a
-                             file (`docker save`, or an OCI layout in a tar
-                             archive). A file is as trusted as where it is
+  run --image <file|name> [options] [-- args...]
+                             Start a cell of a container image: one that
+                             `image pull` fetched, by its name, or one saved
+                             in a file (`docker save`, or an OCI layout in a
+                             tar archive). A file is as trusted as where it is
                              from: nothing in it says who made it. Args go
                              in place of the image's CMD. The program runs
                              alone, as user 0, with no USER, EXPOSE, VOLUME

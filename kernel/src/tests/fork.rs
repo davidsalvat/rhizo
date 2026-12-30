@@ -588,7 +588,7 @@ fn short_of_all_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
     crate::heap::trim();
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
-    while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {
+    while let Some(frame) = memory::take_by_hand(0) {
         DirectMap.write_u64(frame, taken);
         taken = frame;
     }
@@ -598,7 +598,7 @@ fn short_of_all_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
                 break;
             }
             let next = DirectMap.read_u64(taken);
-            memory::with_frames(|f| f.free_contiguous(taken, 1));
+            memory::give_by_hand(taken);
             taken = next;
         }
     };

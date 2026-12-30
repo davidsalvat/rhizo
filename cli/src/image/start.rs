@@ -37,7 +37,7 @@ pub struct Asked<'a> {
 
 /// What one run starts, with what it adds to the image's files: nothing of
 /// it goes in the template.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Command {
     pub argv: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
