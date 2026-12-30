@@ -1080,16 +1080,8 @@ one test. A walk that ends cells tells of each part as it ends it. A change
 takes the room for everything it changes before it changes anything: a cell
 that moves under one with a CPU cap has room for that cap too.
 
-The scheduler still learns the whole tree at the first change that needs
-weights, after a walk that promoted cells and at the changes made while it is
-open, when it tries again after an end without memory, and at every change
-while a root has an exclusive CPU set, which only the host gives.
-
-**Sets and promotions by what changes (3.2c5, before 3.2c3).** A cell that
-comes to a domain with an exclusive CPU set, or leaves it, enters or leaves
-the table of sets alone, with the room taken before; only the host's change of
-a set looks at that domain's cells. A walk that promotes cells tells of each
-as it moves it, its cells being stopped.
+Some changes still have the scheduler learn the whole tree; 3.2c4 and 3.2c5
+take them away.
 
 **Below another parent, on use (3.2c3).** There the shares of a whole subtree
 change at once. The parent notes the change's number; a cell whose number is

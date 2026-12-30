@@ -85,15 +85,11 @@ impl Fair {
     ) {
         for t in told.clone() {
             match t {
-                Told::Placed(top) => tree.below(top).for_each(|n| {
-                    self.meet(&n, lists);
-                    self.link(&n);
-                }),
-                Told::Weighs(root) => {
-                    if let Some(n) = tree.node(root) {
-                        self.link(&n);
-                    }
+                Told::Placed(top) => {
+                    tree.below(top).for_each(|n| self.meet(&n, lists));
+                    self.each(tree.below(top), Self::link);
                 }
+                Told::Weighs(root) => self.each(tree.node(root).into_iter(), Self::link),
                 Told::Left(_) => {}
             }
         }
@@ -108,12 +104,12 @@ impl Fair {
                 (Told::Placed(_), _) | (Told::Left(_), Some(_)) => Some(key),
                 (Told::Left(_), None) => None,
                 (Told::Weighs(_), _) => {
-                    tree.node(key).iter().for_each(|n| self.place(n));
+                    self.each(tree.node(key).into_iter(), Self::place);
                     None
                 }
             };
             if let Some(top) = top.filter(|&top| last != Some(top)) {
-                tree.below(top).for_each(|n| self.place(&n));
+                self.each(tree.below(top), Self::place);
                 last = Some(top);
             }
         }
@@ -134,9 +130,17 @@ impl Fair {
         lists: &mut Vec<Vec<u32>>,
         now: u64,
     ) {
+        // What is gone counts in no share, but is forgotten last: a domain
+        // it leaves empty stays for cells that come to it now.
+        for at in 0..self.cells.ids.len() {
+            let (key, i) = self.cells.ids[at];
+            if !is_there(key) {
+                self.set_link(i as usize, NOWHERE, self.cells[i as usize].weight);
+            }
+        }
         nodes.clone().for_each(|n| self.meet(&n, lists));
-        nodes.clone().for_each(|n| self.link(&n));
-        nodes.clone().for_each(|n| self.place(&n));
+        self.each(nodes.clone(), Self::link);
+        self.each(nodes.clone(), Self::place);
         self.limit(nodes, now);
         self.retain(is_there);
     }
@@ -242,12 +246,31 @@ impl Fair {
         }
     }
 
-    /// The place in the tree of a known cell and its parent.
-    fn link(&mut self, n: &Node) {
-        let Some(i) = self.cells.at(n.key) else {
-            return;
-        };
-        let up = n.parent.and_then(|p| self.cells.at(p));
+    /// Runs `f` on each known cell of `nodes`, with its place: found with no
+    /// search if they come in the order of their identifiers.
+    fn each(&mut self, nodes: impl Iterator<Item = Node>, f: impl Fn(&mut Self, usize, &Node)) {
+        let mut next = 0;
+        for n in nodes {
+            let ids = &self.cells.ids;
+            let at = match ids.get(next) {
+                Some(e) if e.0 == n.key => next,
+                _ => match ids.binary_search_by_key(&n.key, |e| e.0) {
+                    Ok(at) => at,
+                    Err(_) => continue,
+                },
+            };
+            next = at + 1;
+            f(self, ids[at].1 as usize, &n);
+        }
+    }
+
+    /// The place in the tree of the known cell at `i` and its parent.
+    fn link(&mut self, i: usize, n: &Node) {
+        let had = self.cells[i].up as usize;
+        let up = n.parent.and_then(|p| match self.cells.places.get(had) {
+            Some(m) if m.key == p => Some(had),
+            _ => self.cells.at(p),
+        });
         let was = is_even(&self.cells[i]);
         self.cells[i].limited = n.cap_ns.is_some();
         self.uneven = self.uneven + usize::from(was) - usize::from(is_even(&self.cells[i]));
@@ -271,11 +294,9 @@ impl Fair {
         }
     }
 
-    /// Gives a known cell the domain, share and capped nodes of its place.
-    fn place(&mut self, n: &Node) {
-        let Some(i) = self.cells.at(n.key) else {
-            return;
-        };
+    /// Gives the known cell at `i` the domain, share and capped nodes of its
+    /// place.
+    fn place(&mut self, i: usize, n: &Node) {
         let (mut nodes, mut caps) = ([0; DEPTH], 0);
         let share = self.share(i, |node| {
             nodes[caps] = node;
@@ -283,10 +304,11 @@ impl Fair {
         });
         debug_assert!(caps <= self.cells[i].capped.capacity(), "room taken");
         self.set_capped(i, &nodes[..caps]);
-        let (from, d) = (self.cells[i].dom as usize, self.domain_at(n.domain));
-        if from == d {
+        let from = self.cells[i].dom as usize;
+        if self.domains[from].id == n.domain {
             return self.set_share(i, share);
         }
+        let d = self.domain_at(n.domain);
         self.change_domain(i, d, share);
         self.drop_empty(from);
     }

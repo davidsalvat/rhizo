@@ -4,10 +4,9 @@
 //! otherwise by weight, domains then the cells of each, within caps. The
 //! scheduler computes the shares when the tree changes, never when a cell
 //! runs, and only those that change (design D9 of `tree-in-parts`): it is
-//! told the cells that did. It learns the whole tree as cells come to share
-//! by weight, after a walk that promoted some, once there is memory again
-//! for what an end left, and while a root has an exclusive CPU set (design
-//! D17): the CPUs that domain runs on alone, the others running on the rest.
+//! told the cells that did. Some changes still have it learn the whole tree.
+//! The CPUs of a root's exclusive set (design D17) run its domain alone, the
+//! others the rest.
 
 use super::*;
 use rhizo_cap::limits::WEIGHT_DEFAULT;
@@ -672,7 +671,7 @@ impl Host {
     #[cfg(feature = "ktest")]
     fn check_shares(&mut self) {
         let tree = self.tree.get();
-        if tree.len() <= 100 && !tree.is_walked() && !self.learns_all() {
+        if tree.len() <= 100 && !tree.is_walked() {
             let told = self.shared.with(|s| {
                 let f = s.sched.shares().as_ref();
                 f.map_or(Ok(()), |f| f.check(&Cells(tree).all()))

@@ -27,7 +27,7 @@ main (design D8); `sched.rs` is a hotspot.
 - [ ] 3.2c The shares of the CPUs (D6, D9), before 3.2b3: computed without a cost that grows with the tree when a cell comes, goes or moves
   - [x] 3.2c1 Shares beside each other, not of a whole (D9), and no queued cell looked at for one that is not queued; verify `cargo test -p rhizo-sched a_child_of_a_root_changes_no_other_share` and `a_change_looks_at_no_other_domain`, and the counts of switch, spawn and move level with main or better
   - [x] 3.2c2 The host tells what changed (D9); verify a property test against the shares computed from the whole tree, and the counts of spawn, end and move
-  - [ ] 3.2c5 Exclusive CPU sets and the cells a walk promotes by what changes (D9), before 3.2c3; verify the property test with sets, and in the kernel the shares after each part of a walk that promotes
+  - [ ] 3.2c5 What of the tree the scheduler still learns whole, by what changes too, before 3.2c3, with its design in D9 first; verify the property test and in-kernel tests of the shares after each such change
   - [ ] 3.2c3 Below another parent, on use (D9); verify the same property test, and a gated count of a switch by weight at 10 and 100 cells of one domain
   - [ ] 3.2c4 From round robin to weights, and back (D9); verify in-kernel tests that each waiting cell runs within a bounded time while they enter, and that a tree that needs weights only now and then does not have the table built each time
 - [ ] 3.2b3 The step in batches (D2), with what is reserved at its start and what may change between two of them written there first; verify the property test of an end by parts with batches, and the longest batch measured

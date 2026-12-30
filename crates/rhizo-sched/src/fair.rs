@@ -2684,8 +2684,9 @@ mod fair_shares {
         /// A cell ends; those of its children whose bit is set are kept, as
         /// roots or below another cell, with a weight each and maybe a cap.
         End(usize, u32, Option<usize>, u32, Option<u64>),
-        /// The same, without memory to tell the scheduler those kept.
-        EndUntold(usize, u32),
+        /// The same, and the scheduler learns the whole tree later: with
+        /// those that ended taken from it first, or not.
+        EndUntold(usize, u32, bool),
         /// A cell moves with all below it, below another or as a root, which
         /// may take of its old root's weight.
         Move(usize, Option<usize>, Option<u32>),
@@ -2704,7 +2705,8 @@ mod fair_shares {
             4 => (to(), weight(), cap(), 1..4u32).prop_map(|(p, w, c, n)| Turn::Come(p, w, c, n)),
             2 => (cell(), any::<u32>(), to(), weight(), cap())
                 .prop_map(|(c, k, to, w, cap)| Turn::End(c, k, to, w, cap)),
-            1 => (cell(), any::<u32>()).prop_map(|(c, k)| Turn::EndUntold(c, k)),
+            1 => (cell(), any::<u32>(), any::<bool>())
+                .prop_map(|(c, k, first)| Turn::EndUntold(c, k, first)),
             2 => (cell(), to(), proptest::option::of(weight()))
                 .prop_map(|(c, to, w)| Turn::Move(c, to, w)),
             1 => cell().prop_map(Turn::Resume),
@@ -2838,7 +2840,7 @@ mod fair_shares {
                     self.tell(&kept, 0, &told);
                     gone.iter().for_each(|&k| self.s.shares().gone(k));
                 }
-                Turn::EndUntold(at, kept) => {
+                Turn::EndUntold(at, kept, first) => {
                     let Some(top) = self.key(at) else { return };
                     let (kept, gone) = self.end(top, kept);
                     for k in kept {
@@ -2846,8 +2848,10 @@ mod fair_shares {
                         self.put(k, None, n.weight, n.cap_ns);
                     }
                     gone.iter().for_each(|k| _ = self.tree.0.remove(k));
-                    let there = |key| self.tree.0.contains_key(&key);
-                    self.s.shares().keep(self.tree.all(), there);
+                    if first {
+                        let there = |key| self.tree.0.contains_key(&key);
+                        self.s.shares().keep(self.tree.all(), there);
+                    }
                     self.runs(3);
                     self.tree.tell_all(self.s.shares());
                 }
@@ -2918,6 +2922,23 @@ mod fair_shares {
                 prop_assert_eq!(domains.collect::<Vec<_>>(), Vec::from_iter(there));
             }
         }
+    }
+
+    /// A cell that ended counts in nobody's share when the scheduler learns
+    /// the tree without having been told of it.
+    #[test]
+    fn a_tree_learnt_whole_leaves_out_what_ended() {
+        let mut tree = Nodes::of([
+            (1, None, 100),
+            (2, Some(1), 100),
+            (3, Some(2), 100),
+            (4, Some(2), 100),
+        ]);
+        let mut f = Fair::new(1);
+        tree.tell_all(&mut f);
+        tree.0.remove(&4);
+        tree.tell_all(&mut f);
+        assert_eq!(f.check(&tree.all()), Ok(()));
     }
 
     #[test]
