@@ -1,0 +1,255 @@
+//! `rhizo web` driven as its page does it, over HTTP (change
+//! `add-web-chat`).
+
+use super::chat::CHAT_STEP;
+use super::expected;
+use crate::Result;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+/// A `rhizo web`, and a browser that entered by its link.
+struct Page {
+    child: Child,
+    port: u16,
+    /// The headers that prove its session.
+    keys: String,
+    events: Option<BufReader<TcpStream>>,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Page {
+    fn open(rhizo: &Path, state: &Path, words: &[&str]) -> Result<Self> {
+        // One that is free now.
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        let mut child = Command::new(rhizo)
+            .arg("--state")
+            .arg(state)
+            .arg("web")
+            .args(words)
+            .args(["--port", &port.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run `rhizo web`: {e}"))?;
+        let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let mut page = Page {
+            child,
+            port,
+            keys: String::new(),
+            events: None,
+        };
+        let mut line = String::new();
+        let _ = out.read_line(&mut line);
+        // What it says later is not looked at, but it can go on saying it.
+        std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+        let link = format!("http://127.0.0.1:{port}/#");
+        let secret = line
+            .split_once(&link)
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .ok_or_else(|| format!("`rhizo web` printed no link: {line}"))?;
+        let secret = json!({ "secret": secret });
+        let (status, reply) = page.ask("POST", "/enter", &secret)?;
+        let cookie = reply
+            .split_once("Set-Cookie: ")
+            .and_then(|(_, rest)| rest.split(';').next())
+            .ok_or_else(|| format!("the link lets nobody in: {status}"))?;
+        let token = body(&reply)?["token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        page.keys = format!("Cookie: {cookie}\r\nX-Rhizo-Token: {token}\r\n");
+        let (again, _) = page.ask("POST", "/enter", &secret)?;
+        if again != 403 {
+            return Err(format!("the link works twice: {again}"));
+        }
+        page.events = Some(BufReader::new(page.send("GET", "/events", "")?));
+        Ok(page)
+    }
+
+    /// Sends a request; its reply is still to read.
+    fn send(&self, method: &str, path: &str, body: &str) -> Result<TcpStream> {
+        let at = format!("127.0.0.1:{}", self.port);
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\n{}\
+             Content-Length: {}\r\n\r\n{body}",
+            self.keys,
+            body.len()
+        );
+        let mut stream = TcpStream::connect(&at).map_err(|e| format!("no server: {e}"))?;
+        let _ = stream.set_read_timeout(Some(CHAT_STEP));
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("cannot ask {path}: {e}"))?;
+        Ok(stream)
+    }
+
+    /// The status and all of the reply to a request.
+    fn ask(&self, method: &str, path: &str, body: &Value) -> Result<(u16, String)> {
+        let mut reply = String::new();
+        self.send(method, path, &body.to_string())?
+            .read_to_string(&mut reply)
+            .map_err(|e| format!("no reply to {path}: {e}"))?;
+        let status = reply.split(' ').nth(1).and_then(|s| s.parse().ok());
+        Ok((status.unwrap_or_default(), reply))
+    }
+
+    /// Does `command`: what it answers.
+    fn does(&self, command: &Value) -> Result<Value> {
+        match self.ask("POST", "/do", command)? {
+            (200, reply) => body(&reply),
+            (_, reply) => Err(format!("{command} was refused: {reply}")),
+        }
+    }
+
+    /// What is said in the task until `turns` answers ended, as the events
+    /// tell it.
+    fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
+        let events = self.events.as_mut().expect("opened with them");
+        let mut said: Vec<Value> = Vec::new();
+        while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
+            let mut line = String::new();
+            match events.read_line(&mut line) {
+                Ok(n) if n > 0 => {}
+                other => return Err(format!("no more events: {other:?} after {said:?}")),
+            }
+            // The reply's head, and the empty lines of a quiet stream.
+            let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if event["said"]["kind"] == "end" {
+                return Err(format!("the agent ended: {event}"));
+            }
+            // What waits is said again when it is given.
+            if !event["said"].is_null() && event["said"]["kind"] != "waiting" {
+                said.push(event["said"].clone());
+            }
+        }
+        Ok(said)
+    }
+}
+
+/// The JSON after a reply's head.
+fn body(reply: &str) -> Result<Value> {
+    let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    serde_json::from_str(body).map_err(|e| format!("no JSON: {e}: {reply}"))
+}
+
+/// The conversation as `rhizo chat` would print it, turn ends as `=`.
+fn printed(said: &[Value]) -> String {
+    let mut out = String::new();
+    let mut in_args = false;
+    for s in said {
+        let (kind, text) = (&s["kind"], s["text"].as_str().unwrap_or_default());
+        if in_args && kind != "args" {
+            out += "  [tool] ->\n";
+        }
+        in_args = kind == "tool" || kind == "args";
+        out += &match kind.as_str().unwrap_or_default() {
+            "you" => format!("> {text}\n"),
+            "tool" => format!("  [tool] {text}\n"),
+            "args" | "result" => format!("      {text}\n"),
+            "turn" => "=\n".into(),
+            _ => format!("{text}\n"),
+        };
+    }
+    out
+}
+
+/// What makes the fake model name a tool like a turn's end.
+const STRANGE: &str = "Call a strange tool, please";
+
+/// The turn of `said` ends with what it `holds`, and by the agent's own line.
+fn unended(said: &[Value], holds: &str) -> Result {
+    let got = printed(said);
+    let model_ns = said.last().and_then(|s| s["model_ns"].as_u64());
+    match got.ends_with(holds) && model_ns.is_some_and(|ns| ns > 1) {
+        true => Ok(()),
+        false => Err(format!("the model's words ended a turn: {got}")),
+    }
+}
+
+/// A conversation through the page's server (spec `web-chat`, "A page for
+/// conversations"): the recorded messages answered as in the terminal, a
+/// message sent in a turn given at its end, a model whose words look like a
+/// turn's end ending none, and the cell left as it is when the server ends.
+/// Returns the cells it leaves.
+pub(super) fn a_page_talks_to_an_agent(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ps: &dyn Fn() -> Result<String>,
+) -> Result<Vec<String>> {
+    let before = ps()?;
+    let mut page = Page::open(rhizo, state, &["--llm", llm, "--model", "fake"])?;
+    let messages = &expected::CHAT_MESSAGES[..2];
+    let new = page.does(&json!({ "do": "new", "text": messages[0] }))?;
+    let task = &new["task"];
+    page.does(&json!({ "do": "say", "task": task, "text": messages[1] }))?;
+    let mut all = page.said(2)?;
+    let third = format!("> {}", expected::CHAT_MESSAGES[2]);
+    let recorded = expected::CHAT_TRANSCRIPT.split(&third).next().unwrap_or("");
+    let got = printed(&all);
+    if got.replace("=\n", "") != recorded || !got.contains("=\n> ") || !got.ends_with("=\n") {
+        return Err(format!("not the recorded conversation: {got}"));
+    }
+    for (message, holds) in [
+        (
+            "Say a marker line, please",
+            "before\nturn model_ns=1 agent_ns=1\nafter\n=\n",
+        ),
+        (STRANGE, "=\n"),
+    ] {
+        page.does(&json!({ "do": "say", "task": task, "text": message }))?;
+        let said = page.said(1)?;
+        unended(&said, holds)?;
+        all.extend(said);
+    }
+    let (_, reply) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+    if body(&reply)?["said"] != json!(all) {
+        return Err(format!("`/task` is not what the events told: {reply}"));
+    }
+    for (command, status) in [
+        (json!({ "do": "say", "task": 99, "text": "hi" }), 404),
+        (json!({ "do": "kill", "task": task }), 400),
+        (json!({ "do": "new", "text": " " }), 409),
+    ] {
+        let (got, _) = page.ask("POST", "/do", &command)?;
+        if got != status {
+            return Err(format!("{command} gives {got}, not {status}"));
+        }
+    }
+    drop(page);
+    // Not their module children, which end with them.
+    let agents = || -> Result<Vec<String>> {
+        let now = ps()?;
+        let new =
+            |l: &&str| l.contains(" running ") && !l.ends_with(" python") && !before.contains(l);
+        let ids = now.lines().filter(new).filter_map(|l| l.split(' ').next());
+        Ok(ids.map(String::from).collect())
+    };
+    let [cell] = &agents()?[..] else {
+        return Err(format!("not the agent's cell alone goes on: {}", ps()?));
+    };
+    // Its agent goes on with the conversation, on a page that has none of it.
+    let mut page = Page::open(rhizo, state, &[cell])?;
+    page.does(&json!({ "do": "say", "task": 1, "text": messages[0] }))?;
+    page.said(1)?;
+    drop(page);
+    let words = ["--llm", llm, "--model", "fake", "--agent", "python"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    page.does(&json!({ "do": "new", "text": STRANGE }))?;
+    unended(&page.said(1)?, "=\n")?;
+    agents()
+}
