@@ -924,7 +924,7 @@ index f9bda1d..1bbd86b 100644
      let bytes = snapshot.export(&DirectMap, crc);
      Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")
 diff --git a/kernel/src/tests/threads.rs b/kernel/src/tests/threads.rs
-index 8c5ee7d..1c038b4 100644
+index 8c5ee7d..53b890c 100644
 --- a/kernel/src/tests/threads.rs
 +++ b/kernel/src/tests/threads.rs
 @@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
@@ -950,7 +950,7 @@ index 8c5ee7d..1c038b4 100644
      let copy = host.fork(id, 1).expect("fork")[0];
      let (was, mut least) = (free(), usize::MAX);
      assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
-@@ -255,3 +250,64 @@ fn threads_that_end_take_no_memory_in_a_fork() {
+@@ -255,3 +250,68 @@ fn threads_that_end_take_no_memory_in_a_fork() {
      assert!(took < 512, "the fork took {took} frames");
      assert!(host.kill(id));
  }
@@ -981,9 +981,13 @@ index 8c5ee7d..1c038b4 100644
 +        host.step(); // one step of the first of them
 +        assert!(!host.zeros_marked() || !marks());
 +        assert!(host.drop_template(gone));
++        host.step(); // which finds it gone
++        host.step(); // one step of `first`
++        assert!(!host.zeros_marked() || !marks());
++        assert!(host.suspend(first).is_none(), "a template stays one");
++        let snapshot = host.template_snapshot(first).expect("memory");
 +        host.run(|h| h.zeros_marked());
 +        assert!(host.zeros_marked(), "the run ends once they are");
-+        let snapshot = host.template_snapshot(first).expect("memory");
 +        let loaded = host.load_template(snapshot).expect("memory");
 +        let again = host.spawn_from_template(first, true, false).expect("copy");
 +        assert!(host.freeze(again));

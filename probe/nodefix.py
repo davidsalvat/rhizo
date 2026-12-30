@@ -21,3 +21,26 @@ if v.startswith('probe'):
     k='    Some((cold[ROUNDS / 2], warm[ROUNDS / 2], flips, looked))\n'; assert f.count(k)==1
     f=f.replace(k,'    let _ = (cold[0], warm[0], flips, looked);\n    let [n, longest, all] = [0, 1, 2].map(|i| STEPS[i].load(Ordering::Relaxed));\n    Some(if jit { (froze, first + 1, n, 0) } else { (longest + 1, all + 1, 0, 0) })\n')
     open(R+'/'+W,'w').write(a+f)
+if v=='big':
+    # 100 MiB written, pages with bytes (first line) or zeros (jit line): the freeze, the time until marked, the longest step
+    sub('cells/src/bin/ballast.rs','write_volatile(page as u64 + 1) };\n    }\n    print(b"filled','write_volatile(if arg(3) == Some(b"zero") { 0 } else { page as u64 + 1 }) };\n    }\n    print(b"filled')
+    s=open(R+'/'+W).read(); i=s.index('pub(super) fn node(jit: bool)'); j=s.index('\n}\n',i)
+    f='''pub(super) fn node(jit: bool) -> Option<(u64, u64, u64, u64)> {
+    let mut host = Host::new();
+    let argv: &[&[u8]] = &[b"ballast", b"write", b"100", if jit { b"zero" } else { b"hold" }];
+    let id = host.spawn(test_image("ballast"), argv, true, false).expect("spawn");
+    while host.output(id) != Some(b"filled\\n") {
+        host.step();
+    }
+    let t0 = now_ns();
+    assert!(host.freeze(id));
+    let t1 = now_ns();
+    let mut longest = 0;
+    while !host.zeros_marked() {
+        let t = now_ns();
+        host.step();
+        longest = longest.max(now_ns() - t);
+    }
+    let all = now_ns() - t1;
+    Some((t1 - t0, all, longest, longest))'''
+    open(R+'/'+W,'w').write(s[:i]+f+s[j:])

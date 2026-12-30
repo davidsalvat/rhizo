@@ -28,7 +28,7 @@ jobs:
           s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
           P
           }
-          for v in 919be2f.bench ac11ff2.bench ac11ff2.marks ac11ff2.nomark ac11ff2.busy ac11ff2.probe ac11ff2.probebusy; do c=${v%.*}; o=${v#*.};
+          for v in ac11ff2.big; do c=${v%.*}; o=${v#*.};
             (cd ../T && git checkout -q -f $c && git clean -qfd)
             [ $o = bench ] || (cd ../T && git apply --index "$GITHUB_WORKSPACE/probe/marks.diff")
             python3 probe/nodefix.py ../T $o; fix
@@ -36,7 +36,7 @@ jobs:
             cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$v"; echo "$v $(sha256sum "out/$v" | cut -c1-12) $SECONDS"
           done
           cp ../T/target/debug/xtask out/xt
-          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 8
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 2
       - uses: actions/upload-artifact@v4
         with:
           name: nodeb-out
@@ -50,7 +50,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        n: [1, 2, 3, 4, 5]
+        n: [1, 2, 3, 4]
     steps:
       - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"; grep -qE '6975P-C|EPYC' /proc/cpuinfo && echo go=1 >> "$GITHUB_ENV" || true
       - uses: actions/checkout@v4
@@ -68,10 +68,7 @@ jobs:
           sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T d7485ea; mkdir res
           grep -m1 'model name' /proc/cpuinfo > host.txt; all=($(ls out | grep -v xt))
           export RHIZO_NODE=1
-          all=(919be2f.bench ac11ff2.bench ac11ff2.marks ac11ff2.nomark ac11ff2.busy ac11ff2.probe ac11ff2.probebusy)
-          for i in $(seq 40); do for j in 0 1 2 3 4 5 6; do
-              [ $j -gt 4 ] && [ $i -gt 5 ] && continue
-              k=${all[$j]}; [ $j -gt 4 ] || k=${all[$(( (j * (i % 2 ? 1 : 4) + i) % 5 ))]}
+          for i in $(seq 9); do for j in 0; do k=ac11ff2.big
               [ $SECONDS -gt 1800 ] && continue
               (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload node --vmm qemu-microvm --accel kvm --output "$GITHUB_WORKSPACE/res/$k-$i.json") > one.log 2>&1 || { echo "$k $i"; tail -5 one.log; }
           done; echo "$i $SECONDS"; done
