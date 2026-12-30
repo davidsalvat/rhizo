@@ -1808,6 +1808,38 @@ fn child_each_wake() -> i32 {
     }
 }
 
+/// Mode `busy KIND N`: asks for `N` children that spin, `KIND` being `copy`,
+/// `program`, `template` or `module`, then prints `busy` and sleeps.
+fn busy() -> i32 {
+    let k = kernel_now();
+    let kind = rhizo_cells::arg(2).unwrap_or_default();
+    for i in 0..rhizo_cells::arg(3).map_or(0, rhizo_cells::number) {
+        let label = [b'b', b'0' + i as u8];
+        let mut p = Payload::new();
+        match kind {
+            b"copy" => _ = p.u8(0),
+            b"program" => _ = p.u8(2).bytes(b"/spin").u32(1).bytes(b"/spin"),
+            b"template" => _ = p.u8(1).bytes(b"tpl"),
+            _ => p = add(b"busy", b"", &label),
+        }
+        if kind != b"module" {
+            child(&mut p, &label, 4, 0, false, false, false);
+        }
+        send(k, if kind == b"module" { ADD } else { SPAWN }, p.get(), &[]);
+        let (n, buf, _, _) = reply_frame(k);
+        if n <= 0 {
+            loop {
+                core::hint::spin_loop(); // the copy
+            }
+        }
+        check(errno_of(&buf) == 0, "a child");
+    }
+    print(b"busy\n");
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+}
+
 /// Mode `full-lockfile`.
 fn full_lockfile() -> i32 {
     let k = open_kernel();
@@ -1903,6 +1935,7 @@ fn main() -> i32 {
         Some(b"programs") => programs(),
         Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
+        Some(b"busy") => busy(),
         Some(b"files") => files(),
         Some(b"requester") => requester(),
         Some(b"delegator") => delegator(),
