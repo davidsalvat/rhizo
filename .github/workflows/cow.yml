@@ -26,7 +26,10 @@ jobs:
           qemu: qemu-system-x86
       - run: |
           sudo chmod 666 /dev/kvm; { grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu; cat /sys/kernel/mm/transparent_hugepage/enabled; } > host.txt
-          COW_MINUTES=8 cargo xtask --arch x86_64 bench --cells-only --accel kvm --output x.json > cow.txt 2>&1 || true
+          go() { echo "== $1"; COW_MINUTES=1 cargo xtask --arch x86_64 bench --cells-only --accel kvm --output x.json 2>&1; grep -E 'AnonHuge|MemFree|^Cached' /proc/meminfo; }
+          T=/sys/kernel/mm/transparent_hugepage/enabled
+          { go plain; echo never | sudo tee $T; go never; echo madvise | sudo tee $T; go plain
+            for i in $(seq 40); do head -c 512M /dev/zero > /tmp/f$i || break; done; go cache; rm -f /tmp/f*; go plain; } > cow.txt 2>&1 || true
           grep -c '^C ' cow.txt || { tail -30 cow.txt; exit 1; }
       - if: always()
         uses: actions/upload-artifact@v4
