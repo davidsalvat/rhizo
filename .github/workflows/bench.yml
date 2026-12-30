@@ -8,7 +8,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BUILDS: a:f057b34660310d4410d8b69edbd997b43a7da31b b:3ab774827b57a04e53fe35e18f275e2230d07e5f aw:f057b34660310d4410d8b69edbd997b43a7da31b bw:3ab774827b57a04e53fe35e18f275e2230d07e5f
+  BUILDS: a:48de1cb8529cf8d189c7dfefeb3b17f4397d289c b:c09c871c2d6630abff84e3a59829dd660ccc51fb aw:48de1cb8529cf8d189c7dfefeb3b17f4397d289c bw:c09c871c2d6630abff84e3a59829dd660ccc51fb
 
 jobs:
   times:
@@ -36,6 +36,7 @@ jobs:
             name="${b%%:*}"
             git worktree add -q "../$name" "${b#*:}"
             if [ -d target/cpython ]; then mkdir -p "../$name/target"; cp -r target/cpython "../$name/target/"; fi
+            (cd "../$name" && python3 "$here/probe/nofill.py")
             case "$name" in *w) (cd "../$name" && python3 "$here/probe/weigh.py");; esac
           done
           order=($BUILDS)
