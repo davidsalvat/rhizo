@@ -257,6 +257,22 @@ fn every_reply_has_the_policy() {
     }
 }
 
+/// Every file the build made is served, and no other.
+#[test]
+fn the_whole_page_is_served() {
+    let dist = concat!(env!("CARGO_MANIFEST_DIR"), "/page/dist");
+    let built = std::fs::read_dir(dist).unwrap();
+    let mut built: Vec<_> = built
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    built.sort();
+    let mut served: Vec<_> = PAGE.iter().map(|(at, ..)| &at[1..]).collect();
+    served.sort();
+    assert_eq!(served[0], "", "the page itself");
+    served[0] = "index.html";
+    assert_eq!(built, served);
+}
+
 /// The bounds of a head and of a body: what fits is taken, one byte more
 /// is not.
 #[test]
