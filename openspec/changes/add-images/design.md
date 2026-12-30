@@ -500,6 +500,9 @@ whoever can read it as the operator can also use what the operator logs in to.
 They are read by the parent of D4's child, never by the child. They go to the
 registry they were given for and to the token service it names over verified
 TLS, which can be another host, as Docker's is; to no host either sends on to.
+That TLS has no post-quantum key exchange: package files are public and checked
+by their hashes, but a login recorded today could be read by whoever breaks the
+exchange one day, so it is to be a token that can only pull and can be changed.
 `~/.docker/config.json` is not read: it can name programs to run.
 
 A registry may send the host on to any `https://` address, and name any as its
