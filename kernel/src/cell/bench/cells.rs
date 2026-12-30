@@ -857,6 +857,35 @@ pub(super) fn switch_domains_ns() -> u64 {
     rounds[2]
 }
 
+/// [`switch_domains_ns`] among 1,000 domains that all have work (change
+/// `pick-domains-from-a-tree`).
+pub(super) fn switch_1k_domains_ns() -> u64 {
+    const DOMAINS: u32 = 1000;
+    const TURNS: u32 = 4 * DOMAINS;
+    let mut host = Host::new();
+    let mut spawn = |name: &'static str| {
+        host.spawn(test_image(name), &[name.as_bytes()], false, false)
+            .expect("spawn")
+    };
+    let (first, idle) = (spawn("yielder"), spawn("idle"));
+    (1..DOMAINS).for_each(|_| _ = spawn("yielder"));
+    bounded(&mut host, first, 1);
+    host.adopt(idle, first, child_spec(), rhizo_cap::Actor::Host)
+        .expect("placed");
+    // A round first: every cell started, the domains in order.
+    let mut turns = |n| {
+        let mut left = n;
+        host.run(|_| {
+            left -= 1;
+            left == 0
+        });
+    };
+    turns(DOMAINS);
+    let t0 = bench_clock();
+    turns(TURNS);
+    bench_ns(bench_clock() - t0).unwrap_or(0) / u64::from(TURNS)
+}
+
 /// The share of one CPU a domain of one spinning cell gets next to a
 /// domain of 16, with equal weights, over 1 s, in percent (design D23 of
 /// `add-cell-hierarchy`): 50 when domains share by weight, 6 by round
