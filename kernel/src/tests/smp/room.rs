@@ -4,7 +4,7 @@ use super::*;
 
 /// Asks for `bytes` for a copy; 1 if they were set aside.
 pub(super) fn ask(bytes: u64) -> u64 {
-    memory::set_aside(bytes, 0, 0).into()
+    memory::set_aside(bytes, 0, 0, 0).into()
 }
 
 /// Lets go of what this CPU set aside, if anything.
@@ -113,7 +113,7 @@ pub(super) fn hold_within(_: u64) -> u64 {
     const QUEUE: u64 = 4;
     let before = memory::RESERVE.frames();
     let is = |more: u64| memory::RESERVE.frames() == before + more;
-    let ask = |frames: u64| memory::set_aside(frames * FRAME_SIZE, 0, 0);
+    let ask = |frames: u64| memory::set_aside(frames * FRAME_SIZE, 0, 0, 0);
     let free = memory::free_for_cells();
     let mut right = ask(COPY) && is(COPY);
     // What the copy holds is not there for the queue to take.
@@ -139,6 +139,68 @@ pub(super) fn memory_set_aside_within_a_copy() {
     assert_eq!(hold_within(0), 0);
     for cpu in 1..crate::smp::count() {
         crate::smp::post(cpu, hold_within, 0);
+        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
+    }
+}
+
+/// Holds memory for a cell with a limit, some of it the cell's own part, with
+/// other requests beside it and within it. How many of the steps went wrong:
+/// what is held counts for cells without a limit throughout, as ever, and the
+/// own part is not promised twice, nor taken off what is once it is over.
+pub(super) fn hold_own_part(_: u64) -> u64 {
+    const LIMIT: u64 = 64;
+    const OWN: u64 = 16;
+    const MORE: u64 = 4;
+    const HALF: i64 = OWN as i64 / 2;
+    const REST: i64 = 2 * MORE as i64;
+    const HELD: i64 = REST + OWN as i64;
+    // What the limit of a cell sets aside.
+    let cell = Meter::new(0, LIMIT);
+    let reserve = || (memory::RESERVE.frames(), memory::RESERVE.promised());
+    let (before, free) = (reserve(), memory::free_for_cells());
+    let mut wrong = 0;
+    let mut is = |held: i64, promised: i64| {
+        let frames = before.0.saturating_add_signed(held);
+        let promise = before.1.saturating_add_signed(promised);
+        // A cell without a limit is refused what is held.
+        let more = free.saturating_add_signed(1 - held);
+        let refused = !memory::cell_may_hold(more * FRAME_SIZE, 0);
+        wrong += u64::from(reserve() != (frames, promise) || !refused);
+    };
+    let ask = |rest: u64, own: u64, kept: u64| {
+        memory::set_aside(rest * FRAME_SIZE, own * FRAME_SIZE, kept * FRAME_SIZE, 0)
+    };
+    let mut asked = ask(MORE, OWN, MORE);
+    is(HELD, REST);
+    memory::beside(|| {
+        asked &= ask(0, OWN, 0);
+        is(HELD + OWN as i64, REST);
+        memory::release_aside();
+    });
+    is(HELD, REST);
+    asked &= !memory::set_aside_within(|| ask(free, OWN, 0));
+    is(HELD, REST);
+    asked &= memory::set_aside_within(|| ask(0, OWN, 0));
+    is(HELD + OWN as i64, REST);
+    memory::release_within();
+    is(HELD, REST);
+    // The cell counts half of it: that is promised to it no more.
+    let counted = cell.charge_own(OWN / 2 * FRAME_SIZE, OWN);
+    asked &= counted == Some(OWN / 2);
+    memory::own_counted(OWN / 2);
+    is(HELD - HALF, REST);
+    memory::release_aside();
+    is(-HALF, -HALF);
+    cell.credit(OWN / 2 * FRAME_SIZE);
+    is(0, 0);
+    wrong + u64::from(!asked)
+}
+
+/// Spec `cells`, "A cell's own part counts once": on each CPU in turn.
+pub(super) fn a_cells_own_part_is_promised_once() {
+    assert_eq!(hold_own_part(0), 0);
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, hold_own_part, 0);
         assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
     }
 }

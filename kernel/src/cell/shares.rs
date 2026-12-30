@@ -506,12 +506,14 @@ impl Host {
             weight: n.weight().into(),
             cap_ns: cap_ns(tree.standing(n).cpu_max),
         }));
+        let mut caps = false;
         shares.extend(nodes().enumerate().map(|(i, n)| {
             let mut capped = lists.pop().unwrap_or_default();
             let share = flat.place(i, &mut capped);
             let root = n.is_root().then(|| n.weight().into());
             let at = tree.standing(n);
             let cap = cap_ns(at.cpu_max);
+            caps |= cap.is_some();
             (n.id(), at.domain, root, share, capped, cap)
         }));
         let now = now_ns();
@@ -529,8 +531,10 @@ impl Host {
                 f.set_cell(*id, *domain, *share, core::mem::take(capped));
             }
             // After the cells: those that left a stop note the end it had.
-            for (id, .., cap) in shares {
-                f.set_cap(id, cap, now);
+            if caps || f.has_caps() {
+                for (id, .., cap) in shares {
+                    f.set_cap(id, cap, now);
+                }
             }
             // Last, so that the domains made ready for new cells stay.
             f.retain(|id| flat.at(id).is_some());

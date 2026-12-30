@@ -883,6 +883,27 @@ impl Meter {
         }
     }
 
+    /// [`charge`](Self::charge) of `bytes` for which `own` frames of what the
+    /// limit leaves are [held](Reserve::with_own): those counted are no
+    /// longer held so, in the same change of the [`RESERVE`]. Returns how many
+    /// those are; `None`, counting nothing, past the limit.
+    pub fn charge_own(&self, bytes: u64, own: u64) -> Option<u64> {
+        let heap = self.heap.get();
+        let more = heap.checked_add(bytes)?;
+        let frames = more.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
+        let used = self.used().checked_add(frames)?;
+        if used > self.cap.get() {
+            return None;
+        }
+        let was = self.held();
+        self.heap.set(more);
+        self.used.set(used);
+        let less = was - self.held();
+        let own = less.min(own);
+        RESERVE.add(-Reserve::with_own(less, own));
+        Some(own)
+    }
+
     /// Bytes counted for its queues.
     pub fn queues(&self) -> u64 {
         self.queues.get()
@@ -1031,6 +1052,22 @@ impl Reserve {
     /// cell's reservation), until [`release`](Self::release).
     pub fn hold(&self, frames: u64) {
         self.shift(0, frames);
+    }
+
+    /// The change to [`add`](Self::add) for a holder of `frames`, `own` of
+    /// them set aside for a cell already: they are
+    /// [promised](Self::promised) once. Taken off again, as it is or in
+    /// parts, it gives them back.
+    #[inline(always)]
+    pub const fn with_own(frames: u64, own: u64) -> i64 {
+        frames as i64 + Self::marked(own as i64)
+    }
+
+    /// The frames and those of a cell's own of a [`with_own`](Self::with_own).
+    #[inline(always)]
+    pub const fn held_and_own(held: i64) -> (u64, u64) {
+        let frames = held & ((1 << Self::QUEUED_AT) - 1);
+        (frames as u64, (held >> Self::QUEUED_AT) as u64)
     }
 
     /// Gives back `frames` set aside by [`hold`](Self::hold).
@@ -1322,6 +1359,10 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
 
     fn charge(&mut self, bytes: u64) -> bool {
         self.meter.charge(bytes)
+    }
+
+    fn charge_own(&mut self, bytes: u64, own: u64) -> Option<u64> {
+        self.meter.charge_own(bytes, own)
     }
 
     fn credit(&mut self, bytes: u64) {
@@ -1728,6 +1769,31 @@ mod tests {
         RESERVE.hold(7);
         assert_eq!(RESERVE.frames(), 7);
         RESERVE.release(7);
+        assert_eq!(RESERVE.frames(), 0);
+    }
+
+    /// What a cell holds out of what its limit leaves is promised to it once,
+    /// before it counts it and after.
+    #[test]
+    fn a_cells_own_part_is_promised_once() {
+        let _serial = serial();
+        let used = Meter::new(0, 8);
+        RESERVE.add(Reserve::with_own(6, 5));
+        assert_eq!(Reserve::held_and_own(Reserve::with_own(6, 5)), (6, 5));
+        assert_eq!((RESERVE.frames(), RESERVE.promised()), (8 + 6, 8 + 1));
+        // Three frames counted are held as before, but not by the limit.
+        assert_eq!(used.charge_own(2 * FRAME_SIZE + 1, 5), Some(3));
+        assert_eq!((RESERVE.frames(), RESERVE.promised()), (5 + 6, 5 + 4));
+        // Within a frame counted already nothing changes.
+        assert_eq!(used.charge_own(1, 2), Some(0));
+        // It may count more than what it holds as its own.
+        assert_eq!(used.charge_own(3 * FRAME_SIZE, 2), Some(2));
+        assert_eq!((RESERVE.frames(), RESERVE.promised()), (2 + 6, 2 + 6));
+        assert_eq!(used.charge_own(3 * FRAME_SIZE, 0), None);
+        assert_eq!((used.used(), RESERVE.frames()), (6, 2 + 6));
+        RESERVE.add(-Reserve::with_own(6, 0));
+        assert_eq!((RESERVE.frames(), RESERVE.promised()), (2, 2));
+        drop(used);
         assert_eq!(RESERVE.frames(), 0);
     }
 
