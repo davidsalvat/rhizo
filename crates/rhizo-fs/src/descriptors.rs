@@ -66,7 +66,7 @@ impl Tables {
     pub(super) fn new_fd(&mut self, desc: u32, min: Fd, cloexec: bool) -> Result<Fd> {
         let free = match &mut self.opened {
             Some(opened) => Some(free_slot(&mut opened.free_fds, self.own.fds.len())),
-            None => (min as usize..self.own.fd_limit)
+            None => (min as usize..self.own.fd_limit as usize)
                 .find(|&i| self.own.fds.get(i).is_none_or(Option::is_none)),
         };
         let fd = free.ok_or(Error::TooManyFiles)?;
@@ -165,7 +165,7 @@ impl Tables {
     pub fn dup(&mut self, fd: Fd, min: Fd, exact: bool, cloexec: bool) -> Result<Fd> {
         let d = self.description(fd)?;
         if exact {
-            if min as usize >= self.own.fd_limit {
+            if min >= self.own.fd_limit {
                 return Err(Error::BadFd);
             }
             if min == fd {
