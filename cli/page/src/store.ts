@@ -24,6 +24,9 @@ export const NEW = 0;
 const LOOK = 15_000;
 const RETRY = 1_000;
 
+/** Lines that come within this time, in milliseconds, are drawn together. */
+const SOON = 50;
+
 type Kept = Pick<Storage, "getItem" | "setItem">;
 
 export class Store {
@@ -73,7 +76,7 @@ export class Store {
 
   /** `changed`, once for all the lines that come together. */
   private heard() {
-    this.soon ??= setTimeout(() => this.changed(), 10);
+    this.soon ??= setTimeout(() => this.changed(), SOON);
   }
 
   open(id: number): Open {
@@ -162,6 +165,8 @@ export class Store {
 
   private hear(line: Said) {
     const open = this.open(line.task);
+    // The server keeps it until it is asked for.
+    if (open.asked === "no") return;
     open.talk.add(line);
     open.mine = open.mine.filter((m) => m.n === undefined || !open.talk.has(m.n));
   }
@@ -173,12 +178,16 @@ export class Store {
     open.asked = "now";
     void this.server.task(id).then(
       (said) => {
-        for (const line of said) this.hear(line);
+        // What came meanwhile goes on from it; what is older may have a gap.
+        const since = open.talk.lines().filter((l) => l.n > (said.at(-1)?.n ?? 0));
+        open.talk = new Talk();
+        for (const line of [...said, ...since]) this.hear(line);
         if (open.asked === "now") open.asked = "yes";
         this.changed();
       },
       () => {
         if (open.asked === "now") open.asked = "no";
+        setTimeout(() => this.current === id && this.ask(id), RETRY);
       },
     );
   }

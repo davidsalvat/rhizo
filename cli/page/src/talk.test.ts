@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { recording } from "../dev/serve.ts";
 import type { Said } from "./server.ts";
-import { blocks, Talk, time } from "./talk.ts";
+import { blocks, MOST, Talk, time } from "./talk.ts";
 
 const said = (await recording("conversation"))
   .map(({ event }) => event)
@@ -37,6 +37,23 @@ test("a message that waits is after the answer it waits for", () => {
   const talk = new Talk();
   for (const line of said.slice(0, until)) talk.add(line);
   expect(shown(talk.lines()).at(-1)).toBe("waiting: And run the test ten times.");
+});
+
+test("a cell that prints without end fills no page", () => {
+  const talk = new Talk();
+  const line = (n: number): Said => ({ task: 1, n, kind: "text", text: "x".repeat(1000) });
+  for (let n = 1; n <= 10_000; n++) {
+    talk.add(line(n));
+    // Twice, as `/task` and the events may give it.
+    talk.add(line(n));
+  }
+  const kept = talk.lines();
+  const size = kept.reduce((sum, l) => sum + l.text.length, 0);
+  expect(size).toBeLessThan(MOST);
+  expect(size).toBeGreaterThan(MOST / 2);
+  expect(kept.at(-1)!.n).toBe(10_000);
+  expect(kept[0]!.n).toBe(10_001 - kept.length);
+  expect(talk.cut).toBe(true);
 });
 
 test("times are for people", () => {

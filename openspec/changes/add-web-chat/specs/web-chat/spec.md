@@ -201,7 +201,12 @@ SHALL be shown as text: it SHALL add no element to the page, run nothing and
 cause no request. Control characters and those that reorder text SHALL be
 written out. The page SHALL load nothing from elsewhere, be shown inside no
 other page, and have a content policy that refuses inline script and markup
-made from strings.
+made from strings. It SHALL hold the last 256 KiB of a task at most, and say
+so when there was more.
+
+#### Scenario: A cell that prints without end
+- **WHEN** a cell prints as fast as it can and a message is written to it
+- **THEN** the page takes and sends the message, and says that what was said first is not kept
 
 #### Scenario: A hostile cell
 - **WHEN** a cell prints tags, scripts, event handlers and links, and names its files so, with the page open in a real browser
