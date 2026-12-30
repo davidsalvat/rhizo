@@ -663,6 +663,9 @@ struct Own {
     /// Descriptors the cell may have open (its quota, at most [`FD_MAX`]).
     fd_limit: usize,
     cwd: Ino,
+    /// The working directory when it is in a live view (an index of the
+    /// views' `open`); `cwd` is then the view's mount point.
+    view_cwd: Option<u32>,
     /// The file the cell was started from, held as if open (module
     /// `program`).
     program: Option<Ino>,
@@ -774,6 +777,7 @@ impl Tables {
                 fds: vec![Some((0, false)); 3],
                 fd_limit: FD_MAX,
                 cwd: ROOT,
+                view_cwd: None,
                 program: None,
             },
             inodes: vec![Some(Arc::new(root))],

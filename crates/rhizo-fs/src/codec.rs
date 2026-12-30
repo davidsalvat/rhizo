@@ -679,7 +679,7 @@ impl Tables {
             }
         }
         out.extend_from_slice(&self.input.unwrap_or(u32::MAX).to_le_bytes());
-        if let Some(r) = self.reopened(self.views().and_then(|v| v.cwd), None) {
+        if let Some(r) = self.reopened(self.own.view_cwd, None) {
             encode_reopen(out, &r);
         }
     }
@@ -985,6 +985,7 @@ impl Tables {
                 fds,
                 fd_limit: FD_MAX,
                 cwd,
+                view_cwd: None,
                 program: None,
             },
             used,
