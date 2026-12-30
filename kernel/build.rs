@@ -91,6 +91,8 @@ fn embed_cells() {
     // `RHIZO_CPYTHON_SRC`), and the files of the dynamically linked
     // programs; an empty image means "not built".
     names.extend(OPTIONAL.iter().map(|n| n.to_string()));
+    // The chat agent, a crate of its own.
+    names.push("chat".into());
     names.sort();
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo");
@@ -105,7 +107,7 @@ fn embed_cells() {
          pub fn find_image(name: &[u8]) -> Option<&'static [u8]> {\n    Some(match name {\n",
     );
     let ktest = std::env::var_os("CARGO_FEATURE_KTEST").is_some();
-    // The static chat agent (800 KiB) only in the control kernel, which
+    // The static chat agent (470 KiB) only in the control kernel, which
     // `rhizo chat` starts it in (change `add-cell-modules`).
     let control = std::env::var_os("CARGO_FEATURE_CONTROL").is_some();
     let bench = std::env::var_os("CARGO_FEATURE_BENCH_CELL").is_some();

@@ -143,7 +143,7 @@ fn python_module(vm: &mut Vm) -> Result {
     Ok(())
 }
 
-/// Starts the static chat agent (`cells/c/chat.c`) against the model at
+/// Starts the static chat agent (`cells/chat`) against the model at
 /// `url`, with the module policy and limits `rhizo chat` gives it, and
 /// watches it until it is ready; module `python` must be loaded.
 fn static_agent(vm: &mut Vm, url: &str, partial: &mut Vec<u8>) -> Result<u32> {
