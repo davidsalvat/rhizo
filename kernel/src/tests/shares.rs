@@ -1617,11 +1617,7 @@ impl Full {
             DirectMap.write_u64(frame, taken);
             taken = frame;
         }
-        while !reserve
-            && let Some(frame) =
-                memory::with_frames(|f| (f.free_frames() > FEW).then(|| f.alloc()).flatten())
-                    .flatten()
-        {
+        while !reserve && let Some(frame) = memory::take_by_hand(FEW) {
             DirectMap.write_u64(frame, taken);
             taken = frame;
         }
@@ -1631,7 +1627,7 @@ impl Full {
     pub(super) fn free(mut self) {
         while self.0 != u64::MAX {
             let next = DirectMap.read_u64(self.0);
-            memory::with_frames(|f| f.free_contiguous(self.0, 1));
+            memory::give_by_hand(self.0);
             self.0 = next;
         }
     }

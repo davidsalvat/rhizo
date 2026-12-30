@@ -280,14 +280,14 @@ fn a_resume_refused_leaves_the_save_and_the_cell() {
     // No frame is left for its page tables; each names the one before.
     let mut taken = u64::MAX;
     crate::heap::trim();
-    while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {
+    while let Some(frame) = memory::take_by_hand(0) {
         DirectMap.write_u64(frame, taken);
         taken = frame;
     }
     let refused = host.resume(own, Resume::Lazy, true, false);
     while taken != u64::MAX {
         let next = DirectMap.read_u64(taken);
-        memory::with_frames(|f| f.free_contiguous(taken, 1));
+        memory::give_by_hand(taken);
         taken = next;
     }
     let own = refused.expect_err("no frame for its tables");

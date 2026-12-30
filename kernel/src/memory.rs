@@ -684,8 +684,40 @@ static PAST: AtomicU64 = AtomicU64::new(0);
 /// many of the frames set aside for cells are no longer free.
 #[cfg(feature = "ktest")]
 pub fn look_past(f: &FrameAllocator<'_>) {
-    let there = f.free_frames() as u64 + IN_FLIGHT.load(Ordering::Acquire);
+    let there = f.free_frames() as u64
+        + IN_FLIGHT.load(Ordering::Acquire)
+        + BY_HAND.load(Ordering::Relaxed);
     PAST.fetch_max(RESERVE.promised().saturating_sub(there), Ordering::Relaxed);
+}
+
+/// Frames set aside for cells that a test has taken by hand.
+#[cfg(feature = "ktest")]
+static BY_HAND: AtomicU64 = AtomicU64::new(0);
+
+/// Takes a frame for a test that leaves the kernel short of memory, whoever
+/// it is set aside for, if more than `keep` are free. [`look_past`] looks for
+/// what the kernel does then, not the test.
+#[cfg(feature = "ktest")]
+pub fn take_by_hand(keep: usize) -> Option<u64> {
+    with_frames(|f| {
+        let frame = (f.free_frames() > keep).then(|| f.alloc()).flatten()?;
+        let there = f.free_frames() as u64 + BY_HAND.load(Ordering::Relaxed);
+        if there < RESERVE.promised() {
+            BY_HAND.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(frame)
+    })
+    .flatten()
+}
+
+/// Gives a frame of [`take_by_hand`] back, the last taken first.
+#[cfg(feature = "ktest")]
+pub fn give_by_hand(frame: u64) {
+    with_frames(|f| {
+        f.free_contiguous(frame, 1);
+        let taken = BY_HAND.load(Ordering::Relaxed);
+        BY_HAND.store(taken.saturating_sub(1), Ordering::Relaxed);
+    });
 }
 
 /// Takes the most the heap was past the kernel's reserve since the last call.
