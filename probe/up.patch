@@ -1,8 +1,8 @@
 diff --git a/kernel/src/arch/x86_64/mem.rs b/kernel/src/arch/x86_64/mem.rs
-index 1d909e4..fa2962a 100644
+index 1d909e4..0b03b49 100644
 --- a/kernel/src/arch/x86_64/mem.rs
 +++ b/kernel/src/arch/x86_64/mem.rs
-@@ -130,3 +130,60 @@ pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
+@@ -130,3 +130,65 @@ pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
      }
      !c
  }
@@ -12,8 +12,13 @@ index 1d909e4..fa2962a 100644
 +// source, by `rep movsq` with the direction flag set: a word at a time on
 +// every CPU, and slow to start. Lists kept in order shift their entries that
 +// way. This one copies them 64 bytes per loop through general registers (the
-+// kernel is built soft-float), four words loaded before any is
-+// stored. The other direction is `memcpy`'s, which copies from the front.
++// kernel is built soft-float). The other direction is `memcpy`'s, which copies
++// from the front.
++//
++// SAFETY: it keeps `memmove`'s contract for the caller's two ranges: it reads
++// and writes inside them only, returns the destination, and uses caller-saved
++// registers alone. Each group of words is loaded before any of it is stored,
++// and what is loaded later lies below everything stored.
 +core::arch::global_asm!(
 +    r#"
 +    .section .text.memmove, "ax", @progbits

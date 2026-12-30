@@ -1,0 +1,83 @@
+name: upo
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/upo]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          set -e
+          mkdir out; git worktree add -f ../T ba20de4; mkdir -p ../T/target; cp -r target/tools target/cpython ../T/target/ 2>/dev/null || true
+          fix() { python3 - <<'P'
+          p='../T/xtask/src/lib.rs'; s=open(p).read()
+          a='build_kernel(Profile::from_args(rest), &[])'; assert s.count(a)==1; s=s.replace(a,'build_kernel(Profile::from_args(rest), &["bench-cell"])')
+          a='pub fn build_kernel(profile: Profile, features: &[&str]) -> Result<PathBuf> {\n'; assert s.count(a)==1
+          s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
+          P
+          }
+          for k in old new; do for o in 0 1 2 3 4; do
+            (cd ../T && git checkout -q -f ba20de4 && git clean -qfd); fix
+            [ $k = old ] || (cd ../T && git apply "$GITHUB_WORKSPACE/probe/up.patch")
+            [ $o = 0 ] || python3 probe/shuffle.py ../T $o
+            (cd ../T && CARGO_TARGET_DIR=$PWD/target cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$k.$o"; echo "$k.$o $(sha256sum "out/$k.$o" | cut -c1-12) $SECONDS"
+          done; done
+          cp ../T/target/debug/xtask out/xt
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" = 11
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upo-out
+          path: out
+          retention-days: 7
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"; { grep -q 6975P-C /proc/cpuinfo || [ ${{ matrix.n }} = 1 ]; } && echo go=1 >> "$GITHUB_ENV" || true
+      - uses: actions/checkout@v4
+        if: env.go
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: env.go
+        with:
+          name: upo-out
+          path: out
+      - if: env.go
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T ba20de4; mkdir res
+          grep -m1 'model name' /proc/cpuinfo > host.txt; all=(old.0 new.0 old.1 new.1 old.2 new.2 old.3 new.3 old.4 new.4)
+          for i in $(seq 40); do for j in $(seq 0 9); do
+              k=${all[$(( (j * (i % 2 ? 1 : 9) + i * 3) % 10 ))]}
+              [ $SECONDS -gt 3900 ] && continue
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload server --vmm qemu-microvm --accel kvm --output "$GITHUB_WORKSPACE/res/$k-$i.json") > one.log 2>&1 || { echo "$k $i"; tail -5 one.log; }
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload server --vmm qemu-q35 --accel kvm --output "$GITHUB_WORKSPACE/res/$k-q$i.json") > one.log 2>&1 || true
+          done; echo "$i $SECONDS"; done
+          ls res | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always() && env.go
+        with:
+          name: upo-${{ matrix.n }}
+          path: |
+            host.txt
+            res
+            one.log
+          retention-days: 7
