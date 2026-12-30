@@ -36,7 +36,7 @@ pub(crate) fn socket_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M,
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
 ) -> Result<(Handle, Family, Type), i64> {
-    let h = cx.fs.socket(fd as u32).map_err(err)?;
+    let h = cx.fs.look(|t| t.socket(fd as u32)).map_err(err)?;
     let (family, ty) = cx.net.net().kind(h).map_err(net_err)?;
     Ok((h, family, ty))
 }
@@ -182,7 +182,7 @@ pub(crate) fn socket_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     nonblock: bool,
     cloexec: bool,
 ) -> rhizo_fs::Result<rhizo_fs::Fd> {
-    let fd = cx.fs.socket_fd(h, nonblock, cloexec)?;
+    let fd = cx.fs.on(|t| t.socket_fd(h, nonblock, cloexec))?;
     cx.net.net().limit_closing(cx.fs.sockets_left());
     Ok(fd)
 }
@@ -303,7 +303,7 @@ fn close_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     fd: i64,
 ) {
     let before = cx.held();
-    let _ = cx.fs.close(fd as u32); // copies nothing: it is new
+    let _ = cx.fs.on(|t| t.close(fd as u32)); // copies nothing: it is new
     cx.settle(0, before);
 }
 
@@ -347,7 +347,7 @@ fn bind_name<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     path: &[u8],
 ) -> Result<(), i64> {
     let name = cx.net.net().new_name();
-    let made = cx.copying(|cx| cx.fs.bind_name(None, path, name));
+    let made = cx.copying(|cx| cx.fs.on(|t| t.bind_name(None, path, name)));
     made.map_err(|e| match e {
         rhizo_fs::Error::Exists => -EADDRINUSE,
         e => err(e),
@@ -357,7 +357,7 @@ fn bind_name<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
         path: path.to_vec(),
     };
     cx.net.net().bind(h, &addr).map_err(|e| {
-        let _ = cx.fs.unasked(|t| t.unlink(None, path, false)); // made above
+        let _ = cx.fs.on(|t| t.unasked(|t| t.unlink(None, path, false))); // made above
         net_err(e)
     })
 }
@@ -401,7 +401,7 @@ pub(crate) fn accept<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
     let conn = match cx.net.net().accept(h) {
         Ok(conn) => conn,
         Err(NetError::Again) => {
-            let nonblocking = cx.fs.nonblocking(fd as u32).unwrap_or(true);
+            let nonblocking = cx.fs.look(|t| t.nonblocking(fd as u32)).unwrap_or(true);
             let timeout = cx.net.net().options(h).map_or(0, |o| o.rcv_timeout_ns);
             return would_wait(cx, nonblocking, (timeout != 0).then_some(timeout));
         }
@@ -446,11 +446,11 @@ pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
                 return Ok(crate::packets::connect(cx, cell, fd, h, &path));
             }
             Given::UnixPath(path) => {
-                let name = cx.fs.socket_name(None, &path).map_err(err)?;
+                let name = cx.fs.look(|t| t.socket_name(None, &path)).map_err(err)?;
                 Addr::Unix { name, path }
             }
         };
-        let nonblocking = cx.fs.nonblocking(fd as u32).unwrap_or(false);
+        let nonblocking = cx.fs.look(|t| t.nonblocking(fd as u32)).unwrap_or(false);
         let made = match ty {
             Type::Stream => {
                 with_card(cx, h, Some(&to), |net| net.connect(h, &to)).ok_or(-ENOMEM)?
@@ -572,8 +572,8 @@ pub(crate) fn send_bytes<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     match sent {
         Ok(n) => n as i64,
         Err(NetError::Again) => {
-            let nonblocking =
-                flags & MSG_DONTWAIT != 0 || cx.fs.nonblocking(fd as u32).unwrap_or(true);
+            let nonblocking = flags & MSG_DONTWAIT != 0
+                || cx.fs.look(|t| t.nonblocking(fd as u32)).unwrap_or(true);
             let timeout = cx.net.net().options(h).map_or(0, |o| o.snd_timeout_ns);
             would_wait(cx, nonblocking, (timeout != 0).then_some(timeout))
         }
@@ -668,8 +668,8 @@ fn recv_into<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
             (n as i64, r.from, cut)
         }
         Err(NetError::Again) => {
-            let nonblocking =
-                flags & MSG_DONTWAIT != 0 || cx.fs.nonblocking(fd as u32).unwrap_or(true);
+            let nonblocking = flags & MSG_DONTWAIT != 0
+                || cx.fs.look(|t| t.nonblocking(fd as u32)).unwrap_or(true);
             let timeout = cx.net.net().options(h).map_or(0, |o| o.rcv_timeout_ns);
             (
                 would_wait(cx, nonblocking, (timeout != 0).then_some(timeout)),
@@ -765,7 +765,7 @@ pub(crate) fn sendmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
     }
     let mut run = |cx: &mut Context<'_, F, M, T, A, S>| -> Result<i64, i64> {
         // The descriptor first, as Linux checks it.
-        cx.fs.socket(fd as u32).map_err(err)?;
+        cx.fs.look(|t| t.socket(fd as u32)).map_err(err)?;
         let (hdr, iov) = read_msghdr(cx, msg)?;
         let word = |at: usize| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap_or_default());
         // Handles go over channel endpoints only (design D9 of

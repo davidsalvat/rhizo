@@ -54,10 +54,10 @@ pub(crate) struct Loading {
 }
 
 impl Loading {
-    /// The executable `main` and its interpreter (`PT_INTERP`, from `fs`),
+    /// The executable `main` and its interpreter (`PT_INTERP`, which `open` gives),
     /// with nothing mapped yet.
     pub(crate) fn new<F: EntryFormat>(
-        fs: &Fs,
+        open: impl FnOnce(&[u8]) -> rhizo_fs::Result<HeldFile>,
         main: HeldFile,
         machine: Machine,
         mem: &mut impl PhysicalMemory,
@@ -82,9 +82,7 @@ impl Loading {
         let interp_image = match image.interpreter() {
             None => None,
             Some(path) => {
-                let file = fs
-                    .held_file(None, path)
-                    .map_err(|_| ElfError::BadInterpreter)?;
+                let file = open(path).map_err(|_| ElfError::BadInterpreter)?;
                 interp_head = file.page(0);
                 let image = Image::parse_file(interp_head.bytes(), file.size(), machine);
                 interp = Some(file);
@@ -145,7 +143,8 @@ pub fn exec<F: EntryFormat, M: PhysicalMemory, A: Frames>(
     random: [u8; 16],
 ) -> Result<Cell, ExecError> {
     let main = fs.held_file(None, path).map_err(ExecError::File)?;
-    let mut loading = Loading::new::<F>(fs, main, machine, mem, frames)?;
+    let mut loading =
+        Loading::new::<F>(|path| fs.held_file(None, path), main, machine, mem, frames)?;
     loop {
         match loading.step::<F, _, _>(mem, tlb, frames, pages) {
             Ok(true) => {}
@@ -342,8 +341,14 @@ mod tests {
             let mut cache = PageCache::new();
             let machine = rhizo_cell::elf::Machine::Aarch64;
             let main = fs.held_file(None, b"/prog").unwrap();
-            let mut load =
-                Loading::new::<Aarch64>(&fs, main, machine, &mut mem, &mut frames).unwrap();
+            let mut load = Loading::new::<Aarch64>(
+                |path| fs.held_file(None, path),
+                main,
+                machine,
+                &mut mem,
+                &mut frames,
+            )
+            .unwrap();
             let mut tlb = RecordingTlb::default();
             let mut left = true;
             for _ in 0..cut {

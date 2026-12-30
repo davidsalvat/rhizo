@@ -147,8 +147,10 @@ pub(super) fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
     // A private mapping of `/dev/zero` is anonymous memory.
     let anonymous = flags & MAP_ANONYMOUS != 0
         || flags & MAP_SHARED == 0
-            && cx.fs.kind(fd as u32) == Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero))
-            && cx.fs.status_flags(fd as u32).is_ok_and(|f| f & 3 != 1);
+            && cx.fs.look(|t| {
+                t.kind(fd as u32) == Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero))
+                    && t.status_flags(fd as u32).is_ok_and(|f| f & 3 != 1)
+            });
     if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE == 0 && !anonymous {
         return Turn::Done(-ENODEV); // shared file mappings are not supported
     }
@@ -171,18 +173,21 @@ pub(super) fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
         if !offset.is_multiple_of(FRAME_SIZE) {
             return Turn::Done(-EINVAL);
         }
-        match (cx.fs.kind(fd as u32), cx.fs.status_flags(fd as u32)) {
-            (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return Turn::Done(-EBADF),
-            (Ok(rhizo_fs::Kind::File), Ok(f)) if f & 3 != 1 => {}
-            (Ok(rhizo_fs::Kind::File), _)
-            | (Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero)), _) => {
-                return Turn::Done(-EACCES); // write-only
+        let file = cx.fs.look(|t| {
+            match (t.kind(fd as u32), t.status_flags(fd as u32)) {
+                (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return Err(-EBADF),
+                (Ok(rhizo_fs::Kind::File), Ok(f)) if f & 3 != 1 => {}
+                (Ok(rhizo_fs::Kind::File), _)
+                | (Ok(rhizo_fs::Kind::Device(rhizo_fs::Device::Zero)), _) => {
+                    return Err(-EACCES); // write-only
+                }
+                _ => return Err(-ENODEV),
             }
-            _ => return Turn::Done(-ENODEV),
-        }
-        match cx.fs.file(fd as u32) {
+            t.file(fd as u32).map_err(|e| -e.errno())
+        });
+        match file {
             Ok((ino, _)) => Some((ino, offset / FRAME_SIZE)),
-            Err(e) => return Turn::Done(-e.errno()),
+            Err(e) => return Turn::Done(e),
         }
     };
     let fixed = flags & MAP_FIXED != 0;
@@ -359,7 +364,6 @@ pub(super) fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: 
     let Some((ino, first)) = file else {
         return space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, at, len, flags);
     };
-    let (fs, pages) = (&*cx.fs, &mut *cx.pages);
     let first = first + (at - start) / FRAME_SIZE;
     space::map_frames(
         &cx.pt,
@@ -370,8 +374,8 @@ pub(super) fn map_part<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: 
         len,
         flags,
         &mut |i, mem, frames| {
-            let page = fs.page(ino, first + i).ok()?;
-            pages.frame(&page, mem, frames)
+            let page = cx.fs.look(|t| t.page(ino, first + i)).ok()?;
+            cx.pages.frame(&page, mem, frames)
         },
     )
 }
