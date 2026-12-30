@@ -1,0 +1,65 @@
+diff --git a/kernel/src/arch/x86_64/mem.rs b/kernel/src/arch/x86_64/mem.rs
+index 1d909e4..fa2962a 100644
+--- a/kernel/src/arch/x86_64/mem.rs
++++ b/kernel/src/arch/x86_64/mem.rs
+@@ -130,3 +130,60 @@ pub fn crc32c_on(sum: u32, bytes: &[u8]) -> u32 {
+     }
+     !c
+ }
++
++// The kernel's `memmove` (change `copy-up-in-words`). `compiler_builtins`
++// defines a weak one that copies towards higher addresses, over its own
++// source, by `rep movsq` with the direction flag set: a word at a time on
++// every CPU, and slow to start. Lists kept in order shift their entries that
++// way. This one copies them 64 bytes per loop through general registers (the
++// kernel is built soft-float), four words loaded before any is
++// stored. The other direction is `memcpy`'s, which copies from the front.
++core::arch::global_asm!(
++    r#"
++    .section .text.memmove, "ax", @progbits
++    .p2align 4
++    .global memmove
++    .type memmove, @function
++memmove:
++    // rdi: destination, rsi: source, rdx: length left, copied from its end.
++    mov     rax, rdi
++    sub     rax, rsi
++    cmp     rax, rdx
++    jae     memcpy                  // it does not start inside the source
++    mov     rax, rdi
++    sub     rdx, 64
++    jb      3f
++2:  mov     rcx, [rsi + rdx + 56]
++    mov     r8, [rsi + rdx + 48]
++    mov     r9, [rsi + rdx + 40]
++    mov     r10, [rsi + rdx + 32]
++    mov     [rdi + rdx + 56], rcx
++    mov     [rdi + rdx + 48], r8
++    mov     [rdi + rdx + 40], r9
++    mov     [rdi + rdx + 32], r10
++    mov     rcx, [rsi + rdx + 24]
++    mov     r8, [rsi + rdx + 16]
++    mov     r9, [rsi + rdx + 8]
++    mov     r10, [rsi + rdx]
++    mov     [rdi + rdx + 24], rcx
++    mov     [rdi + rdx + 16], r8
++    mov     [rdi + rdx + 8], r9
++    mov     [rdi + rdx], r10
++    sub     rdx, 64
++    jae     2b
++3:  add     rdx, 56                 // less than 64 left: words
++    js      5f
++4:  mov     rcx, [rsi + rdx]
++    mov     [rdi + rdx], rcx
++    sub     rdx, 8
++    jns     4b
++5:  add     rdx, 7                  // less than 8 left: bytes
++    js      7f
++6:  movzx   ecx, byte ptr [rsi + rdx]
++    mov     [rdi + rdx], cl
++    dec     rdx
++    jns     6b
++7:  ret
++    .size memmove, . - memmove
++"#
++);

@@ -1,0 +1,47 @@
+name: up
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/up]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"
+          cp probe/up.patch "$RUNNER_TEMP/" && git fetch -q origin main && git checkout --quiet ba20de4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - run: |
+          set -e
+          sudo chmod 666 /dev/kvm; { grep -m1 'model name' /proc/cpuinfo; uname -r; } > host.txt; mkdir out
+          git worktree add -f ../new ba20de4; (cd ../new && git apply "$RUNNER_TEMP/up.patch" && git diff --stat); mkdir -p ../new/target; cp -r target/tools target/cpython ../new/target/ 2>/dev/null || true
+          one() { (cd "$1" && CARGO_TARGET_DIR=$PWD/target cargo xtask --arch x86_64 bench "${@:3}" --accel kvm --output "$GITHUB_WORKSPACE/out/$2.json" > "$GITHUB_WORKSPACE/out/$2.log" 2>&1) || echo "exit $? $2"; }
+          for i in $(seq 12); do
+            [ $SECONDS -gt 2700 ] && break
+            o="old new"; [ $((i % 2)) = 0 ] && o="new old"
+            for k in $o; do d=$GITHUB_WORKSPACE; [ $k = new ] && d=$GITHUB_WORKSPACE/../new
+              one $d $k-server-$i --workload server; one $d $k-cells-$i --cells-only; echo "$i $k $SECONDS"; done
+          done
+          ls out
+          for k in "$GITHUB_WORKSPACE" ../new; do nm "$k/target/x86_64-unknown-none/release/rhizo-kernel" | grep -i ' memmove$'; done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: up-${{ matrix.n }}
+          path: |
+            host.txt
+            out
+          retention-days: 7
