@@ -4,7 +4,7 @@
 
 ### Requirement: Cells allowed processes
 `rhizo run --procs` SHALL allow a cell processes, in control protocol
-version 18; an earlier version SHALL NOT be able to carry it. Memory,
+version 20; an earlier version SHALL NOT be able to carry it. Memory,
 sockets and descendants not given SHALL get bounded defaults, which the
 answer and `rhizo ps` show: half the memory that could be promised then
 (refused below 32 MiB), 128 sockets and 256 descendants. An explicit

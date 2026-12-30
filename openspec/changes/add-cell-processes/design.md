@@ -46,6 +46,10 @@ speak of is kept in the process record (D7).
 - An orphan changes its parent in a record. Its node does not move, so nothing
   can refuse it.
 - The lead's children, processes or not, are at most 1,024 (`CHILDREN_MAX`).
+- The node of a process has nothing of its own: no limits, the default
+  policies, no children, and it always ends with the lead. It takes one
+  descendant of the lead's limits. Whatever would give it more, move it or copy
+  it is refused with `EBUSY`, and so is a grant it would hold or that names it.
 
 Alternatives:
 
@@ -648,7 +652,7 @@ half a crew is no state its programs could be in.
   else `EBUSY`. Copies share a template's pages, as today: one gives them back at
   no credit it was not charged for (D5).
 
-## D12. Snapshots (format 24) and protocol 18
+## D12. Snapshots (format 24) and protocol 20
 
 Format version 24 adds:
 
@@ -664,7 +668,11 @@ Format version 24 adds:
   `/proc/self/exe` names, or none. The program may have been removed, or written
   over since it started: the file is then saved as one without a name, with the
   bytes it had, and its blocks are stored once with those of other files that are
-  equal.
+  equal;
+- to each page record, one bit (4 of its flags): the page is of a private file
+  mapping. It is a label, and nothing is allowed, shared or left uncharged by it,
+  as whoever wrote the file chose it. A write-or-execute page may have it too
+  (`mprotect` on such a mapping).
 
 A pending fork is served before a snapshot, and an `execve` in the middle is made
 again (D3, D4), so neither is recorded. The upgrade from version 23 writes no
@@ -678,7 +686,7 @@ one number, a locked range of no member, of no regular file, past the bounds on
 ranges, or over another member's where one of the two is exclusive, a `vfork` wait for a number that is no live child, an executable that is no
 regular file of the snapshot.
 
-Control protocol version 18 carries `procs` in `run`, the mark and the parent in
+Control protocol version 20 carries `procs` in `run`, the mark and the parent in
 `ps`, and the limits taken in the answer to `run`. The cells' `spawn` frame gets
 the flag too.
 
@@ -696,7 +704,7 @@ Each line is one small pull request. New files: `crates/rhizo-cell/src/procs.rs`
 | 4 | `rhizo-cap`: `procs`, mode `crew`, the party of a cell | the kernel part of `tree-in-parts`, which changes the same byte of `Node` |
 | 5 | `rhizo-fs`: `Tables` in two halves with no change in behaviour; then the shared half behind its lock | `bound-file-copies` in `Tables` |
 | 6 | Kernel: `fork`; ends and `wait4`; `vfork` and `execve` with threads; groups; hostile tests | 1 to 5 |
-| 7 | The host: `--procs`, `ps`, protocol 18 | 6 |
+| 7 | The host: `--procs`, `ps`, protocol 20 | 6 |
 | 8 | Snapshots: format 24, whole crews | 7, `tree-in-parts`' marks |
 | 9 | Benchmarks, documents, workloads | 6 and 7 |
 
@@ -755,8 +763,8 @@ packed tree (the differential check):
 9. **`--procs` sets the three bounds** if they are not given, and refuses only an
    explicit `unlimited` (D11).
 10. **Only a whole crew** is saved, forked or suspended (D11).
-11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 18 (16
-    is volumes', 17 `rhizo stats`').
+11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 20
+    (18 until other changes took the versions up to 19).
 12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
     a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for
     processes; Ctrl-C goes to the attached cell's group.
@@ -771,3 +779,31 @@ packed tree (the differential check):
   processes are two cells, so long records that they append to one log could mix,
   where Linux keeps each `write` whole. To be answered before the processes of a
   crew share files (D5).
+- **Which numbers does a crew see?** D8 gives a process its cell's number in the
+  domain. A program keeps such numbers (`$!`, a pid file) and expects them to hold
+  while the process lives. But a cell that joins another domain gets a new number,
+  and so does every cell below it: a lead that is moved, or promoted when its
+  parent ends, would find its children renamed. A copy of a crew needs the same
+  numbers too, which D11 gets from a domain of its own.
+
+  Proposed: **a number of the crew's own**, in the process record beside the cell's
+  identifier. The lead is 1 and the others count up from 2, never used again. All a
+  program sees is that number: `getpid`, `getppid`, the results of `fork` and
+  `wait4`, `kill`, groups and sessions, `si_pid`, the owner `F_GETLK` tells. The
+  number in the domain stays for the tree and the host. Then no move, promotion or
+  copy of a lead changes anything inside.
+
+  *What it costs.* 4 bytes in each record, for the cell the number stands for.
+  `getpid` reads the field it reads today. `wait4` looks at the records as it would
+  anyway. `kill` finds the number among at most 1,025 records, under their lock,
+  instead of in the tree.
+
+  *What it breaks.*
+  - Today `kill(n)` also reaches a cell below the caller by its number in the
+    domain, which could equal a process's. In a crew a number would name a process
+    only, and other cells are signalled through their handles.
+  - "A copy's `getpid` differs from its source's" (`linux-abi`) could not hold for
+    a lead: both are 1. That requirement would except leads.
+  - `rhizo ps --tree` would show the crew's number beside the cell's.
+
+  To be decided with the coordinator before 6.1.
