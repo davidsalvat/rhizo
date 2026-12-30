@@ -16,6 +16,7 @@ const COSTS: &[(&str, u32)] = &[
     ("ktest-smp", 384),
     ("ktest", 235),
     ("ktest-packages", 10),
+    ("ktest-bun", 6),
     ("differential", 5),
     ("ktest-hang", 5),
     ("ktest-node", 4),
