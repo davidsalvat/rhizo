@@ -24,6 +24,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(promoted_cells_have_files_of_their_own),
     ktest_case!(the_search_for_what_to_copy_stops),
     ktest_case!(kept_copies_count_only_what_they_changed),
+    ktest_case!(kept_copies_that_changed_nothing_part_their_counts),
     ktest_case!(promoted_cells_at_their_limit_are_kept),
     ktest_case!(a_promoted_cell_is_written_beside_and_killed_half_way),
     ktest_case!(a_moved_template_keeps_its_pages),
@@ -700,6 +701,55 @@ fn kept_copies_count_only_what_they_changed() {
             let now = host.charged_heap(id).expect("live");
             assert!(now > after[at] + names, "copy {at}: {now}");
             assert!(host.kill(id), "the others have it all");
+        }
+    }
+}
+
+/// Two copies of a template with a limit, which changed nothing, share what is
+/// set aside for its blocks. Kept at their parent's end, in domains of their
+/// own, each has its part alone: what one writes takes nothing of the other's.
+fn kept_copies_that_changed_nothing_part_their_counts() {
+    const BLOCKS: u64 = 64;
+    for by_parts in [false, true] {
+        let mut host = Host::new();
+        host.look_every(Some(1_000_000)); // cells that stop wake nobody
+        let parent = walks::root_for_many(&mut host);
+        let template = spawn(&mut host, "idle", &[]);
+        let data = alloc::vec![7; (BLOCKS * FRAME_SIZE) as usize];
+        assert!(host.write_file(template, b"/data", &data));
+        let spec = Spec {
+            limits: walks::limits(6, 0),
+            on_parent_end: OnParentEnd::Promote,
+            ..Spec::default()
+        };
+        host.place(template, parent, spec.clone(), 0)
+            .expect("placed");
+        assert!(host.freeze(template));
+        let copies = [0; 2].map(|_| {
+            let id = (host.spawn_from_template(template, true, true)).expect("copy");
+            host.place(id, parent, spec.clone(), 0).expect("placed");
+            id
+        });
+        let [a, b] = copies.map(|id| host.file_pot(id).expect("shares it"));
+        assert_eq!(a, b, "one for both");
+        let counted = copies.map(|id| host.counted_frames(id).expect("live"));
+        if by_parts {
+            walks::place_many(&mut host, parent);
+        }
+        assert!(host.kill(parent));
+        walks::go_on(&mut host, |_| false);
+        assert_ne!(host.domain(copies[0]), host.domain(copies[1]));
+        let [a, b] = copies.map(|id| host.file_pot(id).expect("the template's blocks"));
+        assert_ne!(a.0, b.0, "by parts {by_parts}: still one for both");
+        assert!(a.1 >= BLOCKS && a.1 == b.1, "{a:?} {b:?}");
+        let now = copies.map(|id| host.counted_frames(id).expect("kept"));
+        assert_eq!(now, counted, "by parts {by_parts}");
+        assert!(host.write_file(copies[0], b"/data", b"its own"));
+        let wrote = host.file_pot(copies[0]).map_or(0, |pot| pot.1);
+        assert!(wrote <= a.1 - BLOCKS, "{wrote} of {}", a.1);
+        assert_eq!(host.file_pot(copies[1]), Some(b), "by parts {by_parts}");
+        for id in copies {
+            assert!(host.kill(id));
         }
     }
 }

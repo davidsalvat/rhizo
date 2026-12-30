@@ -336,6 +336,13 @@ impl Meter {
         self.files.is_some()
     }
 
+    /// The pot of that data, for checks: which it is, and the frames in it.
+    pub fn file_pot(&self) -> Option<(usize, u64)> {
+        let pot = self.files.as_ref()?;
+        let frames = pot.0.load(Ordering::Relaxed) % FilePot::COPYING;
+        Some((Arc::as_ptr(pot) as usize, frames))
+    }
+
     /// Counts `blocks` of file data fewer, which the cell gave up and others
     /// still hold: as many as the pot has.
     pub fn gave_up_files(&self, blocks: u64) {
