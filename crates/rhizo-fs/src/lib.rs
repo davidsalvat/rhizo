@@ -742,6 +742,8 @@ pub struct Tables {
     copies: Copies,
     /// The parts of it other cells hold, and the bytes of each.
     sharing: Vec<(copies::Held, u64)>,
+    /// What of these the cell got from a template and did not change.
+    inherited: Option<Box<copies::Inherited>>,
 }
 
 impl Tables {
@@ -797,6 +799,7 @@ impl Tables {
             room: u64::MAX,
             copies: Copies::default(),
             sharing: Vec::new(),
+            inherited: None,
         }
     }
 }

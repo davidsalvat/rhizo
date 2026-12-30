@@ -19,6 +19,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(a_template_with_many_names_ends),
     ktest_case!(a_template_with_unread_input_ends),
+    ktest_case!(a_copy_counts_what_it_changed_until_it_ends),
+    ktest_case!(a_cell_whose_move_is_refused_counts_as_before),
+    ktest_case!(a_new_cell_placed_counts_as_one_that_was_not),
     ktest_case!(a_template_a_cell_copied_ends),
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
@@ -371,6 +374,135 @@ fn a_template_with_unread_input_ends() {
         assert_eq!(seen[0] > UNREAD as i64 / 2, !full, "{seen:?}");
         assert_eq!(memory_balance(), before, "gone with its last copy");
     }
+}
+
+/// Spec `cell-hierarchy`, "A copy of a template was written input": what it
+/// counts for the old bytes stays until it ends.
+fn a_copy_counts_what_it_changed_until_it_ends() {
+    counts_after_a_change(false, Whose::Near); // what the kernel keeps from then on
+    let before = memory_balance();
+    for whose in [Whose::Near, Whose::Placed, Whose::Left] {
+        let [shared, alone] = [false, true].map(|alone| counts_after_a_change(alone, whose));
+        assert_eq!(shared, alone, "{whose:?}");
+        assert!(shared.0 >= UNREAD as u64, "{whose:?}: {shared:?}");
+        assert_eq!(memory_balance(), before, "gone with its last copy");
+    }
+}
+
+/// Which copies [`counts_after_a_change`] looks at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Whose {
+    /// Of a template, in its domain.
+    Near,
+    /// Of a template, each in a domain of its own.
+    Placed,
+    /// Forks, one of which joins a domain of its own after the change.
+    Left,
+}
+
+/// Bytes a copy counts more once the host wrote to its input, and after a
+/// change that finds no room in its limit; and whether that was made. In
+/// between all others that have the old input end, if `alone`.
+fn counts_after_a_change(alone: bool, whose: Whose) -> (u64, u64, bool) {
+    let mut host = Host::new();
+    let template = with_unread_input(&mut host);
+    assert!(host.write_file(template, b"/d/file", b"template's"));
+    if whose != Whose::Left {
+        assert!(host.freeze(template));
+        assert_eq!(host.publish(template, false), Ok(()));
+    }
+    let quota = |memory| Quota {
+        memory,
+        sockets: 0,
+        ..Quota::DEFAULT
+    };
+    let [copy, other] = [0; 2].map(|_| {
+        let id = match whose {
+            Whose::Left => host.fork(template, 1).expect("fork")[0],
+            _ => (host.spawn_from_template(template, true, true)).expect("copy"),
+        };
+        if whose == Whose::Placed {
+            elsewhere(&mut host, id);
+        }
+        assert!(host.set_limits(id, quota(4 * MIB), 0));
+        assert!(host.write_file(id, b"/new", b"x"), "tables of its own");
+        id
+    });
+    let count = host.charged_heap(copy).expect("live");
+    assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+    if whose == Whose::Left {
+        elsewhere(&mut host, copy);
+    }
+    let changed = host.charged_heap(copy).expect("live") - count;
+    if alone {
+        match whose {
+            Whose::Left => assert!(host.kill(template)),
+            _ => assert!(host.drop_template(template)),
+        }
+        assert!(host.kill(other));
+    }
+    let used = host.charged_frames(copy).expect("live");
+    assert!(host.set_limits(copy, quota(used * FRAME_SIZE), 0));
+    // Names it has not counted yet: it looks for room first.
+    let made = host.write_file(copy, b"/d/new", b"x");
+    let after = host.charged_heap(copy).expect("live") - count;
+    (changed, after, made)
+}
+
+/// Spec `cell-hierarchy`, "A move that is refused": the cell counts as before,
+/// and what it counts for the old input goes once nobody has it.
+fn a_cell_whose_move_is_refused_counts_as_before() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000)); // cells that stop wake nobody
+    let source = with_unread_input(&mut host);
+    assert!(host.write_file(source, b"/a", &alloc::vec![7; 2 << 20]));
+    let id = host.fork(source, 1).expect("fork")[0];
+    leave(&mut host, id, 64);
+    assert!(host.write_file(id, b"/new", b"x"), "tables of its own");
+    assert_eq!(host.input(id, Some(b"x")), Some(Ok(())));
+    let count = host.charged_heap(id).expect("live");
+    crate::cell::drop_images();
+    crate::heap::trim();
+    let mut held = Vec::new();
+    while let Some(frame) = memory::alloc_for_cell(1) {
+        held.push(frame);
+    }
+    let placed = host.place(id, HOST, Spec::default(), 0);
+    for frame in held {
+        memory::with_frames(|f| f.free_contiguous(frame, 1));
+    }
+    assert_eq!(placed, Err(rhizo_cap::Error::NoMemory));
+    assert_eq!(host.charged_heap(id), Some(count));
+    assert!(host.kill(source));
+    leave(&mut host, id, 0);
+    host.write_file(id, b"/more", b""); // it looks for room
+    let now = host.charged_heap(id).expect("live");
+    assert!(now + UNREAD as u64 / 2 < count, "{now} of {count}");
+}
+
+/// Spec `cell-hierarchy`, "A new cell that is placed": nothing it has is a
+/// template's, so what its fork had of its file goes with the fork.
+fn a_new_cell_placed_counts_as_one_that_was_not() {
+    let counts = [false, true].map(|placed| {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "idle", &[]);
+        if placed {
+            elsewhere(&mut host, id);
+        }
+        leave(&mut host, id, 64);
+        assert!(host.write_file(id, b"/own", b"first"));
+        let one = host.charged_heap(id).expect("live");
+        let fork = host.fork(id, 1).expect("fork")[0];
+        assert!(host.write_file(id, b"/own", b"second"));
+        let both = host.charged_heap(id).expect("live");
+        assert!(host.kill(fork));
+        leave(&mut host, id, 0);
+        host.write_file(id, b"/new", b"x"); // it looks for room
+        let after = host.charged_heap(id).expect("live");
+        assert!(after < both, "placed {placed}: {one} {both} {after}");
+        (one, both, after)
+    });
+    assert_eq!(counts[0], counts[1]);
 }
 
 const UNREAD: usize = 8 << 10;

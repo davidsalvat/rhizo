@@ -419,7 +419,8 @@ impl Tables {
             Node::Dir { entries, .. } if !dirs[..at].contains(i) => view::copy_of(entries),
             _ => 0,
         };
-        self.size() + self.volumes_cost() + dirs.iter().enumerate().map(names).sum::<u64>()
+        let own = self.size() + self.inherited_cost() + self.volumes_cost();
+        own + dirs.iter().enumerate().map(names).sum::<u64>()
     }
 
     /// What the `/run/rhizo` entry `path` stands for, to open or connect
