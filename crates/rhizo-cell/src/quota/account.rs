@@ -145,6 +145,8 @@ impl Account {
 
     /// Counts `more` bytes the crew holds already, whatever the limit: past
     /// it, it keeps them and takes nothing more.
+    #[cold]
+    #[inline(never)]
     pub fn bring(&self, more: u64) {
         let was = self.bytes.fetch_add(more, Ordering::AcqRel);
         let count = frames(was + more) - frames(was);
@@ -152,6 +154,14 @@ impl Account {
         if let Some((used, limit)) = self.change(more) {
             RESERVE.shift(held(used, limit), held(used + count, limit));
         }
+    }
+
+    /// [`bring`](Self::bring) of `more`, of which `queues` are for queues.
+    #[cold]
+    #[inline(never)]
+    pub fn bring_queues(&self, more: u64, queues: u64) {
+        self.move_queues(queues as i64); // set aside before the count takes them out
+        self.bring(more);
     }
 
     /// Counts `less` bytes of kernel memory fewer, which are free again:
@@ -232,5 +242,12 @@ impl Account {
         self.bytes.store(0, Ordering::Relaxed);
         self.move_queues(-(self.queues.load(Ordering::Relaxed) as i64));
         limit
+    }
+}
+
+impl Drop for Account {
+    /// What no meter ended goes back to the kernel.
+    fn drop(&mut self) {
+        RESERVE.release(self.end());
     }
 }

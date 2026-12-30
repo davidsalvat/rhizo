@@ -137,13 +137,14 @@ fn own_changed(
             return Owned::Part; // it went on, by one at least
         }
     }
-    // What it left to templates, or is public.
-    let room = (live.frames.limit()).saturating_sub(live.frames.used());
-    let left = is_limited(live).then(|| room.saturating_mul(FRAME_SIZE));
-    // An end that promotes it may come while this CPU holds memory.
+    // What it left to templates, or is public. An end that promotes it may
+    // come while this CPU holds memory.
     let bits = memory::beside(|| {
-        let _aside = changes::hold_own(live.fs.held_cost(base), left)?;
-        Some(live.fs.inherit_held(base))
+        let bytes = live.fs.held_cost(base);
+        let (_aside, counted) = changes::hold_live(&live.frames, bytes, changes::hold_own)?;
+        let bits = live.fs.inherit_held(base);
+        live.frames.credit(counted);
+        Some(bits)
     });
     let Some(bits) = bits else {
         return Owned::NoMemory;
@@ -154,7 +155,7 @@ fn own_changed(
 }
 
 fn is_limited(live: &Live) -> bool {
-    live.frames.limit() < Quota::NONE.frames()
+    live.frames.is_limited()
 }
 
 /// Copies the block at `at` out of what is set aside for it, as a write of

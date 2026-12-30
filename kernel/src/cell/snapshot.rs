@@ -88,8 +88,8 @@ impl Host {
         // `add-cell-hierarchy`): its snapshot stays charged to it. All set
         // aside at once, until it is written (design D1 of
         // `resume-files-once`); the frames of pending pages beside it.
-        let left = live.frames.limit().saturating_sub(live.frames.used());
-        let left = (live.frames.limit() < Quota::NONE.frames()).then_some(left * FRAME_SIZE);
+        let limited = live.frames.is_limited();
+        let left = limited.then(|| live.frames.left() * FRAME_SIZE);
         let aside = hold_own(bytes, left);
         if aside.is_none() || pending > 0 && !may_take(&live.frames, pending) {
             drop(aside);

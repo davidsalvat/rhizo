@@ -50,6 +50,8 @@ mod budgets;
 mod changes;
 mod children;
 mod cpu;
+#[cfg(feature = "ktest")]
+mod crews;
 mod fault;
 mod files;
 mod fp;
@@ -122,9 +124,14 @@ use changes::*;
 #[cfg(feature = "control")]
 pub(crate) use changes::{exported, hold, recorded_handles};
 use cpu::seen;
+#[cfg(feature = "ktest")]
+pub use crews::{
+    a_crew_counts_before_it_relies_on_a_look, a_crew_forks_and_ends_on_every_cpu,
+    a_crew_pays_for_its_copies,
+};
 use fault::*;
 #[cfg(feature = "ktest")]
-pub use fault::{groups_stop_at_the_low_mark, meter_balances_through_splits};
+pub use fault::{counts_follow_writes, groups_stop_at_the_low_mark, meter_balances_through_splits};
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]

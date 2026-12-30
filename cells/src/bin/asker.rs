@@ -57,6 +57,9 @@
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
 //!   sleeps until it is ended.
+//! - `many MIB` (change `count-inherited-memory`): asks for copies of MIB MiB
+//!   of the template its handle `cell/tpl` controls until it is refused,
+//!   prints `made N` and sleeps until it is ended.
 //! - `inherits ALL MIB TIMES` (change `count-inherited-memory`): once it has
 //!   the file `/go`, takes ALL MiB, asks for a fork of itself with a limit of
 //!   MIB, printing `fork E`, and unmaps them, TIMES times or until refused;
@@ -1086,6 +1089,19 @@ fn kinds() -> i32 {
     }
 }
 
+fn many() -> i32 {
+    let k = kernel_now();
+    let mib = arg(2).map_or(0, rhizo_cells::number) as u64;
+    let made = (0..26).take_while(|n| {
+        let label = [b'a' + n];
+        ask(k, SPAWN, template(&label, mib, 0).get(), &[]).0 == 0
+    });
+    line(b"made", made.count() as isize);
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 /// Takes argument 2 MiB and prints `filled`; once it has the file `/go`,
 /// writes the first argument 3 of them again, asking for a fork of itself,
 /// refused, before each; prints `wrote`.
@@ -1882,6 +1898,7 @@ fn main() -> i32 {
         Some(b"secret") => secret(rhizo_cells::arg(2).is_some()),
         Some(b"kinds") => kinds(),
         Some(b"copies") => copies(),
+        Some(b"many") => many(),
         Some(b"inherits") => inherits(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),

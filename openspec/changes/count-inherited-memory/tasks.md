@@ -26,6 +26,7 @@ reason the proposal gives; the pull request shows both results.
 - [x] 2.8 A copy of a published template that has not run copies its page tables and looks no page up (D6). Verify the in-kernel `only_a_published_template_lends_its_pages`, and `a_delta_keeps_its_pages_when_its_base_moves` for the pages lent to a delta file, on 1 and on 4 CPUs (done on x86_64; AArch64 is frozen, #867)
 - [x] 2.9 The counts of a run that starts on an odd frame go down a word at a time too, after the first (`count_down`, D6); verify the host test `runs_count_as_one_by_one`, and that `workload.warm_insns` stays the same when the kernel grows by a page
 - [x] 2.10 A cell's first limit counts what it changes from then on, wherever it runs (D2). Verify the in-kernel `a_first_limit_counts_what_a_copy_writes` and `a_first_limit_below_what_a_cell_holds` on 1 and 4 CPUs, and `rhizo policy --mem` and `rhizo fork --parent --mem` in the `control` step, on x86_64 (AArch64 is frozen, `freeze-aarch64`)
+- [x] 2.11 A copy of a 2 MiB page counts all its frames (D3): the limit is asked for all of them before they are taken, and without room for them the cell copies the 4 KiB parts it writes. A group's parts are asked of the limit together, and the tables on the way to a copy count. Verify the in-kernel `a_copy_counts_the_pages_it_writes` (random writes under changing limits), `copies_that_write_2_mib_pages` and `many_copies_that_write_2_mib_pages`, with 1 CPU and with 4, and `cargo xtask bench --icount-only`: `cell.cow_fault` as before (x86_64; AArch64 is frozen)
 
 ## 3. File data
 

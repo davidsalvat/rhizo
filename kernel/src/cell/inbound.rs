@@ -216,7 +216,7 @@ impl Inbound {
             .with_live(cell, |l| {
                 l.frames.charge(SOCKET_BYTES).then(|| {
                     l.cell.exposed = true;
-                    let limited = l.frames.limit() < Quota::NONE.frames();
+                    let limited = l.frames.is_limited();
                     (l.cell.domain, limited)
                 })
             })

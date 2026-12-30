@@ -118,7 +118,7 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        let adds = |fs: &Fs| Some(fs.write_file_cost(path, data.len()));
+        let adds = |fs: &Fs| Adds::Files(fs.write_file_cost(path, data.len()));
         self.change_counted(id, adds, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 

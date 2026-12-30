@@ -23,6 +23,18 @@ its copies as in forks.
 - **WHEN** a copy with a memory limit of 8 MiB of a template holding 24 MiB reads all of them and writes 4 MiB of them
 - **THEN** it runs, and counts at least the 4 MiB and less than 8 MiB
 
+#### Scenario: A copy counts the pages it writes
+- **WHEN** a copy of a template of 2 MiB and 4 KiB pages writes them in any order, under limits that change
+- **THEN** after each write it counts the frames it holds, never more than its limit, what the limit leaves is set aside, and a write is refused only at the limit
+
+#### Scenario: A copy that writes 2 MiB pages
+- **WHEN** a copy with a memory limit of 8 MiB of a cell holding 16 MiB in 2 MiB pages writes them, be it a fork, a root, a child, one a cell asked for or a module
+- **THEN** it counts the 4 MiB it writes, and is refused at its limit if it writes all 16 MiB
+
+#### Scenario: Many copies that write 2 MiB pages
+- **WHEN** the copies of 5 MiB a cell of 24 MiB asked for, as many as its limit has room for, write the 2 MiB pages of their template, next to a cell without a limit that took memory until refused
+- **THEN** each counts what it writes, all of them hold 24 MiB at most, and a reserved root of 32 MiB still takes all of its 32 MiB
+
 ### Requirement: What copies share of a template is the host's
 What copies share with a root's template SHALL be the host's, also after the
 template ended: each copy SHALL count what it counted before, and what they

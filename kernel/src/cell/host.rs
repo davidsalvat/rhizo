@@ -103,6 +103,8 @@ pub struct Host {
     /// shapes the scheduler, kept here so that a tree change on round
     /// robin tests one field, no lock.
     pub(super) by_weight: bool,
+    /// Whether a root has an exclusive CPU set.
+    pub(super) with_sets: bool,
     /// When to compute again the shares an end found no memory for, and how
     /// long that is after the last try.
     pub(super) late: Option<(u64, u64)>,
@@ -273,6 +275,7 @@ impl Host {
             looks_after: false,
             bundling: false,
             by_weight: false,
+            with_sets: false,
             late: None,
             room_left: 0,
             until: None,
