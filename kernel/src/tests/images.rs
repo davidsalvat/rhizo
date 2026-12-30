@@ -16,6 +16,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_parked_cell_drops_only_what_its_tables_lack),
     ktest_case!(children_made_again_and_again_drop_nothing),
     ktest_case!(a_child_past_the_reserve_is_refused),
+    ktest_case!(a_list_of_shared_pages_is_asked_for),
+    ktest_case!(a_queue_fills_with_a_quarter_of_the_reserve),
     ktest_case!(cells_get_what_they_were_promised_as_the_reserve_goes),
     ktest_case!(a_mapped_image_stays_public_short_of_memory),
     ktest_case!(a_mapped_image_stays_public_as_others_load),
@@ -424,6 +426,90 @@ fn a_cell_within_its_limit_drops_nothing() {
             assert_eq!(ended(&host, id).0, Ending::Exit(0));
         }
     });
+    crate::cell::withdraw_pages(&pages);
+}
+
+/// Spec `cells`, "A list as long as what cells hold": while a large template is
+/// published, a cell with a limit promotes its child with fewer frames beside a
+/// quarter of the kernel's reserve than the list of the shared pages takes. It
+/// is refused and nothing has changed; with the reserve back it is served.
+fn a_list_of_shared_pages_is_asked_for() {
+    const MIB: u64 = 1 << 20;
+    let mut host = Host::new();
+    // Mapped one at a time: small pages, each in the list.
+    let large = asker(&mut host, None, &[b"pages:40960"]);
+    assert!(host.wake(large));
+    until(&mut host, large, b"done\n");
+    assert!(host.freeze(large));
+    assert_eq!(host.publish(large, false), Ok(()));
+    let pages = unused_programs(&mut host);
+    let [top, moved] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    let quota = Quota {
+        memory: 16 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 1));
+    let spec = Spec {
+        limits: Limits {
+            memory: 4 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells: 0,
+        },
+        ..Spec::default()
+    };
+    let by = rhizo_cap::Actor::Cell(top);
+    host.adopt(moved, top, spec, rhizo_cap::Actor::Host)
+        .expect("placed");
+    let was = (kept(), memory::RESERVE.frames());
+    without_free_frames(|| {
+        let whole = memory::reserve_left();
+        let mut taken = Vec::with_capacity(whole as usize);
+        take_reserve(&mut taken, whole / 4 + 8);
+        let mut left = None;
+        for _ in 0..3 {
+            let refused = host.reparent(moved, rhizo_cap::HOST, by);
+            assert_eq!(refused, Err(rhizo_cap::Error::NoMemory));
+            assert_eq!(host.tree().get(moved).map(|n| n.parent()), Some(top));
+            assert_eq!((kept(), memory::RESERVE.frames()), was);
+            // The first one leaves the heap a page larger at most.
+            let left = *left.get_or_insert(memory::reserve_left());
+            assert_eq!(memory::reserve_left(), left, "nothing taken");
+            assert!(left + 1 >= whole / 4 + 8, "{left} left");
+        }
+        for frame in taken {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+        host.reparent(moved, rhizo_cap::HOST, by).expect("moved");
+        assert_eq!(kept(), was.0, "served");
+    });
+    assert!(host.kill(top) && host.kill(moved) && host.drop_template(large));
+    crate::cell::withdraw_pages(&pages);
+}
+
+/// Spec `cells`, "Within its limit": a queue that a cell with a limit counts
+/// fills while little more than a quarter of the kernel's reserve is left, and
+/// drops nothing.
+fn a_queue_fills_with_a_quarter_of_the_reserve() {
+    let mut host = Host::new();
+    let pages = unused_programs(&mut host);
+    let id = asker(&mut host, Some(1 << 20), &[b"pipe:60"]);
+    let was = kept();
+    without_free_frames(|| {
+        let whole = memory::reserve_left();
+        let mut taken = Vec::with_capacity(whole as usize);
+        take_reserve(&mut taken, whole / 4 + 32);
+        assert!(host.wake(id));
+        while !host.asleep(id) {
+            assert!(host.finished(id).is_none(), "{:?}", ended(&host, id));
+            host.step();
+        }
+        assert_eq!(kept(), was);
+        for frame in taken {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+    });
+    assert!(host.kill(id));
     crate::cell::withdraw_pages(&pages);
 }
 

@@ -62,6 +62,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_full_copy_of_a_template_resumes_beside_a_hog),
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
+    ktest_case!(a_first_limit_as_it_moves),
     ktest_case!(a_first_limit_while_parked),
     ktest_case!(a_first_limit_while_copies_run),
     ktest_case!(what_a_first_limit_counts_comes_back),
@@ -2078,6 +2079,47 @@ fn a_first_limit_while_running() {
         aside_is_free();
     }
     takes(&mut host, promised, 32);
+}
+
+/// Spec `isolation`, "First limit beside a copy": a root that gave back part
+/// of what it shared, and gets its first limit as it moves below a parent,
+/// counts what it holds, and the same after a further move.
+fn a_first_limit_as_it_moves() {
+    use rhizo_cap::Actor;
+    let mut host = Host::new();
+    let parents = [(); 2].map(|()| {
+        let id = spawn(&mut host, "idle", &[]);
+        let quota = Quota {
+            memory: 32 << 20,
+            sockets: 32,
+            ..Quota::NONE
+        };
+        assert!(host.set_limits(id, quota, 4));
+        id
+    });
+    for ends in [false, true] {
+        let source = spawn(&mut host, "ballast", &[b"half", b"8", b"hold"]);
+        until_said(&mut host, source, b"filled\n");
+        let id = host.fork(source, 1).expect("a copy")[0];
+        assert!(host.wake(id));
+        until_said(&mut host, id, b"checked\n");
+        if ends {
+            assert!(host.kill(source));
+        }
+        let spec = super::hierarchy::child(16, 0);
+        host.adopt(id, parents[0], spec, Actor::Host)
+            .expect("it fits");
+        for to in [parents[1], parents[0]] {
+            aside_is_free();
+            let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+            let counts = host.charged_frames(id).expect("live") - heap;
+            assert_eq!(Some(counts), host.held_frames(id), "source ended: {ends}");
+            host.reparent(id, to, Actor::Host).expect("moved");
+        }
+        assert!(host.kill(id));
+        assert!(ends || host.kill(source));
+        aside_is_free();
+    }
 }
 
 /// Spec `isolation`, "First limit while parked": a parked cell counts what

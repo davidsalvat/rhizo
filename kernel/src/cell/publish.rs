@@ -87,7 +87,7 @@ impl Host {
             return Ok(());
         }
         // Its pages go to other domains, which no family reaches into.
-        if self.aside_family(id).is_some() && !self.unshare(id) {
+        if self.aside_family(id).is_some() && !self.unshare(id, Needs::Open) {
             return Err(Refused::NoMemory);
         }
         let Some((_, fs, _)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) else {
@@ -148,7 +148,7 @@ impl Host {
         let published = self.published.templates.iter().position(|(t, _)| *t == id);
         if let Some(at) = published {
             self.published.templates.swap_remove(at);
-            if sharing(true, || still_shared(&pt)) {
+            if still_shared(&pt, &mut cached_frames()) {
                 self.published.held.push(root);
                 return true;
             }
@@ -187,9 +187,10 @@ impl Host {
         if self.published.held.is_empty() {
             return;
         }
+        let mut cached = cached_frames();
         self.published.held.retain(|&root| {
             let pt = PageTable::<Format>::from_root(root);
-            let held = sharing(true, || still_shared(&pt));
+            let held = still_shared(&pt, &mut cached);
             if !held {
                 destroy_shared(pt);
             }
@@ -211,8 +212,8 @@ impl Host {
     /// (design D21): it then shares nothing with its old domain. `false`,
     /// changing nothing, if its memory quota or the machine cannot hold
     /// them. A suspended cell's snapshot moves when it is resumed.
-    pub(super) fn unshare(&mut self, id: u32) -> bool {
-        self.unshare_all(&mut [id], |_| Ok(())).is_ok()
+    pub(super) fn unshare(&mut self, id: u32, whose: Needs) -> bool {
+        self.unshare_all(&mut [id], whose, |_| Ok(())).is_ok()
     }
 
     /// Gives every cell of `id`'s subtree private copies of what it shares
@@ -227,17 +228,20 @@ impl Host {
         ready: impl FnOnce(&mut Self) -> Result<(), CapError>,
     ) -> Result<(), CapError> {
         let mut cells = self.tree.get().subtree(id)?;
-        self.at_cost_of(by, |h| h.unshare_all(&mut cells, ready))
+        let whose = self.needs_of(by);
+        self.at_cost_of(by, |h| h.unshare_all(&mut cells, whose, ready))
     }
 
     /// [`unshare_subtree`](Self::unshare_subtree) of `cells`, whose list it
-    /// uses up. Those copied before a refusal stay so.
+    /// uses up; `whose` as in [`frame_list`]. Those copied before a refusal
+    /// stay so.
     fn unshare_all(
         &mut self,
         cells: &mut [u32],
+        whose: Needs,
         ready: impl FnOnce(&mut Self) -> Result<(), CapError>,
     ) -> Result<(), CapError> {
-        let mut public = self.public_frames();
+        let mut public = self.public_frames(whose).ok_or(CapError::NoMemory)?;
         // Cells with a limit come first: what one copies into comes back with
         // its old pages, for the next. The rest is taken for good.
         let (mut limited, mut copies) = (0, 0);
@@ -353,9 +357,19 @@ impl Host {
 
     /// Tells whether a frame is of a public object (design D21), as they
     /// are now: those [`public_frames`] names, and every page of a template
-    /// published now.
-    pub(super) fn public_frames(&self) -> impl FnMut(u64) -> bool + use<> {
-        public_frames(Some(self.published_frames()))
+    /// published now. `None` without room for their list, `whose` as in
+    /// [`frame_list`].
+    pub(super) fn public_frames(&self, whose: Needs) -> Option<impl FnMut(u64) -> bool + use<>> {
+        self.published_frames(whose)
+            .map(|list| public_frames(Some(list)))
+    }
+
+    /// What a list that `by` asks for may come from.
+    pub(super) fn needs_of(&self, by: Actor) -> Needs {
+        match by {
+            Actor::Cell(by) if self.is_limited(by) => Needs::Limited,
+            _ => Needs::Open,
+        }
     }
 
     /// Whether `child`, a copy of template `template` that has not run, maps
@@ -367,8 +381,10 @@ impl Host {
         #[cfg(feature = "ktest")]
         assert!(
             !only
-                || needs(child.cell.root, true, &mut |_| true)
-                    == needs(child.cell.root, true, &mut self.public_frames()),
+                || self.public_frames(Needs::Limited).is_none_or(|mut public| {
+                    needs(child.cell.root, true, &mut |_| true)
+                        == needs(child.cell.root, true, &mut public)
+                }),
             "a page of a published template's copy is not public"
         );
         only
@@ -377,25 +393,32 @@ impl Host {
     /// [`public_frames`](Self::public_frames) for private copies of what
     /// `child` maps, a copy of template `template` that has not run: none is
     /// looked up if it [maps public pages only](Self::maps_public_only).
+    /// `None` without room for their list.
     pub(super) fn public_frames_for(
         &self,
         child: &Live,
         template: u32,
-    ) -> impl FnMut(u64) -> bool + use<> {
-        let named = !self.maps_public_only(child, template);
-        public_frames(named.then(|| self.published_frames()))
+        whose: Needs,
+    ) -> Option<impl FnMut(u64) -> bool + use<>> {
+        let list = match self.maps_public_only(child, template) {
+            true => None,
+            false => Some(self.published_frames(whose)?),
+        };
+        Some(public_frames(list))
     }
 
-    /// The pages of every template published now.
-    fn published_frames(&self) -> Vec<u64> {
-        let mut frames = Vec::new();
-        for (cell, ..) in &self.templates {
-            if self.is_published(cell.id) {
-                PageTable::<Format>::from_root(cell.root)
-                    .for_each_lower_leaf(&DirectMap, &mut |_, phys, _, _| frames.push(phys));
+    /// The pages of every template published now, and the read-only ones of the
+    /// executables kept loaded.
+    fn published_frames(&self, whose: Needs) -> Option<Vec<u64>> {
+        frame_list(whose, |mut f| {
+            for (cell, ..) in &self.templates {
+                if self.is_published(cell.id) {
+                    PageTable::<Format>::from_root(cell.root)
+                        .for_each_lower_leaf(&DirectMap, &mut |_, phys, _, _| f(phys));
+                }
             }
-        }
-        frames
+            each_image_frame(&mut f);
+        })
     }
 }
 
@@ -487,13 +510,16 @@ fn leave_family(old: PageTable<Format>, meter: &mut Meter) {
 
 /// Whether another cell may still reach a page of `pt` that no cache of
 /// the kernel holds (a page a cache holds never tells a cell another's
-/// end). Under [`SHARING`].
-fn still_shared(pt: &PageTable<Format>) -> bool {
-    pt.shares(
-        &DirectMap,
-        &KernelFrames,
-        &mut public_frames(Some(Vec::new())),
-    )
+/// end).
+fn still_shared(pt: &PageTable<Format>, cached: &mut impl FnMut(u64) -> bool) -> bool {
+    sharing(true, || pt.shares(&DirectMap, &KernelFrames, cached))
+}
+
+/// Tells whether a cache of the kernel holds a frame. Without room for their
+/// list it tells of none, and a template is held until another cell ends.
+fn cached_frames() -> impl FnMut(u64) -> bool {
+    let list = frame_list(Needs::Limited, |mut f| each_image_frame(&mut f));
+    public_frames(Some(list.unwrap_or_default()))
 }
 
 /// Frees `pt`, whose tables and pages other cells may share.
