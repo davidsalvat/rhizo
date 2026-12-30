@@ -20,7 +20,7 @@ impl Host {
         } = live;
         fs.inherit();
         let root = self.is_root(cell.id);
-        let mut keeps = frames.is_family() || frames.limit() < Quota::NONE.frames();
+        let mut keeps = frames.is_family() || frames.is_limited();
         if keeps {
             let pt = PageTable::<Format>::from_root(cell.root);
             keeps = !(root && sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames)));

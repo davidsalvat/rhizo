@@ -53,7 +53,7 @@ pub(super) fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter
 
 /// Whether `frames` counts within a memory limit.
 pub(super) fn has_limit(frames: &Meter) -> bool {
-    frames.limit() < Quota::NONE.frames()
+    frames.is_limited()
 }
 
 /// Queues `messages` on endpoint `end` of a channel just made, oldest

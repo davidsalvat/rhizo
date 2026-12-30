@@ -1884,7 +1884,7 @@ fn map_block(
                     // `count-inherited-memory`): out of the cell's limit, or
                     // of what is free for one without.
                     let used = meter.used().checked_add(1)?;
-                    let limited = meter.limit() < Quota::NONE.frames();
+                    let limited = meter.is_limited();
                     if used > meter.limit() || !limited && !cells_may_take(FRAME_SIZE) {
                         return None;
                     }

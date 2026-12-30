@@ -297,7 +297,7 @@ impl Meter {
     /// on, and what is set aside stays. `false`, changing nothing, if it is no
     /// such meter, or has pages to restore.
     pub fn start_crew(&mut self) -> bool {
-        let (used, limit) = (self.used(), self.limit());
+        let (used, limit) = (self.used.get(), self.limit.get());
         let (heap, queues) = (self.heap.get(), self.queues.get());
         let apart = self.ahead.get() != 0 || self.files.is_some();
         let Some(pot) = self.pot.as_mut().and_then(Arc::get_mut) else {
@@ -327,19 +327,62 @@ impl Meter {
         Some(process)
     }
 
-    /// Counts nothing itself: whatever it is asked for is past its cap, where
-    /// the account is asked.
+    /// Counts nothing itself and has a limit of 0: whatever it is asked for
+    /// is past it, and there the account is asked. Other cells pay nothing
+    /// for it.
     fn lead_to_account(&self) {
-        for count in [&self.used, &self.heap, &self.queues, &self.cap, &self.room] {
+        for count in [&self.used, &self.heap, &self.queues] {
             count.set(0);
         }
-        self.limit.set(Quota::NONE.frames());
+        self.put_limit(0);
     }
 
     /// The account of its crew. The meter counts nothing if there is one.
     #[inline]
     pub fn account(&self) -> Option<&Account> {
         self.pot.as_ref()?.1.as_ref()
+    }
+
+    /// [`account`](Self::account), looked for only where the meter itself has
+    /// a limit of 0.
+    #[inline(always)]
+    fn in_crew(&self) -> Option<&Account> {
+        match self.limit.get() {
+            0 => self.account(),
+            _ => None,
+        }
+    }
+
+    /// Whether its cell has a limit, of its own or its crew's.
+    #[inline(always)]
+    pub fn is_limited(&self) -> bool {
+        self.limit.get() < Quota::NONE.frames()
+    }
+
+    /// Frames its limit, or its crew's, leaves: they are set aside. In a crew
+    /// another process may take them first.
+    #[inline]
+    pub fn left(&self) -> u64 {
+        match self.limit.get().saturating_sub(self.used.get()) {
+            0 => self.left_in_crew(),
+            left => left,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn left_in_crew(&self) -> u64 {
+        self.account().map_or(0, |account| {
+            let (used, limit) = account.frames();
+            limit.saturating_sub(used)
+        })
+    }
+
+    /// The meters of a crew hold no count: one set in them would pass the
+    /// account by.
+    #[inline(always)]
+    fn counts_itself(&self, count: u64) {
+        debug_assert!(count == 0 || self.account().is_none(), "of a crew");
     }
 
     /// Whether the meter is of a family.
@@ -382,7 +425,7 @@ impl Meter {
         pot.0.fetch_add(count, Ordering::Relaxed);
         copy.files = Some(pot.clone());
         copy.heap.set(count * FRAME_SIZE);
-        copy.used.set(copy.used() + count);
+        copy.used.set(copy.used.get() + count);
         count as i64
     }
 
@@ -515,7 +558,7 @@ impl Meter {
     /// mapped by others.
     pub fn leave_family(&mut self) {
         let pages = self.pages();
-        self.set_shared(self.used() - pages, -(pages as i64));
+        self.set_shared(self.used.get() - pages, -(pages as i64));
         self.pot = None;
     }
 
@@ -523,7 +566,7 @@ impl Meter {
     /// from now on, and counts them. `tables` more in the pot, for those it
     /// maps as a 2 MiB page.
     pub fn hand_over(&self, pages: u64, tables: i64) {
-        self.set_shared(self.used() - pages, tables);
+        self.set_shared(self.used.get() - pages, tables);
     }
 
     /// A meter of this family without a limit that counts `pages` that this
@@ -598,7 +641,7 @@ impl Meter {
     #[inline]
     #[must_use]
     pub fn end(&self) -> u64 {
-        let aside = held(0, self.limit()) + self.budget.get();
+        let aside = held(0, self.limit.get()) + self.budget.get();
         // Outside a family it gave back what others shared with it too, and
         // may count less than its heap.
         match self.pot {
@@ -622,7 +665,7 @@ impl Meter {
     /// the pot. Returns the change of the [`RESERVE`] this makes.
     fn give_up(&self, shared: u64) -> i64 {
         let mut less = self.held() + self.budget.get();
-        let queued = Reserve::queued(self.queued(self.limit()) as i64);
+        let queued = Reserve::queued(self.queued(self.limit.get()) as i64);
         let queued = queued + Reserve::marked(self.rooms.get() as i64);
         self.budget.set(0);
         self.rooms.set(0);
@@ -641,7 +684,7 @@ impl Meter {
 
     /// Frames of the count that are pages and page tables.
     fn pages(&self) -> u64 {
-        self.used() - self.heap.get().div_ceil(FRAME_SIZE)
+        self.used.get() - self.heap.get().div_ceil(FRAME_SIZE)
     }
 
     /// Sets the frames counted, `pot` of them more now in the pot of the
@@ -655,18 +698,15 @@ impl Meter {
     #[inline(never)]
     fn set_shared(&self, used: u64, pot: i64) {
         let Some(own) = &self.pot else { return };
-        if self.limit() < Quota::NONE.frames() {
-            own.0.fetch_add(pot, Ordering::Relaxed);
-            let was = self.held();
-            self.used.set(used);
-            return RESERVE.add(self.held() as i64 - was as i64 + pot);
-        }
-        if let Some(account) = &own.1 {
+        if self.limit.get() == 0
+            && let Some(account) = &own.1
+        {
             return account.give_back(pot.wrapping_sub_unsigned(used) as u64);
         }
         own.0.fetch_add(pot, Ordering::Relaxed);
+        let was = self.held();
         self.used.set(used);
-        RESERVE.add(pot);
+        RESERVE.add(self.held() as i64 - was as i64 + pot);
     }
 
     /// Counts `count` frames fewer in a family, `freed` of them free again.
@@ -674,10 +714,13 @@ impl Meter {
     /// pot loses: most of what a copy gives back as it ends.
     #[inline(always)]
     fn gave_back(&self, count: u64, freed: u64) {
-        let used = self.used();
+        let used = self.used.get();
         match &self.pot {
+            // Not in a crew, whose cap is 0.
             Some(pot)
-                if freed == 0 && used <= self.cap.get() && self.limit() < Quota::NONE.frames() =>
+                if freed == 0
+                    && used.wrapping_sub(1) < self.cap.get()
+                    && self.limit.get() < Quota::NONE.frames() =>
             {
                 pot.0.fetch_sub(count as i64, Ordering::Relaxed);
                 self.used.set(used - count);
@@ -687,15 +730,17 @@ impl Meter {
         }
     }
 
-    /// Frames counted.
+    /// Frames counted: in a crew by its account, as whatever asks a meter
+    /// what its cell has.
     #[inline]
     pub fn used(&self) -> u64 {
-        self.used.get()
+        self.in_crew().map_or(self.used.get(), |a| a.frames().0)
     }
 
     /// Sets the frames counted.
     #[inline]
     pub fn set_used(&self, used: u64) {
+        self.counts_itself(used);
         // Without a limit (most cells), one comparison.
         if self.limit.get() < Quota::NONE.frames() {
             let was = self.held();
@@ -708,7 +753,7 @@ impl Meter {
     /// The limit in frames.
     #[inline]
     pub fn limit(&self) -> u64 {
-        self.limit.get()
+        self.in_crew().map_or(self.limit.get(), |a| a.frames().1)
     }
 
     /// Sets the limit in frames.
@@ -724,8 +769,9 @@ impl Meter {
     #[inline]
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
+        self.counts_itself(1);
         let was = self.held();
-        let queued = self.queued(limit) as i64 - self.queued(self.limit()) as i64;
+        let queued = self.queued(limit) as i64 - self.queued(self.limit.get()) as i64;
         if limit >= Quota::NONE.frames() {
             // Its pages are counted as they are restored.
             self.ahead.set(0);
@@ -772,8 +818,8 @@ impl Meter {
     /// least those that pages not restored yet take anew, also past it.
     #[inline(always)]
     pub fn held(&self) -> u64 {
-        match self.limit() < Quota::NONE.frames() {
-            true => (self.room.get().saturating_sub(self.used())).max(self.anew()),
+        match self.limit.get() < Quota::NONE.frames() {
+            true => (self.room.get().saturating_sub(self.used.get())).max(self.anew()),
             false => 0,
         }
     }
@@ -814,7 +860,7 @@ impl Meter {
     /// kernel memory it still holds stays counted.
     #[inline(always)]
     fn back(&self, counted: u64, freed: u64) -> u64 {
-        match self.limit() < Quota::NONE.frames() {
+        match self.limit.get() < Quota::NONE.frames() {
             true => counted.min(self.pages()),
             false => freed.min(self.pages()),
         }
@@ -838,16 +884,18 @@ impl Meter {
     /// Whether the cell may take nothing more.
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.used() >= self.cap.get()
+        let left = |a: &Account| a.frames().0 < a.frames().1;
+        self.used.get() >= self.cap.get() && !self.account().is_some_and(left)
     }
 
     /// Counts `frames` for the pages not restored yet, whatever the limit:
     /// they are the cell's already. The snapshot holds `there` of them.
     pub fn expect(&self, frames: u64, there: u64) {
+        self.counts_itself(frames);
         let was = self.held();
         self.ahead.set(frames);
         self.there.set(there);
-        self.put_limit(self.limit());
+        self.put_limit(self.limit.get());
         RESERVE.shift(was, self.held());
     }
 
@@ -871,11 +919,11 @@ impl Meter {
     /// as it is, or grows once none is expected. `there` of them the snapshot
     /// holds, for the cell to adopt.
     pub fn restoring<R>(&self, there: u64, restore: impl FnOnce() -> R) -> R {
-        let (was, ahead) = (self.used(), self.ahead.get());
+        let (was, ahead) = (self.used.get(), self.ahead.get());
         self.coming.set(there | Self::RESTORING);
         let r = restore();
         self.coming.set(0);
-        let taken = self.used().saturating_sub(was);
+        let taken = self.used.get().saturating_sub(was);
         let left = ahead.saturating_sub(taken);
         if left != self.ahead.get() {
             self.expect(left, self.there.get());
@@ -891,7 +939,7 @@ impl Meter {
         // All three move alike for a page the snapshot held: what is set
         // aside stays, and this runs for each page of a resume.
         let was = (count != coming).then(|| self.held());
-        let (used, there, ahead) = (self.used(), self.there.get(), self.ahead.get());
+        let (used, there, ahead) = (self.used.get(), self.there.get(), self.ahead.get());
         let (used, there, ahead) = match back {
             false => (
                 used + count,
@@ -903,7 +951,7 @@ impl Meter {
         self.used.set(used);
         self.there.set(there);
         self.ahead.set(ahead);
-        self.put_limit(self.limit());
+        self.put_limit(self.limit.get());
         if let Some(was) = was {
             RESERVE.shift(was, self.held());
         }
@@ -911,12 +959,13 @@ impl Meter {
 
     /// Bytes of kernel memory counted besides frames.
     pub fn heap(&self) -> u64 {
-        self.heap.get()
+        self.in_crew().map_or(self.heap.get(), |a| a.bytes().0)
     }
 
     /// Counts `bytes` of kernel memory the cell holds already, whatever the
     /// limit: past it, the cell keeps them and takes nothing more.
     pub fn bring(&self, bytes: u64) {
+        self.counts_itself(bytes);
         let pages = self.pages();
         self.heap.set(self.heap.get().saturating_add(bytes));
         self.set_pages(pages);
@@ -946,7 +995,7 @@ impl Meter {
             return false;
         };
         let frames = more.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
-        match self.used().checked_add(frames) {
+        match self.used.get().checked_add(frames) {
             Some(used) if used <= self.cap.get() => {
                 self.heap.set(more);
                 self.set_used(used);
@@ -971,7 +1020,7 @@ impl Meter {
         let heap = self.heap.get();
         let more = heap.checked_add(bytes)?;
         let frames = more.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
-        let used = self.used().checked_add(frames)?;
+        let used = self.used.get().checked_add(frames)?;
         if used > self.cap.get() {
             return self.account()?.charge_own(bytes, own);
         }
@@ -986,7 +1035,7 @@ impl Meter {
 
     /// Bytes counted for its queues.
     pub fn queues(&self) -> u64 {
-        self.queues.get()
+        self.in_crew().map_or(self.queues.get(), |a| a.bytes().1)
     }
 
     /// Counts `heap` bytes of kernel memory more, or fewer, and `queues` of
@@ -1002,7 +1051,7 @@ impl Meter {
         let left = self.queues.get().saturating_add_signed(queues);
         let bytes = self.heap.get().saturating_add_signed(heap).max(left);
         let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
-        if used > self.used() && used > self.cap.get() {
+        if used > self.used.get() && used > self.cap.get() {
             return false;
         }
         self.put_heap(bytes, queues);
@@ -1026,7 +1075,8 @@ impl Meter {
     /// [`put_heap`](Self::put_heap), returning the change of the
     /// [`RESERVE`].
     fn move_heap(&self, bytes: u64, queues: i64) -> i64 {
-        let limit = self.limit();
+        self.counts_itself(bytes);
+        let limit = self.limit.get();
         let was = (self.held(), self.queued(limit));
         let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
         self.heap.set(bytes);
@@ -1081,7 +1131,7 @@ impl Meter {
     fn credit_to(&self, heap: u64, less: u64) {
         let frames = heap.div_ceil(FRAME_SIZE) - less.div_ceil(FRAME_SIZE);
         self.heap.set(less);
-        self.set_used(self.used().saturating_sub(frames));
+        self.set_used(self.used.get().saturating_sub(frames));
     }
 }
 
@@ -1215,11 +1265,11 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
     /// from a reserve of its own (finding S30 in `docs/security.md`).
     #[inline(always)]
     fn take(&mut self, size: PageSize, count: u64) -> Option<u64> {
-        let used = self.meter.used().checked_add(count)?;
+        let used = self.meter.used.get().checked_add(count)?;
         if used > self.meter.cap.get() {
             return self.take_expected(size, used);
         }
-        let limit = self.meter.limit();
+        let limit = self.meter.limit.get();
         let phys = match size {
             _ if limit < Quota::NONE.frames() => self.frames.alloc_set_aside(size, &RESERVE.0),
             _ if !BACK => self.frames.alloc_unlimited(size, used),
@@ -1252,12 +1302,12 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
             self.frames.over_limit();
             return None;
         }
-        let count = used - meter.used();
+        let count = used - meter.used.get();
         if used <= meter.room.get() || count <= meter.anew() {
             let phys = self.frames.alloc_set_aside(size, &RESERVE.0)?;
             meter.used.set(used);
             meter.ahead.set(meter.ahead.get().saturating_sub(count));
-            meter.put_limit(meter.limit());
+            meter.put_limit(meter.limit.get());
             return Some(phys);
         }
         let phys = match size {
@@ -1288,6 +1338,17 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
         pot.0
             .fetch_sub((size.bytes() / FRAME_SIZE) as i64, Ordering::Relaxed);
         Some(copy)
+    }
+
+    /// [`alloc_table`](Frames::alloc_table) for a page nobody counts, where
+    /// the meter itself has no two frames left.
+    #[cold]
+    #[inline(never)]
+    fn table_in_crew(&mut self) -> Option<u64> {
+        match self.meter.left_in_crew() {
+            0 | 1 => None,
+            _ => self.alloc(),
+        }
     }
 
     #[cold]
@@ -1321,7 +1382,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         // The page table's frame stays set aside, now for the pot: a new
         // promise only without a limit, made before the page is looked for,
         // which then leaves it free.
-        let new = i64::from(self.meter.limit() >= Quota::NONE.frames());
+        let new = i64::from(self.meter.limit.get() >= Quota::NONE.frames());
         RESERVE.add(new);
         let Some(phys) = self.take(PageSize::Large, LARGE_COUNT) else {
             RESERVE.add(-new);
@@ -1352,9 +1413,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         if self.counts(page) {
             return self.alloc_shared(PageSize::Small);
         }
-        let (used, limit) = (self.meter.used(), self.meter.limit());
+        let (used, limit) = (self.meter.used.get(), self.meter.limit.get());
         if limit < Quota::NONE.frames() && used + 2 > limit {
-            return None;
+            return self.table_in_crew();
         }
         self.alloc()
     }
@@ -1368,7 +1429,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         }
         let meter = self.meter;
         self.frames.release(phys, size, |freed| {
-            meter.set_shared(meter.used(), freed.unwrap_or(0) as i64);
+            meter.set_shared(meter.used.get(), freed.unwrap_or(0) as i64);
         });
     }
 
@@ -1392,7 +1453,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         let meter = self.meter;
         self.frames.release(phys, size, |freed| {
             let Some(freed) = freed else { return };
-            let used = meter.used();
+            let used = meter.used.get();
             if meter.pot.is_none() {
                 let count = size.bytes() / FRAME_SIZE;
                 return meter.set_used(used - meter.back(count, freed));
@@ -1404,7 +1465,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     fn free_run(&mut self, phys: u64, count: u64) {
         let meter = self.meter;
         self.frames.release_run(phys, count, |counted, freed| {
-            let used = meter.used();
+            let used = meter.used.get();
             match meter.pot {
                 None => meter.set_used(used - meter.back(counted, freed)),
                 Some(_) => meter.gave_back(counted, freed),
@@ -1439,7 +1500,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         if shared && self.counts(phys) {
             let count = count(size);
             self.meter
-                .set_shared(self.meter.used() + count, count as i64);
+                .set_shared(self.meter.used.get() + count, count as i64);
         }
         shared
     }
@@ -1449,14 +1510,14 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn adopt(&mut self, phys: u64, size: PageSize) -> bool {
         let count = match size {
-            _ if !self.meter.is_family() && self.meter.limit() >= Quota::NONE.frames() => {
+            _ if !self.meter.is_family() && self.meter.limit.get() >= Quota::NONE.frames() => {
                 size.bytes() / FRAME_SIZE
             }
             _ if self.frames.is_kept(phys) => return true,
             _ if !self.meter.is_family() => size.bytes() / FRAME_SIZE,
             _ => count(size),
         };
-        let used = self.meter.used() + count;
+        let used = self.meter.used.get() + count;
         // One being restored is the cell's already, whatever the limit.
         let fits = used <= self.meter.cap.get() || self.meter.is_restoring();
         match fits {
@@ -1480,7 +1541,7 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
             self.frames.share(phys, size);
             self.free(phys, size);
         } else if self.counts(phys) {
-            self.meter.set_used(self.meter.used() - count(size));
+            self.meter.set_used(self.meter.used.get() - count(size));
         }
     }
 

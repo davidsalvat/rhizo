@@ -451,6 +451,57 @@ start.
 at most what is left. So a crew can pass its limit by at most one slice for each
 CPU. **Sockets** count against the lead's limit.
 
+**The meter answers for the account.** Asked for its use, its limit, its bytes or
+what is left, the `Meter` of a process gives the account's figures, so every place
+that asks is right without knowing of crews. The meter's own limit is 0: it says
+that there is a limit, and nothing asked of it fits, which is where the account is
+looked for. Cells of no crew pay nothing for it.
+
+**What is added up counts a crew once.** Each process answers the crew's total. No
+loop of the kernel adds what meters answer: a parent's room comes from the limits
+in the tree, where a process reserves nothing (D1), and the kernel's from
+`RESERVE`, which has the account once. `Host::usage`, `usage.rs` and
+`count_first` ask one cell. On the host nothing adds the lines of `ps`; it shows
+the crew's memory at the lead and none at a process (7.1).
+
+**A look is a hint: only the exchange decides.** Between a look at what is left and
+the taking of it, another process may take the last frame. For each place that
+looks first:
+
+| Place | The taking after it | If that is refused |
+|---|---|---|
+| `may_take_page`: a page of a write-or-execute range, the stack (`fault.rs`) | `alloc`, an exchange | Nothing is mapped; tables made on the way stay, counted; the fault ends the process as at its limit |
+| `can_map`: `mmap`, `brk`, `mremap` | `alloc` for each page | `ENOMEM`, and what was mapped is unmapped, as today when the kernel's memory runs out. With `MAP_FIXED` what was there is gone, as it can be today |
+| `alloc_table`: two frames left before a page nobody counts is split (`cow.rs`) | `alloc` for the table, `alloc_copy` for the part | The table goes back, the entry is as it was, and the write is refused |
+| Copies of a group of parts, or of a whole 2 MiB page (`cow.rs`) | `alloc_spare`, `alloc_large` | The group ends there, or the page is copied by its parts |
+| `store`, `store_queue`, a new channel, a connection from the host | They count first and look after | Nothing to undo |
+| `lent_back`, `sysinfo` | None | |
+| `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` | **Not safe for a crew**: the hold counts on frames another process may have, and the part not charged (`list`) is never asked for again. 3.2b charges all of it first |
+| `has_room` before a change of `/run/rhizo` (`changes.rs`) | `bring`, which refuses nothing | **Passes the limit**. 3.2b charges first |
+| `hold_own` when a cell leaves its files (`leaving.rs`) or is suspended (`snapshot.rs`) | None: the hold itself | **Not safe for a crew**, as `take`. 3.2b and 3.2c |
+| A KV block shared again (`accel.rs`) | `set_used` | **Writes the total into one meter**. 3.2b takes one frame |
+| Room for a new limit (`admit.rs`) | `move_limit` | 3.2b: the account refuses, before the tree changes |
+
+**What only a crew's meter is kept from**, each with the task that settles it:
+
+- `CopyFrames` (`fault.rs`) sets the count for cells of no family. A crew always
+  has a pot, so it takes the other path: nothing to do.
+- `child_of` (`snapshot/copy.rs`) counts the root of a host's copy. A lead's is
+  refused until 6.1; the root of a process's own copy is charged there.
+- `sync_with` (`tree.rs`) takes the tables of a parked cell out of its count and
+  back in. A process is not parked, as a cell with a limit is not when memory is
+  low: its tables could go to another process. 3.2c.
+- The end of a cell (`sched.rs`) walks what it maps, as for any limit. The limit goes
+  back with the last process. 3.2b.
+- `counts_first`, `restore_at` and `unmapped` (`live.rs`) ask whether there is a
+  limit: yes. Pages not restored yet are a resumed lead's. 3.2c.
+- Suspending (`snapshot.rs`) moves the whole account, of a lead alone. 3.2c.
+- **The budget for modules** stays in the lead's meter. It is set aside beside the
+  limit, no process takes from it, and it goes back with the lead.
+
+The setters that would write past the account have a debug assertion. That is for
+tests: 6.1 makes the first crew only once none is left that relies on it.
+
 At the limit, a call gets `ENOMEM` or `ENOSPC`, and a process that writes to a
 shared page ends as a cell at its limit does today; `wait4` reports `SIGKILL`.
 Which process that hits is luck, as in a Linux cgroup.
