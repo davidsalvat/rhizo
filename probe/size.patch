@@ -56,10 +56,10 @@ index 1d909e4..5590202 100644
 +"#
 +);
 diff --git a/kernel/src/cell/bench/profile.rs b/kernel/src/cell/bench/profile.rs
-index 9c5e7a6..64b0508 100644
+index 9c5e7a6..0c5215a 100644
 --- a/kernel/src/cell/bench/profile.rs
 +++ b/kernel/src/cell/bench/profile.rs
-@@ -12,11 +12,11 @@ pub(super) fn profiled(console: &mut impl Console) {
+@@ -12,11 +12,13 @@ pub(super) fn profiled(console: &mut impl Console) {
          parallel_breakdown(console);
          return;
      }
@@ -69,35 +69,52 @@ index 9c5e7a6..64b0508 100644
 -        bench_ns(cow_fault_ticks()).unwrap_or(0)
 -    );
 +    first_taking(console);
-+    copies(console);
++    if core::hint::black_box(false) {
++        copies(console);
++    }
 +    if core::hint::black_box(true) {
 +        return;
 +    }
      breakdowns(console);
  }
  
-@@ -56,6 +56,86 @@ fn cow_fault_ticks() -> u64 {
+@@ -56,6 +58,101 @@ fn cow_fault_ticks() -> u64 {
      samples[ROUNDS / 2]
  }
  
 +fn first_taking(console: &mut impl Console) {
 +    use core::fmt::Write;
-+    let way = bench_clock() / 64 % 3;
-+    if way > 0 {
++    let evict = |warm: usize| {
 +        let mut held = Vec::with_capacity(4096);
 +        while let Some(p) = memory::with_frames(|f| f.alloc_contiguous(512)).flatten() {
-+            if way == 1 {
-+                for i in 0..512 {
-+                    DirectMap.write_u64(p + i * FRAME_SIZE, 1);
-+                }
++            for i in 0..512 * FRAME_SIZE / 64 {
++                DirectMap.write_u64(p + i * 64, i);
 +            }
 +            held.push(p);
 +        }
 +        for p in held.into_iter().rev() {
 +            memory::with_frames(|f| f.free_contiguous(p, 512));
 +        }
-+    }
-+    for rep in 0..4 {
++        // The frames taken next, in the caches again.
++        let next: Vec<u64> = (0..warm)
++            .filter_map(|_| memory::with_frames(|f| f.alloc()).flatten())
++            .collect();
++        for &p in &next {
++            for i in 0..FRAME_SIZE / 64 {
++                DirectMap.write_u64(p + i * 64, i);
++            }
++        }
++        for p in next.into_iter().rev() {
++            memory::with_frames(|f| f.free(p));
++        }
++    };
++    let way = 0;
++    for rep in 0..6 {
++        match rep {
++            2 => evict(0),
++            4 => evict(1200),
++            _ => {}
++        }
 +        let mut host = Host::new();
 +        let big = ballast_template(&mut host, b"1");
 +        let v: [(u64, u64); 10] = core::array::from_fn(|_| {
