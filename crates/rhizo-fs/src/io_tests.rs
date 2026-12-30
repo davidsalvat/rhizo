@@ -149,17 +149,13 @@ fn epoll_lists_follow_linux_rules() {
     assert_eq!(fs.poll(ep, &no_socket), Ok(0));
     fs.write_pipe(w, b"x").unwrap();
     assert_eq!(fs.poll(ep, &no_socket), Ok(IN), "an entry is ready");
-    fs.epoll_mask(ep, r, 0).unwrap();
+    let listed = fs.epoll_interests(ep).unwrap()[0];
+    fs.epoll_mask(ep, &listed, 0).unwrap();
     assert_eq!(fs.poll(ep, &no_socket), Ok(0), "masked");
     fs.epoll_ctl(ep, EpollOp::Modify, r, IN | OUT, 9).unwrap();
-    assert_eq!(
-        fs.epoll_interests(ep).unwrap(),
-        &[Interest {
-            fd: r,
-            events: IN | OUT,
-            data: 9
-        }]
-    );
+    let listed = fs.epoll_interests(ep).unwrap().iter();
+    let listed: Vec<_> = listed.map(|e| (e.fd(), e.events, e.data)).collect();
+    assert_eq!(listed, [(r, IN | OUT, 9)]);
     fs.close(r).unwrap();
     assert!(
         fs.epoll_interests(ep).unwrap().is_empty(),

@@ -666,7 +666,7 @@ pub(crate) struct Detached {
 pub(crate) struct Views {
     pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
-    open: Vec<Option<ViewFd>>,
+    pub(crate) open: Vec<Option<ViewFd>>,
     /// Live mount points decoded from a snapshot (format version 13), in
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
@@ -1135,9 +1135,7 @@ impl Tables {
             locked: false,
         };
         let slot = self.views.get_or_insert_default().add_open(file);
-        let desc = self.new_desc(Target::View(slot), access);
-        self.new_fd(desc, 0, false)
-            .inspect_err(|_| self.free_desc(desc))
+        self.open_target(Target::View(slot), access, false)
     }
 
     pub(crate) fn stat_view(
@@ -1643,7 +1641,7 @@ impl Tables {
         }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
-        tree.own.fd_limit = usize::MAX;
+        tree.own.fd_limit = u32::MAX;
         tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
@@ -1837,7 +1835,7 @@ impl Tables {
 
     /// Takes out what the cell, captured and about to end, has open on
     /// volumes on disk, to hold it open: nothing is allocated. What was open
-    /// through any view is revoked here.
+    /// through any view is [revoked](Self::revoke) here.
     pub fn park(&mut self) -> Parked {
         let Some(views) = self.views.as_mut() else {
             return Parked(Vec::new());
@@ -1845,8 +1843,11 @@ impl Tables {
         let mut open = core::mem::take(&mut views.open);
         self.own.view_cwd = None;
         for desc in self.descs.iter_mut().flatten() {
-            if let Target::View(_) = desc.target {
-                desc.target = Target::Revoked;
+            if let Target::View(slot) = desc.target {
+                desc.target = match &open[slot as usize] {
+                    Some(f) if desc.flags & PLACE != 0 => Target::Inode(views.mount(f.mount).at),
+                    _ => Target::Revoked,
+                };
             }
         }
         open.retain(|f| f.as_ref().is_some_and(|f| f.node().is_some()));
@@ -2106,21 +2107,23 @@ impl Tables {
             Some(_) => {}
             None => self.drop_snapshot(ino),
         }
+        self.revoke(m, |_, _| true);
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
-        self.revoke(|_, f| f.mount == m);
         Ok(())
     }
 
-    /// Closes the live-view files `lost` says, by slot; what was open through
-    /// them fails with `Io` from now on.
-    pub(crate) fn revoke(&mut self, lost: impl Fn(u32, &ViewFd) -> bool) {
+    /// Closes the files of live mount `m` that `lost` says, by slot; what was
+    /// open through them fails with `Io` from now on, and a process that works
+    /// in one does so at the mount point.
+    pub(crate) fn revoke(&mut self, m: u32, lost: impl Fn(u32, &ViewFd) -> bool) {
         let Some(views) = self.views.as_mut() else {
             return;
         };
+        let at = views.mount(m).at;
         for (slot, file) in (0..).zip(&mut views.open) {
             // Dropped, it closes the volume's descriptor.
-            file.take_if(|f| lost(slot, f));
+            file.take_if(|f| f.mount == m && lost(slot, f));
         }
         if (self.own.view_cwd).is_some_and(|c| views.open[c as usize].is_none()) {
             self.own.view_cwd = None;
@@ -2129,7 +2132,10 @@ impl Tables {
             if let Target::View(i) = desc.target
                 && views.open[i as usize].is_none()
             {
-                desc.target = Target::Revoked;
+                desc.target = match desc.flags & PLACE {
+                    0 => Target::Revoked,
+                    _ => Target::Inode(at),
+                };
             }
         }
     }
@@ -2149,7 +2155,10 @@ impl Tables {
             if let Target::Inode(ino) = desc.target
                 && gone.contains(&ino)
             {
-                desc.target = Target::Revoked;
+                desc.target = match desc.flags & PLACE {
+                    0 => Target::Revoked,
+                    _ => Target::Inode(root),
+                };
             }
         }
         if gone.contains(&self.own.cwd) {
