@@ -1323,6 +1323,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         usage::cells_use(rhizo, &state, &ok)
             .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
+        usage::copies_use(&ok)
+            .map_err(|e| fail(&e, "a limited copy counts the pages it writes"))?;
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the

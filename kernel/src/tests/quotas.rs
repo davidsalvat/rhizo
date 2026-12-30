@@ -63,6 +63,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_as_it_moves),
+    ktest_case!(a_first_limit_counts_what_a_copy_writes),
+    ktest_case!(a_first_limit_below_what_a_cell_holds),
     ktest_case!(a_first_limit_while_parked),
     ktest_case!(a_first_limit_while_copies_run),
     ktest_case!(what_a_first_limit_counts_comes_back),
@@ -2120,6 +2122,206 @@ fn a_first_limit_as_it_moves() {
         assert!(host.kill(id));
         assert!(ends || host.kill(source));
         aside_is_free();
+    }
+}
+
+/// 8 MiB in frames.
+const LIMIT: u64 = (8 << 20) / FRAME_SIZE;
+
+/// How a copy of a published template gets its first memory limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FirstLimit {
+    /// Where its template is; then it becomes a root of its own.
+    Before,
+    /// As it becomes one.
+    AsRoot,
+    /// Once it is one.
+    AfterRoot,
+    /// Once it is one and wrote its pages.
+    Written,
+    /// The same, parked.
+    Parked,
+    /// As it becomes a child of another cell.
+    AsChild,
+    /// A root of its own already, as it moves below a parent.
+    Moved,
+    /// None yet, a root of its own.
+    Never,
+    /// A cell asked for it, as a child.
+    Asked,
+    /// A cell added it, as a module.
+    Added,
+}
+
+/// A copy of a new published template that shares 256 pages with it, which
+/// it writes as soon as it runs, given 8 MiB as `how` says; the template has
+/// a sibling with a limit if `family`. The copy, and its parent if it has one.
+fn first_limited(host: &mut Host, family: bool, how: FirstLimit) -> (u32, u32) {
+    let template = spawn(host, "scoped", &[b"write", b"1", b"/work", b"wait"]);
+    until_said(host, template, b"ready\n");
+    super::cells::step_until(host, "the template to wait", |h| h.asleep(template));
+    if family {
+        first_limit(host, template, 4 * LIMIT);
+        host.fork(template, 1).expect("a sibling");
+    }
+    assert!(host.freeze(template));
+    let (id, parent) = match how {
+        FirstLimit::Asked => {
+            let id = asks_for_a_copy(host, template);
+            (id, host.tree().get(id).expect("a cell").parent())
+        }
+        FirstLimit::Added => super::modules::adds_a_copy(host, template),
+        _ => placed_copy(host, template, family, how),
+    };
+    assert!(!family || host.drop_template(template));
+    aside_is_free();
+    (id, parent)
+}
+
+/// A cell with 32 MiB that may have children.
+fn a_parent(host: &mut Host) -> u32 {
+    let parent = spawn(host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        sockets: 32,
+        ..Quota::NONE
+    };
+    assert!(host.set_limits(parent, quota, 4));
+    parent
+}
+
+/// [`first_limited`], placed by the host.
+fn placed_copy(host: &mut Host, template: u32, family: bool, how: FirstLimit) -> (u32, u32) {
+    use rhizo_cap::{Actor, HOST, Spec};
+    assert_eq!(host.publish(template, false), Ok(()));
+    let id = host.spawn_from_template(template, true, true);
+    let id = id.expect("a copy");
+    if family {
+        first_limit(host, id, u64::MAX);
+    }
+    if how == FirstLimit::Before {
+        first_limit(host, id, LIMIT);
+    }
+    let mut spec = Spec::default();
+    let mut parent = HOST;
+    if how == FirstLimit::AsChild || how == FirstLimit::Moved {
+        parent = a_parent(host);
+    }
+    match how {
+        FirstLimit::AsRoot => spec.limits.memory = LIMIT * FRAME_SIZE,
+        FirstLimit::AsChild => spec = super::hierarchy::child(8, 0),
+        _ => {}
+    }
+    let to = if how == FirstLimit::AsChild {
+        parent
+    } else {
+        HOST
+    };
+    host.place(id, to, spec, 0).expect("placed");
+    match how {
+        FirstLimit::Moved => host
+            .adopt(id, parent, super::hierarchy::child(8, 0), Actor::Host)
+            .expect("moved"),
+        FirstLimit::AfterRoot => first_limit(host, id, LIMIT),
+        FirstLimit::Written | FirstLimit::Parked => {
+            wrote(host, id);
+            if how == FirstLimit::Parked {
+                super::density::park_when_waiting(host, id);
+            }
+            first_limit(host, id, LIMIT);
+        }
+        _ => {}
+    }
+    (id, parent)
+}
+
+/// Runs `host` until `id`, of [`first_limited`], wrote its pages.
+fn wrote(host: &mut Host, id: u32) {
+    super::cells::step_until(host, "the cell to write its pages", |h| {
+        !h.is_parked(id) && h.held_frames(id).is_none_or(|n| n >= 256) && h.asleep(id)
+    });
+    assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+}
+
+/// Spec `isolation`, "A first limit wherever a cell runs": a copy of a
+/// published template counts each page it writes, however it got its first
+/// limit, and no page twice as it gets others; what its limit and its
+/// parent's leave is set aside, and all of it comes back when it ends.
+fn a_first_limit_counts_what_a_copy_writes() {
+    use FirstLimit::*;
+    for family in [false, true] {
+        for how in [
+            Before, AsRoot, AfterRoot, Written, Parked, AsChild, Moved, Asked, Added,
+        ] {
+            let mut host = Host::new();
+            let aside = |host: &mut Host, when: &str| {
+                let when = alloc::format!("{when}, {how:?}, a sibling: {family}");
+                super::hierarchy::aside_is_what_is_left(host, None, &when);
+            };
+            let (id, parent) = first_limited(&mut host, family, how);
+            if how == Parked {
+                assert!(host.is_parked(id), "limited as it is");
+                host.wake(id);
+            }
+            wrote(&mut host, id);
+            let limit = host.tree().get(id).expect("live").limits().memory / FRAME_SIZE;
+            for limit in [limit, limit - 256, limit] {
+                first_limit(&mut host, id, limit);
+                let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+                let counts = host.charged_frames(id).expect("live") - heap;
+                assert_eq!(Some(counts), host.held_frames(id), "{how:?}, {family}");
+                aside(&mut host, "it wrote");
+            }
+            assert!(host.kill(id));
+            aside(&mut host, "it ended");
+            assert!(parent == rhizo_cap::HOST || host.kill(parent));
+            aside(&mut host, "its parent ended");
+        }
+    }
+}
+
+/// Spec `isolation`, "A first limit below what a cell holds": a copy of a
+/// published template that wrote its pages is refused a limit they do not
+/// fit in where it is, and writes on; as it moves below a parent it gets one,
+/// keeps its pages and gets no more.
+fn a_first_limit_below_what_a_cell_holds() {
+    use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Spec};
+    for moves in [false, true] {
+        let mut host = Host::new();
+        let id = first_limited(&mut host, false, FirstLimit::Never).0;
+        wrote(&mut host, id);
+        // It writes 256 blocks of the file next.
+        assert!(host.write_file(id, b"/work", b""));
+        assert!(host.write_file(id, b"/go", b""));
+        let parent = a_parent(&mut host);
+        let below = super::hierarchy::child(8, 0);
+        let limits = Limits {
+            memory: 128 * FRAME_SIZE,
+            ..below.limits
+        };
+        match moves {
+            false => {
+                let old = host.tree().get(id).expect("live").limits();
+                let refused = host.set_tree_limits(id, limits, Actor::Host);
+                assert_eq!(refused, Err(TreeError::Budget));
+                assert_eq!(host.tree().get(id).expect("live").limits(), old);
+            }
+            true => host
+                .adopt(id, parent, Spec { limits, ..below }, Actor::Host)
+                .expect("moved"),
+        }
+        let holds = host.held_frames(id).expect("live");
+        assert!(holds >= 256, "{holds} frames");
+        host.run(|h| {
+            h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"written\n"))
+        });
+        let ending = host.finished(id).map(|f| f.ending);
+        assert_eq!(ending, moves.then_some(Ending::Exit(1)), "moves: {moves}");
+        assert!(host.kill(parent));
+        assert_eq!(
+            host.tree().get(id).map(|n| n.parent()),
+            (!moves).then_some(HOST)
+        );
     }
 }
 

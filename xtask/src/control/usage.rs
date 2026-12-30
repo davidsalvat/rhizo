@@ -20,6 +20,63 @@ fn alone(ok: &dyn Fn(&[&str]) -> Result<String>, id: &str) -> Result<Value> {
     }
 }
 
+/// Spec `isolation`, "A first limit wherever a cell runs", as `rhizo policy`
+/// and `rhizo fork` give it: two copies of a published template of 4 MiB, one
+/// that is limited once it is placed and one placed below another cell, count
+/// the pages they write.
+pub(super) fn copies_use(ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    let id_of = |words: &[&str]| cell_in(&ok(words)?).map(|id| id.to_string());
+    let copy = |template: &str, place: &[&str]| -> Result<String> {
+        let out = ok(&[&["fork", template, "1"], place].concat())?;
+        let id = out
+            .split_once("into [")
+            .and_then(|(_, l)| l.split_once(']'));
+        id.map(|(id, _)| id.to_string())
+            .ok_or(format!("no copy in {out:?}"))
+    };
+    let holds = |id: &str| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let row = alone(ok, id)?;
+            if row["memory_bytes"].as_u64() >= Some(4 << 20) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("{id} wrote 4 MiB: {row}"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let write = [
+        "run", "scoped", "--detach", "--", "write", "4", "/data", "wait",
+    ];
+    let template = id_of(&write)?;
+    holds(&template)?;
+    ok(&["freeze", &template])?;
+    ok(&["publish", &template])?;
+    let parent = id_of(&["run", "idle", "--detach", "--mem", "32M", "--cells", "1"])?;
+    let root = copy(&template, &["--label", "copy"])?;
+    ok(&["policy", &root, "--mem", "8M"])?;
+    let below = [
+        "--parent",
+        &parent,
+        "--mem",
+        "8M",
+        "--sockets",
+        "0",
+        "--cells",
+        "0",
+    ];
+    let child = copy(&template, &below)?;
+    holds(&root)?;
+    holds(&child)?;
+    for id in [&child, &root, &parent, &template] {
+        ok(&["kill", id])?;
+        ok(&["kill", id])?; // forget it
+    }
+    Ok(())
+}
+
 /// Spec `control-plane`, "What each cell uses", "Use for programs" and
 /// "Questions of use change nothing": a cell that spins and one that waits,
 /// before and after their CPU time is counted, across a suspend, once one
