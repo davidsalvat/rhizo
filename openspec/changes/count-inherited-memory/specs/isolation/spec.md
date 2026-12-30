@@ -23,6 +23,18 @@ its copies as in forks.
 - **WHEN** a copy with a memory limit of 8 MiB of a template holding 24 MiB reads all of them and writes 4 MiB of them
 - **THEN** it runs, and counts at least the 4 MiB and less than 8 MiB
 
+#### Scenario: A copy counts the pages it writes
+- **WHEN** a copy of a template of 2 MiB and 4 KiB pages writes them in any order, under limits that change
+- **THEN** after each write it counts the frames it holds, never more than its limit, what the limit leaves is set aside, and a write is refused only at the limit
+
+#### Scenario: A copy that writes 2 MiB pages
+- **WHEN** a copy with a memory limit of 8 MiB of a cell holding 16 MiB in 2 MiB pages writes them, be it a fork, a root, a child, one a cell asked for or a module
+- **THEN** it counts the 4 MiB it writes, and is refused at its limit if it writes all 16 MiB
+
+#### Scenario: Many copies that write 2 MiB pages
+- **WHEN** the copies of 5 MiB a cell of 24 MiB asked for, as many as its limit has room for, write the 2 MiB pages of their template, next to a cell without a limit that took memory until refused
+- **THEN** each counts what it writes, all of them hold 24 MiB at most, and a reserved root of 32 MiB still takes all of its 32 MiB
+
 ### Requirement: What copies share of a template is the host's
 What copies share with a root's template SHALL be the host's, also after the
 template ended: each copy SHALL count what it counted before, and what they
@@ -92,14 +104,19 @@ cell counts SHALL be refused with `ENOMEM`, and SHALL make nothing.
 - **THEN** it is refused with `ENOMEM`, no cell is made and its budget is unchanged
 
 ### Requirement: A first limit counts what the cell alone holds
-A cell that gets its first memory limit from the host SHALL count the pages
-it alone holds, and those it shares with other cells only as it writes them.
+A cell that gets its first memory limit SHALL count the pages it alone
+holds, and those it shares with other cells only as it writes them, wherever
+in the hierarchy it runs.
 A suspended or parked one SHALL have what its limit leaves set aside, and the
 page tables it runs again with.
 
 #### Scenario: First limit beside a copy
 - **WHEN** a cell without a limit is forked, gets a limit of 32 MiB, and unmaps 24 MiB its copy still holds, next to a cell without a limit that took memory until refused
 - **THEN** a reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: A first limit wherever a cell runs
+- **WHEN** a copy of a published template gets its first limit, by itself, as a root, below a parent, or made by a cell as a child or a module, and writes the pages it shares
+- **THEN** it counts each page it wrote once, also after it gets another limit, what it does not use of its limit is set aside, and all of it comes back when it ends
 
 #### Scenario: First limit while parked
 - **WHEN** a parked cell a notice waits for, alone or sharing its pages with a copy, gets its first memory limit
@@ -108,6 +125,20 @@ page tables it runs again with.
 #### Scenario: First limit while suspended
 - **WHEN** a suspended cell without a limit, alone or sharing its pages with a copy, gets a limit of what it uses, and is resumed next to a cell without a limit that took memory until refused
 - **THEN** it runs on with its memory, and a reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: A first limit on a resumed cell
+- **WHEN** a cell, a copy or a fork is suspended and resumed, lazily or whole, before or after it wrote its pages, and gets its first limit while suspended, as it is back, after it wrote or after it unmapped its pages
+- **THEN** it counts each frame it holds once then, after each later step and after another limit, and a first limit below what it holds and has still to come back is refused
+
+### Requirement: A first limit below what a cell holds
+A first limit given to a cell where it is SHALL be refused, changing nothing,
+if what the cell holds does not fit in it, be its pages mapped, still to come
+back after a resume, or in a snapshot. A cell that moves below a parent
+with such a limit SHALL keep what it holds and get no more.
+
+#### Scenario: A first limit below what a cell holds
+- **WHEN** a cell without a limit that holds 1 MiB is given a limit of 512 KiB where it is, and another moves below a parent with that limit
+- **THEN** the first is refused and runs on without a limit, and the second keeps its 1 MiB and is refused the next page it asks for
 
 ### Requirement: Writes to shared pages are set aside for
 A write by a cell with a memory limit to a page it shares since a fork

@@ -153,6 +153,21 @@ fn a_cell_becomes_a_lead_with_what_it_has() {
     assert_eq!(account(&cell).frames(), (1 + LARGE + 3, LARGE + 20));
     assert_eq!(account(&cell).bytes(), (2 * PAGE + 1, PAGE));
 
+    // Without a process left it counts for itself again, and becomes one again.
+    let process = cell.process().expect("a crew's");
+    assert!(!cell.end_crew(1), "a process is left");
+    assert!(process.charge(2 * PAGE));
+    assert_eq!(process.end(), 0);
+    drop(process);
+    assert!(cell.end_crew(1) && !cell.end_crew(1));
+    assert_eq!((RESERVE.frames(), promised()), (before.0 - 2, before.1 - 2));
+    assert_eq!((cell.used(), cell.limit()), (1 + LARGE + 1 + 5, LARGE + 20));
+    assert_eq!((cell.heap(), cell.queues()), (4 * PAGE + 1, PAGE));
+    assert_eq!(cell.pot().map(|p| p.1), Some(1));
+    cell.credit(2 * PAGE);
+    assert_eq!((RESERVE.frames(), promised()), before);
+    assert!(cell.start_crew());
+
     // None that a cell outside the crew would count too.
     assert!(cell.fork().is_none() && cell.refer(1).is_none());
     cell.credit(PAGE + 1);
@@ -429,6 +444,62 @@ fn the_last_frame_goes_to_one_of_two() {
     end(&lead);
 }
 
+/// A frame that others hold too (a model's kept block) counts once more for
+/// the crew that maps it again, and stays set aside for its other holders; it
+/// is refused once another process took the last frame.
+#[test]
+fn a_frame_of_another_holder_counts_once_more() {
+    let _serial = serial();
+    let lead = lead(4);
+    let other = lead.process().unwrap();
+    assert!(other.charge(2 * PAGE));
+    let used = || (account(&lead).frames().0, promised());
+    assert_eq!(used(), (2, 2));
+    assert!(lead.count_again());
+    assert_eq!(used(), (3, 2), "one left, and that frame");
+    assert_eq!(lead.left(), 1);
+    assert!(other.charge(PAGE), "the last one");
+    assert!(!lead.count_again());
+    assert_eq!(used(), (4, 1), "the limit holds");
+    // Its mapping goes, and what was set aside for another holder with it.
+    lead.hand_over(1, 0);
+    assert_eq!(used(), (3, 2));
+    RESERVE.add(-1);
+    // One that failed half way, after its unmapping gave none back.
+    assert!(lead.count_again());
+    assert_eq!(used(), (4, 1));
+    lead.hand_over(0, 1);
+    RESERVE.add(-1);
+    assert_eq!(used(), (3, 1));
+    other.credit(3 * PAGE);
+    end(&lead);
+}
+
+/// What a crew has whatever its limit, some of it for queues, which stay set
+/// aside; and the crew's limit goes back with the last of its meters.
+#[test]
+fn what_a_crew_keeps_past_its_limit_ends_with_its_last_meter() {
+    let _serial = serial();
+    let lead = lead(3);
+    let process = lead.process().unwrap();
+    process.bring(PAGE + 1);
+    lead.bring_queues(3 * PAGE, 2 * PAGE);
+    assert_eq!(account(&lead).frames(), (5, 3));
+    assert_eq!((lead.heap(), lead.queues()), (4 * PAGE + 1, 2 * PAGE));
+    assert_eq!(RESERVE.frames(), 2, "its queues");
+    process.credit_queue(2 * PAGE);
+    process.credit(2 * PAGE + 1);
+    assert_eq!(lead.end(), 0, "a process is left");
+    assert_eq!(account(&process).frames(), (0, 3));
+    drop(lead);
+    assert_eq!(process.end(), 3);
+    assert_eq!((RESERVE.frames(), promised()), (3, 3));
+    RESERVE.release(3);
+    // Or as it is dropped.
+    drop(self::lead(3));
+    assert_eq!(RESERVE.frames(), 0);
+}
+
 /// What the crew holds already is counted whatever the limit. Past it, what
 /// comes back is not set aside until the count is within the limit again.
 #[test]
@@ -597,5 +668,50 @@ fn processes_on_several_cpus_stay_within_one_limit() {
         results.into_iter().for_each(|r| r.unwrap());
     });
     assert_eq!(*memory.0.lock().unwrap(), LIMIT + 8);
+    end(&lead);
+}
+
+/// A crew past its limit, which it was brought to, keeps the limit it has as
+/// the tree gives it again; a lower one is refused and changes nothing.
+#[test]
+fn a_crew_past_its_limit_keeps_it() {
+    let _serial = serial();
+    let lead = lead(3);
+    assert!(lead.charge(3 * PAGE));
+    lead.bring(PAGE);
+    let before = (account(&lead).frames(), RESERVE.frames());
+    assert_eq!(before.0, (4, 3));
+    assert_eq!(lead.move_limit(3), 0);
+    assert_eq!(account(&lead).move_limit(2), None);
+    assert_eq!((account(&lead).frames(), RESERVE.frames()), before);
+    lead.credit(4 * PAGE);
+    end(&lead);
+}
+
+/// What a program is loaded with is lent out of the limit, no more than it
+/// leaves, by a crew as by a cell alone. It stays set aside, and a crew's
+/// limit goes back up also where more is used than that.
+#[test]
+fn what_is_lent_leaves_the_limit_and_stays_set_aside() {
+    let _serial = serial();
+    let alone = Meter::new(0, 9);
+    let lead = lead(9);
+    for meter in [&alone, &lead] {
+        let before = RESERVE.frames();
+        assert!(meter.charge(3 * PAGE));
+        assert_eq!(meter.lend(4), 4);
+        assert_eq!((meter.limit(), meter.left()), (5, 2));
+        assert_eq!(meter.lend(4), 2, "all that is left");
+        assert_eq!(meter.lend(4), 0);
+        assert_eq!(RESERVE.frames(), before - 3, "set aside for the borrower");
+        assert!(!meter.charge(1));
+        meter.bring(2 * PAGE);
+        assert_eq!(meter.move_limit(9), 4, "used is 5");
+        assert_eq!(RESERVE.frames(), before - 3, "the borrower's comes back");
+        RESERVE.add(4 - 6); // what it had been lent goes with it
+        meter.credit(5 * PAGE);
+        assert_eq!(RESERVE.frames(), before);
+    }
+    RESERVE.release(alone.end());
     end(&lead);
 }

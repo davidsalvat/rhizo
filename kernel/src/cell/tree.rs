@@ -125,11 +125,18 @@ impl Host {
             within: h.is_limited(parent),
             ..Joins::ROOT
         })?;
+        let was = match module {
+            true => None,
+            false => self.narrow(parent, spec.limits.memory)?,
+        };
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
             false => t.add_child(id, parent, spec, by, &|_| used),
         })
-        .inspect_err(|e| told(*e, parent))?;
+        .inspect_err(|e| {
+            self.widen(parent, was);
+            told(*e, parent);
+        })?;
         let tree = self.tree.get();
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             unreachable!("just entered");
@@ -607,10 +614,8 @@ impl Host {
             return false;
         }
         let usage = |c: u32| if c == id { Limits::ZERO } else { used };
-        if self
-            .tree_mut(|t| t.set_limits(id, limits, Actor::Host, &usage))
-            .is_err()
-        {
+        let set = |t: &mut Tree| t.set_limits(id, limits, Actor::Host, &usage);
+        if self.set_narrowed(id, limits, set).is_err() {
             self.put_aside(0);
             return false;
         }

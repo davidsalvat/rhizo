@@ -184,6 +184,26 @@ fn agent_with_a_budget(host: &mut Host) -> (u32, u32) {
     (agent, echo)
 }
 
+/// A copy of `template` that an agent, the second of the two, adds as the
+/// module `lua`.
+pub(super) fn adds_a_copy(host: &mut Host, template: u32) -> (u32, u32) {
+    let (agent, _) = agent_with_a_budget(host);
+    let least = Limits {
+        memory: 6 * MIB,
+        ..MIN
+    };
+    host.load_module(template, b"lua", b"", &[0; 64], false, Egress::None, least)
+        .expect("a module");
+    assert!(host.write_file(agent, b"/go", b""));
+    let label = Label::new(b"lua").expect("a label");
+    let lua = |h: &Host| {
+        let mut children = h.tree().children(agent);
+        children.find(|&c| h.tree().get(c).is_some_and(|n| *n.label() == label))
+    };
+    host.run(|h| lua(h).is_some());
+    (lua(host).expect("added"), agent)
+}
+
 fn limit(mib: u64) -> Quota {
     Quota {
         memory: mib * MIB,

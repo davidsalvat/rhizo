@@ -118,7 +118,7 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        let adds = |fs: &Fs| Some(fs.write_file_cost(path, data.len()));
+        let adds = |fs: &Fs| Adds::Files(fs.write_file_cost(path, data.len()));
         self.change_counted(id, adds, |l| l.fs.write_file(path, data)) == Some(Ok(()))
     }
 
@@ -318,17 +318,17 @@ impl Host {
     }
 
     /// Frames live cell `id` alone holds that are not the host's, page tables
-    /// included, and one more for each 2 MiB page: what its meter counts
-    /// besides kernel memory.
+    /// included, and in a family of forks one more for each 2 MiB page: what
+    /// its meter counts besides kernel memory.
     #[cfg(feature = "ktest")]
     pub fn held_frames(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| {
-            let mut held = 0;
-            let mut see = |_: &mut KernelFrames, phys, size, shared| {
-                held += if shared || is_kept(phys) {
-                    0
-                } else {
-                    rhizo_cell::quota::count(size)
+            let (mut held, family) = (0, live.frames.is_family());
+            let mut see = |_: &mut KernelFrames, phys, size: PageSize, shared| {
+                held += match (shared || is_kept(phys), family) {
+                    (true, _) => 0,
+                    (false, true) => rhizo_cell::quota::count(size),
+                    (false, false) => size.bytes() / FRAME_SIZE,
                 };
             };
             PageTable::<Format>::from_root(live.cell.root).for_each_held(

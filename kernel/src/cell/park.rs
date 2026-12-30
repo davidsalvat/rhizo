@@ -94,7 +94,7 @@ fn yields(live: &mut Live) -> bool {
 /// alone, so no [`SHARING`]. Its tag's translations are dropped on each
 /// CPU's next entry into it.
 pub(super) fn park(live: &mut Live) -> bool {
-    if live.parked.is_some() || live.cell.threads.is_runnable() {
+    if live.parked.is_some() || live.cell.threads.is_runnable() || !frames::counts_alone(live) {
         return false;
     }
     // This CPU may still be on the cell's tables: the last one it ran,

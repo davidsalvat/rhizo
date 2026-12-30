@@ -262,13 +262,13 @@ impl Copies {
         (self.names + lent, self.list.min(left - lent))
     }
 
-    /// The bytes that cell counts, and of [`bytes`](Self::bytes) those that
-    /// come out of what its limit leaves, and out of what is kept for its
+    /// [`paid`](Self::paid), and of [`bytes`](Self::bytes) those that come
+    /// out of what the cell's limit leaves, and out of what is kept for its
     /// queues.
-    pub fn paid_of(&self, left: u64) -> (u64, u64, u64) {
+    pub fn paid_of(&self, left: u64) -> ((u64, u64), u64, u64) {
         let (counted, list) = self.paid(left);
         let own = (counted + list).min(self.bytes);
-        (counted, own, self.queue.min(self.bytes - own))
+        ((counted, list), own, self.queue.min(self.bytes - own))
     }
 }
 
@@ -445,7 +445,7 @@ impl Fs {
         if self.program != ROOT {
             // One its source held, with no name any more, stays counted for
             // this cell until it ends.
-            t.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
+            t.own.program = Some(self.program).filter(|&p| p != NO_PROGRAM);
             self.program = ROOT;
         }
         if was & INHERITS != 0 {
@@ -866,7 +866,7 @@ impl Tables {
             return Ok(());
         }
         let mut pipes = alloc::vec![false; self.objects.len()];
-        for (fd, slot) in self.fds.iter().enumerate() {
+        for (fd, slot) in self.own.fds.iter().enumerate() {
             if let Some((d, _)) = slot
                 && gone(fd as Fd)
                 && let Some(desc) = &self.descs[*d as usize]
@@ -1066,7 +1066,7 @@ impl Tables {
         (size_of::<Self>()
             + size_of_val(&self.inodes[..])
             + size_of_val(&self.descs[..])
-            + size_of_val(&self.fds[..])
+            + size_of_val(&self.own.fds[..])
             + self.opened.as_ref().map_or(0, |o| {
                 size_of_val(&o.free_fds[..])
                     + size_of_val(&o.free_descs[..])

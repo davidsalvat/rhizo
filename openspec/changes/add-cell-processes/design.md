@@ -318,13 +318,50 @@ Instead `rhizo-fs`'s `Tables` is split in two:
 
 | Shared by the crew | Of each process |
 |---|---|
-| inodes and mounts (views and volumes included), `/run/rhizo`, open descriptions with their offsets and flags, pipes, event counters, `epoll` instances, socket descriptions | descriptor numbers with their close-on-exec flags, the working directory, the limit on descriptors |
+| inodes and mounts (views and volumes included), `/run/rhizo`, open descriptions with their offsets and flags, pipes, event counters, `epoll` instances, socket descriptions | descriptor numbers with their close-on-exec flags, the working directory (its place in a live view too), the file its program runs, the limit on descriptors |
 
 A `fork` copies the right column and counts one more reference to each
 description. That is what Linux does, also for `epoll` instances and event
 counters, which the first version copied. `{ echo a; /bin/echo b; echo c; } >
 out` works because the offset is in the description. The child's files can be
 mapped and started as the lead's: it is the same tree.
+
+**The right column is one field, `Own`, of `Tables`.** Every call goes on reading
+and changing one `Tables`. A process of a crew keeps its `Own` beside the lock:
+taking the lock swaps it into the shared tables, and letting go swaps it back, a few
+words each way and nothing allocated. The tables behind the lock are reached only
+through a function that is given the piece of the call to make (as a volume's are),
+so there is one way out. A process is of a type of its own (`rhizo_fs::Process`), not
+an `Fs`: between two pieces nothing can read it as a cell without files, for there is
+no `Fs` to read.
+
+
+- A piece never ends the process: it returns what is to happen, and the process
+  ends after its own half is back with it.
+- Nothing stops it half way: the kernel runs with interrupts masked, and a process
+  is stopped, or its cell killed, between two pieces.
+- A panic in the kernel stops the machine (`panic = "abort"`), so nobody reads the
+  shared tables afterwards.
+
+**How many descriptors.** What the host allows (`Quota::files`) is the cell's, not
+each process's: N processes would hold N times as much. The number stays with the
+shared half and bounds the **open descriptions** of the crew, as its sockets are
+bounded already; past it, what makes one fails with `ENFILE`. In `Own` the same
+number bounds a process's descriptors, as `RLIMIT_NOFILE` says (`EMFILE`). Descriptors
+are not added up over the crew: one more for the same description is
+12 bytes of the crew's memory, and a sum would refuse the `fork` of a program with
+many files open, which Linux does not. No program can lower its own number today; if
+one may later, that is the process's, below the crew's.
+
+The crew's bound is looked at only while the crew has more than one process. No
+description outlives its last descriptor: a call takes its descriptor again when it
+goes on, `SCM_RIGHTS` moves handles and never a description, a mapping holds the
+pages and not the file, a connection not yet accepted is a socket without a
+description, and what the host holds of a cell's input is an end of a pipe. So one
+process has at most as many descriptions as descriptors. It may still have more than
+the number allows, when the host lowered it under open files: today it can then
+close a low descriptor and open again, and it goes on so. A crew in that state gets
+`ENFILE` until it has closed enough.
 
 **Pipes stay in `rhizo-fs`.** All processes reach the same buffer, so none moves
 to `rhizo-net`. End of file, `EPIPE` and `SIGPIPE` come from the count of
@@ -345,18 +382,72 @@ received). So nothing may take the sockets' lock while it holds the files': sock
 whose last descriptor closed, and processes to wake, are handed on after it is let
 go. The rules of this one:
 
-- **Nothing is allocated or charged while it is held**, neither a frame nor heap
-  memory, so nobody waits in it for what a limit set aside (#399). An operation
+- **Nothing is charged while it is held, nothing waits for room, and no file block is
+  allocated**, so nobody waits in it for what a limit set aside (#399). An operation
   that needs blocks says so and changes nothing (`Error::NoMemory` with what it
   needs, `bound-file-copies` D1). The caller charges and allocates outside, and
   makes the operation again with the blocks in hand. If the need grew meanwhile,
-  it goes round again.
-- **No path holds it over 5 ms.** Reads and writes go by pieces of 64 KiB. A
-  truncated or removed file's blocks leave the table in one step and are freed
-  after the lock. A directory read ends at the caller's buffer, at most 64 KiB
-  at a time. A snapshot takes the table by reference and copies outside.
+  it goes round again. Small tables may grow under it, as under a volume's lock: a
+  name in a directory, a longer list, counted beforehand. The heap's lock and the
+  frames' are taken under it, never the other way.
+- **No path holds it over 5 ms**, and most hold it a few microseconds. The longest:
+
+  | Under the lock | At most | Takes |
+  |---|---|---|
+  | A list that grows is copied | 65,536 slots, a file of 256 MiB | 66,442 instructions |
+  | The table of files grows | 16,384 slots | 17,004 instructions |
+  | `read` or `write`, one piece | 64 KiB | 2 µs |
+  | `getdents`, one buffer | 64 KiB | 9 µs |
+  | `getdents` after a seek into the middle | 16,384 names walked | 0.35 ms |
+  | `getcwd`, the whole call | 16,384 names walked | 36 µs |
+  | A path resolved | 4,095 bytes, and 16 KiB of links' targets followed | 0.45 ms |
+
+  The first two are of the release kernel, counted under `-icount`; the others are of
+  a release build on a loaded host. `getcwd` looks through each directory of the path
+  for the name of the next one, but a cell has at most 16,384 names in all, so many
+  directories cannot each be full. A path is one hold, so no directory moves while it
+  is resolved; a call with two paths holds the lock for both
+  (`rename` of a directory at the end of two such paths: 0.21 ms). What takes longer goes after the lock: the blocks
+  of a file that was truncated or removed leave the table in one step, and freeing
+  250 MiB of them takes 10 ms. A snapshot takes the table by reference and copies
+  outside.
 - **It is held for one piece of one call, never across a wait** or a return to
   the scheduler.
+
+**A call of several pieces keeps its turn.** On Linux a `read` or `write` at the
+offset of a description excludes the others there for the whole call, and so do two
+writes to one file. A piece ends after 64 KiB, or because a page has to be brought
+in, so without more a parent and its child could cut each other's lines in one log.
+
+The shared half has a list of **turns**: the description, for a call that uses its
+offset, the file, for one that changes it (`write`, `pwrite`, an append, a
+truncation), and the process and thread. It is empty but for calls under way:
+
+- A call done in one hold looks whether the list is empty, and adds nothing to it.
+- One that moved something and is not done enters its turn before it lets go of the
+  lock, both parts at once. One that moved nothing yet, as its first page was
+  missing, enters none: it looks up the end of the file again.
+- A call that meets another's turn moves nothing and waits, as for a pipe. The end of
+  a turn wakes those that wait. Who has a turn never waits for one, so no two wait
+  for each other: it waits for a page, a disk or the CPU.
+- The turn goes with the call: done, failed, or its process killed (`leave` drops all
+  of a process). A signal waits for the end of the call, as it does today
+  (`bound-long-calls`). A snapshot has no list: the count of bytes moved is in the
+  thread's record, and a crew is loaded with the turns those records say.
+- What a holder waits for never waits for it. A page that has to be brought in comes
+  or does not: with no memory for it the call ends, short or with an error, as in a
+  cell today, and its turn with it. It never waits for another process to free some.
+- Pipes, sockets, event counters and terminals take no turn, as a call there may wait
+  for as long as the other side likes, and waits with no lock and no turn: another
+  process goes on at every other descriptor, and at the same one. Two long writes to
+  one pipe may mix past `PIPE_BUF`, as on Linux.
+- A copy of a running crew makes the turns again from its threads' records, as a load
+  does.
+- A `readv` or `writev` is one call and one turn. `pread` takes none, and reads do
+  not wait for writes at another description, as on Linux's usual file systems.
+
+What stays different: another cell that writes to the same file of a shared volume
+knows nothing of the turn, as today: a record of several pieces may be cut by its.
 
 **A process that ends in the middle of a call** leaves the pieces it finished,
 as on Linux a `write` cut by a signal does. A cell ends between two pieces, so
@@ -476,11 +567,14 @@ looks first:
 | Copies of a group of parts, or of a whole 2 MiB page (`cow.rs`) | `alloc_spare`, `alloc_large` | The group ends there, or the page is copied by its parts |
 | `store`, `store_queue`, a new channel, a connection from the host | They count first and look after | Nothing to undo |
 | `lent_back`, `sysinfo` | None | |
-| `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` | **Not safe for a crew**: the hold counts on frames another process may have, and the part not charged (`list`) is never asked for again. 3.2b charges all of it first |
-| `has_room` before a change of `/run/rhizo` (`changes.rs`) | `bring`, which refuses nothing | **Passes the limit**. 3.2b charges first |
-| `hold_own` when a cell leaves its files (`leaving.rs`) or is suspended (`snapshot.rs`) | None: the hold itself | **Not safe for a crew**, as `take`. 3.2b and 3.2c |
-| A KV block shared again (`accel.rs`) | `set_used` | **Writes the total into one meter**. 3.2b takes one frame |
-| Room for a new limit (`admit.rs`) | `move_limit` | 3.2b: the account refuses, before the tree changes |
+| `take_copy` (`rhizo-abi`), `take` (`changes.rs`): part of the memory for a copy of the cell's tables is held out of what is left | `charge_own` of all of it, before any is used: the part that does not stay counted too, until the copy is made | The hold is let go of and the call is refused, nothing changed |
+| `has_room` before a module's files are mounted (`modules.rs`), and before a change of `/run/rhizo` where no crew is | In a crew, `charge` of the most names it adds, before it adds them; what it did not add goes back | Refused, and nothing changed but tables the cell shared, which it has of its own from then on, as after its own calls. A mount may be refused so between two of its steps: the directories made for it stay, counted, and asking again uses them |
+| `hold_own` when a cell leaves its files (`leaving.rs`) | In a crew, `charge_own` until it is let go of (`hold_live`) | It looks again, and asks the kernel for what is no longer left |
+| `hold_own` when a cell is suspended (`snapshot.rs`) | None: the hold itself | No other process takes meanwhile: a lead is suspended only without any, and counts for itself by then |
+| A KV block shared again (`accel.rs`) | `count_again`, an exchange for each frame | The block is unmapped, as past any limit |
+| What the tree gives out of a lead's limit: a lower limit, a child cell, a copy of one, a cell moved under it, a budget for modules (`tree.rs`, `operate.rs`, `admit.rs`) | `narrow`: the account's limit is lowered first, by an exchange | `Budget`, as from the tree, which has not changed. If the tree refuses, the limit is what it was again (`widen`) |
+| What a child's program is loaded with (`children.rs`) | `lend`: what is left, up to the child's limit, in one exchange | It is lent less, and loading it fails for want of memory |
+| Memory for the tree's own records, part of it out of what is left (`left` in `admit.rs`) | None: a lead's is not relied on | The kernel is asked for all but a byte of it |
 
 **What only a crew's meter is kept from**, each with the task that settles it:
 
@@ -489,13 +583,21 @@ looks first:
 - `child_of` (`snapshot/copy.rs`) counts the root of a host's copy. A lead's is
   refused until 6.1; the root of a process's own copy is charged there.
 - `sync_with` (`tree.rs`) takes the tables of a parked cell out of its count and
-  back in. A process is not parked, as a cell with a limit is not when memory is
-  low: its tables could go to another process. 3.2c.
+  back in. A cell with a limit is not parked when memory is low, and a lead with
+  processes never is: its tables could go to another process.
 - The end of a cell (`sched.rs`) walks what it maps, as for any limit. The limit goes
-  back with the last process. 3.2b.
+  back with the last meter that leads to the account, the lead's (`Meter::end`); a
+  process gives none back.
 - `counts_first`, `restore_at` and `unmapped` (`live.rs`) ask whether there is a
-  limit: yes. Pages not restored yet are a resumed lead's. 3.2c.
-- Suspending (`snapshot.rs`) moves the whole account, of a lead alone. 3.2c.
+  limit: yes. Pages not restored yet are of a cell that has no account (below).
+- Suspending (`snapshot.rs`) and parking (`park.rs`) end the account of a lead
+  alone (`end_crew`): its meter counts what the account did, as before its first
+  process, and what is set aside stays. The snapshot, the hold for a suspended cell
+  and the resume are then those of any cell, and its part counts once. Resumed, it
+  counts for itself until its next process, which makes the account again once its
+  pages are restored (6.1). While a process is left, both are refused.
+- Copies (`snapshot/copy.rs`): a cell with an account is not forked, by the host or
+  by itself, nor made a template, even alone (6.1).
 - **The budget for modules** stays in the lead's meter. It is set aside beside the
   limit, no process takes from it, and it goes back with the lead.
 

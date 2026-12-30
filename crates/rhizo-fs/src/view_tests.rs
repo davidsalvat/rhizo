@@ -137,7 +137,7 @@ fn list(items: &[&str]) -> Vec<Vec<u8>> {
 
 /// The descriptors a volume has open (for the cells holding its files).
 fn open_in(volume: &Volume) -> usize {
-    volume.with(|t| t.fds.iter().flatten().count())
+    volume.with(|t| t.own.fds.iter().flatten().count())
 }
 
 /// A cell with a 16 MiB dataset in `/data` (16 files of 1 MiB) and a note
@@ -1268,7 +1268,7 @@ fn opened(volume: &Volume) -> [(Vec<u32>, Vec<u32>); 3] {
             }
         }
         [
-            (o.free_fds, holes(&t.fds)),
+            (o.free_fds, holes(&t.own.fds)),
             (o.free_descs, holes(&t.descs)),
             (o.on, on),
         ]

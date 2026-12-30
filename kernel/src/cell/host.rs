@@ -684,6 +684,7 @@ impl Host {
             clean: 0,
             cpus: 0,
             shares: false,
+            shares_public: false,
             abi: Abi::new(user::ABI),
             output: output.then(Captured::default),
             echo,

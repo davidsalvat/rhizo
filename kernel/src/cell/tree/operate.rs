@@ -150,8 +150,16 @@ impl Host {
         if parent == HOST && !self.admits_root(id, spec.limits) {
             return Err(TreeError::Budget);
         }
+        // What it has from the same cell is there again.
+        let has = if parent == old {
+            saved.limits.memory
+        } else {
+            0
+        };
+        let was = self.narrow(parent, spec.limits.memory.saturating_sub(has))?;
         // A leaf: allocates nothing.
         if let Err(e) = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)) {
+            self.widen(parent, was);
             self.put_aside(0);
             return Err(e);
         }
@@ -170,6 +178,7 @@ impl Host {
         });
         if let Err(e) = placed {
             told(e, parent);
+            self.widen(parent, was);
             // Back where it was, under the number it had.
             let _ = if old == HOST {
                 self.tree_mut(|t| t.add_root(id, saved, u32::from(old_pid == 2)))
@@ -219,9 +228,13 @@ impl Host {
         if parent == HOST && !self.admits_root(id, limits) {
             return Err(TreeError::Budget);
         }
-        let (own, theirs) = (self.usage(id), self.usage(parent));
+        let (mut own, theirs) = (self.usage(id), self.usage(parent));
+        if let Some(frames) = self.counts_at_first(id) {
+            own.memory = frames * FRAME_SIZE;
+        }
         let usage = |c: u32| if c == id { own } else { theirs };
-        if let Err(e) = self.tree_mut(|t| t.set_limits(id, limits, by, &usage)) {
+        let set = |t: &mut Tree| t.set_limits(id, limits, by, &usage);
+        if let Err(e) = self.set_narrowed(id, limits, set) {
             self.put_aside(0);
             return Err(e);
         }
@@ -256,9 +269,15 @@ impl Host {
         policy: rhizo_cap::modules::Policy,
     ) -> Result<(), TreeError> {
         let used = self.usage(id);
-        self.tree_mut(|t| t.set_modules(id, policy, rhizo_cap::Actor::Host, &|_| used))?;
+        let had = (self.tree().get(id)).map_or(0, |n| n.modules().budget().memory);
+        let was = self.narrow(id, policy.budget().memory.saturating_sub(had))?;
+        self.tree_mut(|t| t.set_modules(id, policy, rhizo_cap::Actor::Host, &|_| used))
+            .inspect_err(|_| {
+                self.widen(id, was);
+                self.put_aside(0);
+            })?;
         let more = self.sync(id);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         Ok(())
     }
 
@@ -433,6 +452,13 @@ impl Host {
                 return Err(e);
             }
         };
+        // Out of the limit of the cell above from here on, or nothing moves.
+        if to != old
+            && let Err(e) = self.narrow(to, limits.memory)
+        {
+            self.put_aside(0);
+            return Err(e);
+        }
         // What changed is listed already: nothing to allocate for it.
         let changed = self.tree.get().repoliced(&mut change);
         let sub = self.tree_mut(|t| t.make(change));

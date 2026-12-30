@@ -667,9 +667,6 @@ pub(crate) struct Views {
     pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
     open: Vec<Option<ViewFd>>,
-    /// The working directory when it is in a live view (an index of
-    /// `open`); [`Tables::cwd`] is then the view's mount point.
-    pub(crate) cwd: Option<u32>,
     /// Live mount points decoded from a snapshot (format version 13), in
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
@@ -712,7 +709,6 @@ impl Clone for Views {
         Self {
             open: self.open.iter().map(|f| f.as_ref().map(open)).collect(),
             mounts,
-            cwd: self.cwd,
             detached: self.detached.clone(),
             reopen: self.reopen.clone(),
             disk: self.disk.clone(),
@@ -895,7 +891,7 @@ impl Tables {
                     Target::Revoked => return Err(Error::Io),
                     _ => None,
                 },
-                None => views.cwd,
+                None => self.own.view_cwd,
             };
             if let Some(i) = slot {
                 let file = views.file(i).ok_or(Error::Io)?;
@@ -1075,6 +1071,13 @@ impl Tables {
         drop(file); // closes the volume's descriptor, outside its lock
     }
 
+    /// Opens again what is open at `slot`, for another process of the crew.
+    pub(crate) fn copy_view_slot(&mut self, slot: u32) -> u32 {
+        let views = self.views.as_mut().expect("a live view");
+        let file = views.file(slot).expect("open").clone();
+        views.add_open(file)
+    }
+
     /// Refuses an `openat` of `path` in a read-only view that would change
     /// it: `Exists` for a new file where there is one, and `ReadOnly` for
     /// any other change.
@@ -1216,8 +1219,8 @@ impl Tables {
         let views = self.views.as_mut().expect("routed to a live view");
         let at = views.mount(m).at;
         let slot = views.add_open(file);
-        let old = views.cwd.replace(slot);
-        self.cwd = at;
+        let old = self.own.view_cwd.replace(slot);
+        self.own.cwd = at;
         if let Some(old) = old {
             self.drop_view_slot(old);
         }
@@ -1226,7 +1229,7 @@ impl Tables {
 
     /// Leaves a working directory in a live view (a `chdir` elsewhere).
     pub(crate) fn leave_view_cwd(&mut self) {
-        if let Some(old) = self.views.as_mut().and_then(|v| v.cwd.take()) {
+        if let Some(old) = self.own.view_cwd.take() {
             self.drop_view_slot(old);
         }
     }
@@ -1235,7 +1238,7 @@ impl Tables {
     /// (from the volume's root, `/` for the root).
     pub(crate) fn view_cwd(&self) -> Option<Result<Vec<u8>>> {
         let views = self.views()?;
-        let file = views.file(views.cwd?)?;
+        let file = views.file(self.own.view_cwd?)?;
         Some(file.read(|t, fd| match t.desc(fd).map(|d| d.target) {
             Ok(Target::Inode(ino)) => t.path_of(ino),
             _ => Ok(b"/".to_vec()),
@@ -1640,7 +1643,7 @@ impl Tables {
         }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
-        tree.fd_limit = usize::MAX;
+        tree.own.fd_limit = usize::MAX;
         tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
@@ -1691,7 +1694,7 @@ impl Tables {
                 follow.push((Some(d), tree.new_fd(held, 0, false)?));
             }
         }
-        if let Some(n) = number.get(self.cwd as usize).copied().flatten() {
+        if let Some(n) = number.get(self.own.cwd as usize).copied().flatten() {
             let held = tree.new_desc(Target::Inode(n), 0);
             follow.push((None, tree.new_fd(held, 0, false)?));
         }
@@ -1739,8 +1742,8 @@ impl Tables {
             match d.and_then(|d| self.descs[d].as_mut()) {
                 Some(desc) => desc.target = Target::View(slot),
                 None => {
-                    views.cwd = Some(slot);
-                    self.cwd = root;
+                    self.own.view_cwd = Some(slot);
+                    self.own.cwd = root;
                 }
             }
         }
@@ -1840,7 +1843,7 @@ impl Tables {
             return Parked(Vec::new());
         };
         let mut open = core::mem::take(&mut views.open);
-        views.cwd = None;
+        self.own.view_cwd = None;
         for desc in self.descs.iter_mut().flatten() {
             if let Target::View(_) = desc.target {
                 desc.target = Target::Revoked;
@@ -1931,7 +1934,7 @@ impl Tables {
         if written {
             volume.set_written();
         }
-        let cwd_here = self.cwd == at;
+        let cwd_here = self.own.cwd == at;
         if owner {
             self.drop_snapshot(at);
         }
@@ -1945,7 +1948,7 @@ impl Tables {
                 locker: None,
             }),
         });
-        if cwd_here || self.cwd == at {
+        if cwd_here || self.own.cwd == at {
             self.chdir_view(m, None, b".")?;
         }
         self.reopen(at, m, volume);
@@ -1979,7 +1982,7 @@ impl Tables {
             match r.desc.and_then(|d| self.descs[d as usize].as_mut()) {
                 Some(desc) => desc.target = Target::View(slot),
                 None => {
-                    if let Some(old) = views.cwd.replace(slot) {
+                    if let Some(old) = self.own.view_cwd.replace(slot) {
                         self.drop_view_slot(old);
                     }
                 }
@@ -2119,8 +2122,8 @@ impl Tables {
             // Dropped, it closes the volume's descriptor.
             file.take_if(|f| lost(slot, f));
         }
-        if views.cwd.is_some_and(|c| views.open[c as usize].is_none()) {
-            views.cwd = None;
+        if (self.own.view_cwd).is_some_and(|c| views.open[c as usize].is_none()) {
+            self.own.view_cwd = None;
         }
         for desc in self.descs.iter_mut().flatten() {
             if let Target::View(i) = desc.target
@@ -2149,8 +2152,8 @@ impl Tables {
                 desc.target = Target::Revoked;
             }
         }
-        if gone.contains(&self.cwd) {
-            self.cwd = root;
+        if gone.contains(&self.own.cwd) {
+            self.own.cwd = root;
         }
         for &ino in &gone {
             match &self.inode(ino).node {

@@ -318,6 +318,28 @@ impl Meter {
         true
     }
 
+    /// The lead has no process left, and counts for itself again what its
+    /// account did, as before [`start_crew`](Self::start_crew): `large` 2 MiB
+    /// pages of the cell are not the host's, and each has the page table a
+    /// split needs set aside. `false`, changing nothing, if a process is left.
+    #[cold]
+    #[inline(never)]
+    pub fn end_crew(&mut self, large: u64) -> bool {
+        let Some(pot) = self.pot.as_mut().and_then(Arc::get_mut) else {
+            return false;
+        };
+        let Some(account) = pot.1.take() else {
+            return false;
+        };
+        let (used, limit, heap, queues) = account.close();
+        self.used.set(used);
+        self.heap.set(heap);
+        self.queues.set(queues);
+        self.put_limit(limit);
+        self.set_shared(used + large, large as i64);
+        true
+    }
+
     /// The meter of one more process of this one's crew, if it is of one.
     pub fn process(&self) -> Option<Self> {
         self.account()?;
@@ -566,7 +588,8 @@ impl Meter {
     /// from now on, and counts them. `tables` more in the pot, for those it
     /// maps as a 2 MiB page.
     pub fn hand_over(&self, pages: u64, tables: i64) {
-        self.set_shared(self.used.get() - pages, tables);
+        // A crew's meter counts none: `set_shared` looks for its account.
+        self.set_shared(self.used.get().wrapping_sub(pages), tables);
     }
 
     /// A meter of this family without a limit that counts `pages` that this
@@ -641,6 +664,9 @@ impl Meter {
     #[inline]
     #[must_use]
     pub fn end(&self) -> u64 {
+        if let Some(account) = self.in_crew() {
+            return self.end_in_crew(account);
+        }
         let aside = held(0, self.limit.get()) + self.budget.get();
         // Outside a family it gave back what others shared with it too, and
         // may count less than its heap.
@@ -650,6 +676,15 @@ impl Meter {
             Some(_) => RESERVE.add(aside as i64 + self.leave()),
         }
         aside
+    }
+
+    /// The account ends with the last meter that leads to it: the lead's.
+    #[cold]
+    #[inline(never)]
+    fn end_in_crew(&self, account: &Account) -> u64 {
+        let last = self.pot.as_ref().is_some_and(|p| Arc::strong_count(p) == 1);
+        let limit = if last { account.end() } else { 0 };
+        limit + self.budget.replace(0)
     }
 
     /// Leaves the family with a count of zero and no limit left. What was
@@ -730,6 +765,20 @@ impl Meter {
         }
     }
 
+    /// Counts a frame that another holder counts too, and sets it aside once
+    /// more, until either gives it back ([`hand_over`](Self::hand_over)).
+    /// `false`, changing nothing, past the limit.
+    pub fn count_again(&self) -> bool {
+        let used = self.used.get() + 1;
+        if used > self.limit.get() {
+            // It stays set aside as the count takes it out of the limit.
+            return self.in_crew().is_some_and(|account| account.take(1));
+        }
+        RESERVE.add(1);
+        self.set_used(used);
+        true
+    }
+
     /// Frames counted: in a crew by its account, as whatever asks a meter
     /// what its cell has.
     #[inline]
@@ -759,17 +808,28 @@ impl Meter {
     /// Sets the limit in frames.
     #[inline]
     pub fn set_limit(&self, limit: u64) {
+        if let Some(account) = self.in_crew() {
+            account.set_limit(limit);
+            return;
+        }
         RESERVE.add(self.move_limit(limit));
     }
 
     /// Sets the limit in frames, and returns by how much what is set aside
     /// changes, for the caller to [add](Reserve::add) to the [`RESERVE`]:
     /// where frames go from one meter's limit to another's, one change for
-    /// all of them, so no CPU sees them set aside twice, or free.
+    /// all of them, so no CPU sees them set aside twice, or free. A crew's
+    /// goes no lower than what it uses.
     #[inline]
     #[must_use]
     pub fn move_limit(&self, limit: u64) -> i64 {
-        self.counts_itself(1);
+        if let Some(account) = self.in_crew() {
+            let moved = account.move_limit(limit);
+            // Past its limit, a crew may be given the same one again.
+            let same = || account.frames().1 == limit;
+            debug_assert!(moved.is_some() || same(), "a limit below what a crew uses");
+            return moved.unwrap_or(0);
+        }
         let was = self.held();
         let queued = self.queued(limit) as i64 - self.queued(self.limit.get()) as i64;
         if limit >= Quota::NONE.frames() {
@@ -779,6 +839,17 @@ impl Meter {
         }
         self.put_limit(limit);
         self.held() as i64 - was as i64 + Reserve::queued(queued)
+    }
+
+    /// Lowers the limit by what it leaves, `most` frames at most, and returns
+    /// by how many: they stay set aside, as another meter's.
+    pub fn lend(&self, most: u64) -> u64 {
+        if let Some(account) = self.in_crew() {
+            return account.lend(most);
+        }
+        let lent = self.limit().saturating_sub(self.counted()).min(most);
+        RESERVE.add(self.move_limit(self.limit() - lent) + lent as i64);
+        lent
     }
 
     /// Frames set aside for the cell's modules.
@@ -888,6 +959,13 @@ impl Meter {
         self.used.get() >= self.cap.get() && !self.account().is_some_and(left)
     }
 
+    /// Whether `count` frames more would go past its limit, or its crew's.
+    #[inline]
+    pub fn lacks(&self, count: u64) -> bool {
+        let fits = |a: &Account| a.frames().0 + count <= a.frames().1;
+        self.used.get() + count > self.cap.get() && !self.account().is_some_and(fits)
+    }
+
     /// Counts `frames` for the pages not restored yet, whatever the limit:
     /// they are the cell's already. The snapshot holds `there` of them.
     pub fn expect(&self, frames: u64, there: u64) {
@@ -965,7 +1043,9 @@ impl Meter {
     /// Counts `bytes` of kernel memory the cell holds already, whatever the
     /// limit: past it, the cell keeps them and takes nothing more.
     pub fn bring(&self, bytes: u64) {
-        self.counts_itself(bytes);
+        if let Some(account) = self.in_crew() {
+            return account.bring(bytes);
+        }
         let pages = self.pages();
         self.heap.set(self.heap.get().saturating_add(bytes));
         self.set_pages(pages);
@@ -1069,6 +1149,10 @@ impl Meter {
     /// to add as [`move_limit`](Self::move_limit)'s.
     #[must_use]
     pub fn take_on(&self, bytes: u64) -> i64 {
+        if let Some(account) = self.in_crew() {
+            account.bring_queues(bytes, bytes);
+            return 0;
+        }
         self.move_heap(self.heap.get() + bytes, bytes as i64)
     }
 
@@ -1099,6 +1183,9 @@ impl Meter {
 
     /// [`bring`](Self::bring) of `bytes`, of which `queues` are for queues.
     pub fn bring_queues(&self, bytes: u64, queues: u64) {
+        if let Some(account) = self.in_crew() {
+            return account.bring_queues(bytes, queues);
+        }
         self.put_heap(self.heap.get().saturating_add(bytes), queues as i64);
     }
 
