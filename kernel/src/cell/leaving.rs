@@ -1,0 +1,139 @@
+//! A cell that joins another domain takes copies of its files, as of its
+//! pages (change `copy-files-on-move`).
+
+use super::*;
+use rhizo_fs::{BLOCK, Leaving, Next, Templates};
+
+/// What came of [`Host::own_files`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owned {
+    /// The cell shares nothing of its files, but what templates hold.
+    All,
+    /// It was told to stop before.
+    Part,
+    /// There is no memory for the rest. What is copied stays so.
+    NoMemory,
+}
+
+impl Host {
+    /// [`own_files`](Self::own_files) of `id` to the end; `false` without
+    /// memory for them.
+    pub(super) fn own_all_files(&mut self, id: u32) -> bool {
+        self.own_files(id, &mut Leaving::default(), || false) == Owned::All
+    }
+
+    /// Goes on from `at` with the copies cell `id`, which does not run, takes
+    /// of what it shares of its files, until `late`. Not inlined: an end that
+    /// promotes no cell does without its stack.
+    #[inline(never)]
+    pub(super) fn own_files(
+        &mut self,
+        id: u32,
+        at: &mut Leaving,
+        late: impl Fn() -> bool,
+    ) -> Owned {
+        // A template's stay until nobody shares them. A suspended cell has
+        // its own, and is not live.
+        if self.templates.iter().any(|(c, ..)| c.id == id) {
+            return Owned::All;
+        }
+        let Some((mut live, wake)) = self.take_cell(id) else {
+            return match self.with_live(id, |_| ()) {
+                Some(()) => Owned::NoMemory, // for a parked cell's tables
+                None => Owned::All,
+            };
+        };
+        // What new cells start with is as a template's, which never ends.
+        let base = no_files();
+        let there = self.templates.iter().map(|(_, fs, _)| fs);
+        let there = there.chain([&base]).collect();
+        let mut templates = Templates::new(there, &self.published.files);
+        let done = own_files(&mut live, at, &mut templates, late);
+        self.requeue(live, wake);
+        done
+    }
+}
+
+fn own_files(
+    live: &mut Live,
+    at: &mut Leaving,
+    templates: &mut Templates<'_>,
+    late: impl Fn() -> bool,
+) -> Owned {
+    if !templates.have_all(&live.fs) {
+        let done = own_changed(live, at, templates, late);
+        if done != Owned::All {
+            return done;
+        }
+        live.fs.forget_others();
+    }
+    if live.frames.shares_files() {
+        live.frames.part_files(live.fs.blocks_shared());
+    }
+    Owned::All
+}
+
+/// [`own_files`] of a cell that has files `templates` do not.
+fn own_changed(
+    live: &mut Live,
+    at: &mut Leaving,
+    templates: &mut Templates<'_>,
+    late: impl Fn() -> bool,
+) -> Owned {
+    // Its limit refuses none of what it gets, only the kernel's memory does.
+    if live.fs.is_shared() {
+        let c = live.fs.own_copies();
+        if !image::cell_may_hold(c.bytes, live.frames.copied()) {
+            return Owned::NoMemory;
+        }
+        live.fs.own();
+        live.frames.bring(c.names);
+    }
+    while let Some(next) = live.fs.next_shared(at, templates) {
+        let own = match next {
+            Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
+            Next::Block => own_block(live, at),
+            Next::More => true,
+        };
+        if !own {
+            return Owned::NoMemory;
+        }
+        if late() {
+            return Owned::Part; // it went on, by one at least
+        }
+    }
+    let names = live.fs.count_inherited(at);
+    live.frames.bring(names);
+    Owned::All
+}
+
+/// Copies the block at `at` out of what is set aside for it, as a write of
+/// the cell would.
+fn own_block(live: &mut Live, at: &Leaving) -> bool {
+    if !live.frames.shares_files() {
+        // Counted already. Without a limit it holds what it copies besides.
+        let limited = live.frames.limit() < Quota::NONE.frames();
+        let holds = if limited { 0 } else { live.frames.copied() + 1 };
+        if !image::cell_may_hold(BLOCK as u64, holds) {
+            return false;
+        }
+        live.frames.set_copied(holds);
+        live.fs.own_block(at);
+        return true;
+    }
+    let aside = loop {
+        match live.frames.start_file_copy() {
+            Ok(()) => break true,
+            Err(true) => core::hint::spin_loop(),
+            Err(false) if live.frames.charge(BLOCK as u64) => break false,
+            Err(false) => return false,
+        }
+    };
+    let made = live.fs.own_block(at);
+    match aside {
+        true => live.frames.end_file_copy(made),
+        false if !made => live.frames.credit(BLOCK as u64),
+        false => {}
+    }
+    true
+}

@@ -370,6 +370,16 @@ impl Meter {
         to.files = self.files.take();
     }
 
+    /// The cell has copies of its own of what it shared with other cells, and
+    /// `blocks` that a template holds: it goes on with what the pot has for
+    /// those, and shares it with no cell.
+    pub fn part_files(&mut self, blocks: u64) {
+        if let Some(pot) = self.files.take() {
+            let kept = pot.take(blocks);
+            self.files = (kept > 0).then(|| Arc::new(FilePot(kept.into())));
+        }
+    }
+
     /// The cell's files are gone, and others hold `blocks` of them: what the pot
     /// had for those, for the caller to take from the [`RESERVE`] once the
     /// meter has [ended](Self::end).

@@ -23,6 +23,7 @@ mod copies;
 mod descriptors;
 mod dev;
 mod io;
+mod leaving;
 mod links;
 mod locks;
 mod names;
@@ -45,6 +46,7 @@ pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
+pub use leaving::{Leaving, Next, Templates};
 pub use links::TARGET_MAX;
 pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
 pub use rhizo::{Kept, Place};
@@ -316,15 +318,57 @@ impl HeldFile {
 
 /// What others shared of the files of a cell that is gone, held while they do
 /// ([`Fs::leave_shared`]).
-#[derive(Debug)]
-pub struct HeldFiles(Vec<Arc<Inode>>);
+#[derive(Debug, Default)]
+pub struct HeldFiles {
+    /// All of it, while others share the tables themselves.
+    tables: Option<Arc<Tables>>,
+    /// Then the files and directories they share, by number.
+    records: Vec<(Ino, Arc<Inode>)>,
+}
 
 impl HeldFiles {
+    /// What others share of `inodes`, let go of by a cell.
+    fn of(inodes: Vec<Option<Arc<Inode>>>) -> Self {
+        let held = |(ino, record): (usize, Option<Arc<Inode>>)| {
+            let mut record = record?;
+            if Arc::strong_count(&record) == 1 {
+                let Node::File(f) = &mut Arc::make_mut(&mut record).node else {
+                    return None;
+                };
+                for block in &mut f.blocks {
+                    *block = block.take().filter(held_elsewhere);
+                }
+                f.blocks.iter().flatten().next()?;
+            }
+            Some((ino as Ino, record))
+        };
+        Self {
+            tables: None,
+            records: inodes.into_iter().enumerate().filter_map(held).collect(),
+        }
+    }
+
+    fn record(&self, ino: usize) -> Option<&Arc<Inode>> {
+        if let Some(tables) = &self.tables {
+            return tables.inodes.get(ino)?.as_ref();
+        }
+        let at = self.records.binary_search_by_key(&ino, |r| r.0 as usize);
+        at.ok().map(|at| &self.records[at].1)
+    }
+
     /// Whether others still share something of them. It lets go of what it
     /// finds nobody does and goes on there the next time: what nobody shares
     /// is not shared again, so all its looks together are one at each block.
     pub fn are_shared(&mut self) -> bool {
-        while let Some(last) = self.0.last_mut() {
+        match self.tables.take().map(Arc::try_unwrap) {
+            None => {}
+            Some(Ok(tables)) => *self = Self::of(tables.inodes),
+            Some(Err(shared)) => {
+                self.tables = Some(shared);
+                return true;
+            }
+        }
+        while let Some((_, last)) = self.records.last_mut() {
             if Arc::strong_count(last) > 1 {
                 return true;
             }
@@ -336,7 +380,7 @@ impl HeldFiles {
                     f.blocks.pop();
                 }
             }
-            self.0.pop();
+            self.records.pop();
         }
         false
     }
@@ -757,6 +801,8 @@ mod copies_tests;
 mod dev_tests;
 #[cfg(test)]
 mod io_tests;
+#[cfg(test)]
+mod leaving_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
