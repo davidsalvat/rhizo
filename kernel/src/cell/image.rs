@@ -215,26 +215,23 @@ pub fn kept_images() -> Vec<rhizo_cell::images::Key> {
     IMAGES.with(|images| images.keys().collect())
 }
 
-/// The read-only pages of the executables kept loaded, sorted: frames of
-/// public objects, which copies into other domains share (design D21 of
-/// `add-cell-hierarchy`). Gathered on demand, by the rare operations that
-/// need them.
-pub(super) fn image_frames() -> Vec<u64> {
-    let mut frames = Vec::new();
+/// Calls `f` for the read-only pages of the executables kept loaded: frames
+/// of public objects, which copies into other domains share (design D21 of
+/// `add-cell-hierarchy`). Asked on demand, by the rare operations that need
+/// them.
+pub(super) fn each_image_frame(f: &mut impl FnMut(u64)) {
     IMAGES.with(|images| {
         for root in images.roots() {
             PageTable::<Format>::from_root(root).for_each_lower_leaf(
                 &DirectMap,
                 &mut |_, phys, _, flags| {
                     if !flags.is_writable() && !flags.contains(PageFlags::COPY_ON_WRITE) {
-                        frames.push(phys);
+                        f(phys);
                     }
                 },
             );
         }
     });
-    frames.sort_unstable();
-    frames
 }
 
 /// Sets memory aside for a copy a cell is about to make, dropping what is

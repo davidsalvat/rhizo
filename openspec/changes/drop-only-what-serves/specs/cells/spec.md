@@ -53,6 +53,10 @@ down to a quarter of it, or is refused.
 - **WHEN** the kernel takes its reserve to the last frame while cells with a limit take all they were promised
 - **THEN** none is refused, nothing is dropped before a quarter of the reserve is left, and then what makes up for it, once
 
+#### Scenario: A queue within the limit
+- **WHEN** no other frame is free, little more than a quarter of the kernel's reserve is left, and a cell with a limit fills a pipe
+- **THEN** the write succeeds, and what is kept loaded stays
+
 #### Scenario: Past the reserve
 - **WHEN** a cell asks for a child whose room would leave less than a quarter of the kernel's reserve
 - **THEN** it is refused with `ENOMEM`, and nothing has changed
@@ -60,6 +64,15 @@ down to a quarter of it, or is refused.
 #### Scenario: A mapping larger than the limit over the cell's own pages
 - **WHEN** a cell maps with `MAP_FIXED`, over pages it has written, more than its whole limit
 - **THEN** it is refused with `ENOMEM`, and the pages hold what they held
+
+### Requirement: Lists as long as what cells hold
+A list of the kernel whose size grows with what cells hold SHALL be asked for
+whole before it is filled, and the request that needs it SHALL be refused
+without room for it.
+
+#### Scenario: A list as long as what cells hold
+- **WHEN** a large template is published, and a cell with a limit promotes its child with less room beside a quarter of the kernel's reserve than the list of the shared pages takes
+- **THEN** it is refused, nothing has changed, and the same request is served once there is room
 
 ### Requirement: Idle pages of the kernel serve cells
 The pages that the kernel's own heap keeps idle, while it holds less than
