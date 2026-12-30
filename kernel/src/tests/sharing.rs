@@ -19,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(a_template_with_many_names_ends),
     ktest_case!(a_template_with_unread_input_ends),
+    ktest_case!(a_copy_counts_what_it_changed_until_it_ends),
     ktest_case!(a_template_a_cell_copied_ends),
     ktest_case!(a_template_whose_copies_were_promoted_ends),
     ktest_case!(a_template_with_a_limit_ends_with_its_files_held),
@@ -371,6 +372,58 @@ fn a_template_with_unread_input_ends() {
         assert_eq!(seen[0] > UNREAD as i64 / 2, !full, "{seen:?}");
         assert_eq!(memory_balance(), before, "gone with its last copy");
     }
+}
+
+/// Spec `cell-hierarchy`, "A copy of a template was written input": what it
+/// counts for the old bytes stays until it ends.
+fn a_copy_counts_what_it_changed_until_it_ends() {
+    counts_after_a_change(false, false); // what the kernel keeps from then on
+    let before = memory_balance();
+    for placed in [false, true] {
+        let [shared, alone] = [false, true].map(|alone| counts_after_a_change(alone, placed));
+        assert_eq!(shared, alone, "placed {placed}");
+        assert!(shared.0 >= UNREAD as u64, "placed {placed}: {shared:?}");
+        assert_eq!(memory_balance(), before, "gone with its last copy");
+    }
+}
+
+/// Bytes a copy of a template counts more once the host wrote to its input,
+/// and after a change that finds no room in its limit; and whether that was
+/// made. In between all others that have the old input end, if `alone`. The
+/// copies are `placed` in domains of their own, or stay in the template's.
+fn counts_after_a_change(alone: bool, placed: bool) -> (u64, u64, bool) {
+    let mut host = Host::new();
+    let template = with_unread_input(&mut host);
+    assert!(host.write_file(template, b"/d/file", b"template's"));
+    assert!(host.freeze(template));
+    assert_eq!(host.publish(template, false), Ok(()));
+    let quota = |memory| Quota {
+        memory,
+        sockets: 0,
+        ..Quota::DEFAULT
+    };
+    let [copy, other] = [0; 2].map(|_| {
+        let id = (host.spawn_from_template(template, true, true)).expect("copy");
+        if placed {
+            elsewhere(&mut host, id);
+        }
+        assert!(host.set_limits(id, quota(4 * MIB), 0));
+        assert!(host.write_file(id, b"/new", b"x"), "tables of its own");
+        id
+    });
+    let count = host.charged_heap(copy).expect("live");
+    assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+    let changed = host.charged_heap(copy).expect("live") - count;
+    if alone {
+        assert!(host.drop_template(template));
+        assert!(host.kill(other));
+    }
+    let used = host.charged_frames(copy).expect("live");
+    assert!(host.set_limits(copy, quota(used * FRAME_SIZE), 0));
+    // Names it has not counted yet: it looks for room first.
+    let made = host.write_file(copy, b"/d/new", b"x");
+    let after = host.charged_heap(copy).expect("live") - count;
+    (changed, after, made)
 }
 
 const UNREAD: usize = 8 << 10;

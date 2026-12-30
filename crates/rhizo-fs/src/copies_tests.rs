@@ -725,3 +725,53 @@ fn held_objects_stay_while_shared() {
         assert!(before.iter().all(|old| old.strong_count() == 0));
     }
 }
+
+/// What a copy of a template copies of what it got from it counts until the
+/// copy ends. What it shares with forks of its own
+/// counts while they hold it, however often it forks.
+#[test]
+fn what_a_template_gave_counts_until_the_end() {
+    let mut template = Fs::new();
+    template.write_file(b"/a", b"template's").unwrap();
+    template.write_file(b"/d/b", b"template's").unwrap();
+    let (_, pipe) = template.pipe(false, false).unwrap();
+    template.write_pipe(pipe, b"unread").unwrap();
+    template.inherit();
+    let mut copy = template.clone();
+    let paid = |c: Copies| c.lent;
+    let changes = |fs: &mut Fs, op: &dyn Fn(&mut Fs) -> Result<()>| {
+        if op(fs).is_err() {
+            let lent = paid(fs.copies());
+            fs.grant();
+            fs.lend(lent);
+            let done = op(fs);
+            fs.end_grant();
+            assert_eq!(done, Ok(()));
+            let _ = fs.end_lend(); // asked for, and not copied
+        }
+    };
+    let file = |fs: &mut Fs| fs.write_file(b"/a", b"its own").map(|_| ());
+    let input = |fs: &mut Fs| fs.write_pipe(pipe, b"more").map(|_| ());
+    // Its tables count as its own from the start.
+    copy.own_lent(paid(copy.own_copies()));
+    assert_eq!(copy.lent(), 0);
+    changes(&mut copy, &file);
+    let one = copy.lent();
+    changes(&mut copy, &input);
+    let all = copy.lent();
+    assert!(one > 0 && all > one, "{one} {all}");
+    drop(template);
+    assert_eq!((copy.lent_back(), copy.lent()), (0, all), "as before");
+
+    for _ in 0..3 {
+        let fork = copy.clone();
+        copy.own_lent(paid(copy.own_copies()));
+        changes(&mut copy, &file);
+        changes(&mut copy, &input);
+        let more = copy.lent() - all;
+        assert!(more > 0);
+        assert_eq!(copy.lent_back(), 0, "the fork holds it");
+        drop(fork);
+        assert_eq!((copy.lent_back(), copy.lent()), (more, all));
+    }
+}

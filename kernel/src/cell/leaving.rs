@@ -77,12 +77,14 @@ fn own_files(
     templates: &mut Templates<'_>,
     late: impl Fn() -> bool,
 ) -> Owned {
+    if *at == Leaving::default() {
+        live.fs.inherit();
+    }
     if !templates.have_all(&live.fs) {
         let done = own_changed(live, at, templates, late);
         if done != Owned::All {
             return done;
         }
-        live.fs.forget_others();
     }
     if live.frames.shares_files() {
         live.frames.part_files(live.fs.blocks_shared());
@@ -105,6 +107,11 @@ fn own_changed(
         }
         live.fs.own();
         live.frames.bring(c.names);
+    } else if *at == Leaving::default() {
+        if !image::cell_may_hold(live.fs.inherited_cost(), 0) {
+            return Owned::NoMemory;
+        }
+        live.fs.note_inherited();
     }
     // All blocks fit before one is copied. For a cell with a limit they are
     // set aside.

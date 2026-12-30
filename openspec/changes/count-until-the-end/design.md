@@ -1,0 +1,40 @@
+# Design
+
+## D1. What counts until the end
+
+A copy keeps a bit for each file, directory and object it got from its template,
+in tables of its own, made at its first change. When it copies one of them, the
+bit goes, and what it counts for the old one stays counted: there is no place
+for it in the list a look goes through. The copy it has then is its own. If it
+shares that with a fork and changes it again, that counts until the fork lets
+go, as before. So each thing of a template counts once at most, however often
+the copy forks or changes it.
+
+A template's own files carry the mark from when it is frozen, and its copies and
+their forks take it over. A cell that joins another domain gets it for all it
+still shares.
+
+**Rejected:** never to look again, for all cells. A cell that forks often and
+changes the same file between two forks would count one more each time.
+
+**Rejected:** a mark in each file's record. It would have to be set in all of a
+template's records when it is frozen; the bits are made once, with the tables.
+
+## D2. What it costs
+
+- **Counted:** for each file changed in place 192 bytes and 8 for each block of
+  it. For a pipe, its unread bytes and 64, 192 at least. For a directory nothing
+  if its names count for the copy from then on, else what its list takes and 64,
+  192 at least. A file written anew counts nothing. At most this is what the
+  copy would count beside a template that stays, so a limit that is enough there
+  is enough.
+- **Longer:** until the copy ends or is suspended, which leaves it only files of
+  its own, where a look at the limit could take it back before. A copy whose
+  template stays, which is the usual case, counts what it did.
+- **Taken:** a bit for each file, directory and object, with the tables: 560
+  bytes for 4,445 of them. The copy counts them as part of its tables.
+- **Time:** a fork pays nothing. In instructions, a copy's first write to a file
+  block, which copies its tables, takes 3,927 where it took 3,631 with 50 files,
+  and 40,302 where it took 39,932 with 3,000. Its first write to each further
+  file takes 2,227 for 2,129; to a further block of the same file, as many as
+  before.

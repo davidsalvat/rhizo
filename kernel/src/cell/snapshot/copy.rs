@@ -13,11 +13,12 @@ impl Host {
     pub(super) fn keep_template(&mut self, live: Live) {
         let Live {
             cell,
-            fs,
+            mut fs,
             demand,
             mut frames,
             ..
         } = live;
+        fs.inherit();
         let root = self.is_root(cell.id);
         let mut keeps = frames.is_family() || frames.limit() < Quota::NONE.frames();
         if keeps {

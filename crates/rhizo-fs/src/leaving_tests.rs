@@ -38,9 +38,8 @@ fn write(fs: &mut Fs, path: &[u8], at: usize, byte: u8) {
 
 /// Copies all `fs` is to copy; how many records and blocks.
 fn leave(fs: &mut Fs, templates: &mut Templates<'_>) -> (usize, usize) {
-    if fs.is_shared() {
-        fs.own();
-    }
+    fs.inherit();
+    fs.own();
     let said = fs.blocks_to_copy(templates);
     let (mut at, mut records, mut blocks) = (Leaving::default(), 0, 0);
     while let Some(next) = fs.next_shared(&mut at, templates) {
@@ -57,7 +56,6 @@ fn leave(fs: &mut Fs, templates: &mut Templates<'_>) -> (usize, usize) {
         }
     }
     assert_eq!(said, blocks as u64, "what it said before");
-    fs.forget_others();
     (records, blocks)
 }
 
