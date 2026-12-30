@@ -2149,11 +2149,16 @@ fn a_first_limit_while_parked() {
                 assert!(host.is_parked(id), "the notice waits");
                 free(taken);
             }
-            // Set, lifted and set again: it counts the same.
+            // Set, lifted and set again, and each time told once more what it
+            // has already: it counts the same.
             let limit = 32 * (1 << 20) / FRAME_SIZE;
             for frames in [limit, u64::MAX, limit] {
                 first_limit(&mut host, id, frames);
                 aside_is_free();
+                let count = host.counted_frames(id);
+                first_limit(&mut host, id, frames);
+                aside_is_free();
+                assert_eq!(host.counted_frames(id), count, "told again");
             }
             *count = host.counted_frames(id).expect("live");
             if !parked {
