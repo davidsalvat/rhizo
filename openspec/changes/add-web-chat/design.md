@@ -13,12 +13,14 @@ What helps already: the deny floor keeps cells from the host's addresses
 
 ## D1. One session, two faces
 
-`cli/src/chat/session.rs` holds the branches, which was forked from which,
-their states, the turn each is on, the messages waiting for it, and what was
-said. It gets commands and the kernel's messages, and gives events: a line, a
-turn's end with its times, a branch made, a state changed. It prints nothing
-and reads no keyboard. `rhizo chat` prints the events; `rhizo web` sends them
-to the browsers.
+`cli/src/chat/session.rs` starts, forks, suspends and ends agents, and makes
+events of the kernel's messages: a line, a turn's end with its times, an end.
+It prints nothing and reads no keyboard. `rhizo chat` prints the events. What
+only the page has is in `cli/src/web/tasks.rs`: the messages that wait, the
+calls told apart, what was said, and each change as the browsers get it.
+
+An agent reads a message up to its first newline, so those within a message
+of the page go as carriage returns, which it sends on to the model as they are.
 
 As in the terminal, a message sent during a turn waits for its end and says
 so (at most 16 wait on a branch). A fork, a suspend and a look at the files
@@ -32,9 +34,11 @@ slow suspend holds nobody else.
 would parse text made for people, and one process talks to one branch.
 
 **What is a tool call?** The agent's own lines (`  [tool] NAME`), read once,
-in the session. A model can write such a line in its answer. The page shows
+by the server. A model can write such a line in its answer. The page shows
 what the cell printed, not a proof of what it did, and a marker of another
-form would change nothing: the cell writes that too.
+form would change nothing: the cell writes that too. What ends a turn is
+another line of the agent's, which no answer nor name a model chose can make:
+the agents take its first character out of both.
 
 ## D2. What the page does
 
@@ -52,8 +56,8 @@ do not change.
 | "Stop" | goes back to before the message (below) |
 | "Delete task", after a question | ends its cells, those set aside included |
 
-A green dot says that a task has an answer nobody has seen, and a ring that it
-works. "New task" is there if `rhizo web` got `--llm` and `--model`; nobody
+A green dot says that a task has an answer this browser has not shown, and a
+ring that it works. "New task" is there if `rhizo web` got `--llm` and `--model`; nobody
 can name another endpoint from the page. A task whose cell was suspended from
 a terminal is resumed by its next message.
 
@@ -115,7 +119,13 @@ package proxy's is. The page is a few files inside the executable (D10). `GET
 /events` sends the whole state and then each change, one JSON object a line;
 `GET /task` and `GET /files` read; `POST /enter` and `POST /do` are all that
 changes anything. A browser that reads too slowly is cut off and gets the whole state
-when it connects again.
+when it connects again: the last 4 MiB of changes are kept once for all, and
+each stream only knows how far it is. It holds no lock while it waits or
+writes, so a stuck browser holds up nobody.
+
+A browser that went is noticed by writing to it. So a stream with nothing to
+say sends an empty line every second, and pages closed or reloaded give their
+places back within two.
 
 Bounds: a head of 16 KiB, a body of 128 KiB (a message of 64 KiB, escaped), 10
 seconds for the TLS handshake and the request, 32 connections that have not
@@ -123,7 +133,8 @@ shown a session, and 64 that have. The two are counted apart, so strangers
 cannot take the places of those inside. Every request begins as a stranger's,
 so one more than the 32 closes the oldest of them instead of being refused:
 connections that say nothing cannot keep out the request of somebody inside.
-At most 64 sessions are open.
+At most 64 sessions are open: one more ends the one unused for longest, and is
+refused if all have a page open.
 
 **Considered: a web framework** (`hyper`, `axum`). An asynchronous runtime and
 tens of crates for five paths, in the program that holds the control socket.
@@ -200,7 +211,8 @@ often used elsewhere, and kept on the disk (scrypt, already here).
 All who enter share the tasks and see each other's messages, with the name
 each typed on entering. All may do everything the page does. The page lists the
 sessions (name, address, since when) and any can be ended. A session ends by
-itself after 12 hours without a page open, and all end with `rhizo web`. The
+itself after 12 hours without a request open, which an open page always has,
+and all end with `rhizo web`. The
 terminal prints each entry, refusal and end.
 
 What this **does not** protect from, said in the guide and `docs/security.md`:

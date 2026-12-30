@@ -1,15 +1,22 @@
 import { useEffect, useState } from "react";
-import { Outside, type Server, type Task } from "./server.ts";
+import { type Event, Outside, type Server, type Task } from "./server.ts";
 
 /** How the page stands with its server. */
 type Link = "waiting" | "inside" | "lost" | "outside";
 
 const MARK: Record<Task["state"], string> = {
   working: "border-2 border-accent",
-  answered: "bg-accent",
   idle: "",
   ended: "bg-edge",
 };
+
+/** The tasks after `event`. */
+function after(tasks: Task[], event: Event): Task[] {
+  if ("tasks" in event) return event.tasks;
+  if (!("task" in event)) return tasks;
+  const others = tasks.filter((t) => t.id !== event.task.id);
+  return [...others, event.task].toSorted((a, b) => a.id - b.id);
+}
 
 function Tasks({ tasks }: { tasks: Task[] }) {
   return (
@@ -46,7 +53,7 @@ export function App({ server, secret }: { server: Server; secret: string }) {
           left = "";
           for await (const event of server.events()) {
             if (over) return;
-            setTasks(event.tasks);
+            setTasks((tasks) => after(tasks, event));
             setLink("inside");
           }
           setLink("lost");

@@ -4,11 +4,33 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "answered" | "idle" | "ended";
+  state: "working" | "idle" | "ended";
+  /** How long it has worked on what it does, while it does. */
+  busy_ms: number | null;
+  /** The number of its last answer's end, 0 before there is one. */
+  answer: number;
+  /** The first of what was said is not kept any more. */
+  cut: boolean;
 };
 
-/** A line of `GET /events`: all the tasks, first and after each change. */
-export type Event = { tasks: Task[] };
+/** Something said in a task. Numbers go up in the order things were said. */
+export type Said = {
+  task: number;
+  n: number;
+  kind: "waiting" | "you" | "unsent" | "text" | "tool" | "args" | "result" | "turn" | "end";
+  text: string;
+  /** The message that waited, which this takes the place of. */
+  was?: number;
+  /** Why a message was not sent. */
+  why?: string;
+  /** Of a turn: all its time, the model's, and the agent's with the model's. */
+  total_ns?: number;
+  model_ns?: number;
+  agent_ns?: number;
+};
+
+/** A line of `GET /events`: how all stands, first, then each change. */
+export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said: Said };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
