@@ -344,12 +344,21 @@ so there is one way out:
 each process's: N processes would hold N times as much. The number stays with the
 shared half and bounds the **open descriptions** of the crew, as its sockets are
 bounded already; past it, what makes one fails with `ENFILE`. In `Own` the same
-number bounds a process's descriptors, as `RLIMIT_NOFILE` says (`EMFILE`). A cell
-of one process never has more descriptions than descriptors, so nothing changes for
-it. Descriptors are not added up over the crew: one more for the same description is
+number bounds a process's descriptors, as `RLIMIT_NOFILE` says (`EMFILE`). Descriptors
+are not added up over the crew: one more for the same description is
 12 bytes of the crew's memory, and a sum would refuse the `fork` of a program with
 many files open, which Linux does not. No program can lower its own number today; if
 one may later, that is the process's, below the crew's.
+
+The crew's bound is looked at only while the crew has more than one process. No
+description outlives its last descriptor: a call takes its descriptor again when it
+goes on, `SCM_RIGHTS` moves handles and never a description, a mapping holds the
+pages and not the file, a connection not yet accepted is a socket without a
+description, and what the host holds of a cell's input is an end of a pipe. So one
+process has at most as many descriptions as descriptors. It may still have more than
+the number allows, when the host lowered it under open files: today it can then
+close a low descriptor and open again, and it goes on so. A crew in that state gets
+`ENFILE` until it has closed enough.
 
 **Pipes stay in `rhizo-fs`.** All processes reach the same buffer, so none moves
 to `rhizo-net`. End of file, `EPIPE` and `SIGPIPE` come from the count of
