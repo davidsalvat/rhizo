@@ -83,6 +83,19 @@ impl KernelFrames {
     }
 }
 
+/// The lock of a crew's files.
+struct Crew(std::sync::Mutex<rhizo_fs::Crew>);
+
+impl rhizo_fs::CrewLock for Crew {
+    fn with<R>(&self, f: impl FnOnce(&mut rhizo_fs::Crew) -> R) -> R {
+        f(&mut self.0.try_lock().expect("one piece at a time"))
+    }
+
+    fn into_inner(self) -> rhizo_fs::Crew {
+        self.0.into_inner().unwrap()
+    }
+}
+
 /// A cell and the kernel around it.
 struct Machine<F> {
     cell: Cell,
@@ -92,6 +105,8 @@ struct Machine<F> {
     frames: CountingFrames,
     services: Quiet,
     fs: rhizo_fs::Fs,
+    /// In place of `fs`, once the cell is a [crew](Self::becomes_a_crew).
+    process: Option<rhizo_fs::Process<Crew>>,
     net: rhizo_net::Net,
     pages: PageCache,
     /// Keeps write-or-execute ranges; never backs a page (the frames
@@ -199,6 +214,7 @@ impl<F: EntryFormat> Machine<F> {
                 ..Quiet::default()
             },
             fs,
+            process: None,
             net: rhizo_net::Net::new(),
             pages: PageCache::new(),
             pager: Ranges::default(),
@@ -266,19 +282,16 @@ impl<F: EntryFormat> Machine<F> {
                 }
             }
         }
-        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
-            pt: PageTable::<F>::from_root(self.cell.root),
-            mem: &mut self.mem,
-            tlb: &mut self.tlb,
-            frames: &mut self.frames,
-            services: &mut self.services,
-            fs: &mut self.fs,
-            net: &mut self.net,
-            deadline: None,
-            pager: &mut self.pager,
-            pages: &mut self.pages,
+        let outcome = if let Some(mut process) = self.process.take() {
+            let outcome = self.handle(&mut process);
+            self.process = Some(process);
+            outcome
+        } else {
+            let mut fs = core::mem::take(&mut self.fs);
+            let outcome = self.handle(&mut fs);
+            self.fs = fs;
+            outcome
         };
-        let outcome = self.abi.handle(&mut self.cell, &mut cx);
         // A call waiting on descriptors runs again as the next one. The
         // kernel looks for such a wait only after `Block`.
         if let rhizo_cell::threads::Wait::Io { .. } = self.cell.threads.current().wait {
@@ -286,6 +299,29 @@ impl<F: EntryFormat> Machine<F> {
             self.cell.threads.current_mut().wait = rhizo_cell::threads::Wait::Ready;
         }
         (outcome, self.cell.regs().gpr[0] as i64)
+    }
+
+    /// The call in the registers, on `files`.
+    fn handle(&mut self, files: &mut impl Files) -> Outcome {
+        let mut cx: Context<_, _, _, _, (_, _, _, _, _)> = Context {
+            pt: PageTable::<F>::from_root(self.cell.root),
+            mem: &mut self.mem,
+            tlb: &mut self.tlb,
+            frames: &mut self.frames,
+            services: &mut self.services,
+            fs: files,
+            net: &mut self.net,
+            deadline: None,
+            pager: &mut self.pager,
+            pages: &mut self.pages,
+        };
+        self.abi.handle(&mut self.cell, &mut cx)
+    }
+
+    /// The cell is the first process of a crew from now on.
+    fn becomes_a_crew(&mut self) {
+        let fs = core::mem::take(&mut self.fs);
+        self.process = Some(rhizo_fs::Process::first(fs, |crew| Crew(crew.into())));
     }
 
     fn pt_translate(&self, virt: u64) -> Option<rhizo_mm::paging::Translation> {
@@ -559,6 +595,34 @@ proptest! {
     #[test]
     fn aarch64_cells_cannot_hurt_the_kernel(page in page(), calls in calls(Arch::Aarch64)) {
         survive::<Aarch64>(Arch::Aarch64, false, &page, &calls);
+    }
+
+    /// The only process of a crew gets from every call what a cell that is
+    /// none gets. Without a second number for a file: `epoll` lets go of
+    /// what it watches there with the file, and in a cell that is no crew
+    /// with the number.
+    #[test]
+    fn a_process_alone_in_its_crew_is_as_a_cell(page in page(), calls in calls(Arch::X86_64)) {
+        const DUPS: [u64; 4] = [32, 33, 72, 292]; // dup, dup2, fcntl, dup3
+        let mut both = [false, true].map(|crew| {
+            let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+            m.fill(&page);
+            m.open_every_kind();
+            if crew {
+                m.becomes_a_crew();
+            }
+            m
+        });
+        for (nr, args) in calls.into_iter().filter(|(nr, _)| !DUPS.contains(nr)) {
+            let [cell, process] = both.each_mut().map(|m| m.call(nr, args));
+            prop_assert_eq!(cell, process, "call {} {:x?}", nr, args);
+            if let Outcome::Exit(_) = cell.0 {
+                break;
+            }
+        }
+        let [cell, process] = both.each_ref().map(|m| m.frames.outstanding());
+        prop_assert_eq!(cell, process, "frames");
+        both.into_iter().for_each(Machine::end);
     }
 
     /// Every call of [`pointer_calls`] answers `EFAULT` for one outside the

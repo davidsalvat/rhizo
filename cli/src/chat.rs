@@ -1,6 +1,6 @@
 //! `rhizo chat`: talk to an agent in a cell (design D5 of
 //! `add-interactive-chat`). Each line typed goes to the cell's standard
-//! input; the agent (`cells/c/chat.c`, the static agent of design D6 of
+//! input; the agent (`cells/chat`, the static agent of design D6 of
 //! `add-cell-modules`, or `cells/python/agent_chat.py` with `--agent
 //! python`) answers on its output and
 //! ends each answer with a line giving its times, which this splits into
