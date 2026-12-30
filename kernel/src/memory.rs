@@ -209,6 +209,7 @@ pub fn init() -> Summary {
     let (kernel_start, kernel_end) = layout::kernel_phys();
     frames.reserve(kernel_start, kernel_end);
     platform::for_each_reserved(|start, end| frames.reserve(start, end));
+    frames.start_after(kernel_end);
     let usable = frames.usable_frames() as u64 * FRAME_SIZE;
 
     let before = frames.free_frames();
