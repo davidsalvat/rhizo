@@ -131,7 +131,8 @@ In a cell allowed processes, `getpid` SHALL return 1, and in the processes
 that come from it the numbers from 2 up in the order they are made. No
 number SHALL be used again: once 2^31 - 1 was given, `fork` SHALL fail with
 `EAGAIN`. They SHALL hold while the process lives, whatever domain the
-crew is moved to. A cell not allowed processes SHALL keep the identifier it
+crew is moved to.
+A cell not allowed processes SHALL keep the identifier it
 has in its domain.
 
 #### Scenario: A crew that moves
@@ -141,6 +142,17 @@ has in its domain.
 #### Scenario: A cell without processes
 - **WHEN** a child cell that is not allowed processes calls `getpid` beside a crew
 - **THEN** it reads its identifier in the domain
+
+### Requirement: A copied crew answers new numbers
+In a copy of a crew (a fork by the host, a copy of a template, a load of a
+file) each process SHALL keep the number it is known by, and its `getpid`
+alone SHALL return one that no process of the crew it comes from, nor of
+those that one was copied from, had until then. `kill` and `tgkill` SHALL
+take either. A suspend and resume SHALL change neither.
+
+#### Scenario: A copy draws its own random numbers
+- **WHEN** a lead that has drawn random bytes from OpenSSL is copied twice from one template, and one copy is copied again
+- **THEN** the next bytes of the source and of each copy all differ, and `raise` and `kill $!` work in every copy
 
 ### Requirement: Parents of processes
 `getppid` SHALL return the parent's number for a process and 0 for any

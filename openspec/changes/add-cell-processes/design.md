@@ -497,7 +497,7 @@ socket shared on Linux.
 
 ## D7. Parents, ends and `wait4`
 
-The crew keeps one **process record** for each member: number (D8), parent, group,
+The crew keeps one **process record** for each member: its numbers (D8), parent, group,
 session, exit signal, and once ended its status and CPU time. A child needs no
 handle for its parent to reach it.
 
@@ -541,7 +541,7 @@ With `SIGCHLD` ignored, or `SA_NOCLDWAIT`, an ended child is reaped at once.
 **A crew has numbers of its own**, in the process records (D7) beside each cell's
 identifier. They are all a program sees: `getpid`, `getppid`, the results of
 `fork` and `wait4`, `kill`, groups and sessions, `si_pid`, the owner `F_GETLK`
-tells. The number in the domain stays for the tree and the host, and
+tells. (In a copy `getpid` answers another, below.) The number in the domain stays for the tree and the host, and
 `rhizo ps --tree` shows both.
 
 A program keeps such numbers (`$!`, a pid file) and expects them to hold while the
@@ -578,20 +578,56 @@ warns if it is not 1. A program that takes `getppid() == 1` for "my parent ended
 is wrong in a child of the lead, as it is in a container.
 
 **What it costs.** 4 bytes in each record. `getpid` reads the field it reads
-today, and `wait4` looks at the records anyway. `kill` finds the number among at
+today, which holds the answered number, and `wait4` looks at the records anyway. `kill` finds the number among at
 most 1,025 records, under their lock, instead of in the tree.
 
-**What it changes.** `linux-abi` says that a copy's `getpid` differs from its
-source's ("Copies are told apart"), which cannot hold for a lead: both are 1. Task
-6.1 brings that requirement's change.
+**In a copy, `getpid` answers a new number.** A library that holds the state of a
+random generator must notice that it was copied, and OpenSSL 3.0.13 goes by
+`getpid` alone. Tried natively with a copy made without the C library's hooks: with
+the same number, source and copy drew the same bytes from `RAND_bytes`; with
+another, they did not. So each process of a copy has two numbers: the one it is
+**known** by, which is its source's and which `$!` and pid files hold, and the one
+it **answers**, taken from the crew's own series. In a crew that is no copy they
+are one.
 
-**No copy of a lead before its programs notice it.** With equal numbers a copy is
-told only by its generation (`/run/rhizo/generation`) and by its pages under
-`MADV_WIPEONFORK`. That is not enough: OpenSSL 3.0.13 goes by `getpid` alone.
-Tried natively with a copy made without the C library's hooks: with the same
-number, source and copy drew the same bytes from `RAND_bytes`; with another, they
-did not. So a lead is not forked by the host, frozen as a template or saved until
-this is solved (open question below) and the test of 6.1 passes.
+- *New in its line.* At the copy, the number was never answered by, nor names, any
+  process of the crew it comes from, nor of those that one was copied from: the
+  series goes on in the copy from where it was. So a copy of a copy differs from
+  both. A crew whose series has not enough left is not copied.
+- *Two copies of one template may answer the same number.* That is safe: what a
+  library compares is the number it kept, its source's, and each copy differs from
+  that. So each draws fresh seeds, from its own `getrandom`.
+- *Every way to make a copy counts*: a host fork, a template, a saved file loaded,
+  each time it is loaded. A suspend and resume of the same cell is no copy: both
+  numbers stay.
+- *No confusion.* Both come from one series, so neither is ever another process's.
+
+| Where | What it tells or takes |
+|---|---|
+| `getpid` | the answered one |
+| `kill`, `tgkill`'s process, `setpgid`, `getpgid`, `getsid` | take both, for any process of the crew |
+| `gettid`, `tgkill`'s thread, `set_tid_address` | the thread's number, which a copy keeps, as today |
+| `getppid`, `fork` and `wait4` in the parent, groups and sessions | the known one |
+| `si_pid`, the owner `F_GETLK` tells | the known one, which the others of the crew have |
+| `/proc/self` | names no number. There is no `/proc/<pid>`; if there is one, both open it |
+
+So glibc's `raise` and `abort`, which call `tgkill(getpid(), gettid())`, and
+`pthread_kill`, which uses the thread's number it kept, work in a copy. A program
+that compares `getpid` with a number it kept from before the copy, with `si_pid`,
+with `gettid` or with `getpgrp`, sees two, as in a copy today.
+
+CPython's `random` module compares nothing: only its own `os.fork` seeds it again.
+A copy made by the host goes on with the same series as its source, as today,
+unless its program seeds it again, as the shipped templates do.
+
+It costs 4 more bytes in each record and in format 24.
+
+**No copy of a lead before the test is in.** A host fork, a template and a save of
+a lead are refused until the test of 6.1 passes.
+
+**What it changes.** `linux-abi`'s "Copies are told apart" holds for a crew too: a
+copy's `getpid` differs from its source's. "Identifiers per domain" does not: task
+6.1 brings its change, for crews.
 
 ## D9. Signals, groups and sessions
 
@@ -837,7 +873,8 @@ packed tree (the differential check):
 13. **Format 24 names each cell's executable** (D12), for `/proc/self/exe` after a
     load.
 14. **A crew has numbers of its own** (D8): the lead is 1, none is used again, and
-    `kill` reaches the crew's processes only (D9).
+    `kill` reaches the crew's processes only (D9). In a copy `getpid` alone answers
+    a new number, so that random generators notice (D8).
 
 ## Open questions
 
@@ -847,12 +884,3 @@ packed tree (the differential check):
   processes are two cells, so long records that they append to one log could mix,
   where Linux keeps each `write` whole. To be answered before the processes of a
   crew share files (D5).
-- **How does a program notice that its crew was copied?** (D8) Its number is the
-  same, and OpenSSL looks at nothing else. Proposed: `getpid` alone answers a
-  number never given before in each process of a copy, as in every copy today,
-  while each keeps the one it is known by. `kill`, `wait4`, groups and `getppid`
-  use the known one, so `$!` and a pid file hold; `kill` and `tgkill` take the new
-  one too, so a program can signal itself. What it costs: a program that compares
-  `getpid` with a number it kept before the copy sees two, as in a copy today. The
-  other way is to refuse copies of a lead, which leaves out the agents that run a
-  shell. To be decided before 6.1.
