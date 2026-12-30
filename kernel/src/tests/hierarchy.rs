@@ -2356,10 +2356,7 @@ fn policies_narrowed_without_memory_stay() {
 fn take_all_frames() -> u64 {
     crate::heap::trim();
     let mut last = 0;
-    while memory::free_bytes() > 1 << 20 {
-        let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() else {
-            break;
-        };
+    while let Some(frame) = memory::take_by_hand(256) {
         DirectMap.write_u64(frame, last);
         last = frame;
     }
@@ -2369,6 +2366,6 @@ fn take_all_frames() -> u64 {
 fn give_frames_back(last: &mut u64) {
     while *last != 0 {
         let frame = core::mem::replace(last, DirectMap.read_u64(*last));
-        memory::with_frames(|f| f.free(frame));
+        memory::give_by_hand(frame);
     }
 }
