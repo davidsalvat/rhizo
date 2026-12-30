@@ -364,6 +364,22 @@ impl Host {
         of.map_or(0, |(_, m)| m.held())
     }
 
+    /// For cell `id` without a memory limit, the frames a first one counts,
+    /// whether its pages are mapped, still to come or in a snapshot; for a
+    /// live cell once [`count_first`](Self::count_first) counted it.
+    pub(super) fn counts_at_first(&mut self, id: u32) -> Option<u64> {
+        if let Some((used, _, tables)) = self.held_by(id) {
+            let limited = self.held_aside.iter().any(|h| h.0 == id);
+            return (!limited).then_some(used + tables);
+        }
+        self.with_live(id, |live| {
+            let to_come = live.demand.lazy.as_ref().map_or(0, |l| l.to_count());
+            (!live.frames.is_limited() && !live.frames.is_family())
+                .then(|| live.frames.used() + to_come)
+        })
+        .flatten()
+    }
+
     /// The frames a limit counts for suspended cell `id`, the bytes of them
     /// for its queues, and the page tables a first limit sets aside besides.
     pub(super) fn held_by(&self, id: u32) -> Option<(u64, u64, u64)> {

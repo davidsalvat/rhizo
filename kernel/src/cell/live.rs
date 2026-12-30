@@ -294,9 +294,7 @@ impl Live {
     /// Whether its first limit, were it given now, waits for
     /// [`Host::count_first`].
     pub(super) fn counts_first(&self) -> bool {
-        !self.frames.is_limited()
-            && (self.shares || self.shares_public)
-            && !self.frames.is_family()
+        !self.frames.is_limited() && (self.shares || self.shares_public) && !self.frames.is_family()
     }
 }
 
@@ -522,6 +520,22 @@ impl Lazy {
             frames += tables.of(&page);
         }
         meter.expect(frames, there);
+    }
+
+    /// The frames [`count_in`](Self::count_in) would count, for a cell of no
+    /// family without a limit.
+    pub(super) fn to_count(&self) -> u64 {
+        let mut tables = Tables::default();
+        let pending = (0..self.pending.len()).filter(|&i| self.pending[i] != DONE);
+        let frames = pending.map(|i| {
+            let page = self.snapshot.page(i);
+            let own = match page.data {
+                Data::Frame(phys) => !is_kept(phys) && !KernelFrames.is_shared(phys, page.size),
+                Data::Bytes(_) => true,
+            };
+            u64::from(own) * counts(page.size, false) + tables.of(&page)
+        });
+        frames.sum()
     }
 
     /// Bytes of the pages still pending that need frames of their own (not

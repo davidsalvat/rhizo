@@ -126,9 +126,14 @@ page tables it runs again with.
 - **WHEN** a suspended cell without a limit, alone or sharing its pages with a copy, gets a limit of what it uses, and is resumed next to a cell without a limit that took memory until refused
 - **THEN** it runs on with its memory, and a reserved root of 32 MiB still takes all of its 32 MiB
 
+#### Scenario: A first limit on a resumed cell
+- **WHEN** a cell, a copy or a fork is suspended and resumed, lazily or whole, before or after it wrote its pages, and gets its first limit while suspended, as it is back, after it wrote or after it unmapped its pages
+- **THEN** it counts each frame it holds once then, after each later step and after another limit, and a first limit below what it holds and has still to come back is refused
+
 ### Requirement: A first limit below what a cell holds
 A first limit given to a cell where it is SHALL be refused, changing nothing,
-if what the cell holds does not fit in it. A cell that moves below a parent
+if what the cell holds does not fit in it, be its pages mapped, still to come
+back after a resume, or in a snapshot. A cell that moves below a parent
 with such a limit SHALL keep what it holds and get no more.
 
 #### Scenario: A first limit below what a cell holds
