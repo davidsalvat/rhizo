@@ -1092,13 +1092,13 @@ it does not wrap in the life of a machine. The order of a queue is by the
 shares its cells were queued with, and the one picked is looked at again
 before it runs.
 
-**From round robin to weights, and back (3.2c4).** The table is built beside
+**From round robin to weights (3.2c4).** The table is built beside
 the scheduler, its lock not held, while cells go on by turns; the tree cannot
 change meanwhile, as every change is the host's. One short step puts it in
 place. Those that wait enter it in parts, the lock let go in between; the
 scheduler's queues stay the truth, so one that left meanwhile is not found,
-and a CPU with none entered yet goes by turns. It goes back to round robin
-only when nothing has needed weights for a while.
+and a CPU with none entered yet goes by turns. The way back to round robin,
+after a while without need of weights, is in `weigh-with-children` (D2).
 
 **Without memory** a change is refused, as today. An end needs none, but for a
 promoted child that comes to be a domain: that one keeps its place in the old
