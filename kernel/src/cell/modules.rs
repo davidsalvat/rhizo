@@ -272,6 +272,10 @@ impl Host {
         }
         let mut at = b"/opt/modules/".to_vec();
         at.extend_from_slice(name.as_bytes());
+        let names = |cell, more| match cell == by {
+            true => Adds::Names(more),
+            false => Adds::Unasked,
+        };
         for cell in into {
             // Its names count for the cell, past the limit of a child that
             // did not ask for them.
@@ -283,13 +287,18 @@ impl Host {
                 return Err(ENOMEM);
             }
             for dir in [&b"/opt"[..], b"/opt/modules"] {
-                match self.change_files(cell, |l| l.fs.mkdir(None, dir)) {
+                let adds = |fs: &Fs| names(cell, fs.write_file_cost(dir, 0).1);
+                match self.change_counted(cell, adds, |l| l.fs.mkdir(None, dir)) {
                     Some(Ok(()) | Err(rhizo_fs::Error::Exists)) => {}
                     Some(Err(e)) => return Err(fs_errno(e)),
                     None => return Err(ENOENT),
                 }
             }
-            self.change_files(cell, |l| l.fs.mount_snapshot(&at, &files.view))
+            let adds = |fs: &Fs| {
+                let more = fs.write_file_cost(&at, 0).1 + files.view.names();
+                names(cell, more)
+            };
+            self.change_counted(cell, adds, |l| l.fs.mount_snapshot(&at, &files.view))
                 .ok_or(ENOENT)?
                 .map_err(fs_errno)?;
         }

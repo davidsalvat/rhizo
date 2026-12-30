@@ -267,7 +267,7 @@ impl rhizo_net::Input for Stdin<'_> {
                 let made = change_with(
                     live,
                     memory::set_aside,
-                    |_| None,
+                    |_| Adds::Unasked,
                     |l| l.fs.make_input_room(len),
                 );
                 if made.is_err()
