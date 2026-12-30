@@ -926,6 +926,13 @@ static void indented(const char *text, size_t n, const char *prefix) {
     }
 }
 
+/* Prints a name the model chose, without what starts this agent's own lines. */
+static void put_name(const char *name) {
+    for (; *name; name++)
+        if (*name != '\x1e')
+            putchar(*name);
+}
+
 /* The call a model wrote into its text instead of `tool_calls`: the first
  * JSON object in `text` that parses, names a tool and has an object for
  * arguments, as a call (`agent_chat.py`'s `text_call`). */
@@ -1053,7 +1060,9 @@ static int answer(void) {
                 run_tool(&result, t, args);
             }
             put(&result, "", 0);
-            printf("  [tool] %s\n", nm.p);
+            printf("  [tool] ");
+            put_name(nm.p);
+            putchar('\n');
             for (size_t i = 0; i < args->count; i += 2) {
                 struct buf v = {0};
                 put(&v, "", 0);
@@ -1061,7 +1070,9 @@ static int answer(void) {
                 if (args->count == 2) {
                     indented(v.p, v.n, "      ");
                 } else {
-                    printf("    %s:\n", args->items[i]->s);
+                    printf("    ");
+                    put_name(args->items[i]->s);
+                    printf(":\n");
                     indented(v.p, v.n, "      ");
                 }
                 free(v.p);

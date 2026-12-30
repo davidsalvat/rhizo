@@ -46,6 +46,7 @@ use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
 use rhizo_cell::threads::{Thread, Wait};
 use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END, USER_START};
+use rhizo_fs::Files;
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_up};
@@ -139,7 +140,7 @@ pub struct Context<'a, F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, 
     pub frames: &'a mut A,
     pub services: &'a mut S::Services,
     /// The cell's files and descriptors.
-    pub fs: &'a mut rhizo_fs::Fs,
+    pub fs: &'a mut S::Files,
     /// The sockets of every cell (spec `networking`), reached only by the
     /// calls that use them.
     pub net: &'a mut S::Sockets,
@@ -359,12 +360,12 @@ impl Abi {
                 return Self::end_closed(cell);
             }
             cell.threads.looked();
-            Some((cx.fs.changes(), wait == Wait::Cut))
+            Some((cx.fs.look(|t| t.changes()), wait == Wait::Cut))
         } else {
             None
         };
         #[cfg(debug_assertions)]
-        let tables = cx.fs.tables();
+        let tables = cx.fs.alone().map(|fs| fs.tables());
         let result = match self.arch.decode(nr) {
             // The first change after a copy of the cell was made. This is the
             // one list of the calls that may change the tables: others pay
@@ -594,7 +595,7 @@ impl Abi {
                 e => e,
             },
             // Advice changes nothing for files in memory.
-            Some(Sys::Fadvise64) => match cx.fs.kind(a[0] as u32) {
+            Some(Sys::Fadvise64) => match cx.fs.look(|t| t.kind(a[0] as u32)) {
                 Ok(rhizo_fs::Kind::Pipe | rhizo_fs::Kind::Socket) => -ESPIPE,
                 Ok(rhizo_fs::Kind::Handle) => -EBADF,
                 Ok(_) => 0,
@@ -622,7 +623,7 @@ impl Abi {
             // succeeds and changes nothing.
             Some(Sys::Chmod) => files::fchmodat(cx, AT_FDCWD, a[0]),
             Some(Sys::Fchmodat) => files::fchmodat(cx, a[0], a[1]),
-            Some(Sys::Fchmod) => match cx.fs.kind(a[0] as u32) {
+            Some(Sys::Fchmod) => match cx.fs.look(|t| t.kind(a[0] as u32)) {
                 Ok(rhizo_fs::Kind::Handle) => -EBADF,
                 kind => kind.map_or_else(files::err, |_| 0),
             },
@@ -677,7 +678,9 @@ impl Abi {
             Some(Sys::Rename) => files::renameat(cx, [AT_FDCWD, a[0], AT_FDCWD, a[1], 0, 0], 0),
             Some(Sys::Getcwd) => files::getcwd(cx, a[0], a[1]),
             Some(Sys::Chdir) => files::chdir(cx, a[0]),
-            Some(Sys::Fchdir) => (cx.fs.fchdir(a[0] as u32)).map_or_else(files::err, |()| 0),
+            Some(Sys::Fchdir) => {
+                (cx.fs.on(|t| t.fchdir(a[0] as u32))).map_or_else(files::err, |()| 0)
+            }
             Some(Sys::Utimensat) => files::utimensat(cx, a),
             Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
             Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
@@ -688,7 +691,7 @@ impl Abi {
                 match files::close_range_flags(first, last, a[2] as u32, alone) {
                     None => -EINVAL,
                     Some(true) => {
-                        cx.fs.mark_cloexec(first, last);
+                        cx.fs.on(|t| t.mark_cloexec(first, last));
                         0
                     }
                     Some(false) => {
@@ -699,7 +702,7 @@ impl Abi {
                     }
                 }
             }
-            Some(Sys::Dup2) => match cx.fs.kind(a[0] as u32) {
+            Some(Sys::Dup2) => match cx.fs.look(|t| t.kind(a[0] as u32)) {
                 Ok(_) if a[0] as u32 == a[1] as u32 => (a[1] as u32).into(),
                 Ok(_) => {
                     self.replaced(cell, cx, a[1]);
@@ -752,12 +755,12 @@ impl Abi {
         };
         #[cfg(debug_assertions)]
         assert!(
-            !cx.fs.is_shared() || cx.fs.tables() == tables,
+            !cx.fs.is_shared() || cx.fs.alone().map(|fs| fs.tables()) == tables,
             "call {nr} copied shared tables without asking"
         );
         // Sockets whose last descriptor the call closed.
-        if cx.fs.has_released() {
-            for h in cx.fs.take_released() {
+        if cx.fs.look(|t| t.has_released()) {
+            for h in cx.fs.on(|t| t.take_released()) {
                 cx.net.net().release(h);
             }
         }
@@ -766,7 +769,7 @@ impl Abi {
         // `add-socket-wait-queues`).
         let mut was_cut = false;
         if let Some((seen, cut)) = fs_seen {
-            wake_on_fs_change(cell, cx.fs.changes() != seen);
+            wake_on_fs_change(cell, cx.fs.look(|t| t.changes()) != seen);
             was_cut = cut;
         }
         // One comparison with a number the instruction holds: no Linux result
@@ -777,7 +780,7 @@ impl Abi {
             }
             if result != BLOCK {
                 let outcome = self.wait_for_disk(cell, result);
-                cx.services.disk_wanted(cx.fs);
+                cx.fs.look(|t| cx.services.disk_wanted(t));
                 return outcome;
             }
             cell.regs_mut().pc -= self.arch.syscall_len();
@@ -847,11 +850,11 @@ impl Abi {
         first: u32,
         last: u32,
     ) {
-        let gone = |fd| (first..=last).contains(&fd) && cx.fs.kind(fd).is_ok();
+        let mut gone = |fd| (first..=last).contains(&fd) && cx.fs.look(|t| t.kind(fd)).is_ok();
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
             let (nr, a) = self.arch.call_in(&t.regs);
-            let Some(sys) = self.arch.decode(nr).filter(|sys| sys.uses(a, gone)) else {
+            let Some(sys) = self.arch.decode(nr).filter(|sys| sys.uses(a, &mut gone)) else {
                 continue;
             };
             match &mut t.wait {
@@ -1085,7 +1088,12 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     if !read && count != 0 && streams::is_stream(cx, fd) {
         return write_stream(cx, thread, fd, iov, count);
     }
-    if read || !matches!(cx.fs.kind(fd as u32), Ok(rhizo_fs::Kind::Console)) {
+    if read
+        || !matches!(
+            cx.fs.look(|t| t.kind(fd as u32)),
+            Ok(rhizo_fs::Kind::Console)
+        )
+    {
         return each_buffer(cx, thread, cell, fd, iov, count, read);
     }
     // Room for all it prints: past the first buffer the call may hold the

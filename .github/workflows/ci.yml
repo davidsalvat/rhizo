@@ -122,6 +122,8 @@ jobs:
         run: npm install --global bun@1.5.0
       - name: Install the packages of the lock file
         run: bun install --frozen-lockfile
+      - name: Install the browser of the locked Playwright
+        run: bunx playwright install --with-deps chromium
       - name: Types, lint, format, tests, build
         run: bun run verify
       - name: The built files are what the source gives

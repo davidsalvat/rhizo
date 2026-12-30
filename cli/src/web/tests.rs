@@ -89,7 +89,8 @@ impl Site {
     /// one could miss on a busy machine.
     fn session_at_the_door(&self) -> String {
         let door = &self.server.door;
-        let keys = door.enter(&door.link().unwrap()).unwrap().unwrap();
+        let keys = door.enter(&door.link().unwrap(), Instant::now());
+        let keys = keys.unwrap().unwrap();
         format!(
             "Cookie: {}={}\r\nX-Rhizo-Token: {}\r\n",
             self.server.cookie, keys.cookie, keys.token
@@ -398,13 +399,108 @@ fn a_slow_reader_is_cut_off() {
     }
 }
 
+/// One more session than there may be ends the one unused for longest; with
+/// a request open on each, nobody else gets in.
 #[test]
 fn sessions_are_bounded() {
     let door = Door::default();
-    for _ in 0..door::MAX_SESSIONS {
-        assert!(door.enter(&door.link().unwrap()).unwrap().is_some());
+    let now = Instant::now();
+    let enter = |after| door.enter(&door.link().unwrap(), now + Duration::from_secs(after));
+    let visit =
+        |keys: &door::Keys| door.visit("c", &format!("c={}", keys.cookie), &keys.token, now);
+    let keys: Vec<_> = (0..door::MAX_SESSIONS as u64)
+        .map(|n| enter(n).unwrap().unwrap())
+        .collect();
+    let oldest = visit(&keys[0]);
+    let new = enter(100).unwrap().unwrap();
+    assert!(visit(&keys[1]).is_none(), "unused for longest");
+    let open: Vec<_> = keys[2..].iter().chain([&new]).map(visit).collect();
+    assert!(oldest.is_some() && open.iter().all(Option::is_some));
+    assert!(enter(200).is_err());
+    drop(open);
+    assert!(enter(300).unwrap().is_some());
+}
+
+/// Spec `web-chat`, "Sessions shared and ended": 12 hours with no page open.
+#[test]
+fn an_unused_session_ends() {
+    let door = Door::default();
+    let now = Instant::now();
+    let keys = door.enter(&door.link().unwrap(), now).unwrap().unwrap();
+    let visit = |now| door.visit("c", &format!("c={}", keys.cookie), &keys.token, now);
+    let late = now + door::UNUSED;
+    let page = visit(late - Duration::from_secs(1));
+    assert!(page.is_some());
+    assert!(visit(now + 2 * door::UNUSED).is_some(), "a page is open");
+    drop(page);
+    assert!(visit(Instant::now() + door::UNUSED).is_none());
+}
+
+/// A site whose inside sends the changes of `board`.
+fn board_site() -> (Site, Arc<Board>) {
+    let board = Arc::new(Board::default());
+    let of = Arc::clone(&board);
+    let events = move || Reply::Lines(Box::new(Arc::clone(&of).events()));
+    (site_with(LIMIT, events), board)
+}
+
+/// Pages that go while nothing happens leave their places: more of them than
+/// there are places keep nobody out.
+#[test]
+fn quiet_streams_of_pages_that_went_free_their_places() {
+    let (site, _board) = board_site();
+    let events = site.request("GET /events", &site.session_at_the_door(), "");
+    let open = || {
+        // Those before are noticed by the next lines written to them.
+        for _ in 0..200 {
+            let mut stream = site.connect();
+            stream.write_all(events.as_bytes()).unwrap();
+            let mut head = String::new();
+            BufReader::new(&stream).read_line(&mut head).unwrap();
+            if status(&head) == 200 {
+                return stream;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the places of pages that went are not free");
+    };
+    for _ in 0..2 * MAX_GUESTS {
+        drop(open());
     }
-    assert!(door.enter(&door.link().unwrap()).is_err());
+}
+
+/// A browser that does not read holds up nobody: another sees what happens,
+/// and what happens does not wait.
+#[test]
+fn a_stuck_page_holds_nobody_up() {
+    let (site, board) = board_site();
+    let events = site.request("GET /events", &site.session_at_the_door(), "");
+    let mut stuck = site.connect();
+    stuck.write_all(events.as_bytes()).unwrap();
+    site.asked.recv().unwrap();
+    let now = Instant::now();
+    let id = board.with(|t| t.join(1, now)).unwrap();
+    // More than its connection holds.
+    for _ in 0..64 {
+        let data = format!("{}\n", "x".repeat(60 << 10)).into_bytes();
+        let output = rhizo_control::Message::Output { cell: 1, data };
+        board.with(|t| t.hear(id, output, now));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut other = BufReader::new(site.connect());
+    other.get_mut().write_all(events.as_bytes()).unwrap();
+    let mut wait_for = |what: &str| {
+        let mut line = String::new();
+        while !line.contains(what) {
+            line.clear();
+            assert_ne!(other.read_line(&mut line).unwrap(), 0, "{what}");
+        }
+    };
+    wait_for("\"tasks\"");
+    let data = b"news\n".to_vec();
+    board.with(|t| t.hear(id, rhizo_control::Message::Output { cell: 1, data }, now));
+    wait_for("news");
+    drop(stuck);
 }
 
 /// Spec `web-chat`, "This computer only by default".

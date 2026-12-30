@@ -20,7 +20,7 @@ pub(crate) fn symlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
         if !cx.store(most) {
             return Err(-ENOSPC);
         }
-        let made = cx.copying(|cx| cx.fs.symlink(&target, dir, &name));
+        let made = cx.copying(|cx| cx.fs.on(|t| t.symlink(&target, dir, &name)));
         cx.settle(most, before);
         made.map_err(err)?;
         Ok(0)
@@ -43,7 +43,7 @@ pub(crate) fn readlinkat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M
         }
         let dir = dirfd(dir)?;
         let name = path(cx, addr)?;
-        let target = cx.fs.readlink(dir, &name).map_err(err)?;
+        let target = cx.fs.look(|t| t.readlink(dir, &name)).map_err(err)?;
         let n = target.len().min(len as u32 as usize);
         cx.write(out, &target[..n]).map_err(|_| -EFAULT)?;
         Ok(n as i64)

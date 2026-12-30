@@ -48,7 +48,7 @@ pub use codec::Base;
 pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
 pub use counted::Uncounted;
-pub use crew::{Crew, CrewLock, Process};
+pub use crew::{Crew, CrewLock, Files, Process};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use leaving::{Leaving, Next, Templates};

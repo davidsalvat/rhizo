@@ -95,6 +95,10 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
     Ok(())
 }
 
+/// Most of a line without its end that is held: past it, what came is given
+/// as a line, and so is what follows.
+const MAX_LINE: usize = 64 << 10;
+
 /// What a branch, named by its cell, did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -112,28 +116,53 @@ pub enum Event {
     Ended { cell: u32, state: State },
 }
 
+/// A cell's output after its last full line.
+#[derive(Debug, Default)]
+struct Partial {
+    data: Vec<u8>,
+    /// It goes on a line whose first [`MAX_LINE`] were given.
+    goes_on: bool,
+}
+
 /// What the kernel says of the branches, made into events.
 #[derive(Debug, Default)]
-struct Heard {
-    /// Each cell's output after its last full line.
-    partial: HashMap<u32, Vec<u8>>,
+pub struct Heard {
+    partial: HashMap<u32, Partial>,
     /// When each branch in a turn got its message.
-    asked: HashMap<u32, Instant>,
+    pub asked: HashMap<u32, Instant>,
     /// What happened and was not told yet.
-    events: VecDeque<Event>,
+    pub events: VecDeque<Event>,
+}
+
+/// How much of `buf` makes the next line, and what ends it.
+fn line_end(buf: &[u8]) -> Option<(usize, usize)> {
+    match buf.iter().position(|&b| b == b'\n') {
+        Some(end) if end <= MAX_LINE => Some((end, 1)),
+        None if buf.len() <= MAX_LINE => None,
+        // Not within a character.
+        _ => {
+            let whole = |at: &usize| buf[*at] & 0xc0 != 0x80;
+            let end = (MAX_LINE - 3..=MAX_LINE).rev().find(whole);
+            Some((end.unwrap_or(MAX_LINE), 0))
+        }
+    }
 }
 
 impl Heard {
     /// Takes `message`, which came at `now`.
-    fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
+    pub fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
         match message {
             Message::Output { cell, data } => {
-                let buf = self.partial.entry(cell).or_default();
+                let Partial { data: buf, goes_on } = self.partial.entry(cell).or_default();
                 buf.extend_from_slice(&data);
-                while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=end).collect();
+                while let Some((end, newline)) = line_end(buf) {
+                    let line: Vec<u8> = buf.drain(..end + newline).collect();
                     let text = String::from_utf8_lossy(&line[..end]).into_owned();
-                    let event = if text == CHAT_READY {
+                    // The agent's own lines are whole.
+                    let within = std::mem::replace(goes_on, newline == 0);
+                    let event = if within {
+                        Event::Line { cell, text }
+                    } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
                         // One that ends no turn says nothing.
@@ -314,7 +343,7 @@ impl<'a> Session<'a> {
 
     /// Makes cell `id` run: resumes it if suspended; returns what to say
     /// about that.
-    fn wake(&mut self, id: u32) -> Result<String, String> {
+    pub fn wake(&mut self, id: u32) -> Result<String, String> {
         match self.state(id)? {
             State::Running => Ok(String::new()),
             State::Suspended { .. } => {
@@ -450,6 +479,32 @@ mod tests {
         assert_eq!(events[0], Event::Ready { cell: 1 });
         assert!(matches!(events[1], Event::Turn { cell: 1, .. }));
         assert_eq!(events[2..], [line(1, "late")]);
+    }
+
+    /// A line without an end is given in pieces, none within a character, and
+    /// none of them ends a turn, whatever it holds.
+    #[test]
+    fn a_line_without_an_end_is_not_held() {
+        let mut heard = Heard::default();
+        heard.asked.insert(1, Instant::now());
+        let end = "\x1eturn model_ns=1 agent_ns=2";
+        // What follows it starts a piece, as a line of the agent's would.
+        let long = format!("a{}", "ñ".repeat(MAX_LINE - 1));
+        let mut all = String::new();
+        for piece in [&long[..], end, "\n", "next\n"] {
+            heard.hear(output(1, piece), Instant::now()).unwrap();
+            assert!(heard.partial[&1].data.len() <= MAX_LINE);
+        }
+        assert!(heard.asked.contains_key(&1), "the turn goes on");
+        assert_eq!(heard.events.pop_back(), Some(line(1, "next")));
+        for event in heard.events {
+            let Event::Line { text, .. } = event else {
+                panic!("{event:?}")
+            };
+            assert!(text.len() <= MAX_LINE);
+            all += &text;
+        }
+        assert_eq!(all, long + end);
     }
 
     /// A branch that ends in a turn ends it: nothing it was asked or half
