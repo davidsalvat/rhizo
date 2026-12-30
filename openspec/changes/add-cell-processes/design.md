@@ -406,7 +406,8 @@ go. The rules of this one:
   a release build on a loaded host. `getcwd` looks through each directory of the path
   for the name of the next one, but a cell has at most 16,384 names in all, so many
   directories cannot each be full. A path is one hold, so no directory moves while it
-  is resolved; a call with two paths holds the lock for both, under 1 ms. What takes longer goes after the lock: the blocks
+  is resolved; a call with two paths holds the lock for both
+  (`rename` of a directory at the end of two such paths: 0.21 ms). What takes longer goes after the lock: the blocks
   of a file that was truncated or removed leave the table in one step, and freeing
   250 MiB of them takes 10 ms. A snapshot takes the table by reference and copies
   outside.
@@ -433,6 +434,15 @@ truncation), and the process and thread. It is empty but for calls under way:
   of a process). A signal waits for the end of the call, as it does today
   (`bound-long-calls`). A snapshot has no list: the count of bytes moved is in the
   thread's record, and a crew is loaded with the turns those records say.
+- What a holder waits for never waits for it. A page that has to be brought in comes
+  or does not: with no memory for it the call ends, short or with an error, as in a
+  cell today, and its turn with it. It never waits for another process to free some.
+- Pipes, sockets, event counters and terminals take no turn, as a call there may wait
+  for as long as the other side likes, and waits with no lock and no turn: another
+  process goes on at every other descriptor, and at the same one. Two long writes to
+  one pipe may mix past `PIPE_BUF`, as on Linux.
+- A copy of a running crew makes the turns again from its threads' records, as a load
+  does.
 - A `readv` or `writev` is one call and one turn. `pread` takes none, and reads do
   not wait for writes at another description, as on Linux's usual file systems.
 
