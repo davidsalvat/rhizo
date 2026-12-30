@@ -150,10 +150,11 @@ Commands:
                              Lets --publish take an address other machines
                              reach (0.0.0.0:8080:80): nothing encrypts or
                              authenticates what they send
-  run --image <file> [options] [-- args...]
-                             Start a cell of a container image saved in a
-                             file (`docker save`, or an OCI layout in a tar
-                             archive). A file is as trusted as where it is
+  run --image <file|name> [options] [-- args...]
+                             Start a cell of a container image: one that
+                             `image pull` fetched, by its name, or one saved
+                             in a file (`docker save`, or an OCI layout in a
+                             tar archive). A file is as trusted as where it is
                              from: nothing in it says who made it. Args go
                              in place of the image's CMD. The program runs
                              alone, as user 0, with no USER, EXPOSE, VOLUME
@@ -270,6 +271,15 @@ Commands:
                              Docker's, `ghcr.io/a/b:1` another's. The name
                              stands for it until it is pulled again
   image ls                   List the images pulled, with their digests
+  registry login <registry> --user <name>
+                             Keep a password or token for a registry, or for
+                             images on it that are not for everybody, once it
+                             takes it: typed, or a line of standard input. It
+                             is kept in the state directory, for you alone to
+                             read, and sent to the registry and the token
+                             service it names. Give one that can only pull
+  registry logout <registry> Forget it
+  registry ls                List the registries with a login, and its user
   volume create <name> --size <size> [--max-size <size>] [--files <n>]
                 [--cache <size>]
                              Make an empty volume in the VM's store: room for
@@ -622,6 +632,7 @@ pub enum Command {
     },
     Volume(crate::volume::Volume),
     Image(crate::image::pull::Do),
+    Registry(crate::image::login::Do),
     /// Moves a cell under `to` (0: makes it a root, with the exclusive
     /// CPU set `cpus`, 0 for none).
     Reparent {
@@ -1053,6 +1064,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "grant" => parse_grant(args)?,
         "volume" => Command::Volume(crate::volume::parse(args)?),
         "image" => Command::Image(crate::image::pull::parse(args)?),
+        "registry" => Command::Registry(crate::image::login::parse(args)?),
         "revoke" => Command::Revoke(match args {
             [g] => number("grant", g)?,
             _ => return Err("usage: rhizo revoke <grant>".into()),

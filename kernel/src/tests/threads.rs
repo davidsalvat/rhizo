@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(forks_of_a_threaded_cell_run_all_threads),
     ktest_case!(template_of_a_threaded_program),
     ktest_case!(a_threaded_pause_is_seen_next_to_busy_cells),
+    ktest_case!(threads_that_end_take_no_memory_in_a_fork),
 ];
 
 /// Raw `clone` and futexes (`threads`) and glibc's pthreads, mutexes and
@@ -227,4 +228,30 @@ fn a_threaded_pause_is_seen_next_to_busy_cells() {
     }
     host.run(|h| h.finished(copy).is_some());
     assert_eq!(ended(&host, copy), (Ending::Exit(0), "done\n".into()));
+}
+
+/// Threads that start and end on a stack mapped before the fork take none of
+/// it for the fork (spec `linux-abi`, "Memory a cell no longer needs"): as
+/// each ends, glibc gives `MADV_DONTNEED` for nearly all of its 8 MiB.
+fn threads_that_end_take_no_memory_in_a_fork() {
+    let free = || memory::with_frames(|f| f.free_frames()).expect("frames");
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    files.host_input().expect("standard input");
+    let image = crate::cell::test_image("thread_ends");
+    let argv: &[&[u8]] = &[b"thread_ends", b"3"];
+    let id = host.spawn_with_files(image, argv, files, true, false);
+    let id = id.expect("spawn");
+    host.run(|h| h.output(id) == Some(b"ready\n") && h.waits(id));
+    let copy = host.fork(id, 1).expect("fork")[0];
+    let (was, mut least) = (free(), usize::MAX);
+    assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+    host.run(|h| {
+        least = least.min(free());
+        h.finished(copy).is_some()
+    });
+    assert_eq!(ended(&host, copy), (Ending::Exit(0), "3 threads\n".into()));
+    let took = was.saturating_sub(least);
+    assert!(took < 512, "the fork took {took} frames");
+    assert!(host.kill(id));
 }

@@ -130,6 +130,15 @@ const AREAS: &[&[TestCase]] = &[
     prof::ALL,
 ];
 
+/// Fails test `name`, which just ended, unless the kernel stayed within its
+/// reserve meanwhile (design D7 of `drop-only-what-serves`): the frames set
+/// aside for cells were free each time the heap grew.
+pub fn stayed_within_the_reserve(name: &'static str) {
+    let (past, by_hand) = crate::memory::take_past();
+    assert!(past == 0, "{name}: {past} frames past the kernel's reserve");
+    assert!(by_hand == 0, "{name}: {by_hand} frames still taken by hand");
+}
+
 /// The regular suite: the tests of every area, area after area. In the
 /// Node.js and package builds it is compiled but not run (it runs in the
 /// plain `ktest` build).
@@ -206,6 +215,8 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
     ("invalid-opcode", self_check!(execute_invalid_opcode)),
     // An impossible allocation must panic with its size.
     ("oom", self_check!(allocate_too_much)),
+    // A test after which the kernel was past its reserve.
+    ("past-reserve", self_check!(leave_the_reserve)),
     // The kernel reading a user page must fault (SMAP, PAN).
     ("user-read", self_check!(kernel_reads_a_user_page)),
     // The kernel executing a user page must fault (SMEP, PXN).
@@ -329,6 +340,15 @@ fn execute_invalid_opcode() {
 fn allocate_too_much() {
     let v: Vec<u8> = Vec::with_capacity(1 << 40);
     core::hint::black_box(v);
+}
+
+/// Takes the kernel's reserve and 16 frames set aside for cells, and passes.
+fn leave_the_reserve() {
+    use crate::memory;
+    use rhizo_mm::FRAME_SIZE;
+    assert!(memory::admit(memory::free_for_cells() * FRAME_SIZE));
+    let all = (memory::reserve_left() + 16) * FRAME_SIZE;
+    core::hint::black_box(Vec::<u8>::with_capacity(all as usize));
 }
 
 mod expected {

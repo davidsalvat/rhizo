@@ -26,6 +26,8 @@ impl PageSource for FramePages {
             #[cfg(feature = "cells")]
             if phys.is_some() {
                 crate::memory::heap_took(count);
+                #[cfg(feature = "ktest")]
+                crate::memory::look_past(f);
             }
             phys
         })
@@ -35,6 +37,8 @@ impl PageSource for FramePages {
             let pages = window::alloc(count);
             if pages.is_some() {
                 crate::memory::heap_took(count);
+                #[cfg(feature = "ktest")]
+                with_frames(|f| crate::memory::look_past(f));
             }
             return pages;
         };

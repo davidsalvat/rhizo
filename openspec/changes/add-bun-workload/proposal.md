@@ -18,6 +18,8 @@ Linux, maps no page both writable and executable.
   `/proc/self/maps` can be read.
 - **Part of a 2 MiB page can be changed or unmapped** (D6): the page is split
   first, where the call was refused.
+- **`MADV_DONTNEED` gives zeros** on private anonymous memory (D8), where it
+  was ignored.
 - **Bun as a test input**: the pinned official 1.5.0 build, behind
   `RHIZO_BUN`, as Node.js is behind `RHIZO_NODE`; step `ktest-bun`; metrics
   beside Node.js's.

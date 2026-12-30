@@ -117,6 +117,9 @@ fn main() -> ExitCode {
     {
         proxy::serve(given);
     }
+    if matches!(&words[..], [command] if command == image::reader::COMMAND) {
+        image::reader::main();
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
@@ -312,6 +315,7 @@ fn main() -> ExitCode {
             }
             Command::Volume(v) => volume::run(&dir, v),
             Command::Image(what) => image::pull::run(&dir, &what),
+            Command::Registry(what) => image::login::run(&dir, what),
             Command::Revoke(g) => {
                 let reply = Client::connect(&dir)?.call(&Request::Revoke(g))?;
                 println!("revoked {g} in {}", reply.timing());

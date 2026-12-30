@@ -38,28 +38,12 @@ fn tell(mut to: &UnixStream, what: &Say) {
     }
 }
 
-/// Closes what this process was not given; the parent's own descriptors
-/// close at `exec`, one it was itself started with may not.
-fn keep_only(given: &[RawFd]) -> io::Result<()> {
-    let open: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")?
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
-    for fd in open {
-        if fd > 2 && !given.contains(&fd) {
-            // SAFETY: nothing in this process owns it: it has made no
-            // descriptor yet but the listing's, closed by now.
-            unsafe { libc::close(fd) };
-        }
-    }
-    Ok(())
-}
-
 /// Takes the descriptors `args` name, which the parent gave: the socket of
 /// its orders, the one for connections and the listening one.
 pub fn take(args: &[String]) -> Option<[OwnedFd; 3]> {
     let given: Vec<RawFd> = args.iter().filter_map(|a| a.parse().ok()).collect();
     let given: [RawFd; 3] = given.try_into().ok()?;
-    keep_only(&given).ok()?;
+    crate::confine::keep_only(&given).ok()?;
     // SAFETY: the parent gave these three to this process, which closes
     // them nowhere else.
     Some(given.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }))

@@ -421,9 +421,22 @@ in it, and a file that is compressed whole. A `docker save` from before
 layouts has `manifest.json` instead: its configuration is named by its hash,
 and holds the layers' digests, so that hash is what is shown.
 
-The reader is safe Rust. From phase 4, when anyone's image comes by name, it
-runs in a child confined as the package proxy's (`confine-package-proxy`):
-the layers in through descriptors, the snapshot out, no files, no sockets.
+The reader is safe Rust. The layers, which are most of an image and all of its
+compressed bytes, are read in a child confined as the package proxy's
+(`confine-package-proxy`), for an image from a file as for one by name. It has
+the image's file, open to be read, and a socket to its parent, and gives back
+the snapshot file of the template. It may make the few system calls it needs, a
+list of them, and no other, so also none to come: none takes a path, so it needs
+no Landlock and runs on every kernel. It may write 2 GiB: an image's files, at
+most 256 MiB, several times. It starts without the environment, holds no
+terminal, and ends with its parent. What it says is not believed: its answer is
+a line of at most 64 KiB, its errors are escaped, and the snapshot is refused
+for its size before it is taken and then checked by the kernel as any snapshot
+file.
+
+The parent reads what names the layers: the headers of the archive and the
+index, manifest and configuration, 4 MiB of JSON at most each, by their
+digests. So the digest the operator approves is not the child's word.
 
 ## D5. What the operator approves
 
@@ -480,22 +493,35 @@ own cell. `USER` in an image protects a shared kernel, which is not how cells
 are kept apart.
 
 **Credentials** (phase 4): anonymous first. The token service named by the
-registry must be HTTPS and is asked with no secret. Private registries come
-with `rhizo registry login`, a file of the state directory with mode 0600,
-read by the parent of D4's child, never by the child. `~/.docker/config.json`
-is not read: it can name programs to run.
+registry must be HTTPS and, without a login, is asked with no secret. `rhizo
+registry login` keeps a user and a password or token once the registry takes
+them, in `registries.json` of the state directory, mode 0600, as they are:
+whoever can read it as the operator can also use what the operator logs in to.
+They are read by the parent of D4's child, never by the child. They go to the
+registry they were given for and to the token service it names over verified
+TLS, which can be another host, as Docker's is; to no host either sends on to.
+That TLS has no post-quantum key exchange: package files are public and checked
+by their hashes, but a login recorded today could be read by whoever breaks the
+exchange one day, so it is to be a token that can only pull and can be changed.
+`~/.docker/config.json` is not read: it can name programs to run.
 
-**Names** (phase 4) are read as `docker pull` reads them: without a registry
-they are Docker's, without a tag `latest`. `rhizo image pull` fetches what the
-name stands for now and keeps it in `<state>/images/` as an OCI layout in a tar
-archive, under the digest the name stood for, so one reader serves both ways
+A registry may send the host on to any `https://` address, and name any as its
+token service, those of the operator's own network included. The host then
+asks there with a verified certificate and without a credential of anyone
+else's. Of what comes back it uses a part only if it has the digest asked for,
+and a token only as one to show that same registry.
+
+**Names** (phase 4). `run --image` takes a file at that path first, then an
+image pulled by that name; it fetches nothing itself. Names are read as
+`docker pull` reads them: without a registry they are Docker's, without a tag
+`latest`. `rhizo image pull` fetches what the name stands for now and keeps it
+in `<state>/images/` as an OCI layout in a tar archive, under the digest the name stood for, so one reader serves both ways
 in. `pins.json` beside it says which digest each name is; only `pull` changes
 it, and an image no name stands for any more is removed. Every part is asked
 for by its digest and refused if it is another, and the archive takes its name
 only once whole. A request sent on goes to `https://` only, five times at most,
 and has the token on the registry itself and nowhere else. An address it was
-sent on to can hold a signature, so errors name its host only. `run --image`
-takes a name once the reader has its child (task 4.2).
+sent on to can hold a signature, so errors name its host only.
 
 ## D6. Dependencies of `cli`
 
