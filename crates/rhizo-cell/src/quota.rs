@@ -915,6 +915,13 @@ impl Meter {
         self.used.get() >= self.cap.get() && !self.account().is_some_and(left)
     }
 
+    /// Whether `count` frames more would go past its limit, or its crew's.
+    #[inline]
+    pub fn lacks(&self, count: u64) -> bool {
+        let fits = |a: &Account| a.frames().0 + count <= a.frames().1;
+        self.used.get() + count > self.cap.get() && !self.account().is_some_and(fits)
+    }
+
     /// Counts `frames` for the pages not restored yet, whatever the limit:
     /// they are the cell's already. The snapshot holds `there` of them.
     pub fn expect(&self, frames: u64, there: u64) {

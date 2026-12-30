@@ -212,7 +212,8 @@ impl CopyFrames<'_> {
             .flatten()
     }
 
-    /// Whether the page written is the page cache's.
+    /// Whether nobody counts the page written: the page cache's, or one a
+    /// template keeps.
     #[cold]
     #[inline(never)]
     fn copies_kept(&self) -> bool {
@@ -233,15 +234,24 @@ impl Frames for CopyFrames<'_> {
 
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
+        if self.meter.lacks(LARGE_PAGE_SIZE / FRAME_SIZE) && self.copies_kept() {
+            return None;
+        }
         self.copy(PageSize::Large)
+    }
+
+    /// Not where each has to be asked of a limit ([`copy_set_aside`] does).
+    fn copies_parts(&self) -> bool {
+        !(self.meter.is_limited() && self.copies_kept())
     }
 
     /// A part of a group (design D4 of `cow-groups`): counted as a copy
     /// is, but only above the low mark, and never one the meter's limit
-    /// would refuse a copy of; nothing dropped, nothing waited for.
+    /// would refuse a copy of; nothing dropped, nothing waited for. Those of
+    /// a group are counted together, once they are mapped.
     #[inline(always)]
     fn alloc_spare(&mut self, _of: u64) -> Option<u64> {
-        if self.meter.is_full() {
+        if self.meter.lacks(rhizo_mm::cow::GROUP) {
             return None;
         }
         let copied = match self.meter.limit() < Quota::NONE.frames() {
@@ -270,7 +280,7 @@ impl Frames for CopyFrames<'_> {
         let meter = self.meter;
         KernelFrames.release(phys, size, |freed| {
             if freed.is_none() {
-                meter.set_used(meter.used() + 1);
+                meter.set_used(meter.used() + size.bytes() / FRAME_SIZE);
             }
             // The copy of a page nobody counts is one more copied all the
             // same: what a cell without a limit may still copy goes by it.
@@ -362,26 +372,14 @@ fn write_in_family(
     pt.resolve_write(&mut DirectMap, &mut cell_frames(meter), tlb, addr) == Ok(true)
 }
 
-/// The tables on the way to a page, below the root.
-const TABLES: u64 = 3;
-
-/// [`resolve_write`] again, when it may have found no frame: a copy of a page of the
-/// page cache counts for the cell, so one with a memory limit has a frame
-/// set aside for it. The tables on the way do not count: they are made the
-/// cell's own first, without that memory.
+/// [`resolve_write`] again, when it may have found no frame: a copy of a page
+/// nobody counts, and of such tables on its way, counts for the cell, so one
+/// with a memory limit has the frames set aside for it.
 #[cold]
 #[inline(never)]
 fn copy_set_aside(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, meter: &Meter, addr: u64) -> bool {
     meter.limit() < Quota::NONE.frames()
         && CopyFrames { meter, pt, addr }.copies_kept()
-        && pt
-            .unshare_path(
-                &mut DirectMap,
-                &mut cell_frames(&Meter::new(0, TABLES)),
-                tlb,
-                addr,
-            )
-            .is_ok()
         && pt.resolve_write(&mut DirectMap, &mut cell_frames(meter), tlb, addr) == Ok(true)
 }
 
@@ -731,5 +729,97 @@ pub fn meter_balances_through_splits() {
         meter.set_limit(Quota::NONE.frames());
         pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
         assert_eq!(meter.used(), 0);
+    }
+}
+
+/// Spec `isolation`, "A copy counts the pages it writes": a copy of a
+/// template of 2 MiB and 4 KiB pages, under limits that change, writes them
+/// in runs and at random, from each of `seeds`. After each write
+/// its meter counts what its tables hold, never past the limit; what the
+/// limit leaves is set aside; and a write is refused only at the limit.
+#[cfg(feature = "ktest")]
+pub fn counts_follow_writes(seeds: core::ops::RangeInclusive<u64>) {
+    const LARGE: u64 = 2;
+    const SMALL: u64 = 64;
+    let parts = LARGE_PAGE_SIZE / FRAME_SIZE;
+    for seed in seeds {
+        let mut state = seed;
+        // xorshift64.
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let source = Meter::new(0, Quota::NONE.frames());
+        let frames = &mut cell_frames(&source);
+        let pt = PageTable::<Format>::new(&mut DirectMap, &mut || frames.alloc()).expect("a root");
+        let flags = PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::WRITABLE;
+        for i in 0..LARGE + SMALL {
+            let (at, size) = match i.checked_sub(LARGE) {
+                None => (i * LARGE_PAGE_SIZE, PageSize::Large),
+                Some(i) => (LARGE * LARGE_PAGE_SIZE + i * FRAME_SIZE, PageSize::Small),
+            };
+            let page = match size {
+                PageSize::Small => frames.alloc(),
+                _ => frames.alloc_large(),
+            };
+            let page = page.expect("a page");
+            let alloc = &mut || frames.alloc();
+            pt.map(&mut DirectMap, alloc, MMAP_BASE + at, page, size, flags)
+                .expect("mapped");
+        }
+        assert!(source.freeze(&pt, &DirectMap, &mut KernelFrames));
+        let meter = Meter::new(0, Quota::NONE.frames());
+        let copy = pt
+            .fork_lower_half(&mut DirectMap, &mut cell_frames(&meter))
+            .expect("a copy");
+        let holds = || {
+            let mut held = 0;
+            copy.for_each_held(
+                &DirectMap,
+                &mut KernelFrames,
+                &mut |_, phys, size, shared| {
+                    if !shared && !is_kept(phys) {
+                        held += size.bytes() / FRAME_SIZE;
+                    }
+                },
+            );
+            held
+        };
+        meter.set_used(holds());
+        let promised = memory::RESERVE.promised();
+        let limits = [16, 40, 300, 512, 530, 700, 1100, 2000];
+        let mut limit = limits[below(8) as usize];
+        meter.set_limit(limit);
+        let mut at = 0;
+        for step in 0..250 {
+            if below(20) == 0 {
+                limit = match below(2) {
+                    0 => meter.used() + below(4),
+                    _ => meter.used().max(limits[below(8) as usize]),
+                };
+                meter.set_limit(limit);
+            }
+            at = match below(12) {
+                0 => below(LARGE * parts + SMALL),
+                1 => below(LARGE) * parts,
+                _ => (at + 1) % (LARGE * parts + SMALL),
+            };
+            let was = meter.used();
+            let to = MMAP_BASE + at * FRAME_SIZE;
+            let wrote = resolve_write(&copy, &mut CellTlb::new(None), &meter, to);
+            let (used, what) = (meter.used(), (seed, step, at, limit));
+            assert_eq!(used, holds(), "{what:?}: held, {was} before");
+            assert!(used <= limit, "{what:?}: {used}, {was} before");
+            // A page and the tables on its way.
+            assert!(wrote || used + 4 > limit, "{what:?}: refused at {used}");
+            let aside = memory::RESERVE.promised() - promised;
+            assert_eq!(aside, limit - used, "{what:?}: set aside");
+        }
+        meter.set_limit(Quota::NONE.frames());
+        copy.destroy_lower_half(&mut DirectMap, &mut cell_frames(&meter));
+        pt.destroy_lower_half(&mut DirectMap, &mut cell_frames(&source));
+        assert_eq!((meter.used(), source.used()), (0, 0), "{seed}");
     }
 }
