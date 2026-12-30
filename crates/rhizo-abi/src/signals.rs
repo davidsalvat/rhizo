@@ -16,7 +16,7 @@ use rhizo_cell::signals::{
 use rhizo_cell::space::Frames;
 use rhizo_cell::threads::{Thread, Wait};
 use rhizo_cell::{Cell, USER_END};
-use rhizo_fs::Kind;
+use rhizo_fs::{Files, Kind};
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize};
 use rhizo_net::Type;
@@ -704,11 +704,11 @@ pub(crate) fn broken_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ke
         done => done.into(),
     };
     let fd = fd as u32;
-    let stream = match cx.fs.kind(fd) {
+    let stream = match cx.fs.look(|t| t.kind(fd)) {
         Ok(Kind::Pipe) => true,
         Ok(Kind::Socket) => cx
             .fs
-            .socket(fd)
+            .look(|t| t.socket(fd))
             .ok()
             .and_then(|h| cx.net.net().kind(h).ok())
             .is_some_and(|(_, ty)| ty == Type::Stream),
@@ -840,10 +840,11 @@ pub(crate) fn pidfd_send_signal<
         Ok(sig) => sig,
         Err(e) => return e,
     };
-    let Ok(label) = u32::try_from(a[0])
-        .map_err(drop)
-        .and_then(|fd| cx.fs.handle_label(fd).map(<[u8]>::to_vec).map_err(drop))
-    else {
+    let Ok(label) = u32::try_from(a[0]).map_err(drop).and_then(|fd| {
+        cx.fs
+            .look(|t| t.handle_label(fd).map(<[u8]>::to_vec))
+            .map_err(drop)
+    }) else {
         return -EBADF;
     };
     let Some(hs) = cx.net.handles() else {

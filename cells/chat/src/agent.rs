@@ -177,7 +177,7 @@ impl Agent {
         request.push(b']');
         if !self.offered.is_empty() {
             request.extend(b", \"tools\": ");
-            request.extend(tools::told(self.offered).bytes());
+            tools::tell(request, self.offered);
         }
         request.push(b'}');
         let answer = self.model.ask(request);

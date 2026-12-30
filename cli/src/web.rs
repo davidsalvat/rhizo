@@ -377,23 +377,23 @@ impl Work {
     fn say(&self, id: u32, text: &str) -> Result<Value, String> {
         let (n, give) = self.board.with(|t| t.say(id, text, Instant::now()))?;
         if let Some(give) = give {
-            match Client::connect(&self.dir) {
-                Ok(mut client) => self.give(&mut client, give),
-                Err(why) => _ = self.board.with(|t| t.refused(&give, &why, Instant::now())),
-            }
+            self.give(give);
         }
         Ok(json!({ "n": n }))
     }
 
     /// Gives `give` to its cell, or while it is refused the next that waits.
-    fn give(&self, client: &mut Client, give: Give) {
+    /// On a connection of its own: no cell's output comes there, which could
+    /// be too much to wait for the reply.
+    fn give(&self, give: Give) {
         let mut next = Some(give);
         while let Some(give) = next {
-            let asked = client.call(&rhizo_control::Request::Input {
+            let input = rhizo_control::Request::Input {
                 cell: give.cell,
                 // The agent reads a message up to its first newline.
                 data: format!("{}\n", give.text.replace('\n', "\r")).into_bytes(),
-            });
+            };
+            let asked = Client::connect(&self.dir).and_then(|mut c| c.call(&input));
             next = match asked {
                 Ok(_) => None,
                 Err(why) => (self.board).with(|t| t.refused(&give, &why, Instant::now())),
@@ -420,7 +420,7 @@ impl Work {
                     return Ok(());
                 }
                 if let Some(give) = give {
-                    work.give(&mut client, give);
+                    work.give(give);
                 }
             }
         };

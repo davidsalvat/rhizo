@@ -131,7 +131,7 @@ pub(crate) fn stops<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
     fd: u64,
     n: u64,
 ) -> Option<i64> {
-    let result = match cx.fs.kind(fd as u32) {
+    let result = match cx.fs.look(|t| t.kind(fd as u32)) {
         Ok(Kind::File | Kind::Dir) if n >= LOOK => OWN_PIECE,
         Ok(Kind::Console) => PIECE,
         _ => return None,
@@ -158,9 +158,9 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
     offset: Option<u64>,
 ) -> i64 {
     let fd = fd as u32;
-    match cx.fs.kind(fd) {
+    match cx.fs.look(|t| t.kind(fd)) {
         Ok(Kind::File | Kind::Dir) => read_file(cx, thread, cell, fd, addr, len, offset),
-        Ok(Kind::Device(d)) => match cx.fs.status_flags(fd) {
+        Ok(Kind::Device(d)) => match cx.fs.look(|t| t.status_flags(fd)) {
             Ok(f) if u64::from(f) & O_ACCMODE == 1 => -EBADF,
             _ if d == Device::Null => 0,
             _ => DEVICE,
@@ -193,7 +193,7 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
 ) -> i64 {
     let len = len.min(MAX_COUNT);
     let mut done = u64::from(core::mem::take(&mut thread.done));
-    let start = match cx.fs.read_position(fd, offset) {
+    let start = match cx.fs.look(|t| t.read_position(fd, offset)) {
         // The offset has passed what was moved before a wait.
         Ok(at) if offset.is_none() => at.wrapping_sub(done),
         Ok(at) => at,
@@ -218,8 +218,10 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
         let (pt, mem) = (&cx.pt, &mut *cx.mem);
-        let got = cx.fs.read_with(fd, start.wrapping_add(done), n, |src| {
-            memory::copy_to(pt, mem, at, src).is_ok()
+        let got = cx.fs.look(|t| {
+            t.read_with(fd, start.wrapping_add(done), n, |src| {
+                memory::copy_to(pt, mem, at, src).is_ok()
+            })
         });
         match got {
             Ok(Some(0)) => break,
@@ -240,7 +242,7 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
         }
     }
     if offset.is_none() {
-        let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
+        let _ = cx.fs.on(|t| t.set_offset(fd, start.wrapping_add(done)));
     }
     if let Some(result) = stops {
         thread.done = done as u32; // at most `MAX_COUNT`
@@ -260,7 +262,7 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     offset: Option<u64>,
 ) -> i64 {
     let fd = fd as u32;
-    match cx.fs.kind(fd) {
+    match cx.fs.look(|t| t.kind(fd)) {
         Ok(Kind::File | Kind::Dir) => {
             let n = write_file(cx, thread, cell, fd, addr, len, offset);
             written(cx, thread, fd, n)
@@ -273,7 +275,7 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle | Kind::Link) => -EBADF,
         // What it is given is not looked at.
-        Ok(Kind::Device(d)) => match cx.fs.status_flags(fd) {
+        Ok(Kind::Device(d)) => match cx.fs.look(|t| t.status_flags(fd)) {
             Ok(f) if u64::from(f) & O_ACCMODE == 0 => -EBADF,
             _ if d == Device::Full && len != 0 => -ENOSPC,
             _ => len.min(MAX_COUNT) as i64,
@@ -294,7 +296,7 @@ pub(crate) fn write_entry<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ke
     addr: u64,
     len: u64,
 ) -> i64 {
-    match cx.fs.kind(fd as u32) {
+    match cx.fs.look(|t| t.kind(fd as u32)) {
         Ok(Kind::File | Kind::Dir) => write_file(cx, thread, cell, fd as u32, addr, len, None),
         _ => write(cx, thread, cell, fd, addr, len, None),
     }
@@ -313,7 +315,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
 ) -> i64 {
     let len = len.min(MAX_COUNT);
     let mut done = u64::from(core::mem::take(&mut thread.done));
-    let mut start = match cx.fs.write_position(fd, offset) {
+    let mut start = match cx.fs.look(|t| t.write_position(fd, offset)) {
         // The offset has passed what was moved before a wait.
         Ok(at) if offset.is_none() => at.wrapping_sub(done),
         Ok(at) => at,
@@ -343,9 +345,9 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         // A piece takes at most one new block and the holes before it,
         // counted against the cell's memory (design D4 of
         // `add-cell-hierarchy`).
-        let (most, copies) = cx.fs.write_cost(fd, start.wrapping_add(done));
+        let (most, copies) = cx.fs.look(|t| t.write_cost(fd, start.wrapping_add(done)));
         let before = cx.held();
-        let shared = |fs: &rhizo_fs::Fs| fs.write_cost(fd, start.wrapping_add(done)).1;
+        let shared = |fs: &rhizo_fs::Tables| fs.write_cost(fd, start.wrapping_add(done)).1;
         let copy = if copies { cx.start_copy(shared) } else { None };
         let room = match (most, copies) {
             _ if let Some(copy) = copy => copy.has_room(),
@@ -362,9 +364,11 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         let mut missing = at;
         let wrote = cx.copying(|cx| {
             let (pt, mem) = (&cx.pt, &mut *cx.mem);
-            cx.fs.write_with(fd, start.wrapping_add(done), n, |dst| {
-                let copied = memory::copy_whole(pt, mem, at, dst);
-                copied.map_err(|fault| missing = fault.0).is_ok()
+            cx.fs.on(|t| {
+                t.write_with(fd, start.wrapping_add(done), n, |dst| {
+                    let copied = memory::copy_whole(pt, mem, at, dst);
+                    copied.map_err(|fault| missing = fault.0).is_ok()
+                })
             })
         });
         cx.end_copy(copy);
@@ -385,7 +389,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
                 }
                 // Another cell may have appended to the file meanwhile.
                 if done == 0
-                    && let Ok(at) = cx.fs.write_position(fd, offset)
+                    && let Ok(at) = cx.fs.look(|t| t.write_position(fd, offset))
                 {
                     start = at;
                 }
@@ -400,7 +404,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
         }
     }
     if offset.is_none() {
-        let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
+        let _ = cx.fs.on(|t| t.set_offset(fd, start.wrapping_add(done)));
     }
     if let Some(result) = stops {
         thread.done = done as u32; // at most `MAX_COUNT`
@@ -419,7 +423,7 @@ pub(crate) fn written<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A
     fd: u32,
     result: i64,
 ) -> i64 {
-    if cx.fs.syncs(fd, O_DSYNC as u32)
+    if cx.fs.look(|t| t.syncs(fd, O_DSYNC as u32))
         && (result > 0 || matches!(result, VOLUME | PIECE | OWN_PIECE) && thread.done != 0)
     {
         return commit(cx, thread, fd, result);
@@ -437,7 +441,7 @@ fn commit<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     fd: u32,
     result: i64,
 ) -> i64 {
-    match cx.fs.sync(fd) {
+    match cx.fs.look(|t| t.sync(fd)) {
         Ok(None) => result,
         Ok(Some((mount, number))) => {
             thread.wait = Wait::Commit {
@@ -538,12 +542,12 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
             return Err(-ENOSPC);
         }
         let kept = (flags & (O_ACCMODE | O_APPEND | O_SYNC | O_PATH)) as u32;
-        let opened = cx.copying(|cx| cx.fs.open(dir, &name, how, kept));
+        let opened = cx.copying(|cx| cx.fs.on(|t| t.open(dir, &name, how, kept)));
         cx.settle(most, before);
         let fd = match opened {
             Ok(fd) => fd,
             // An entry of `/run/rhizo` (design D9 of `add-cell-hierarchy`).
-            Err(Error::NoDevice) => match cx.fs.rhizo_entry(dir, &name) {
+            Err(Error::NoDevice) => match cx.fs.look(|t| t.rhizo_entry(dir, &name)) {
                 // A cell handle's entry opened with `O_PATH`: a descriptor
                 // only signals go through (design D8 of `add-signals`).
                 Ok(rhizo_fs::Kept::Grant(g)) if flags & O_PATH != 0 => {
@@ -562,7 +566,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
             Err(e) => return Err(err(e)),
         };
         if flags & O_CLOEXEC != 0 {
-            let _ = cx.fs.cloexec(fd, Some(true));
+            let _ = cx.fs.on(|t| t.cloexec(fd, Some(true)));
         }
         Ok(fd as i64)
     };
@@ -597,7 +601,7 @@ fn handle_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     if !cx.store(FILE_BLOCK) {
         return Err(-ENOMEM);
     }
-    let opened = cx.fs.handle_fd(label, flags & O_CLOEXEC != 0);
+    let opened = cx.fs.on(|t| t.handle_fd(label, flags & O_CLOEXEC != 0));
     cx.settle(FILE_BLOCK, before);
     Ok(opened.map_err(err)?.into())
 }
@@ -626,11 +630,11 @@ fn generation<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A
     }
     let opened = cx
         .fs
-        .open_data(&cell.generation.to_le_bytes(), (flags & O_PATH) as u32);
+        .on(|t| t.open_data(&cell.generation.to_le_bytes(), (flags & O_PATH) as u32));
     cx.settle(most, before);
     let fd = opened.map_err(err)?;
     if flags & O_CLOEXEC != 0 {
-        let _ = cx.fs.cloexec(fd, Some(true));
+        let _ = cx.fs.on(|t| t.cloexec(fd, Some(true)));
     }
     Ok(fd.into())
 }
@@ -640,7 +644,7 @@ pub(crate) fn close<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     fd: u64,
 ) -> i64 {
     let before = cx.held();
-    let closed = cx.copying(|cx| cx.fs.close(fd as u32));
+    let closed = cx.copying(|cx| cx.fs.on(|t| t.close(fd as u32)));
     cx.settle(0, before);
     match closed {
         Ok(()) => 0,
@@ -666,7 +670,7 @@ pub(crate) fn close_range<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ke
     last: u32,
 ) -> i64 {
     let before = cx.held();
-    let closed = cx.copying(|cx| cx.fs.close_range(first, last));
+    let closed = cx.copying(|cx| cx.fs.on(|t| t.close_range(first, last)));
     cx.settle(0, before);
     closed.map_or_else(err, |()| 0)
 }
@@ -683,12 +687,12 @@ pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         2 => Whence::End,
         _ => return -EINVAL,
     };
-    match cx.fs.kind(fd as u32) {
+    match cx.fs.look(|t| t.kind(fd as u32)) {
         Err(e) => err(e),
         Ok(kind @ (Kind::File | Kind::Dir)) => {
             // A directory's place may go.
             let before = (kind == Kind::Dir).then(|| cx.held());
-            let at = cx.fs.seek(fd as u32, offset as i64, whence);
+            let at = cx.fs.on(|t| t.seek(fd as u32, offset as i64, whence));
             if let Some(before) = before {
                 cx.settle(0, before);
             }
@@ -709,20 +713,20 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     fd: u64,
     len: u64,
 ) -> i64 {
-    match cx.fs.kind(fd as u32) {
+    match cx.fs.look(|t| t.kind(fd as u32)) {
         Err(e) => err(e),
         Ok(Kind::File) if (len as i64) >= 0 => {
-            let shared = |fs: &rhizo_fs::Fs| fs.truncate_copies(fd as u32, len);
+            let shared = |fs: &rhizo_fs::Tables| fs.truncate_copies(fd as u32, len);
             let copy = cx.start_copy(shared);
             let room = match copy {
                 Some(copy) => copy.has_room(),
-                None => cx.reserved() || !shared(cx.fs) || cx.copy_block(),
+                None => cx.reserved() || !cx.fs.look(shared) || cx.copy_block(),
             };
             if !room {
                 return -ENOSPC;
             }
             let before = cx.held();
-            let cut = cx.copying(|cx| cx.fs.truncate(fd as u32, len));
+            let cut = cx.copying(|cx| cx.fs.on(|t| t.truncate(fd as u32, len)));
             cx.end_copy(copy);
             cx.settle(0, before);
             match cut {
@@ -745,7 +749,7 @@ pub(crate) fn fsync<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
     thread: &mut Thread,
     fd: u64,
 ) -> i64 {
-    match cx.fs.kind(fd as u32) {
+    match cx.fs.look(|t| t.kind(fd as u32)) {
         Ok(Kind::File | Kind::Dir) => commit(cx, thread, fd as u32, 0),
         Ok(Kind::Console) => 0,
         Ok(Kind::Handle) => -EBADF,
@@ -767,7 +771,7 @@ pub(crate) fn dup<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
     }
     // `dup2` may close what `min` held.
     let before = cx.held();
-    let duped = cx.copying(|cx| cx.fs.dup(fd as u32, min as u32, exact, cloexec));
+    let duped = cx.copying(|cx| cx.fs.on(|t| t.dup(fd as u32, min as u32, exact, cloexec)));
     cx.settle(0, before);
     match duped {
         Ok(new) => new as i64,
@@ -777,12 +781,12 @@ pub(crate) fn dup<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
 
 /// Whether [`dup3`] with these arguments puts a file in place of `new`.
 pub(crate) fn can_dup3<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-    cx: &Context<'_, F, M, T, A, S>,
+    cx: &mut Context<'_, F, M, T, A, S>,
     old: u64,
     new: u64,
     flags: u64,
 ) -> bool {
-    old != new && flags & !O_CLOEXEC == 0 && cx.fs.kind(old as u32).is_ok()
+    old != new && flags & !O_CLOEXEC == 0 && cx.fs.look(|t| t.kind(old as u32)).is_ok()
 }
 
 pub(crate) fn dup3<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
@@ -815,7 +819,7 @@ pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
 ) -> i64 {
     let fd32 = fd as u32;
     let done = |r: Result<(), Error>| r.map_or_else(err, |()| 0);
-    if cx.fs.kind(fd32) == Ok(Kind::Handle) {
+    if cx.fs.look(|t| t.kind(fd32)) == Ok(Kind::Handle) {
         return -EBADF;
     }
     match request {
@@ -824,17 +828,20 @@ pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
             if cx.read(arg, &mut on).is_err() {
                 return -EFAULT;
             }
-            let flags = match cx.fs.status_flags(fd32) {
-                Ok(f) => f,
-                Err(e) => return err(e),
-            };
-            let flags = match u32::from_le_bytes(on) {
-                0 => flags & !rhizo_fs::O_NONBLOCK_FLAG,
-                _ => flags | rhizo_fs::O_NONBLOCK_FLAG,
-            };
-            done(cx.fs.set_status_flags(fd32, flags))
+            done(cx.fs.on(|t| {
+                let flags = t.status_flags(fd32)?;
+                let flags = match u32::from_le_bytes(on) {
+                    0 => flags & !rhizo_fs::O_NONBLOCK_FLAG,
+                    _ => flags | rhizo_fs::O_NONBLOCK_FLAG,
+                };
+                t.set_status_flags(fd32, flags)
+            }))
         }
-        FIOCLEX | FIONCLEX => done(cx.fs.cloexec(fd32, Some(request == FIOCLEX)).map(|_| ())),
+        FIOCLEX | FIONCLEX => done(
+            cx.fs
+                .on(|t| t.cloexec(fd32, Some(request == FIOCLEX)))
+                .map(|_| ()),
+        ),
         _ => -ENOTTY,
     }
 }
@@ -850,14 +857,22 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     let fd32 = fd as u32;
     let done = |r: Result<i64, Error>| r.unwrap_or_else(err);
     match cmd {
-        0 => dup(cx, fd, arg, false, false),                 // F_DUPFD
-        1030 => dup(cx, fd, arg, false, true),               // F_DUPFD_CLOEXEC
-        1 => done(cx.fs.cloexec(fd32, None).map(i64::from)), // F_GETFD
-        2 => done(cx.fs.cloexec(fd32, Some(arg & FD_CLOEXEC != 0)).map(|_| 0)), // F_SETFD
-        3 => done(cx.fs.status_flags(fd32).map(i64::from)),  // F_GETFL
-        4 => done(cx.fs.set_status_flags(fd32, arg as u32).map(|_| 0)), // F_SETFL
+        0 => dup(cx, fd, arg, false, false),   // F_DUPFD
+        1030 => dup(cx, fd, arg, false, true), // F_DUPFD_CLOEXEC
+        1 => done(cx.fs.on(|t| t.cloexec(fd32, None)).map(i64::from)), // F_GETFD
+        2 => done(
+            cx.fs
+                .on(|t| t.cloexec(fd32, Some(arg & FD_CLOEXEC != 0)))
+                .map(|_| 0),
+        ), // F_SETFD
+        3 => done(cx.fs.look(|t| t.status_flags(fd32)).map(i64::from)), // F_GETFL
+        4 => done(
+            cx.fs
+                .on(|t| t.set_status_flags(fd32, arg as u32))
+                .map(|_| 0),
+        ), // F_SETFL
         5..=7 | 36..=38 => locks::fcntl(cx, who, fd32, cmd, arg),
-        _ => match cx.fs.kind(fd32) {
+        _ => match cx.fs.look(|t| t.kind(fd32)) {
             Err(e) => err(e),
             Ok(Kind::Handle) => -EBADF,
             Ok(_) => -EINVAL,
@@ -936,7 +951,7 @@ pub(crate) fn fstat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>
     fd: u64,
     addr: u64,
 ) -> i64 {
-    match cx.fs.fstat(fd as u32) {
+    match cx.fs.look(|t| t.fstat(fd as u32)) {
         Ok(stat) => {
             let (st, len) = stat_bytes(arch, stat);
             put(cx, addr, &st[..len])
@@ -974,13 +989,13 @@ fn stat_at<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     let name = path(cx, addr)?;
     if name.is_empty() && flags & AT_EMPTY_PATH != 0 {
         return match dir {
-            Some(fd) => cx.fs.fstat(fd).map_err(err),
-            None => Ok(Some(cx.fs.stat(None, b".").map_err(err)?)),
+            Some(fd) => cx.fs.look(|t| t.fstat(fd)).map_err(err),
+            None => Ok(Some(cx.fs.look(|t| t.stat(None, b".")).map_err(err)?)),
         };
     }
     let stat = match flags & AT_SYMLINK_NOFOLLOW {
-        0 => cx.fs.stat(dir, &name),
-        _ => cx.fs.lstat(dir, &name),
+        0 => cx.fs.look(|t| t.stat(dir, &name)),
+        _ => cx.fs.look(|t| t.lstat(dir, &name)),
     };
     Ok(Some(stat.map_err(err)?))
 }
@@ -1048,7 +1063,7 @@ pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, 
     let mut run = || -> Result<i64, i64> {
         let dir = dirfd(dir)?;
         let name = path(cx, addr)?;
-        cx.fs.stat(dir, &name).map_err(err)?;
+        cx.fs.look(|t| t.stat(dir, &name)).map_err(err)?;
         Ok(0)
     };
     run().unwrap_or_else(|e| e)
@@ -1079,7 +1094,7 @@ pub(crate) fn utimensat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M,
         }
         if addr == 0 {
             let fd = dirfd(dir)?.ok_or(-EFAULT)?;
-            cx.fs.fstat(fd).map_err(err)?;
+            cx.fs.look(|t| t.fstat(fd)).map_err(err)?;
         } else {
             stat_at(cx, dir, addr, flags)?;
         }
@@ -1130,12 +1145,15 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     // `isolation`). A cell with none left, which may be about to remove its
     // files, still reads what needs no place.
     let before = cx.held();
-    let was = cx.fs.dir_place(fd as u32);
     let counted = if cx.store(PLACE_MAX) { PLACE_MAX } else { 0 };
-    let read = match counted {
-        0 => cx.fs.read_dir_to_end(fd as u32, emit),
-        _ => cx.fs.read_dir(fd as u32, emit).map(Some),
-    };
+    let (was, read) = cx.fs.on(|t| {
+        let was = t.dir_place(fd as u32);
+        let read = match counted {
+            0 => t.read_dir_to_end(fd as u32, emit),
+            _ => t.read_dir(fd as u32, emit).map(Some),
+        };
+        (was, read)
+    });
     let done = match read {
         Err(e) => err(e),
         Ok(None) => -ENOMEM,
@@ -1145,7 +1163,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
             Err(_) => {
                 // The next answer has the entries this one lost.
                 if let Ok(was) = was {
-                    cx.fs.set_dir_place(fd as u32, was);
+                    cx.fs.on(|t| t.set_dir_place(fd as u32, was));
                 }
                 -EFAULT
             }
@@ -1167,7 +1185,7 @@ pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
         if !cx.store(NAME_BYTES) {
             return Err(-ENOSPC);
         }
-        let made = cx.copying(|cx| cx.fs.mkdir(dir, &name));
+        let made = cx.copying(|cx| cx.fs.on(|t| t.mkdir(dir, &name)));
         cx.settle(NAME_BYTES, before);
         made.map_err(err)?;
         Ok(0)
@@ -1189,12 +1207,15 @@ pub(crate) fn unlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kerne
         let dir = dirfd(dir)?;
         let name = path(cx, addr)?;
         let before = cx.held();
-        let gone = cx.copying(|cx| cx.fs.unlink(dir, &name, flags & AT_REMOVEDIR != 0));
+        let gone = cx.copying(|cx| {
+            cx.fs
+                .on(|t| t.unlink(dir, &name, flags & AT_REMOVEDIR != 0))
+        });
         cx.settle(0, before);
         gone.map_err(err)?;
         // A cell handle unlinked from `/run/rhizo/cell/` (design D9 of
         // `add-cell-hierarchy`).
-        if cx.fs.has_dropped() {
+        if cx.fs.look(|t| t.has_dropped()) {
             crate::packets::drop_entries(cx, cell);
         }
         Ok(0)
@@ -1219,8 +1240,8 @@ pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kerne
             return Err(-ENOSPC);
         }
         let moved = cx.copying(|cx| match flags {
-            0 => cx.fs.rename(from_dir, &from, to_dir, &to),
-            _ => cx.fs.rename_new(from_dir, &from, to_dir, &to),
+            0 => cx.fs.on(|t| t.rename(from_dir, &from, to_dir, &to)),
+            _ => cx.fs.on(|t| t.rename_new(from_dir, &from, to_dir, &to)),
         });
         cx.settle(NAME_BYTES, before);
         moved.map_err(err)?;
@@ -1234,7 +1255,7 @@ pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>
     addr: u64,
     size: u64,
 ) -> i64 {
-    let mut cwd = match cx.fs.getcwd() {
+    let mut cwd = match cx.fs.look(|t| t.getcwd()) {
         Ok(cwd) => cwd,
         Err(e) => return err(e),
     };
@@ -1254,7 +1275,7 @@ pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
 ) -> i64 {
     let mut run = || -> Result<i64, i64> {
         let name = path(cx, addr)?;
-        cx.copying(|cx| cx.fs.chdir(&name)).map_err(err)?;
+        cx.copying(|cx| cx.fs.on(|t| t.chdir(&name))).map_err(err)?;
         Ok(0)
     };
     run().unwrap_or_else(|e| e)

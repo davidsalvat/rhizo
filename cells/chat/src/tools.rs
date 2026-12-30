@@ -48,10 +48,14 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
-/// The list of `tools` a request carries.
-pub fn told(tools: &[Tool]) -> String {
-    let each: Vec<&str> = tools.iter().map(|t| t.told).collect();
-    format!("[{}]", each.join(", "))
+/// Writes the list of `tools` a request carries.
+pub fn tell(out: &mut Vec<u8>, tools: &[Tool]) {
+    out.push(b'[');
+    for (i, tool) in tools.iter().enumerate() {
+        out.extend(if i > 0 { &b", "[..] } else { b"" });
+        out.extend(tool.told.as_bytes());
+    }
+    out.push(b']');
 }
 
 /// What Python's `str` gives for an argument: a text itself, `True`,

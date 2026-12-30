@@ -10,7 +10,7 @@ D6 of `add-cell-modules` rejected Rust because it weighed `no_std` only. A probe
 | The probe, Rust with glibc | 1,384,400 |
 | The probe, Rust with musl | 430,112 |
 | An empty Rust program, musl | 372,768 |
-| The agent, musl | 482,464 |
+| The agent, musl | 481,760 |
 
 - **musl** (MIT) comes with the Rust target `x86_64-unknown-linux-musl`, which `rustup` installs from `rust-toolchain.toml`. Linked with `rust-lld`, it needs no C compiler.
 - **What it costs:** two more targets to download, 39 MB and 29 MB (AArch64). A `no_std` agent would be smaller still, but it would bring back system calls, memory and formatting of our own, with their `unsafe`.
@@ -74,10 +74,17 @@ In a cell: the `control` step as it is, with no change of its expectations.
 
 ## D7. Figures
 
-| | Before | Expected |
+Four GitHub machines (one EPYC 9V45, three 9V74), five rounds of each program in turn on the same machine (run 52850692867):
+
+| | `chat.c` | Rust |
 |---|---|---|
-| The program in the control kernel | 838,192 bytes | 482,464 (measured) |
-| `chat.static_bytes` | 1,052,032 | less, by about as much |
-| `chat.static_turn_us` | baseline 124 to 168 µs | level; measured before and after on the same machines |
+| The program in the control kernel | 838,192 bytes | 481,760 |
+| `chat.static_bytes` | 1,052,096 | 557,896 |
+| `chat.static_turn_us`, QEMU microvm | 127 to 135 µs | 125 to 138: -2 to +5 % |
+| QEMU q35 | 106 to 133 | 126 to 140: +5 to +19 % |
+| Firecracker | 104 to 129 | 115 to 136: +3 to +11 % |
+| Cloud Hypervisor | 108 to 140 | 138 to 183: -1 to +48 %, on two levels in both programs |
+
+The rounds' ranges touch everywhere but in one of the 16 cases. Still, 13 of the 16 are up: a turn of the Rust agent costs a few µs more. The system calls of one turn on Linux are the same but for memory: musl gives a page back when nothing in it is used and asks for it again at the next answer. Two such pairs of calls per turn came from building the list of tools anew for each request, and went. One pair per answer stays; doing without it would take an allocator of our own. That this is what the time goes to is likely and not measured.
 
 No baseline goes up.
