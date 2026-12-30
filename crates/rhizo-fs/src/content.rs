@@ -111,12 +111,7 @@ impl Tables {
         let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
         let more = match self.file_of(fd) {
             Ok((ino, file, _)) => match index::get(&file.blocks, b) {
-                Some(Some(block)) => {
-                    return match block.account() == self.account {
-                        true => (0, self.others_hold(ino, block)),
-                        false => (BLOCK_COST, false),
-                    };
-                }
+                Some(Some(block)) => return self.change_cost(ino, block),
                 // If no hole it counts is left, its slot counts now.
                 Some(None) if self.holes == 0 => BLOCK_COST,
                 Some(None) => BLOCK as u64,
@@ -133,25 +128,36 @@ impl Tables {
         Arc::strong_count(self.record(ino)) > 1 || held_elsewhere(block)
     }
 
-    /// Whether [`truncate`](Self::truncate) of `fd` to `size` copies a block
-    /// it counts and other files hold, to clear its end.
-    pub fn truncate_copies(&self, fd: Fd, size: u64) -> bool {
+    /// As [`write_cost`](Self::write_cost), of [`truncate`](Self::truncate)
+    /// of `fd` to `size`, which clears the end of the last block it leaves.
+    pub fn truncate_cost(&self, fd: Fd, size: u64) -> (u64, bool) {
+        const NOTHING: (u64, bool) = (0, false);
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
-            return file.read(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+            return file.read(|t, fd| match t.disk() {
+                Some(_) => NOTHING,
+                None => t.truncate_cost(fd, size),
+            });
         }
         let Ok((ino, file, _)) = self.file_of(fd) else {
-            return false;
+            return NOTHING;
         };
         let (b, keep) = ((size / BLOCK as u64) as usize, size as usize % BLOCK);
         match index::get(&file.blocks, b) {
-            Some(Some(block)) if keep != 0 => {
-                block.account() == self.account
-                    && block[keep..].iter().any(|&b| b != 0)
-                    && self.others_hold(ino, block)
+            Some(Some(block)) if keep != 0 && block[keep..].iter().any(|&b| b != 0) => {
+                self.change_cost(ino, block)
             }
-            _ => false,
+            _ => NOTHING,
+        }
+    }
+
+    /// What a change of `block`, of inode `ino`, adds, and whether it copies.
+    #[inline(always)]
+    fn change_cost(&self, ino: Ino, block: &Shared) -> (u64, bool) {
+        match block.account() == self.account {
+            true => (0, self.others_hold(ino, block)),
+            false => (BLOCK_COST, false),
         }
     }
 

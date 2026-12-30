@@ -21,8 +21,8 @@ block from a template for one from a cell.
 ## Impact
 
 - Specs: `isolation`.
-- Code: `rhizo-fs`; the cell host where files are copied, suspended and
-  resumed.
+- Code: `rhizo-fs`; `ftruncate` in `rhizo-abi`; the cell host where files are
+  copied, suspended and resumed.
 - Memory: 8 bytes in each block's record, which the piece of the heap it
   takes has to spare.
 - A cell that nobody copied, and one without a limit, pay nothing more.

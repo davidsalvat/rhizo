@@ -81,10 +81,7 @@ none. Two more gaps come from it or sit beside it:
 
 ## Not in this change
 
-- **The subtree's bound for file data.** A fork shares file blocks too, and
-  the file system cannot tell a block inherited from a template, which
-  nobody paid for, from one inherited from a cell. This change keeps shared
-  file data from being promised twice (D7), but a subtree can still hold
-  more file data than its limit.
+- **Which cell counts a block of file data**: `count-written-blocks`. This
+  change keeps shared file data from being promised twice (D7).
 - **A figure for what the host still holds** of templates and file-only
   modules that ended while copies live (D3): at most what they held.

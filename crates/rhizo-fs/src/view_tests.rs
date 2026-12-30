@@ -1360,12 +1360,12 @@ fn data_others_hold_is_told_through_a_live_view() {
     };
     let fd = owner.open(None, b"/work/f", rw, 2).unwrap();
     assert_eq!(owner.write_cost(fd, 0), (0, false));
-    assert!(!owner.truncate_copies(fd, B + 1));
+    assert!(!owner.truncate_cost(fd, B + 1).1);
 
     let held = volume.snapshot().unwrap();
     assert_eq!(owner.write_cost(fd, 0), (0, true));
-    assert!(owner.truncate_copies(fd, B + 1));
-    assert!(!owner.truncate_copies(fd, B), "only drops blocks");
+    assert!(owner.truncate_cost(fd, B + 1).1);
+    assert!(!owner.truncate_cost(fd, B).1, "only drops blocks");
     owner.write(fd, &[2; BLOCK], Some(0)).unwrap();
     assert_eq!(owner.write_cost(fd, 0), (0, false), "its own now");
     owner.truncate(fd, 0).unwrap();

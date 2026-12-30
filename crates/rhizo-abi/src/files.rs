@@ -716,11 +716,13 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     match cx.fs.look(|t| t.kind(fd as u32)) {
         Err(e) => err(e),
         Ok(Kind::File) if (len as i64) >= 0 => {
-            let shared = |fs: &rhizo_fs::Tables| fs.truncate_copies(fd as u32, len);
-            let copy = cx.start_copy(shared);
+            let cost = |fs: &rhizo_fs::Tables| fs.truncate_cost(fd as u32, len);
+            let (most, copies) = cx.fs.look(cost);
+            let copy = cx.start_copy(|fs| cost(fs).1);
             let room = match copy {
                 Some(copy) => copy.has_room(),
-                None => cx.reserved() || !cx.fs.look(shared) || cx.copy_block(),
+                None if most > 0 => cx.store(most),
+                None => cx.reserved() || !copies || cx.copy_block(),
             };
             if !room {
                 return -ENOSPC;
@@ -728,7 +730,7 @@ pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
             let before = cx.held();
             let cut = cx.copying(|cx| cx.fs.on(|t| t.truncate(fd as u32, len)));
             cx.end_copy(copy);
-            cx.settle(0, before);
+            cx.settle(most, before);
             match cut {
                 Ok(()) => 0,
                 // As a write without memory.

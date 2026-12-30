@@ -6,12 +6,16 @@ A block of file data is `Arc<Content>`: the box with its page and the number
 of an account. A cell's file tables have an account of their own; the cell
 counts the blocks that bear it. The tables keep how many of their blocks bear
 another (`apart`), so what the cell counts is known without a walk, and the
-difference between two moments is what a call counts, as before.
+difference between two moments is what a call counts, as before. A truncation
+that clears the end of a block is a write to it.
 
 A write to a block of another account makes it the writer's: a copy if others
 hold it, in place if nobody does. It is asked for as a new block is, whether
 or not it is copied. So nobody can fill a block that counts for nobody again
 and again: the first write counts it.
+
+Each file notes the account all its blocks bear, or that they differ, so that
+who takes or drops a whole file looks at its blocks one by one only then.
 
 Holes of a file's block list have no block to bear a number. The tables keep
 how many the cell got without counting them (`gaps`); of the holes that go,
