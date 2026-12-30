@@ -38,10 +38,15 @@ that is no branch of the page SHALL be refused.
 The page SHALL list the files of a running branch, show their text, and tell
 which were added, changed or removed since the branch was forked, or since the
 agent was ready for one that was not. Where it cannot compare, it SHALL say so.
+Finding out what a branch held at its fork SHALL NOT delay its copies.
 
 #### Scenario: A file changed in a copy
 - **WHEN** the agent writes a file, the branch is forked and the copy's agent writes the file again
 - **THEN** the copy shows it as changed, with both texts, and the origin does not
+
+#### Scenario: A copy answers at once
+- **WHEN** a branch with many files is forked and a message is sent to the copy and one to the origin
+- **THEN** the copy answers without waiting for the origin's files to be read, and the origin's message, held until then, is not part of what the copy is compared with
 
 #### Scenario: Too much to compare
 - **WHEN** a branch held more than 16 MiB of files at its fork
@@ -50,7 +55,7 @@ agent was ready for one that was not. Where it cannot compare, it SHALL say so.
 ### Requirement: This computer only by default
 Without `--lan`, `rhizo web` SHALL listen on 127.0.0.1 only and print a link
 whose secret works once and is part of no request's address. It SHALL refuse a
-port that cells can reach by an opening of the deny floor.
+port that cells can reach by an opening of the deny floor, with `--lan` too.
 
 #### Scenario: A link used twice
 - **WHEN** the link is opened, and then opened in another browser

@@ -21,13 +21,13 @@ request on top of the one before.
 
 ## 4. The local network
 
-- [ ] 4.1 `--lan`, the certificate, the password, the limits of tries, names and sessions (D5, D6). Verify: host tests that public and wildcard addresses are refused, a public peer gets nothing, plain HTTP gets nothing, the sixth try in a minute is refused even if right, an ended session is refused at its next request and its open stream closed, and that the certificate is the one whose fingerprint was printed, also after a restart.
+- [ ] 4.1 `--lan`, the certificate, the password, the limits of tries, names and sessions (D5, D6). Verify: host tests that public and wildcard addresses and a port cells reach are refused, a public peer gets nothing, plain HTTP gets nothing, the sixth try in a minute is refused even if right, an ended session is refused at its next request and its open stream closed, and that the certificate is the one whose fingerprint was printed, also after a restart.
 - [ ] 4.2 `docs/security.md`, whole review of sections 2 to 4 before this one merges.
 
 ## 5. The files
 
-- [ ] 5.1 The two requests (D8), with the protocol version the coordinator reserves. Verify: decoding tests; in-kernel tests with links, a pipe, a device, a file that shrinks between parts and 16,384 names; a scope without `--save` is refused; the audit log has them.
-- [ ] 5.2 The files on the page, and what changed since the fork (D8). Verify: the `control` step writes a file, forks, changes it in the copy and sees it changed there and not in the origin; host tests of the bounds; the browser test with hostile names and contents.
+- [ ] 5.1 The two requests (D8), protocol version 21. Tell the coordinator before starting: `rhizo-fs` is getting a lock for cells of several processes, and the reads go through what is there then. Verify: decoding tests; in-kernel tests with links, a pipe, a device, a file that shrinks between parts, 16,384 names, names made and removed between parts, and memory short for a part; a scope without `--save` is refused, and one with it reads nothing through a view of a cell outside it, a volume or `/run/rhizo`; the audit log has them.
+- [ ] 5.2 The files on the page, and what changed since the fork (D8). Verify: the `control` step writes a file, forks, changes it in the copy and sees it changed there and not in the origin; a copy answers while the origin's files are read, and the origin's next message waits for them; the time that takes, for a usual conversation and at the bounds, in the pull request; host tests of the bounds; the browser test with hostile names and contents.
 
 ## 6. The guide
 

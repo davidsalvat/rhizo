@@ -44,8 +44,8 @@ network. Nothing of it may be reached from the internet.
 
 ### Modified Capabilities
 
-- `control-plane`: the files of a cell, read by the host. A new protocol
-  version, its number still to be reserved by the coordinator.
+- `control-plane`: the files of a cell, read by the host. Protocol version 21
+  (reserved).
 
 ## Impact
 

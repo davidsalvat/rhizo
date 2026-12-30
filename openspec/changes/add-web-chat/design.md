@@ -104,7 +104,7 @@ port served (which stops a name of somebody else's that points here), and
 `Origin` on each `POST` is exactly the page's. No `GET` changes anything.
 
 As `--publish` does, `rhizo web` refuses a port that an opening of the floor
-lets cells reach.
+lets cells reach, on 127.0.0.1 and with `--lan` alike.
 
 ## D5. Getting in, from the local network
 
@@ -187,7 +187,7 @@ the text is there, no element is new, and a listener beside it got no request.
 The control protocol can write a file into a cell and not read one. Two
 requests, answered for a running cell:
 
-- `files`: the names, kinds and sizes under a directory, in parts;
+- `files`: the names, kinds and sizes in one directory, in parts;
 - `read-file`: up to 64 KiB of a regular file from an offset.
 
 Neither follows a link nor opens a pipe or a device, nor takes long whatever
@@ -195,12 +195,37 @@ the cell holds. They send a cell's contents to the host, so they follow the
 rules of `save`: refused to a scope without `--save`, and in the audit log.
 They change nothing in the cell.
 
-"Since its fork" needs what was there. The files carry no time of change, so
-the session reads those of the origin at the fork, between turns, and all the
-copies share it; for a new conversation, when the agent is ready. At most 1,000
-files and 16 MiB. Past that, or for a branch the page did not make, it lists
-the files and says that it cannot compare. Changed text files show their lines
-side by side; others, that they changed.
+**Only the cell's own files.** Its tree can hold a view of another cell's
+files, a volume it shares, and `/run/rhizo`. Neither request goes into them:
+`files` names them as what they are, and a path that leads through one is
+refused. So nobody reads through a cell what their scope does not give.
+
+**Memory.** The kernel takes the room of a part before it reads. When memory is
+short a part is smaller, and with no room for one row or one byte the request
+is refused and the kernel goes on.
+
+**A cell that changes its files meanwhile.** Names come in their order, each
+part from the name after the last one given. So over one listing no name comes
+twice, and one that was there from the first part to the last is not left out;
+one made, removed or renamed meanwhile may be there or not. `read-file` gives
+the bytes of its moment, so a file written between two parts can come mixed.
+The page reads between turns, when the agent writes nothing.
+
+**What changed since the fork** needs what was there, and files carry no time
+of change. So the session reads those of the origin at the fork, once for all
+the copies, and for a new conversation when the agent is ready:
+
+1. It forks. The copies are there at once and can answer.
+2. It reads the origin's files, which are what the copies began with, as the
+   origin's next message waits until they are read. Nothing else waits.
+
+At most 1,000 files and 16 MiB: past that, or for a branch the page did not
+make, it lists the files and says that it cannot compare. A usual conversation
+has a few small files, one request each and one for each directory. The most is
+256 requests for the 16 MiB, or 1,000 for as many files. Task 5.2 measures how
+long the origin waits, for a usual conversation and at both bounds, and lowers
+the bounds if it is more than a second. Changed text files show their lines side
+by side; others, that they changed.
 
 A suspended branch shows its files once resumed. Against a kernel of the
 version before, the page works without the column.
@@ -225,7 +250,8 @@ modes, by Microsoft's documentation. Other machines reach WSL only in
 **mirrored** mode (Windows 11 22H2 on), with a firewall rule for the port; the
 guide has both steps. In the older mode Windows would forward the port: every
 visitor would have Windows' address, which defeats D5's check, and the page's
-address would not be WSL's. It is not supported. **Not verified:** it needs a
+address would not be WSL's. So on Windows 10, which has no other, the page is
+for that computer only, and the guide says so. **Not verified:** it needs a
 Windows machine, and the guide says so until somebody has tried.
 
 ## Risks
@@ -242,4 +268,3 @@ Windows machine, and the guide says so until somebody has tried.
 1. The password: made at each start (proposed), or one they choose and keep.
 2. The conversation on the page: gone when `rhizo web` ends (proposed), or kept
    in a file only their user can read.
-3. Whether Windows 10 matters: with it, others on the network cannot enter.
