@@ -235,9 +235,9 @@ fn idle_for_runnable(s: &Shared) -> u32 {
 
 /// Whether the boot CPU, which waited until `now`, has something to do that
 /// a wake-up tells it of: a cell that ended, a run that is over, a request,
-/// a cell to run, or a deadline well past (another idle CPU's timer may be
-/// a little late). A changed socket counts only with no cell running: else
-/// the CPU that changed it wakes the waiting cells at its slice's end.
+/// a cell to run, or a deadline well past with no idle CPU's timer armed. A
+/// cell to run and a changed socket count only with no cell running: else a
+/// CPU that runs one looks at its slice's end.
 #[cfg(feature = "ktest")]
 pub(super) fn left_to_boot(s: &Shared, now: u64) -> bool {
     let runnable = match s.sched.sets() {
@@ -247,9 +247,10 @@ pub(super) fn left_to_boot(s: &Shared, now: u64) -> bool {
     !s.ended.is_empty()
         || s.look
         || ASKED.load(Ordering::Relaxed)
-        || runnable
+        || s.running == 0 && runnable
         || s.running == 0 && WOKEN.load(Ordering::Acquire)
-        || next_wake(s, 0, now).is_some_and(|at| at + super::host::WATCH_NS / 2 <= now)
+        || s.timer.armed().is_none()
+            && next_wake(s, 0, now).is_some_and(|at| at + super::host::WATCH_NS / 2 <= now)
 }
 
 /// The CPUs that run cell `id` (bit `n` for CPU `n`).

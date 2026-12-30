@@ -30,7 +30,7 @@ x86_64 only: AArch64 is frozen (#867).
 
 ## 5. The kernel's own lists (D7)
 
-- [ ] 5.1 The runner checks after every test that the kernel stayed within its reserve. Verify `--only ktest` and `--only ktest-smp`
+- [x] 5.1 The runner checks after every test that the kernel stayed within its reserve. Verify `--only ktest`, `--only ktest-smp` and `--only ktest-past-reserve`
 - [x] 5.2 The list of shared pages is asked for whole. Verify the in-kernel `a_list_of_shared_pages_is_asked_for` on 1 and 4 CPUs
 - [x] 5.3 What a cell counts for its queues drops nothing while a quarter of the reserve is left. Verify the in-kernel `a_queue_fills_with_a_quarter_of_the_reserve` on 1 and 4 CPUs
 - [x] 5.4 `cargo xtask bench --icount-only --check`: no metric is higher than on main by more than 0.2 %

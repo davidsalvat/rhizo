@@ -121,3 +121,9 @@ for those it waits until another cell ends.
 
 What a cell counts for its queues is its own, as a page is (D5). So the check
 beside it is the same quarter of the reserve, where it was half.
+
+**In every test** the runner looks whether the kernel stayed within its reserve.
+In the test build only, the heap compares what is free with what is set aside
+for cells each time it grows, and a test that saw less free fails. What a running
+request holds may be set aside for its cell as well, so it does not count until
+the request is over.

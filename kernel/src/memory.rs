@@ -516,7 +516,7 @@ pub fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
             _ => leaves_plenty(f, bytes) || leaves_enough(f, bytes, holds),
         };
         if fits {
-            RESERVE.hold(bytes + counted);
+            hold_in_flight(bytes + counted);
             let held = ASIDE[cpu::index()].swap(bytes + counted, Ordering::Relaxed);
             debug_assert_eq!(held, 0, "set aside before");
         }
@@ -543,7 +543,7 @@ pub fn set_aside_step(bytes: u64, spare: bool) -> bool {
         let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames() + spared;
         let fits = f.free_frames() as u64 >= kept + count;
         if fits {
-            RESERVE.hold(count);
+            hold_in_flight(count);
             let held = ASIDE[cpu::index()].swap(count, Ordering::Relaxed);
             debug_assert_eq!(held, 0, "set aside before");
         }
@@ -572,7 +572,13 @@ pub static HOLDERS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// what it did not take goes back.
 #[cfg(feature = "cells")]
 pub fn release_aside() {
-    RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+    let held = ASIDE[cpu::index()].swap(0, Ordering::Relaxed);
+    RESERVE.release(held);
+    #[cfg(feature = "ktest")]
+    IN_FLIGHT.fetch_sub(
+        held + TOOK[cpu::index()].swap(0, Ordering::Relaxed),
+        Ordering::Release,
+    );
 }
 
 /// Runs `op`, which sets memory aside of its own and lets go of it, beside
@@ -627,7 +633,45 @@ pub fn heap_took(count: usize) {
         let taken = held.min(count as u64);
         aside.store(held - taken, Ordering::Relaxed);
         RESERVE.release(taken);
+        #[cfg(feature = "ktest")]
+        TOOK[cpu::index()].fetch_add(taken, Ordering::Relaxed);
     }
+}
+
+/// Holds `count` frames in [`RESERVE`] for a request that is running.
+#[cfg(feature = "cells")]
+fn hold_in_flight(count: u64) {
+    #[cfg(feature = "ktest")]
+    IN_FLIGHT.fetch_add(count, Ordering::Release);
+    RESERVE.hold(count);
+}
+
+/// Frames requests that are running asked for, some of them set aside for
+/// their cells already: held in [`RESERVE`] or taken since. Never less than
+/// that, whatever another CPU is doing.
+#[cfg(feature = "ktest")]
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Those that the heap took on each CPU for the request that runs there.
+#[cfg(feature = "ktest")]
+static TOOK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// The most frames the heap was past the kernel's reserve ([`look_past`]).
+#[cfg(feature = "ktest")]
+static PAST: AtomicU64 = AtomicU64::new(0);
+
+/// Looks how far the heap, which just grew, is past the kernel's reserve: how
+/// many of the frames set aside for cells are no longer free.
+#[cfg(feature = "ktest")]
+pub fn look_past(f: &FrameAllocator<'_>) {
+    let there = f.free_frames() as u64 + IN_FLIGHT.load(Ordering::Acquire);
+    PAST.fetch_max(RESERVE.promised().saturating_sub(there), Ordering::Relaxed);
+}
+
+/// Takes the most the heap was past the kernel's reserve since the last call.
+#[cfg(feature = "ktest")]
+pub fn take_past() -> u64 {
+    PAST.swap(0, Ordering::Relaxed)
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a
