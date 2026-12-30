@@ -19,6 +19,8 @@ enum Op {
     Fail(usize),
     Delete(usize),
     Fork,
+    /// Copies all it shares and leaves the others.
+    Leave,
     /// Ends, or is suspended: its files go.
     End,
 }
@@ -30,6 +32,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any::<usize>().prop_map(Op::Fail),
         3 => any::<usize>().prop_map(Op::Delete),
         2 => Just(Op::Fork),
+        1 => Just(Op::Leave),
         1 => Just(Op::End),
     ]
 }
@@ -106,6 +109,19 @@ proptest! {
                     cells.push((copy, has));
                 }
                 Op::Fork => {}
+                Op::Leave => {
+                    for block in cells[at].1.clone() {
+                        if others(&cells, at, block) {
+                            assert_eq!(cells[at].0.start_file_copy(), Ok(()), "never refused");
+                            cells[at].0.end_file_copy(true);
+                            cells[at].1.remove(&block);
+                            cells[at].1.insert(next);
+                            next += 1;
+                        }
+                    }
+                    cells[at].0.part_files(0);
+                    assert!(!cells[at].0.shares_files());
+                }
                 Op::End => {
                     let has = cells[at].1.clone();
                     let shared = has.iter().filter(|&&b| others(&cells, at, b)).count();
@@ -124,6 +140,40 @@ proptest! {
         drop(cells);
         assert_eq!(RESERVE.frames(), base, "nothing stays set aside");
     }
+}
+
+/// Who leaves takes along what the pot has for what a template holds, and the
+/// others take none of it.
+#[test]
+fn who_leaves_keeps_what_is_set_aside_for_a_template_s_blocks() {
+    let _serial = serial();
+    let base = RESERVE.frames();
+    let mut source = Meter::family(LIMIT);
+    assert!(source.charge(3 * FRAME_SIZE));
+    source.set_pages(1);
+    let (mut copy, more) = source.fork().expect("a family");
+    let more = more + source.fork_files(&mut copy, 3);
+    source.set_pages(0);
+    RESERVE.add(more + copy.move_limit(LIMIT));
+    let aside = RESERVE.frames();
+    copy.part_files(2);
+    assert_eq!(RESERVE.frames(), aside);
+    assert_eq!(
+        [1, 2].map(|_| source.start_file_copy()),
+        [Ok(()), Err(true)]
+    );
+    source.end_file_copy(true);
+    for left in [2, 1] {
+        assert_eq!(copy.start_file_copy(), Ok(()), "{left} left");
+        copy.end_file_copy(true);
+    }
+    assert_eq!(copy.start_file_copy(), Err(false));
+    assert_eq!(RESERVE.frames(), aside - 3);
+    for mut meter in [source, copy] {
+        assert_eq!(meter.leave_files(0), 0);
+        RESERVE.shift(meter.end(), 0);
+    }
+    assert_eq!(RESERVE.frames(), base);
 }
 
 /// Cells on two CPUs that write or delete the same blocks at once, at their

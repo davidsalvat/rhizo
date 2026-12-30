@@ -640,3 +640,41 @@ fn held_files_stay_while_shared() {
     let (mut held, shared) = alone.leave_shared();
     assert_eq!((held.are_shared(), shared), (false, 0));
 }
+
+/// Held, the tables and directories that copies share with a cell that is
+/// gone stay as they were for the last copy too: it copies what it changes.
+#[test]
+fn held_directories_stay_while_shared() {
+    let make = |fs: &mut Fs, path: &[u8]| {
+        fs.own();
+        fs.unasked(|fs| fs.write_file(path, b"x").unwrap());
+    };
+    for changed_before in [false, true] {
+        let mut source = Fs::new();
+        source.write_file(b"/d/a", b"a").unwrap();
+        source.write_file(b"/e/b", b"b").unwrap();
+        let mut copies = [source.clone(), source.clone()];
+        if changed_before {
+            copies.iter_mut().for_each(|fs| make(fs, b"/d/new"));
+        }
+        let (tables, dir) = (Arc::downgrade(&source.tables), |fs: &Fs| {
+            let at = fs.lookup(None, b"/e").unwrap() as usize;
+            Arc::downgrade(fs.inodes[at].as_ref().unwrap())
+        });
+        let record = dir(&source);
+        let (mut held, _) = source.leave_shared();
+        assert!(held.are_shared());
+        assert_eq!(tables.strong_count() > 0, !changed_before, "all of it");
+        let [first, mut last] = copies;
+        drop(first);
+        assert!(held.are_shared());
+        make(&mut last, b"/e/new");
+        assert!(!dir(&last).ptr_eq(&record), "a copy of the directory");
+        assert!(record.strong_count() > 0, "which stays");
+        assert!(held.are_shared(), "other records are");
+        assert!(last.lookup(None, b"/d/a").is_ok() && last.lookup(None, b"/e/b").is_ok());
+        drop(last);
+        assert!(!held.are_shared());
+        assert_eq!((record.strong_count(), tables.strong_count()), (0, 0));
+    }
+}
