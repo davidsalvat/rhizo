@@ -583,8 +583,12 @@ pub(super) fn a_limit_given_to_a_copy_is_set_aside_once() {
                 .expect("kernel endpoint");
             host.grant(Actor::Host, asker, template, Rights::CONTROL, b"tpl")
                 .expect("a control handle on the template");
-            while !host.has_output(asker) || host.live() > 1 {
+            // It sleeps once it asked for all three.
+            let mut steps = 0;
+            while !host.asleep(asker) || host.live() > 1 {
+                assert!(steps < 10_000, "the asker is never done");
                 host.step();
+                steps += 1;
             }
             let out = "fork 0 2\nprogram 0 3\ntemplate 0 4\n";
             assert!(host.kill(asker));
