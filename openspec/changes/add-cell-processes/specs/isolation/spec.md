@@ -13,14 +13,13 @@ whole SHALL be isolated as one cell is.
 - **THEN** no other process of its crew sees a change
 
 ### Requirement: Processes stay in their crew
-`wait4`, `setpgid`, `getpgid`, `getsid` and signals to groups SHALL reach
-only the caller's crew, `kill` of a number outside it only what the crew's
-lead may signal, and every other number SHALL be answered as if no cell
-had it. No process SHALL be made in another domain.
+In a crew, `wait4`, `setpgid`, `getpgid`, `getsid`, `kill` and `tgkill` SHALL
+reach only the caller's crew, and every number that names no process of it
+SHALL be answered as if no cell had it. No process SHALL be made in another domain.
 
 #### Scenario: Numbers of others
 - **WHEN** a process in each of two crews of one domain, and one in another domain, call `kill`, `wait4`, `setpgid`, `getpgid` and `getsid` on every number from 1 to 1000
-- **THEN** only their own crew answers, and nothing outside it changes
+- **THEN** only their own crew answers, not the cells below its lead either, and nothing outside it changes
 
 ### Requirement: Bounded processes
 A crew SHALL never hold more processes, ended ones not reaped included,

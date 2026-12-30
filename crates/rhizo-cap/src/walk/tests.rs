@@ -23,15 +23,15 @@ fn fresh() -> impl FnMut() -> u32 {
 }
 
 /// A cell of a random subtree: under the `parent`-th cell made so far
-/// (the top first), `promote` or `cascade`, its weight, and its CPU cap
-/// if it has one of its own.
-type Shape = (prop::sample::Index, bool, u16, Option<u32>);
+/// (the top first), `promote` or `cascade`, its weight, its CPU cap if it
+/// has one of its own, and whether it is a process.
+type Shape = (prop::sample::Index, bool, u16, Option<u32>, bool);
 
 /// Root 1 holding the top and a sibling of it, and the subtree `shape`
 /// under the top, each cell carved a quarter of its parent's free budget
 /// (one that would get nothing is left out). The root has nothing left
 /// but what its two children hold. Returns the cells under the
-/// top, the top first.
+/// top that are no processes, the top first.
 fn tree(shape: &[Shape], top_cap: Option<u32>) -> (Tree, Vec<u32>) {
     tree_under(shape, top_cap, 8000)
 }
@@ -39,6 +39,16 @@ fn tree(shape: &[Shape], top_cap: Option<u32>) -> (Tree, Vec<u32>) {
 /// [`tree`] under a root with CPU cap `root_cap`: `u32::MAX` promotes to
 /// the host.
 fn tree_under(shape: &[Shape], top_cap: Option<u32>, root_cap: u32) -> (Tree, Vec<u32>) {
+    tree_with(shape, top_cap, root_cap, true)
+}
+
+/// [`tree_under`], or with children without limits instead of `processes`.
+fn tree_with(
+    shape: &[Shape],
+    top_cap: Option<u32>,
+    root_cap: u32,
+    processes: bool,
+) -> (Tree, Vec<u32>) {
     let mut t = Tree::new();
     let limits = |memory, cells| Limits {
         memory,
@@ -55,6 +65,7 @@ fn tree_under(shape: &[Shape], top_cap: Option<u32>, root_cap: u32) -> (Tree, Ve
     let top = Spec {
         limits: limits(1 << 38, 1024),
         cpu_max: top_cap.unwrap_or(root_cap),
+        procs: true,
         ..Spec::default()
     };
     t.add_child(TOP, 1, top, Actor::Host, &none).unwrap();
@@ -65,8 +76,22 @@ fn tree_under(shape: &[Shape], top_cap: Option<u32>, root_cap: u32) -> (Tree, Ve
     };
     t.add_child(3, 1, sibling, Actor::Host, &none).unwrap();
     let mut cells = vec![TOP];
-    for (i, &(parent, promote, weight, cap)) in shape.iter().enumerate() {
+    for (i, &(parent, promote, weight, cap, process)) in shape.iter().enumerate() {
         let parent = cells[parent.index(cells.len())];
+        let id = 10 + i as u32;
+        if process {
+            let s = Spec {
+                limits: Limits::ZERO,
+                cpu_max: t.get(parent).unwrap().cpu_max(),
+                ..Spec::default()
+            };
+            // Or its parent is full.
+            let _ = match processes {
+                true => t.add_process(id, parent, &none),
+                false => t.add_child(id, parent, s, Actor::Host, &none),
+            };
+            continue;
+        }
         let free = t.free_budget(parent, Limits::ZERO).unwrap();
         let theirs = t.get(parent).unwrap().cpu_max();
         let s = Spec {
@@ -77,9 +102,9 @@ fn tree_under(shape: &[Shape], top_cap: Option<u32>, root_cap: u32) -> (Tree, Ve
             },
             weight,
             cpu_max: cap.map_or(theirs, |c| c.min(theirs)),
+            procs: true,
             ..Spec::default()
         };
-        let id = 10 + i as u32;
         if free.cells > 0 && t.add_child(id, parent, s, Actor::Host, &none).is_ok() {
             cells.push(id);
         }
@@ -94,6 +119,7 @@ fn shape() -> impl Strategy<Value = Vec<Shape>> {
         prop::bool::weighted(0.3),
         1u16..=400,
         prop::option::weighted(0.3, 1u32..=8000),
+        prop::bool::weighted(0.3),
     );
     proptest::collection::vec(cell, 0..40)
 }
@@ -331,6 +357,38 @@ proptest! {
         }
         number_as(&mut t, &today, &got.promoted);
         prop_assert_eq!(t, today);
+    }
+
+    /// To every walk and end a process is a child without limits (design D1
+    /// of `add-cell-processes`): the same acts in the same order, the same
+    /// cells ended, promoted and refused, and the same tree left, whatever
+    /// cells die meanwhile.
+    #[test]
+    fn a_process_is_a_child_to_every_walk(
+        s in shape(),
+        cap in prop::option::of(1u32..=8000),
+        host in any::<bool>(),
+        does in prop_oneof![Just(Does::Kill), Just(Does::Suspend), Just(Does::End)],
+        deaths in proptest::collection::vec(any::<prop::sample::Index>(), 0..20),
+    ) {
+        let root_cap = if host { u32::MAX } else { 8000 };
+        let [mut t, mut u] = [true, false].map(|p| tree_with(&s, cap, root_cap, p).0);
+        let of = |t: &Tree| -> Vec<_> {
+            let of = |n: &crate::Node| {
+                let below: Vec<_> = t.children(n.id()).collect();
+                let of = (n.id(), n.parent(), n.limits(), n.weight(), t.standing(n));
+                (of, below, t.own(n.id()), n.is_dead(), n.is_sealed())
+            };
+            t.iter().map(of).collect()
+        };
+        prop_assert_eq!(of(&t), of(&u));
+        let [mut whole, mut plain] = [t.clone(), u.clone()];
+        let ends = [&mut whole, &mut plain].map(|t| t.end(TOP, 0, &mut fresh()));
+        prop_assert_eq!(&ends[0], &ends[1]);
+        prop_assert_eq!(of(&whole), of(&plain));
+        prop_assert_eq!(run(&mut t, does, &deaths), run(&mut u, does, &deaths));
+        prop_assert_eq!(of(&t), of(&u));
+        t.check().unwrap();
     }
 
     /// Every cell of the subtree is acted on once, after every cell below

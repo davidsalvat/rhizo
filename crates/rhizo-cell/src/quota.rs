@@ -11,7 +11,9 @@ use rhizo_mm::cow::Frames;
 use rhizo_mm::paging::{EntryFormat, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 
+mod account;
 mod room;
+pub use account::Account;
 pub use room::CopyRoom;
 
 /// Most descriptors any cell may have open (`rhizo_fs::FD_MAX`).
@@ -124,7 +126,7 @@ pub struct Meter {
     /// Of `heap`, the bytes counted for queues, which the kernel takes only
     /// as they fill ([`charge_queue`](Self::charge_queue)).
     queues: Counter<u64>,
-    /// The pot of its family.
+    /// The pot of its family, or of its crew.
     pot: Option<Arc<Pot>>,
     /// The pot of the file data it shares with its copies, or its source.
     files: Option<Arc<FilePot>>,
@@ -137,8 +139,11 @@ pub struct Meter {
 ///
 /// Below zero only within a step, or while a copy is made of a page whose
 /// other holder goes meanwhile.
+///
+/// The meters of a crew share one that stays empty, with their account
+/// (design D5 of `add-cell-processes`).
 #[derive(Debug, Default)]
-struct Pot(AtomicI64);
+struct Pot(AtomicI64, Option<Account>);
 
 /// Frames set aside in [`RESERVE`] for blocks of files that several cells of
 /// a family of forks count (design D7 of `count-inherited-memory`): a block
@@ -287,6 +292,56 @@ impl Meter {
         first
     }
 
+    /// Makes this meter, with a limit and of a family with no other member,
+    /// that of the lead of a crew: what it counts is its account's from now
+    /// on, and what is set aside stays. `false`, changing nothing, if it is no
+    /// such meter, or has pages to restore.
+    pub fn start_crew(&mut self) -> bool {
+        let (used, limit) = (self.used(), self.limit());
+        let (heap, queues) = (self.heap.get(), self.queues.get());
+        let apart = self.ahead.get() != 0 || self.files.is_some();
+        let Some(pot) = self.pot.as_mut().and_then(Arc::get_mut) else {
+            return false;
+        };
+        if apart || pot.1.is_some() {
+            return false;
+        }
+        // A crew counts the page tables that split its 2 MiB pages as it
+        // takes them: what is set aside for them is the limit's again.
+        let used = used - *pot.0.get_mut() as u64;
+        pot.1 = Account::new(used, limit, heap, queues);
+        if pot.1.is_none() {
+            return false;
+        }
+        *pot.0.get_mut() = 0;
+        self.lead_to_account();
+        true
+    }
+
+    /// The meter of one more process of this one's crew, if it is of one.
+    pub fn process(&self) -> Option<Self> {
+        self.account()?;
+        let mut process = Self::new(0, 0);
+        process.pot.clone_from(&self.pot);
+        process.lead_to_account();
+        Some(process)
+    }
+
+    /// Counts nothing itself: whatever it is asked for is past its cap, where
+    /// the account is asked.
+    fn lead_to_account(&self) {
+        for count in [&self.used, &self.heap, &self.queues, &self.cap, &self.room] {
+            count.set(0);
+        }
+        self.limit.set(Quota::NONE.frames());
+    }
+
+    /// The account of its crew. The meter counts nothing if there is one.
+    #[inline]
+    pub fn account(&self) -> Option<&Account> {
+        self.pot.as_ref()?.1.as_ref()
+    }
+
     /// Whether the meter is of a family.
     #[inline(always)]
     pub fn is_family(&self) -> bool {
@@ -308,7 +363,8 @@ impl Meter {
     /// copy of itself). `None` if this meter is not of a family.
     #[must_use]
     pub fn fork(&self) -> Option<(Self, i64)> {
-        let shared = self.pages() - 1;
+        // A crew's counts none: nothing it took is another cell's to count.
+        let shared = self.pages().checked_sub(1)?;
         self.member(shared).map(|m| (m, shared as i64))
     }
 
@@ -397,9 +453,13 @@ impl Meter {
 
     /// A meter without a limit for `pages` of the pages this one counts,
     /// which a snapshot of its cell refers to (design D6 of
-    /// `count-inherited-memory`). `None` if this one is not of a family.
+    /// `count-inherited-memory`). `None` if this one is not of a family, or is
+    /// of a crew.
     #[must_use]
     pub fn refer(&self, pages: u64) -> Option<Self> {
+        if self.account().is_some() {
+            return None;
+        }
         let snapshot = self.member(pages)?;
         RESERVE.add(pages as i64);
         Some(snapshot)
@@ -420,7 +480,7 @@ impl Meter {
     /// caller set aside for them.
     #[must_use]
     pub fn pair(pages: u64, large: u64, aside: u64) -> (Self, Self) {
-        let pot = Arc::new(Pot(AtomicI64::new((pages + large) as i64)));
+        let pot = Arc::new(Pot(AtomicI64::new((pages + large) as i64), None));
         let one = || {
             let mut one = Self::new(pages, Quota::NONE.frames());
             one.pot = Some(pot.clone());
@@ -513,7 +573,7 @@ impl Meter {
     /// more from now on, which a limit may leave no room for.
     pub fn start_family(&mut self, own: &Own) {
         let &Own { pages, large } = own;
-        self.pot = Some(Arc::new(Pot(AtomicI64::new(0))));
+        self.pot = Some(Arc::new(Pot::default()));
         let heap = self.heap.get().div_ceil(FRAME_SIZE);
         self.set_shared(pages + large * LARGE_COUNT + heap, large as i64);
     }
@@ -587,14 +647,26 @@ impl Meter {
     /// Sets the frames counted, `pot` of them more now in the pot of the
     /// family, in one change of the [`RESERVE`]. Out of the way of the
     /// cells of no family.
+    ///
+    /// The meters of a crew count none, so there `used` is only how the count
+    /// changes. A pot would lose what is not free again of it: the rest goes
+    /// back to the account.
     #[cold]
     #[inline(never)]
     fn set_shared(&self, used: u64, pot: i64) {
         let Some(own) = &self.pot else { return };
+        if self.limit() < Quota::NONE.frames() {
+            own.0.fetch_add(pot, Ordering::Relaxed);
+            let was = self.held();
+            self.used.set(used);
+            return RESERVE.add(self.held() as i64 - was as i64 + pot);
+        }
+        if let Some(account) = &own.1 {
+            return account.give_back(pot.wrapping_sub_unsigned(used) as u64);
+        }
         own.0.fetch_add(pot, Ordering::Relaxed);
-        let was = self.held();
         self.used.set(used);
-        RESERVE.add(self.held() as i64 - was as i64 + pot);
+        RESERVE.add(pot);
     }
 
     /// Counts `count` frames fewer in a family, `freed` of them free again.
@@ -610,7 +682,8 @@ impl Meter {
                 pot.0.fetch_sub(count as i64, Ordering::Relaxed);
                 self.used.set(used - count);
             }
-            _ => self.set_shared(used - count, freed as i64 - count as i64),
+            // A crew's meter counts none: `set_shared` looks for its account.
+            _ => self.set_shared(used.wrapping_sub(count), freed as i64 - count as i64),
         }
     }
 
@@ -879,8 +952,15 @@ impl Meter {
                 self.set_used(used);
                 true
             }
-            _ => false,
+            _ => self.charge_in_crew(bytes),
         }
+    }
+
+    /// [`charge`](Self::charge) past what the meter itself may count.
+    #[cold]
+    #[inline(never)]
+    fn charge_in_crew(&self, bytes: u64) -> bool {
+        self.account().is_some_and(|a| a.charge(bytes))
     }
 
     /// [`charge`](Self::charge) of `bytes` for which `own` frames of what the
@@ -893,7 +973,7 @@ impl Meter {
         let frames = more.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
         let used = self.used().checked_add(frames)?;
         if used > self.cap.get() {
-            return None;
+            return self.account()?.charge_own(bytes, own);
         }
         let was = self.held();
         self.heap.set(more);
@@ -916,6 +996,9 @@ impl Meter {
     /// meanwhile, or set aside twice.
     #[cold]
     pub fn recount(&self, heap: i64, queues: i64) -> bool {
+        if let Some(account) = self.account() {
+            return account.recount(heap, queues);
+        }
         let left = self.queues.get().saturating_add_signed(queues);
         let bytes = self.heap.get().saturating_add_signed(heap).max(left);
         let used = self.pages() + bytes.div_ceil(FRAME_SIZE);
@@ -974,7 +1057,28 @@ impl Meter {
     /// of its queues'.
     pub fn credit(&self, bytes: u64) {
         let heap = self.heap.get();
-        let less = heap.saturating_sub(bytes).max(self.queues.get().min(heap));
+        let Some(less) = heap.checked_sub(bytes) else {
+            return self.credit_past(bytes);
+        };
+        self.credit_to(heap, less.max(self.queues.get().min(heap)));
+    }
+
+    /// [`credit`](Self::credit) of more than it counts itself: a crew's
+    /// account may.
+    #[cold]
+    #[inline(never)]
+    fn credit_past(&self, bytes: u64) {
+        match self.account() {
+            Some(account) => account.credit(bytes),
+            None => {
+                let heap = self.heap.get();
+                self.credit_to(heap, self.queues.get().min(heap));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn credit_to(&self, heap: u64, less: u64) {
         let frames = heap.div_ceil(FRAME_SIZE) - less.div_ceil(FRAME_SIZE);
         self.heap.set(less);
         self.set_used(self.used().saturating_sub(frames));
@@ -1133,6 +1237,17 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
     #[inline(never)]
     fn take_expected(&mut self, size: PageSize, used: u64) -> Option<u64> {
         let meter = self.meter;
+        if let Some(account) = meter.account() {
+            if !account.take(used) {
+                self.frames.over_limit();
+                return None;
+            }
+            let phys = self.frames.alloc_set_aside(size, &RESERVE.0);
+            if phys.is_none() {
+                account.untake(used);
+            }
+            return phys;
+        }
         if !meter.is_restoring() {
             self.frames.over_limit();
             return None;
@@ -1161,14 +1276,27 @@ impl<A: Frames, const BACK: bool> Metered<'_, A, BACK> {
 
     /// [`alloc_copy`](Frames::alloc_copy) of a page a family counts: the
     /// count stays, and the frames come out of the pot, whatever the limit.
+    /// A crew counted the page once, and what takes its place is one more.
     #[cold]
     #[inline(never)]
     fn alloc_shared(&mut self, size: PageSize) -> Option<u64> {
         let pot = self.meter.pot.as_ref()?;
+        if pot.1.is_some() {
+            return self.alloc_in_crew(size);
+        }
         let copy = self.frames.alloc_set_aside(size, &RESERVE.0)?;
         pot.0
             .fetch_sub((size.bytes() / FRAME_SIZE) as i64, Ordering::Relaxed);
         Some(copy)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_in_crew(&mut self, size: PageSize) -> Option<u64> {
+        match size {
+            PageSize::Small => self.alloc(),
+            _ => self.alloc_large(),
+        }
     }
 }
 
@@ -1185,6 +1313,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
         if self.meter.pot.is_none() {
+            return self.take(PageSize::Large, LARGE_PAGE_SIZE / FRAME_SIZE);
+        }
+        if self.meter.account().is_some() {
             return self.take(PageSize::Large, LARGE_PAGE_SIZE / FRAME_SIZE);
         }
         // The page table's frame stays set aside, now for the pot: a new
@@ -1395,6 +1526,9 @@ impl<A: Frames, const BACK: bool> Frames for Metered<'_, A, BACK> {
         copied
     }
 }
+
+#[cfg(test)]
+mod account_tests;
 
 #[cfg(test)]
 mod family_tests;

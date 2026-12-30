@@ -46,6 +46,10 @@ speak of is kept in the process record (D7).
 - An orphan changes its parent in a record. Its node does not move, so nothing
   can refuse it.
 - The lead's children, processes or not, are at most 1,024 (`CHILDREN_MAX`).
+- The node of a process has nothing of its own: no limits, the default
+  policies, no children, and it always ends with the lead. It takes one
+  descendant of the lead's limits. Whatever would give it more, move it or copy
+  it is refused with `EBUSY`, and so is a grant it would hold or that names it.
 
 Alternatives:
 
@@ -400,21 +404,36 @@ limit. This is the path of `count-inherited-memory` 1.3 (`Metered::free`).
 `used` and the limit are two halves of **one 64-bit word**, changed by compare and
 exchange. As two atomics, a process could pass its check against the old limit
 while a child is carved out. File blocks, pipes and other kernel memory are charged in bytes, whole
-frames of them to the account.
+frames of them to the account, in that same word: a process that takes a frame and
+one that charges bytes never both get the last one. The bytes have a word of their
+own, changed after the frames are taken and before they are given back. Beside
+another process that charges at the same moment, a call may so be refused up to
+the few frames that one counts too early, for as long as it does.
+
+**A 2 MiB page** counts its 512 frames, once. The page table that splits it counts
+as one frame when it is made, for each process that splits it. A family of forks counts that table from the start; when a cell becomes a
+lead, what was set aside for its tables is the limit's again.
+
+**A limit below what is used** is refused, and nothing changes. The check and the
+change are one exchange, so it holds beside processes that take meanwhile. What a
+higher limit adds is set aside before the limit moves, and what a lower one gives
+up is let go after.
 
 **How the two kinds are told apart.** A process's `Meter` has a cap of 0 and
 points to the account.
 
 - *Taking a frame, charging bytes*: past the cap a `Meter` already leaves the hot
   path (`take_expected`), and that cold function asks the account. Other cells
-  run what they run today.
+  run what they run today. A cap of 0 says nothing by itself, as a template's
+  meter or one that ended has it too: only the pointer tells a crew.
 - *Giving back a frame*: `Metered::free` tests today whether the meter has a pot
   (`count-inherited-memory`). The pointer it tests becomes "a pot or an account",
   and the difference is looked at only when there is one.
-- *A write to a shared page*: `CopyFrames` tests whether the cell has a limit. The
-  account is looked at on that side only. A cell without a limit runs what it
-  runs today; one with a limit pays one test.
-- *Giving back bytes*: one test, only when a whole frame comes back.
+- *A write to a shared page*: `resolve_write` tests whether the meter has a pot. A
+  crew takes the path a family takes, and is looked at apart where that takes the
+  copy out of the pot.
+- *Giving back bytes*: only where more come back than the meter counts itself,
+  which counts none.
 
 The counts of `switch`, `cow_fault`, `fork` and `resume` have to stay level; if
 one moves, the test there finds another place before the task is done.
@@ -478,7 +497,7 @@ socket shared on Linux.
 
 ## D7. Parents, ends and `wait4`
 
-The crew keeps one **process record** for each member: number, parent, group,
+The crew keeps one **process record** for each member: its numbers (D8), parent, group,
 session, exit signal, and once ended its status and CPU time. A child needs no
 handle for its parent to reach it.
 
@@ -519,47 +538,132 @@ With `SIGCHLD` ignored, or `SA_NOCLDWAIT`, an ended child is reaped at once.
 
 ## D8. Identifiers
 
-- A process's pid is its cell's number in the domain. Numbers are not used
-  again. Each process takes an identifier, of which a domain may ask for 1/16 of
-  those left (`bound-asked-identifiers`): past it, `EAGAIN`.
+**A crew has numbers of its own**, in the process records (D7) beside each cell's
+identifier. They are all a program sees: `getpid`, `getppid`, the results of
+`fork` and `wait4`, `kill`, groups and sessions, `si_pid`, the owner `F_GETLK`
+tells. (In a copy `getpid` answers another, below.) The number in the domain stays for the tree and the host, and
+`rhizo ps --tree` shows both.
+
+A program keeps such numbers (`$!`, a pid file) and expects them to hold while the
+process lives. The number in the domain does not: a lead that is moved, or
+promoted when its parent ends, takes the cells below it to another domain, where
+all get new ones. With the crew's own, no move, promotion or copy of a lead
+changes anything inside.
+
+- **The lead is 1**, for itself and its crew only. The others count up from 2, in
+  the order they are made.
+- **Never used again**, and at most 2^31 - 1, a positive `pid_t`: past it `fork` is
+  refused with `EAGAIN`. It does not wrap.
+- **A number that names no member is `ESRCH`** (`ECHILD` from `wait4`), also where a
+  cell of the domain has it: a crew sees nothing of what other cells there are.
+- **A cell without `--procs` keeps the number it has today**, in its domain.
+  Nothing changes for it. One with `--procs` is a lead from its start, so its
+  number does not change when it first forks.
+- A process takes an identifier of the domain too, of which a domain may ask for
+  1/16 of those left (`bound-asked-identifiers`): past it, `EAGAIN`.
 - Thread identifiers are unique within their cell. A fork's only thread is
   renamed to the child's number, and later ones count up from there, so one may
-  equal another cell's number. `kill` and `wait4` name cells, `tgkill` a thread
-  of a named cell, which is how glibc uses them.
-- `getppid` is the parent in the process record; 0 for a lead.
+  equal another process's number. `kill` and `wait4` name processes, `tgkill` a
+  thread of a named process, which is how glibc uses them.
+- `getppid` is the number of the parent in the process record; 0 for a lead.
+
+**What programs do differently as 1.** Little, and a cell that is a root reads 1
+today. On Linux, `bash` 5.2, `dash`, CPython and Node.js ran the same small scripts
+(subshells, jobs, orphans, traps, `subprocess`) alike as 1 of a PID namespace and
+as any other number. What differs there is the kernel: it drops a signal without a
+handler that init gets from its own namespace, so `kill -TERM $$` as 1 does
+nothing. Here a lead that gets one ends, and its crew with it (D7): it is no init.
+Programs made to be init do look: `systemd` and `busybox init` start as one, `tini`
+warns if it is not 1. A program that takes `getppid() == 1` for "my parent ended"
+is wrong in a child of the lead, as it is in a container.
+
+**What it costs.** 4 bytes in each record. `getpid` reads the field it reads
+today, which holds the answered number, and `wait4` looks at the records anyway. `kill` finds the number among at
+most 1,025 records, under their lock, instead of in the tree.
+
+**In a copy, `getpid` answers a new number.** A library that holds the state of a
+random generator must notice that it was copied, and OpenSSL 3.0.13 goes by
+`getpid` alone. Tried natively with a copy made without the C library's hooks: with
+the same number, source and copy drew the same bytes from `RAND_bytes`; with
+another, they did not. So each process of a copy has two numbers: the one it is
+**known** by, which is its source's and which `$!` and pid files hold, and the one
+it **answers**, taken from the crew's own series. In a crew that is no copy they
+are one.
+
+- *New in its line.* At the copy, the number was never answered by, nor names, any
+  process of the crew it comes from, nor of those that one was copied from: the
+  series goes on in the copy from where it was. So a copy of a copy differs from
+  both. A crew whose series has not enough left is not copied.
+- *Two copies of one template may answer the same number.* That is safe: what a
+  library compares is the number it kept, its source's, and each copy differs from
+  that. So each draws fresh seeds, from its own `getrandom`.
+- *Every way to make a copy counts*: a host fork, a template, a saved file loaded,
+  each time it is loaded. A suspend and resume of the same cell is no copy: both
+  numbers stay.
+- *No confusion.* Both come from one series, so neither is ever another process's.
+
+| Where | What it tells or takes |
+|---|---|
+| `getpid` | the answered one |
+| `kill`, `tgkill`'s process, `setpgid`, `getpgid`, `getsid` | take both, for any process of the crew |
+| `gettid`, `tgkill`'s thread, `set_tid_address` | the thread's number, which a copy keeps, as today |
+| `getppid`, `fork` and `wait4` in the parent, groups and sessions | the known one |
+| `si_pid`, the owner `F_GETLK` tells | the known one, which the others of the crew have |
+| `/proc/self` | names no number. There is no `/proc/<pid>`; if there is one, both open it |
+
+So glibc's `raise` and `abort`, which call `tgkill(getpid(), gettid())`, and
+`pthread_kill`, which uses the thread's number it kept, work in a copy. A program
+that compares `getpid` with a number it kept from before the copy, with `si_pid`,
+with `gettid` or with `getpgrp`, sees two, as in a copy today.
+
+CPython's `random` module compares nothing: only its own `os.fork` seeds it again.
+A copy made by the host goes on with the same series as its source, as today,
+unless its program seeds it again, as the shipped templates do.
+
+It costs 4 more bytes in each record and in format 24.
+
+**No copy of a lead before the test is in.** A host fork, a template and a save of
+a lead are refused until the test of 6.1 passes.
+
+**What it changes.** `linux-abi`'s "Copies are told apart" holds for a crew too: a
+copy's `getpid` differs from its source's. "Identifiers per domain" does not: task
+6.1 brings its change, for crews.
 
 ## D9. Signals, groups and sessions
 
 **Any process of a crew may signal any other**, the lead included, and none
-outside it that it could not signal before. They share files, budget and
-authority, so this gives nothing new. Without it `(kill $$)` in a subshell would
+outside it by number. They share files, budget and authority, so this gives
+nothing new. Without it `(kill $$)` in a subshell would
 get `ESRCH`.
 
 | Call | Reaches |
 |---|---|
-| `kill(pid)`, `tgkill` | `pid` in the crew; outside it, what S-D8 allows: child cells of the lead, and cells the crew has a handle on with the signal right. Else `ESRCH`, or `EPERM` for a handle without the right |
-| `kill(0)` | the caller's group, the caller included |
+| `kill(pid)`, `tgkill` | the process `pid` of the crew, the caller and the lead included. Else `ESRCH` |
+| `kill(0)` | every process of the caller's group, the caller included |
 | `kill(-pgid)` | that group of the crew; `ESRCH` if it has no member |
 | `kill(-1)` | every process of the crew but the caller and the lead, as Linux leaves out init; `ESRCH` if there is none |
 
-`kill(-N)` names a group now. For a cell without `procs`, whose group is itself
-alone, it stays as `add-signals` has it. A group signal is one notice for each
+None of them reaches a cell that is no process, not even one below the lead or one
+the crew has a handle on: in a crew a number names a process only. `kill(-1)` is
+never the lead's group, whose number is 1, as on Linux: its members reach it with
+`kill(0)`. In a cell without `--procs`, whose group is itself alone, `kill` stays
+as `add-signals` has it. A group signal is one notice for each
 member, at most 1,024.
 
 **From outside**, a signal goes to the cell its handle or the host names, not to
 the crew. `SIGKILL` to the lead ends the crew, by D7.
 
 `add-signals` says that a cell signals itself, its descendants and what it holds a
-handle on. Its specs are not archived yet, so this change adds a requirement
-beside them ("Signals within a crew"); whichever is archived second changes the
-text of S-D8's two requirements to name crews.
+handle on, by number. Its specs are not archived yet, so this change adds a
+requirement beside them ("Signals within a crew"); whichever is archived second
+changes the text of S-D8's two requirements to leave crews out.
 
 - `setpgid(pid, pgid)`: `pid` is the caller or a child of it that has not called
   `execve` (`EACCES` if it has, `ESRCH` for others); `pgid` is 0 or a group of the
   same session (`EPERM`); a session leader does not move (`EPERM`).
 - `getpgid`, `getpgrp`, `getsid` for a member, `ESRCH` for anything else.
 - `setsid`: `EPERM` for a group leader.
-- A lead starts as leader of a group and session with its number.
+- A lead starts as leader of group 1 and session 1.
 - No controlling terminal: `TIOCGPGRP`, `TIOCSPGRP` and `TIOCSCTTY` are `ENOTTY`,
   so `bash` runs without job control, as under a pipe on Linux.
 - Ctrl-C in `rhizo attach` (S-D9) goes to the attached cell's group, whose
@@ -586,7 +690,8 @@ Hostile tests, in `kernel/src/tests/procs.rs`:
   another domain undisturbed, every frame back when the lead is killed.
 - `processes_stay_in_the_crew`: two domains, and a second crew in one of them:
   `kill`, `wait4`, `setpgid`, `getpgid` and `getsid` of every number from 1 to
-  1,000, and `kill(-1)`, reach only the caller's crew.
+  1,000, and `kill(-1)`, reach only the caller's crew, not the cells below its lead
+  either.
 - `a_crew_holds_its_limit`: processes that write pages they share, write files and
   open sockets are refused at the lead's limits, counted against a walk of what
   they map, while a reserved sibling takes all of its own.
@@ -628,8 +733,9 @@ half a crew is no state its programs could be in.
 - *Suspend*: no process runs from the moment the first is captured until all are;
   `tree-in-parts`' mark does that. If one cannot be captured, all go on.
 - *`rhizo fork` of a crew with processes*: programs keep pids in their memory
-  (`$!`, a pid file), so the copy must have the same numbers, and therefore a
-  domain of its own. Cells of two domains share no private page, so it is a save
+  (`$!`, a pid file), and the copy has the same (D8). It gets a domain of its own,
+  which that no longer asks for: task 8.2 looks again whether it must. Cells of two
+  domains share no private page, so it is a save
   and a load in the kernel's memory, and costs what they cost. The copy's lead is
   a root, with the host as parent, whoever the original's parent is. Its limits are
   the original lead's, reserved from the host's memory as for any new root, not
@@ -648,7 +754,7 @@ half a crew is no state its programs could be in.
   else `EBUSY`. Copies share a template's pages, as today: one gives them back at
   no credit it was not charged for (D5).
 
-## D12. Snapshots (format 24) and protocol 18
+## D12. Snapshots (format 24) and protocol 20
 
 Format version 24 adds:
 
@@ -664,7 +770,11 @@ Format version 24 adds:
   `/proc/self/exe` names, or none. The program may have been removed, or written
   over since it started: the file is then saved as one without a name, with the
   bytes it had, and its blocks are stored once with those of other files that are
-  equal.
+  equal;
+- to each page record, one bit (4 of its flags): the page is of a private file
+  mapping. It is a label, and nothing is allowed, shared or left uncharged by it,
+  as whoever wrote the file chose it. A write-or-execute page may have it too
+  (`mprotect` on such a mapping).
 
 A pending fork is served before a snapshot, and an `execve` in the middle is made
 again (D3, D4), so neither is recorded. The upgrade from version 23 writes no
@@ -678,7 +788,7 @@ one number, a locked range of no member, of no regular file, past the bounds on
 ranges, or over another member's where one of the two is exclusive, a `vfork` wait for a number that is no live child, an executable that is no
 regular file of the snapshot.
 
-Control protocol version 18 carries `procs` in `run`, the mark and the parent in
+Control protocol version 20 carries `procs` in `run`, the mark and the parent in
 `ps`, and the limits taken in the answer to `run`. The cells' `spawn` frame gets
 the flag too.
 
@@ -696,7 +806,7 @@ Each line is one small pull request. New files: `crates/rhizo-cell/src/procs.rs`
 | 4 | `rhizo-cap`: `procs`, mode `crew`, the party of a cell | the kernel part of `tree-in-parts`, which changes the same byte of `Node` |
 | 5 | `rhizo-fs`: `Tables` in two halves with no change in behaviour; then the shared half behind its lock | `bound-file-copies` in `Tables` |
 | 6 | Kernel: `fork`; ends and `wait4`; `vfork` and `execve` with threads; groups; hostile tests | 1 to 5 |
-| 7 | The host: `--procs`, `ps`, protocol 18 | 6 |
+| 7 | The host: `--procs`, `ps`, protocol 20 | 6 |
 | 8 | Snapshots: format 24, whole crews | 7, `tree-in-parts`' marks |
 | 9 | Benchmarks, documents, workloads | 6 and 7 |
 
@@ -755,13 +865,16 @@ packed tree (the differential check):
 9. **`--procs` sets the three bounds** if they are not given, and refuses only an
    explicit `unlimited` (D11).
 10. **Only a whole crew** is saved, forked or suspended (D11).
-11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 18 (16
-    is volumes', 17 `rhizo stats`').
+11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 20
+    (18 until other changes took the versions up to 19).
 12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
     a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for
     processes; Ctrl-C goes to the attached cell's group.
 13. **Format 24 names each cell's executable** (D12), for `/proc/self/exe` after a
     load.
+14. **A crew has numbers of its own** (D8): the lead is 1, none is used again, and
+    `kill` reaches the crew's processes only (D9). In a copy `getpid` alone answers
+    a new number, so that random generators notice (D8).
 
 ## Open questions
 
