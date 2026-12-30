@@ -1883,14 +1883,10 @@ fn map_block(
                     // aside once more until a holder goes (design D2 of
                     // `count-inherited-memory`): out of the cell's limit, or
                     // of what is free for one without.
-                    let used = meter.used().checked_add(1)?;
-                    let limited = meter.is_limited();
-                    if used > meter.limit() || !limited && !cells_may_take(FRAME_SIZE) {
+                    if !meter.is_limited() && !cells_may_take(FRAME_SIZE) || !meter.count_again() {
                         return None;
                     }
-                    memory::RESERVE.add(1);
                     again += 1;
-                    meter.set_used(used);
                     cell.share(phys, PageSize::Small);
                     return Some(phys);
                 }

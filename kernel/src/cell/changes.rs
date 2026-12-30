@@ -11,7 +11,11 @@ const TRIES: usize = 4;
 /// Counts `c` against the cell's memory and has `aside` set the memory for
 /// it aside, as a cell's call does (`rhizo_abi`'s `take_copy`); returns as
 /// much.
-fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64, u64) -> bool) -> Option<u64> {
+pub(super) fn take_copy(
+    live: &mut Live,
+    c: Copies,
+    aside: impl Fn(u64, u64, u64, u64) -> bool,
+) -> Option<(u64, u64)> {
     let of = |live: &Live| live.frames.left().saturating_mul(FRAME_SIZE);
     let mut left = of(live);
     if live.fs.may_have_back(left < c.names + c.lent + c.list) {
@@ -19,64 +23,81 @@ fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64, u64) -> bool) 
         left = of(live);
     }
     let bytes = c.bytes;
-    let (counted, own, kept, holds) = match limited(live) {
+    let ((counted, list), own, kept, holds) = match limited(live) {
         true => {
-            let (counted, own, kept) = c.paid_of(left);
-            (counted, own, kept, 0)
+            let (paid, own, kept) = c.paid_of(left);
+            (paid, own, kept, 0)
         }
         false => {
             let holds = live.frames.used() + c.names.div_ceil(FRAME_SIZE);
-            (c.names, 0, 0, holds)
+            ((c.names, 0), 0, 0, holds)
         }
     };
     let held = bytes == 0 || aside(bytes - own - kept, own, kept, holds);
     let charged = || match own.div_ceil(FRAME_SIZE) {
-        0 => live.frames.charge(counted),
+        0 => live.frames.charge(counted + list),
         own => {
-            let own = live.frames.charge_own(counted, own);
+            let own = live.frames.charge_own(counted + list, own);
             own.map(memory::own_counted).is_some()
         }
     };
     // A cell past its limit is refused more, not what counts already.
-    let taken = held && (counted == 0 || charged());
-    if held && !taken {
+    let taken = held && (counted + list == 0 || charged());
+    if held && !taken && bytes > 0 {
         memory::release_aside();
     }
-    taken.then_some(counted - c.names)
+    taken.then_some((counted - c.names, list))
+}
+
+/// What a change to a cell's files adds to them at most.
+#[derive(Clone, Copy)]
+pub(super) enum Adds {
+    /// Whatever it is: the cell did not ask for it, and its names count
+    /// whatever the limit.
+    Unasked,
+    /// Bytes of names, which are all that counts of it.
+    Names(u64),
+    /// Bytes of memory, and those of them that count, as in a call of the
+    /// cell's own.
+    Files((u64, u64)),
 }
 
 /// Runs `op`, a change to the files of `live`, held by this CPU: once more
 /// with room if it would copy what other cells share. `NoMemory` without the
 /// memory `aside` was asked for, and nothing changed. `adds` says what `op`
-/// adds at most, the memory and what of it is counted, for a change that
-/// counts against the cell's memory as its own calls do; for another, what
-/// it adds of names counts whatever the limit.
+/// adds at most, which is counted before it is taken.
 pub(super) fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64, u64) -> bool,
-    adds: impl Fn(&Fs) -> Option<(u64, u64)>,
+    adds: impl Fn(&Fs) -> Adds,
     mut op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
-        let lent = take(live, live.fs.own_copies(), &aside).ok_or(Error::NoMemory)?;
+        let (lent, list) = take_copy(live, live.fs.own_copies(), &aside).ok_or(Error::NoMemory)?;
         live.fs.own_lent(lent);
+        live.frames.credit(list);
         memory::release_aside();
     }
+    let more = adds(&live.fs);
+    let (bytes, counted) = match more {
+        // What others hold is not given back by writing over it.
+        Adds::Files((bytes, _)) if !limited(live) => (bytes, bytes),
+        Adds::Files(more) => more,
+        // Only a crew's other processes take between a look and the change.
+        Adds::Names(most) if live.frames.account().is_some() => (0, most),
+        Adds::Names(most) if !has_room(live, most) => return Err(Error::NoMemory),
+        Adds::Names(_) => (0, 0),
+        Adds::Unasked => (0, 0),
+    };
     let mut copies: Option<Copies> = None;
     loop {
-        let more = adds(&live.fs);
-        let (bytes, counted) = match more {
-            // What others hold is not given back by writing over it.
-            Some((bytes, _)) if !limited(live) => (bytes, bytes),
-            more => more.unwrap_or_default(),
-        };
         let mut need = copies.unwrap_or_default();
         need.bytes += bytes;
         need.names += counted;
-        let asked = copies.is_some() || bytes > 0;
-        let lent = match asked {
-            true => take(live, need, &aside).ok_or(Error::NoMemory)?,
-            false => 0,
+        let asked = copies.is_some() || bytes > 0 || counted > 0;
+        let (lent, list) = match asked {
+            true => take_copy(live, need, &aside).ok_or(Error::NoMemory)?,
+            false => (0, 0),
         };
         let (before, gave) = (holds(live), kept(live));
         if copies.is_some() {
@@ -84,17 +105,17 @@ pub(super) fn change_with<R>(
             live.fs.lend(lent);
         }
         let done = match more {
-            Some(_) => op(live),
-            None => count_names(live, &mut op),
+            Adds::Files(_) => op(live),
+            _ => count_names_of(live, counted, &mut op),
         };
         if copies.is_some() {
             live.fs.end_grant();
-            live.frames.credit(live.fs.end_lend());
+            live.frames.credit(live.fs.end_lend() + list);
         }
-        if asked {
+        if need.bytes > 0 {
             memory::release_aside();
         }
-        if more.is_some() {
+        if let Adds::Files(_) = more {
             let after = holds(live);
             (live.frames).gave_up_files((kept(live) - gave) / FRAME_SIZE);
             // In one change, so that none of it is promised in between.
@@ -119,7 +140,12 @@ pub(super) fn change_with<R>(
 /// counts the names it adds or takes: past the limit the cell keeps them and
 /// takes nothing more.
 pub(super) fn count_names<R>(live: &mut Live, op: impl FnOnce(&mut Live) -> R) -> R {
-    let had = live.fs.names();
+    count_names_of(live, 0, op)
+}
+
+/// [`count_names`], `counted` of the bytes counted already.
+fn count_names_of<R>(live: &mut Live, counted: u64, op: impl FnOnce(&mut Live) -> R) -> R {
+    let had = live.fs.names() + counted;
     let done = op(live);
     let has = live.fs.names();
     if has > had {
@@ -152,19 +178,22 @@ fn kept(live: &Live) -> u64 {
 /// [`change_with`] for a cell no other CPU knows yet, or taken out of the
 /// scheduler: kept images are dropped if that is what it takes.
 pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>) -> Result<R> {
-    memory::beside(|| change_with(live, image::set_aside, |_| None, op))
+    memory::beside(|| change_with(live, image::set_aside, |_| Adds::Unasked, op))
 }
 
 /// Puts `kept` at `place` of the `/run/rhizo` of `child`, which no other CPU
 /// knows yet, as [`Host::put_entry`] does.
 pub(super) fn put_entry(child: &mut Live, place: Place<'_>, kept: Kept) -> Result<()> {
-    match has_room(child, child.fs.rhizo_put_cost(place)) {
-        true => change(child, |l| l.fs.rhizo_put(place, kept)),
-        false => Err(Error::NoMemory),
-    }
+    let adds = |fs: &Fs| Adds::Names(fs.rhizo_put_cost(place));
+    memory::beside(|| {
+        change_with(child, image::set_aside, adds, |l| {
+            l.fs.rhizo_put(place, kept)
+        })
+    })
 }
 
-/// Whether the limit of `live` has room for `bytes` more of names.
+/// Whether the limit of `live` has room for `bytes` more of names, which a
+/// change that [adds](Adds) them counts first.
 pub(super) fn has_room(live: &Live, bytes: u64) -> bool {
     let (heap, used) = (live.frames.heap(), live.frames.used());
     let more = (heap + bytes).div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
@@ -228,6 +257,31 @@ pub(super) fn hold_own(bytes: u64, left: Option<u64>) -> Option<Aside> {
         0 => Some(Aside::NONE),
         _ => hold_beside(bytes - own - spare, own, spare),
     }
+}
+
+/// [`hold_own`] for a live cell. In a crew what comes out of its limit, which
+/// another process may take, is counted before it is relied on: those bytes are
+/// for the caller to credit before it lets go. `hold` is `hold_own`.
+pub(super) fn hold_live(
+    meter: &Meter,
+    bytes: u64,
+    hold: impl Fn(u64, Option<u64>) -> Option<Aside>,
+) -> Option<(Aside, u64)> {
+    let left = || (meter.is_limited()).then(|| meter.left().saturating_mul(FRAME_SIZE));
+    if meter.account().is_none() {
+        return Some((hold(bytes, left())?, 0));
+    }
+    // What another took meanwhile is left out as it looks again.
+    for _ in 0..TRIES {
+        let left = left();
+        let aside = hold(bytes, left)?;
+        let own = bytes.min(left.unwrap_or(0));
+        if let Some(n) = meter.charge_own(own, own.div_ceil(FRAME_SIZE)) {
+            memory::own_counted(n);
+            return Some((aside, own));
+        }
+    }
+    None
 }
 
 /// [`hold`] of `bytes`, of `own` that the limit of a cell has set aside
@@ -304,7 +358,7 @@ impl Host {
         id: u32,
         op: impl FnMut(&mut Live) -> Result<R>,
     ) -> Option<Result<R>> {
-        self.change_counted(id, |_| None, op)
+        self.change_counted(id, |_| Adds::Unasked, op)
     }
 
     /// Puts `kept` at `place` of live cell `id`'s `/run/rhizo` at a cell's
@@ -315,19 +369,16 @@ impl Host {
         place: Place<'_>,
         kept: Kept,
     ) -> Option<Result<()>> {
-        let fits = |l: &mut Live| has_room(l, l.fs.rhizo_put_cost(place));
-        match self.with_live(id, fits)? {
-            true => self.change_files(id, |l| l.fs.rhizo_put(place, kept)),
-            false => Some(Err(Error::NoMemory)),
-        }
+        let adds = |fs: &Fs| Adds::Names(fs.rhizo_put_cost(place));
+        self.change_counted(id, adds, |l| l.fs.rhizo_put(place, kept))
     }
 
-    /// [`change_files`](Self::change_files) for a change that counts against
-    /// the cell's memory, which adds at most what `adds` says.
+    /// [`change_files`](Self::change_files) for a change that adds at most
+    /// what `adds` says.
     pub(super) fn change_counted<R>(
         &mut self,
         id: u32,
-        adds: impl Fn(&Fs) -> Option<(u64, u64)>,
+        adds: impl Fn(&Fs) -> Adds,
         mut op: impl FnMut(&mut Live) -> Result<R>,
     ) -> Option<Result<R>> {
         for _ in 0..TRIES {

@@ -1,6 +1,7 @@
 //! The account of a crew under what its processes do to the pages they share
 //! (design D5 of `add-cell-processes`), for in-kernel tests.
 
+use super::changes::{Adds, change_with, has_room, hold_live, hold_own, take_copy};
 use super::fault::{resolve_write, short};
 use super::frames::{may_take, may_take_page, sharing};
 use super::*;
@@ -318,4 +319,110 @@ fn on_every_cpu<const LIMIT: u64>(clean: bool) -> u64 {
     assert_eq!(account.frames(), (0, LIMIT));
     RESERVE.release(account.end());
     refused
+}
+
+/// Design D5 of `add-cell-processes`, "only the exchange decides": where the
+/// kernel looks at what the crew of cell `id` has left before it takes it,
+/// another process takes the last frames in between. The change is then refused
+/// and leaves nothing behind, or goes on without them, and the limit holds;
+/// alone, the crew gets all of it. The cell has a crew's account meanwhile.
+pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
+    const LIMIT: u64 = 40;
+    const LEFT: u64 = 6;
+    let own_files = host.change_files(id, |l| l.fs.mkdir(None, b"/own"));
+    assert_eq!(own_files, Some(Ok(())), "its tables shared with none");
+    let checked = host.with_live(id, |live| {
+        let mut lead = Meter::family(Quota::NONE.frames());
+        lead.set_limit(LIMIT);
+        assert!(lead.start_crew() && lead.charge((LIMIT - LEFT) * FRAME_SIZE));
+        let other = lead.process().expect("a process");
+        let own = core::mem::replace(&mut live.frames, lead);
+        // The other takes all but `leaves` frames.
+        let takes = |leaves| {
+            let more = other.left() - leaves;
+            assert!(other.charge(more * FRAME_SIZE));
+            more * FRAME_SIZE
+        };
+        let account = other.account().expect("a crew's");
+        let before = memory::RESERVE.frames();
+        let as_before = |what: &str| {
+            assert_eq!(account.frames(), (LIMIT - LEFT, LIMIT), "{what}");
+            assert_eq!(memory::RESERVE.frames(), before, "{what}: set aside");
+        };
+
+        // The memory of a copy, of which the limit pays for a part that does
+        // not stay counted.
+        let copies = rhizo_fs::Copies {
+            bytes: 4 * FRAME_SIZE,
+            names: FRAME_SIZE,
+            list: 3 * FRAME_SIZE,
+            ..Default::default()
+        };
+        let alone = take_copy(live, copies, memory::set_aside);
+        assert_eq!(alone, Some((0, 3 * FRAME_SIZE)));
+        assert_eq!(account.frames(), (LIMIT - LEFT + 4, LIMIT));
+        assert_eq!(memory::RESERVE.frames(), before, "held, as it was promised");
+        live.frames.credit(copies.bytes);
+        memory::release_aside();
+        as_before("a copy");
+        let took = core::cell::Cell::new(0);
+        let beside = |bytes, own, kept, holds| {
+            took.set(takes(2));
+            memory::set_aside(bytes, own, kept, holds)
+        };
+        assert_eq!(take_copy(live, copies, beside), None, "two frames of four");
+        other.credit(took.get());
+        as_before("a copy refused");
+
+        // An entry of `/run/rhizo`, or any names a cell asked for.
+        let dir = &b"/names"[..];
+        let bytes = LEFT * FRAME_SIZE;
+        assert!(has_room(live, bytes) && !has_room(live, bytes + FRAME_SIZE));
+        let late = |_: &Fs| {
+            took.set(takes(0));
+            Adds::Names(bytes)
+        };
+        // Whatever else it needs is there: only the count refuses it.
+        let made = change_with(live, memory::set_aside, late, |l| {
+            l.fs.unasked(|t| t.mkdir(None, dir))
+        });
+        assert_eq!(made, Err(rhizo_fs::Error::NoMemory));
+        assert_eq!(account.frames(), (LIMIT, LIMIT), "past the limit");
+        other.credit(took.get());
+        as_before("names refused");
+
+        // What a cell holds as it leaves its files to a template.
+        let bytes = 4 * FRAME_SIZE;
+        for leaves in [LEFT, 1] {
+            let looks = core::cell::Cell::new(0);
+            took.set(0);
+            let hold = |bytes, left| {
+                if looks.replace(looks.get() + 1) == 0 {
+                    took.set(takes(leaves));
+                }
+                hold_own(bytes, left)
+            };
+            let (aside, counted) = hold_live(&live.frames, bytes, hold).expect("there is memory");
+            let rest = leaves.saturating_sub(bytes / FRAME_SIZE);
+            assert!(!other.charge((rest + 1) * FRAME_SIZE), "what is held");
+            assert_eq!(counted, bytes.min(leaves * FRAME_SIZE));
+            let (used, limit) = account.frames();
+            assert_eq!(used, LIMIT - leaves + counted / FRAME_SIZE);
+            // The hold, and what the limit has left beside it.
+            let held = before - LEFT + bytes / FRAME_SIZE + limit - used;
+            assert_eq!(memory::RESERVE.frames(), held, "{leaves} left");
+            live.frames.credit(counted);
+            drop(aside);
+            other.credit(took.get());
+            as_before("a hold");
+        }
+
+        let lead = core::mem::replace(&mut live.frames, own);
+        lead.credit((LIMIT - LEFT) * FRAME_SIZE);
+        assert_eq!(other.end(), 0, "the lead is left");
+        drop(other);
+        assert_eq!(lead.end(), LIMIT);
+        memory::RESERVE.release(LIMIT);
+    });
+    assert!(checked.is_some(), "live");
 }

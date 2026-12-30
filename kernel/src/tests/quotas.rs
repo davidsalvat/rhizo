@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(the_meter_counts_split_pages),
     ktest_case!(a_crew_pays_for_its_copies),
     ktest_case!(a_crew_forks_and_ends_on_every_cpu),
+    ktest_case!(a_crew_counts_before_it_relies_on_a_look),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
@@ -146,6 +147,14 @@ fn a_crew_pays_for_its_copies() {
 /// [`crate::cell::a_crew_forks_and_ends_on_every_cpu`].
 fn a_crew_forks_and_ends_on_every_cpu() {
     crate::cell::a_crew_forks_and_ends_on_every_cpu();
+}
+
+/// [`crate::cell::a_crew_counts_before_it_relies_on_a_look`].
+fn a_crew_counts_before_it_relies_on_a_look() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    crate::cell::a_crew_counts_before_it_relies_on_a_look(&mut host, id);
+    assert!(host.kill(id));
 }
 
 /// Design D4 of `cow-groups`: a group copies its parts only above the
