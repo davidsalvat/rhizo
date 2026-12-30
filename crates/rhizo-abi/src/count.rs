@@ -91,9 +91,9 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
         };
         if self.reserved() && counted {
             self.services.make_room();
-            return self.services.set_aside(0, bytes, 0);
+            return self.services.set_aside(0, 0, bytes, 0);
         }
-        self.services.set_aside(bytes, 0, holds)
+        self.services.set_aside(bytes, 0, 0, holds)
     }
 
     /// Frames counted for the cell.
@@ -162,20 +162,27 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     pub(super) fn take_copy(&mut self, c: rhizo_fs::Copies) -> Option<u64> {
         let bytes = c.bytes;
         self.lent_back(c.names + c.lent + c.list);
-        let (counted, own, holds) = match self.limit_left() {
+        let (counted, own, kept, holds) = match self.limit_left() {
             Some(left) => {
-                let (counted, list) = c.paid(left);
-                (counted, (counted + c.queue + list).min(bytes), 0)
+                let (counted, own, kept) = c.paid_of(left);
+                (counted, own, kept, 0)
             }
-            None => (c.names, 0, self.copied_with(bytes)),
+            None => (c.names, 0, 0, self.copied_with(bytes)),
         };
-        if own > 0 {
+        if own + kept > 0 {
             self.services.make_room();
         }
-        if bytes > 0 && !self.services.set_aside(bytes - own, own, holds) {
+        let rest = bytes - own - kept;
+        if bytes > 0 && !self.services.set_aside(rest, own, kept, holds) {
             return None;
         }
-        let charged = self.frames.charge(counted);
+        let charged = match own.div_ceil(FRAME_SIZE) {
+            0 => self.frames.charge(counted),
+            own => {
+                let own = self.frames.charge_own(counted, own);
+                own.map(|n| self.services.own_counted(n)).is_some()
+            }
+        };
         if !charged {
             self.services.release();
         } else if !self.reserved() {

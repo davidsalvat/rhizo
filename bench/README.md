@@ -648,6 +648,14 @@ five runs since #979 (52294823473, 52320374758, 52368114152, 52377318518 and
 those runs. The class got its own p99 values on Cloud Hypervisor then
 (`density.sched_p99_us`, `density.wake_p99_us`).
 
+Seven more were lowered by hand on this class alone, to the medians of its
+first five runs with #1124 (52630859459, 52654948514, 52674407548, 52678173738
+and 52710742317): `cell.suspend_diff_us`, `laptop.suspend_us`,
+`workload.python_warm_us`, `cell.crowded_move_us`, `module.add_us`,
+`module.add_numpy_us` and, but on `qemu-q35`, where it reads no less,
+`laptop.resume_turn_us`. The two of `module.add` had no gate of their own and
+got 13 and 11 %, twice the spread of those runs.
+
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first
 run that recorded its runner landed on it, an `Intel(R) Xeon(R) 6975P-C`
