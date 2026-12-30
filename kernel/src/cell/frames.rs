@@ -535,11 +535,8 @@ fn free_parts(phys: u64, last: Bits, back: impl FnOnce(u64)) {
 /// limit leaves is set aside for it (design D4 of `add-cell-hierarchy`),
 /// only the rest must be free for cells.
 pub(super) fn may_take(meter: &Meter, bytes: u64) -> bool {
-    let room = match meter.limit() < Quota::NONE.frames() {
-        true => meter
-            .limit()
-            .saturating_sub(meter.used())
-            .saturating_mul(FRAME_SIZE),
+    let room = match meter.is_limited() {
+        true => meter.left().saturating_mul(FRAME_SIZE),
         false => 0,
     };
     bytes <= room || cells_may_take(bytes - room)
@@ -549,7 +546,7 @@ pub(super) fn may_take(meter: &Meter, bytes: u64) -> bool {
 /// fault. With a limit it does: the meter answers, and says who refused
 /// (design D1 of `drop-only-what-serves`).
 pub(super) fn may_take_page(meter: &Meter) -> bool {
-    meter.limit() < Quota::NONE.frames() || cells_may_take(FRAME_SIZE)
+    meter.is_limited() || cells_may_take(FRAME_SIZE)
 }
 
 /// The frames of a cell, counted by its meter against its memory quota

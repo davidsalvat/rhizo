@@ -12,10 +12,7 @@ const TRIES: usize = 4;
 /// it aside, as a cell's call does (`rhizo_abi`'s `take_copy`); returns as
 /// much.
 fn take(live: &mut Live, c: Copies, aside: impl Fn(u64, u64, u64, u64) -> bool) -> Option<u64> {
-    let of = |live: &Live| {
-        let left = live.frames.limit().saturating_sub(live.frames.used());
-        left.saturating_mul(FRAME_SIZE)
-    };
+    let of = |live: &Live| live.frames.left().saturating_mul(FRAME_SIZE);
     let mut left = of(live);
     if live.fs.may_have_back(left < c.names + c.lent + c.list) {
         live.frames.credit(live.fs.lent_back());
@@ -135,7 +132,7 @@ pub(super) fn count_names<R>(live: &mut Live, op: impl FnOnce(&mut Live) -> R) -
 
 /// Whether `live` has a memory limit.
 fn limited(live: &Live) -> bool {
-    live.frames.limit() < Quota::NONE.frames()
+    live.frames.is_limited()
 }
 
 /// What the files of `live` count against its memory: without a limit, also

@@ -89,6 +89,8 @@ fn a_frame_counts_once_whoever_maps_it() {
     assert_eq!(of!(lead).alloc(), None);
     assert!(!lead.charge(1) && !child.charge(1));
     assert_eq!(used(), (6, 0));
+    // Each answers for the crew.
+    assert_eq!((child.used(), child.limit(), child.is_full()), (6, 6, true));
     // The other's mapping of a page goes, then the last.
     of!(lead).share(copy, PageSize::Small);
     of!(child).free(copy, PageSize::Small);

@@ -28,6 +28,14 @@ processes share included, and SHALL pass its limit of CPU time by at most
 one slice for each CPU. A process clone past them SHALL fail with `EAGAIN`
 or `ENOMEM` and change nothing else.
 
+A memory limit set below what a crew uses SHALL be refused, and nothing
+change. (Another cell takes such a limit: it keeps what it has and takes
+nothing more.)
+
+#### Scenario: A limit below what a crew uses
+- **WHEN** the host, or the cell above it, gives a lead a memory limit below what its crew uses
+- **THEN** the request is refused, and the limits in the tree and what is set aside are as before
+
 #### Scenario: Fork bomb in a crew
 - **WHEN** a lead limited to 8 descendants and 64 MiB forks without end from every process, next to a cell of another domain
 - **THEN** at most 8 processes exist, the rest are refused with `EAGAIN`, the other cell runs undisturbed, and every frame comes back after the lead is killed

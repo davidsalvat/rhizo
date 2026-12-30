@@ -300,7 +300,7 @@ impl Host {
             Some(held) => held,
             None => self
                 .with_live(id, |live| {
-                    let tables = match live.frames.limit() < Quota::NONE.frames() {
+                    let tables = match live.frames.is_limited() {
                         true => 0,
                         false => park::tables(live),
                     };
