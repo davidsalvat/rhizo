@@ -5,6 +5,7 @@ mod ask;
 #[cfg(test)]
 mod ask_tests;
 mod layers;
+pub mod login;
 mod name;
 pub mod pull;
 pub mod reader;
