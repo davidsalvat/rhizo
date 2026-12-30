@@ -1245,6 +1245,7 @@ pub fn run(
 pub mod tests {
     use super::parent::Host;
     use super::*;
+    use crate::image;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use serde_json::Value;
@@ -1469,6 +1470,11 @@ pub mod tests {
                 [command, given @ ..] if command == COMMAND => child::main(given),
                 [command, args @ ..] if command == crate::confine::tests::COMMAND => {
                     crate::confine::tests::run(args)
+                }
+                [command] if command == image::reader::COMMAND => image::reader::main(),
+                [command] if command.starts_with(image::reader::tests::FAULT) => {
+                    let fault = &command[image::reader::tests::FAULT.len()..];
+                    image::reader::tests::fault(fault)
                 }
                 [command, given @ ..] if command.starts_with("__test-") => {
                     faults::run(command, given)

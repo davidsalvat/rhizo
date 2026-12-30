@@ -8,7 +8,7 @@
 use libc::{c_int, c_long, sock_filter, sock_fprog};
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -197,6 +197,58 @@ const REFUSED: &[(c_long, When)] = &[
     (libc::SYS_syslog, Always),
 ];
 
+/// Every call that finds a file by its path, for a process that needs none.
+const PATHS: &[(c_long, When)] = &[
+    (libc::SYS_openat, Always),
+    (libc::SYS_openat2, Always),
+    (libc::SYS_open_by_handle_at, Always),
+    (libc::SYS_name_to_handle_at, Always),
+    (libc::SYS_statx, Always),
+    (libc::SYS_newfstatat, Always),
+    (libc::SYS_statfs, Always),
+    (libc::SYS_faccessat, Always),
+    (libc::SYS_faccessat2, Always),
+    (libc::SYS_readlinkat, Always),
+    (libc::SYS_getxattr, Always),
+    (libc::SYS_lgetxattr, Always),
+    (libc::SYS_listxattr, Always),
+    (libc::SYS_llistxattr, Always),
+    (libc::SYS_unlinkat, Always),
+    (libc::SYS_renameat, Always),
+    (libc::SYS_renameat2, Always),
+    (libc::SYS_mkdirat, Always),
+    (libc::SYS_mknodat, Always),
+    (libc::SYS_linkat, Always),
+    (libc::SYS_symlinkat, Always),
+    (libc::SYS_chdir, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_open, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_creat, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_stat, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_lstat, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_access, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_readlink, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_unlink, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_rmdir, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_rename, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_mkdir, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_mknod, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_link, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_symlink, Always),
+];
+
 /// The flags of `clone` that make a namespace.
 const NAMESPACES: u32 = (libc::CLONE_NEWUSER
     | libc::CLONE_NEWNS
@@ -211,8 +263,8 @@ const ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 const ARCH: u32 = 0xc000_00b7;
 
-/// The filter of [`REFUSED`], whose calls answer error `errno`.
-fn filter(errno: u32) -> Vec<sock_filter> {
+/// The filter of `refused`, whose calls answer error `errno`.
+fn filter(refused: &[(c_long, When)], errno: u32) -> Vec<sock_filter> {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
     let op = |code: u32, k: u32, jt: u8, jf: u8| sock_filter {
         code: code as u16,
@@ -242,7 +294,7 @@ fn filter(errno: u32) -> Vec<sock_filter> {
         jump(BPF_JEQ, libc::SYS_clone3 as u32, 0, 1),
         refuse(libc::ENOSYS as u32),
     ];
-    for &(nr, when) in REFUSED {
+    for &(nr, when) in refused {
         // Each ends where the next instruction refuses, or skips it.
         let test = match when {
             Always => vec![],
@@ -358,20 +410,52 @@ fn drop_capabilities() -> Result<(), String> {
     check("its capabilities", done).map(drop)
 }
 
+/// Closes what this process was not given; the parent's own descriptors
+/// close at `exec`, one it was itself started with may not.
+pub fn keep_only(given: &[RawFd]) -> io::Result<()> {
+    let open: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in open {
+        if fd > 2 && !given.contains(&fd) {
+            // SAFETY: nothing in this process owns it: it has made no
+            // descriptor yet but the listing's, closed by now.
+            unsafe { libc::close(fd) };
+        }
+    }
+    Ok(())
+}
+
 /// Confines this process: the files under `dir` only, if given, and none of
 /// the calls of [`REFUSED`].
 pub fn confine(dir: Option<&Path>) -> Result<(), String> {
-    confine_with(dir, libc::EPERM as u32)
+    confine_with(dir, REFUSED, MEMORY, libc::EPERM as u32)
 }
 
-fn confine_with(dir: Option<&Path>, errno: u32) -> Result<(), String> {
+/// Confines this process to what it has open, with `memory` bytes to write:
+/// none of the calls of [`REFUSED`] nor of [`PATHS`], which needs no
+/// Landlock.
+pub fn alone(memory: u64) -> Result<(), String> {
+    confine_with(None, &all(), memory, libc::EPERM as u32)
+}
+
+fn all() -> Vec<(c_long, When)> {
+    [REFUSED, PATHS].concat()
+}
+
+fn confine_with(
+    dir: Option<&Path>,
+    refused: &[(c_long, When)],
+    memory: u64,
+    errno: u32,
+) -> Result<(), String> {
     prctl("no new rights", libc::PR_SET_NO_NEW_PRIVS, 1)?;
     if let Some(dir) = dir {
         keep_files(dir)?;
     }
     drop_capabilities()?;
     for (what, resource, most) in [
-        ("a limit of memory", libc::RLIMIT_DATA, MEMORY),
+        ("a limit of memory", libc::RLIMIT_DATA, memory),
         ("a limit of descriptors", libc::RLIMIT_NOFILE, DESCRIPTORS),
         ("no core dump", libc::RLIMIT_CORE, 0),
     ] {
@@ -389,7 +473,7 @@ fn confine_with(dir: Option<&Path>, errno: u32) -> Result<(), String> {
         }
     }
     prctl("not to be read", libc::PR_SET_DUMPABLE, 0)?;
-    let mut filter = filter(errno);
+    let mut filter = filter(refused, errno);
     let program = sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
@@ -508,8 +592,13 @@ pub mod tests {
         // SAFETY: it takes and reads no memory.
         let parent = unsafe { libc::getppid() };
         if mode != "free" {
-            confine_with((mode == "whole").then_some(dir), MARK as u32).unwrap();
-            wrong.extend(table(parent.into()));
+            let refused = match mode.as_str() {
+                "alone" => all(),
+                _ => REFUSED.to_vec(),
+            };
+            let dir_kept = (mode == "whole").then_some(dir);
+            confine_with(dir_kept, &refused, MEMORY, MARK as u32).unwrap();
+            wrong.extend(table(&refused, parent.into()));
             if call(libc::SYS_clone3, [0; 6]) != libc::ENOSYS {
                 wrong.push("clone3 is there".into());
             }
@@ -524,10 +613,10 @@ pub mod tests {
         std::process::exit(0);
     }
 
-    /// Tries every entry of the table.
-    fn table(parent: c_long) -> Vec<String> {
+    /// Tries every entry of the table `refused`.
+    fn table(refused: &[(c_long, When)], parent: c_long) -> Vec<String> {
         let mut wrong = Vec::new();
-        for &(nr, when) in REFUSED {
+        for &(nr, when) in refused {
             let mut untried = match when {
                 Is(_, values) => values.to_vec(),
                 _ => vec![0],
@@ -677,7 +766,7 @@ pub mod tests {
     /// the process, and so do those of `x32`, which says it is `x86_64`.
     #[test]
     fn calls_of_another_architecture_end_the_process() {
-        let filter = filter(MARK as u32);
+        let filter = filter(REFUSED, MARK as u32);
         let (read, socket) = (libc::SYS_read as u32, libc::SYS_socket as u32);
         assert_eq!(answer(&filter, ARCH, read), libc::SECCOMP_RET_ALLOW);
         assert_eq!(
@@ -707,7 +796,7 @@ pub mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let _listener = std::os::unix::net::UnixListener::bind(outside.join("socket")).unwrap();
         let files = ["read a file", "list files", "write a file", "make a file"];
-        for mode in ["free", "whole", "no-files"] {
+        for mode in ["free", "whole", "no-files", "alone"] {
             std::fs::write(outside.join("file"), "1").unwrap();
             let out = Command::new("/proc/self/exe")
                 .args([COMMAND, mode])
