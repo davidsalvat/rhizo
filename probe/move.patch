@@ -1,0 +1,157 @@
+diff --git a/kernel/src/cell/bench/profile.rs b/kernel/src/cell/bench/profile.rs
+index 9c5e7a6..c526e65 100644
+--- a/kernel/src/cell/bench/profile.rs
++++ b/kernel/src/cell/bench/profile.rs
+@@ -17,6 +17,10 @@ pub(super) fn profiled(console: &mut impl Console) {
+         "rhizo-ops cow_fault_ns={}",
+         bench_ns(cow_fault_ticks()).unwrap_or(0)
+     );
++    moves(console);
++    if core::hint::black_box(true) {
++        return;
++    }
+     breakdowns(console);
+ }
+ 
+@@ -56,6 +60,99 @@ fn cow_fault_ticks() -> u64 {
+     samples[ROUNDS / 2]
+ }
+ 
++/// What a sorted list of sleepers pays for one insertion, and what the
++/// copies below it cost.
++fn moves(console: &mut impl Console) {
++    use core::fmt::Write;
++    use rhizo_sched::{Keyed, Scheduler};
++    struct E(alloc::boxed::Box<u32>);
++    impl Keyed for E {
++        fn key(&self) -> u32 {
++            *self.0
++        }
++    }
++    const N: u64 = 1000;
++    let mid = |mut v: Vec<u64>| {
++        v.sort_unstable();
++        let n = v.len();
++        [v[n / 10], v[n / 2], v[n * 9 / 10]].map(|t| bench_ns(t).unwrap_or(0))
++    };
++    let mut w = rhizo_hal::ConsoleWriter(console);
++    for part in [0, 1, 2, 3, 4] {
++        let mut v = Vec::new();
++        for _ in 0..5 {
++            let mut s: Scheduler<E> = Scheduler::new(1);
++            for i in 0..N {
++                s.sleep(E(alloc::boxed::Box::new(i as u32)), (i + 1) * 1000);
++            }
++            for i in 0..100 {
++                let e = E(alloc::boxed::Box::new((N + i) as u32));
++                let at = part * N * 250 + 1 + i;
++                let t = bench_clock();
++                s.sleep(e, at);
++                v.push(bench_clock() - t);
++            }
++        }
++        let [a, b, c] = mid(v);
++        let _ = writeln!(w, "rhizo-move sleep at={part}/4 ns={a}/{b}/{c}");
++    }
++    let mut buf = alloc::vec![[1u64; 3]; 1200];
++    let base = buf.as_mut_ptr();
++    for n in [0usize, 10, 50, 125, 250, 400, 500] {
++        for (name, how) in [("up", 0), ("down", 1), ("words", 2), ("blocks", 3)] {
++            let v = (0..301)
++                .map(|_| {
++                    let n = core::hint::black_box(n);
++                    let t = bench_clock();
++                    // SAFETY: within `buf`, one entry up or down.
++                    unsafe {
++                        match how {
++                            0 => core::ptr::copy(base, base.add(1), n),
++                            1 => core::ptr::copy(base.add(1), base, n),
++                            2 => words_up(base.cast(), 3 * n),
++                            _ => blocks_up(base.cast(), 3 * n),
++                        }
++                    }
++                    bench_clock() - t
++                })
++                .collect();
++            let [a, b, c] = mid(v);
++            let _ = writeln!(w, "rhizo-move {name} bytes={} ns={a}/{b}/{c}", 24 * n);
++        }
++    }
++}
++
++/// `n` words at `p` moved up by three, one at a time.
++#[inline(never)]
++unsafe fn words_up(p: *mut u64, n: usize) {
++    for i in (0..n).rev() {
++        // SAFETY: the caller's.
++        unsafe { p.add(i + 3).write_volatile(p.add(i).read_volatile()) }
++    }
++}
++
++/// The same, four at a time.
++#[inline(never)]
++unsafe fn blocks_up(p: *mut u64, n: usize) {
++    let mut i = n;
++    // SAFETY: the caller's; each block is read whole before it is written.
++    unsafe {
++        while i >= 4 {
++            i -= 4;
++            let q = p.add(i);
++            let [a, b, c, d] = [0, 1, 2, 3].map(|k| q.add(k).read_volatile());
++            q.add(6).write_volatile(d);
++            q.add(5).write_volatile(c);
++            q.add(4).write_volatile(b);
++            q.add(3).write_volatile(a);
++        }
++        while i > 0 {
++            i -= 1;
++            p.add(i + 3).write_volatile(p.add(i).read_volatile());
++        }
++    }
++}
++
+ /// Rounds of each workload in a `sampling` build (one otherwise): more
+ /// samples.
+ const SAMPLED_ROUNDS: usize = if cfg!(feature = "sampling") { 5 } else { 1 };
+diff --git a/xtask/src/bench.rs b/xtask/src/bench.rs
+index 9d5469e..8e9553a 100644
+--- a/xtask/src/bench.rs
++++ b/xtask/src/bench.rs
+@@ -601,6 +601,9 @@ fn load_results(path: &std::path::Path) -> Result<Results> {
+ }
+ 
+ fn measure(opts: &Options) -> Result<Results> {
++    if std::env::var_os("COW_MINUTES").is_some() {
++        crate::profile::measure(opts, &mut Vec::new(), &mut Vec::new())?;
++    }
+     // Before the benchmarks; instruction counts alone need no timings.
+     let mem = (!opts.icount_only).then(mem_latency_ns);
+     if opts.workload.is_some() || opts.icount_only || opts.cells_only {
+diff --git a/xtask/src/profile.rs b/xtask/src/profile.rs
+index 061d94d..1820c2b 100644
+--- a/xtask/src/profile.rs
++++ b/xtask/src/profile.rs
+@@ -239,6 +239,23 @@ pub fn measure(
+         vsock: None,
+         leave_free: true,
+     };
++    if let Ok(minutes) = std::env::var("COW_MINUTES") {
++        let end = std::time::Instant::now()
++            + std::time::Duration::from_secs(60 * minutes.parse::<u64>().unwrap());
++        let mut boot = 0;
++        while std::time::Instant::now() < end {
++            for &vmm in &opts.vmms {
++                match vmm::run(vmm, &profiled, one) {
++                    Ok(o) => (o.output.lines())
++                        .filter(|l| l.starts_with("rhizo-move") || l.starts_with("rhizo-ops"))
++                        .for_each(|l| println!("C {boot} {} {l}", vmm.id())),
++                    Err(e) => println!("ERR {boot} {}", e.lines().next().unwrap_or("")),
++                }
++            }
++            boot += 1;
++        }
++        std::process::exit(0);
++    }
+     for &vmm in &opts.vmms {
+         if vmm.unavailable_reason(opts.accel).is_some() {
+             continue; // already reported by the boot benchmark
