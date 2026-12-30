@@ -318,13 +318,47 @@ Instead `rhizo-fs`'s `Tables` is split in two:
 
 | Shared by the crew | Of each process |
 |---|---|
-| inodes and mounts (views and volumes included), `/run/rhizo`, open descriptions with their offsets and flags, pipes, event counters, `epoll` instances, socket descriptions | descriptor numbers with their close-on-exec flags, the working directory, the limit on descriptors |
+| inodes and mounts (views and volumes included), `/run/rhizo`, open descriptions with their offsets and flags, pipes, event counters, `epoll` instances, socket descriptions | descriptor numbers with their close-on-exec flags, the working directory (its place in a live view too), the file its program runs, the limit on descriptors |
 
 A `fork` copies the right column and counts one more reference to each
 description. That is what Linux does, also for `epoll` instances and event
 counters, which the first version copied. `{ echo a; /bin/echo b; echo c; } >
 out` works because the offset is in the description. The child's files can be
 mapped and started as the lead's: it is the same tree.
+
+**The right column is one field, `Own`, of `Tables`.** Every call goes on reading
+and changing one `Tables`. A process of a crew keeps its `Own` beside the lock:
+taking the lock swaps it into the shared tables, and letting go swaps it back, a few
+words each way and nothing allocated. The tables behind the lock are reached only
+through a function that is given the piece of the call to make (as a volume's are),
+so there is one way out:
+
+- A piece never ends the process: it returns what is to happen, and the process
+  ends after its own half is back with it.
+- Nothing stops it half way: the kernel runs with interrupts masked, and a process
+  is stopped, or its cell killed, between two pieces.
+- A panic in the kernel stops the machine (`panic = "abort"`), so nobody reads the
+  shared tables afterwards.
+
+**How many descriptors.** What the host allows (`Quota::files`) is the cell's, not
+each process's: N processes would hold N times as much. The number stays with the
+shared half and bounds the **open descriptions** of the crew, as its sockets are
+bounded already; past it, what makes one fails with `ENFILE`. In `Own` the same
+number bounds a process's descriptors, as `RLIMIT_NOFILE` says (`EMFILE`). Descriptors
+are not added up over the crew: one more for the same description is
+12 bytes of the crew's memory, and a sum would refuse the `fork` of a program with
+many files open, which Linux does not. No program can lower its own number today; if
+one may later, that is the process's, below the crew's.
+
+The crew's bound is looked at only while the crew has more than one process. No
+description outlives its last descriptor: a call takes its descriptor again when it
+goes on, `SCM_RIGHTS` moves handles and never a description, a mapping holds the
+pages and not the file, a connection not yet accepted is a socket without a
+description, and what the host holds of a cell's input is an end of a pipe. So one
+process has at most as many descriptions as descriptors. It may still have more than
+the number allows, when the host lowered it under open files: today it can then
+close a low descriptor and open again, and it goes on so. A crew in that state gets
+`ENFILE` until it has closed enough.
 
 **Pipes stay in `rhizo-fs`.** All processes reach the same buffer, so none moves
 to `rhizo-net`. End of file, `EPIPE` and `SIGPIPE` come from the count of

@@ -37,12 +37,16 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 5. The files (after `bound-file-copies`' work in `Tables`)
 
-- [ ] 5.1 `Tables` in two halves, with no change in behaviour (design D5); verify `cargo test -p rhizo-fs` with no test changed, and the file metrics and counts level
+- [x] 5.1 `Tables` in two halves, with no change in behaviour (design D5); verify `cargo test -p rhizo-fs` with no test changed but the path of a field, and the file metrics and counts level
 - [ ] 5.2 The shared half behind its lock: common offsets, pipes across processes and whom a change wakes, blocks charged and allocated outside the lock, freed after it; verify `cargo test -p rhizo-fs crew` (property against a model of Linux's open files; a lock of the tests that fails on any allocation while it is held)
+
+  What looks at one process today and must look at the crew, each with its test: a descriptor of an `epoll` list is named by its number, so one process that closes its own would take another's interest away (`a_close_leaves_anothers_interest`); a directory another process works in is removed or renamed over only as Linux has it, and that process then reads what it reads there (`a_directory_another_works_in`); a file another process runs is refused for writing, `ETXTBSY` (`a_program_another_runs_is_not_written`). The host's number of descriptors bounds the crew's open descriptions (design D5, "How many descriptors"), with its scenario in `isolation`'s delta (`a_crew_holds_the_files_of_one_cell`), and one process never meets that bound (`one_process_never_meets_the_crews_bound`: a property of random opens, `dup`s, pipes, handles sent and received, closes and lowered numbers, against the numbers alone). A piece of a call that is refused, and one after which the process ends, leave each process its own half (`each_has_its_own_half_back`)
 
 ## 6. Processes in the kernel (after 1 to 5)
 
 - [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs. The crew's own numbers with it (design D8): the in-kernel `a_crew_numbers_its_processes` (a lead is 1 and stays so when it is moved, promoted, resumed and copied; a cell without `--procs` reads what it reads today) and the host test `numbers_do_not_wrap` (`EAGAIN` after 2^31 - 1); the change of `linux-abi`'s "Identifiers per domain" goes in this change's delta
+
+  **Condition:** a lead that was parked, or suspended and resumed, counts for itself; its next process makes the account again, also when pages of the lead are still to be restored. `start_crew` refuses then, so the process waits until they are, or is refused, and never runs uncounted: the in-kernel `a_resumed_lead_makes_its_account_again`, parked and resumed at once and lazily, with the sums of `a_lead_and_its_limits` after it.
 
   **Condition:** before the first crew is made, no setter of a `Meter` is left that a crew's meter only avoids by a debug assertion (design D5): each handles the account, or refuses in a release build too.
 
