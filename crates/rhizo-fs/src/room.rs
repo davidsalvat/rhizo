@@ -2,7 +2,31 @@
 
 use super::*;
 
+/// What a cell's files hold and what became of it, as counted against its
+/// memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Sums {
+    /// [`Tables::charged`].
+    pub charged: u64,
+    /// [`Tables::kept`].
+    pub kept: u64,
+    /// [`Tables::socket_count`].
+    pub sockets: u64,
+    /// [`Tables::pipe_count`].
+    pub pipes: u64,
+}
+
 impl Tables {
+    #[inline(always)]
+    pub(crate) fn sums(&self) -> Sums {
+        Sums {
+            charged: self.charged(),
+            kept: self.kept(),
+            sockets: self.socket_count().into(),
+            pipes: self.pipe_count().into(),
+        }
+    }
+
     /// Sets the cell's quotas on descriptors (`EMFILE` past it, capped at
     /// [`FD_MAX`]) and sockets (`ENFILE` past it). Descriptors already open
     /// stay open. Not encoded: the kernel sets them from the cell's quota.

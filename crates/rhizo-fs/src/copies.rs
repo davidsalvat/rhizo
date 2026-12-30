@@ -60,7 +60,7 @@ struct Lent {
 }
 
 /// An old one, and the bytes counted for it.
-type Old = (Held, Weak<dyn Any + Send + Sync>, u64);
+pub(crate) type Old = (Held, Weak<dyn Any + Send + Sync>, u64);
 
 impl Lent {
     const PART: usize = 256;
@@ -250,6 +250,14 @@ pub struct Copies {
 }
 
 impl Copies {
+    pub(crate) const NONE: Self = Self {
+        bytes: 0,
+        names: 0,
+        list: 0,
+        lent: 0,
+        queue: 0,
+    };
+
     /// The bytes a cell pays for whose memory limit leaves `left`: those it
     /// counts, and those of [`list`](Self::list).
     pub fn paid(&self, left: u64) -> (u64, u64) {
@@ -438,7 +446,7 @@ impl Fs {
             (t.owed, t.own_bytes) = (t.names, 0);
         }
         t.own_bytes = t.own_bytes.max(t.size());
-        t.room = 0;
+        t.own.room = 0;
         if let Some((files, sockets)) = waiting(was) {
             t.set_limits(files, sockets);
         }
@@ -536,26 +544,40 @@ impl Fs {
     /// The next operation has [room](Tables::grant), and `paid` bytes of
     /// what it copies count against the cell's memory: until nobody else
     /// holds what it copied, which [`lent_back`](Self::lent_back) says.
-    pub fn lend(&mut self, mut paid: u64) {
-        if paid == 0 {
-            return;
+    pub fn lend(&mut self, paid: u64) {
+        if paid > 0 {
+            let lent = self.lent.get_or_insert_default();
+            self.tables.lends(paid, |old| lent.push(old));
         }
-        let lent = self.lent.get_or_insert_default();
-        for &(at, bytes) in &self.tables.sharing {
-            let Some(old) = self.tables.weak(at) else {
+    }
+
+    /// Of `asked`, what process of a crew [lends](Tables::lends) to what an
+    /// operation in this hold may copy, takes what is copied by now: by that
+    /// operation if it is `done`, to be counted on; else by another process,
+    /// which counts it. Returns the bytes that count no more.
+    pub(crate) fn lent_in_crew(&mut self, asked: &mut Vec<Old>, done: bool) -> u64 {
+        let mut back = 0;
+        let mut at = 0;
+        while let Some((held, old, _)) = asked.get(at) {
+            let now = self.tables.weak(*held);
+            if now.is_some_and(|now| now.as_ptr().cast::<()>() == old.as_ptr().cast()) {
+                at += 1;
                 continue;
-            };
-            let mut bytes = bytes.min(paid);
-            paid -= bytes;
-            if paid < Lent::COST {
-                // Too little for a place of its own.
-                bytes += core::mem::take(&mut paid);
             }
-            lent.push((at, old, bytes));
-            if paid == 0 {
-                break; // no room was left
+            let (held, old, bytes) = asked.swap_remove(at);
+            if !done {
+                back += bytes;
+            } else if self.was_inherited(held) {
+                self.lent.get_or_insert_default().bytes += bytes;
+            } else if old.strong_count() > 0 {
+                let lent = self.lent.get_or_insert_default();
+                lent.push((held, old, bytes));
+                lent.sure = lent.len();
+            } else {
+                back += bytes;
             }
         }
+        back
     }
 
     /// The operation is over: the bytes counted for it that no longer do,
@@ -725,6 +747,26 @@ fn list(slots: usize) -> u64 {
 }
 
 impl Tables {
+    /// What the last operation asked to copy that others hold, with its part
+    /// of `paid`, the bytes counted for all of it ([`Fs::lend`]).
+    pub(crate) fn lends(&self, mut paid: u64, mut each: impl FnMut(Old)) {
+        for &(at, bytes) in &self.own.sharing {
+            let Some(old) = self.weak(at) else {
+                continue;
+            };
+            let mut bytes = bytes.min(paid);
+            paid -= bytes;
+            if paid < Lent::COST {
+                // Too little for a place of its own.
+                bytes += core::mem::take(&mut paid);
+            }
+            each((at, old, bytes));
+            if paid == 0 {
+                break; // no room was left
+            }
+        }
+    }
+
     /// The inode or object at `at`, if there is one.
     fn weak(&self, at: Held) -> Option<Weak<dyn Any + Send + Sync>> {
         Some(match at {
@@ -738,28 +780,32 @@ impl Tables {
 
     /// What the operation that just failed with [`Error::NoMemory`] needs.
     pub fn copies(&self) -> Copies {
-        self.copies
+        self.own.copies
     }
 
     /// Gives the next operation what [`copies`](Self::copies) said, whose
     /// memory the caller holds and whose names it counted, until
-    /// [`end_grant`](Self::end_grant).
-    pub fn grant(&mut self) {
-        self.room = self.copies.bytes.max(1);
-        self.owed -= self.copies.names;
+    /// [`end_grant`](Self::end_grant). Returns the bytes of names that
+    /// another process of a crew counted since.
+    pub fn grant(&mut self) -> u64 {
+        self.own.room = self.own.copies.bytes.max(1);
+        let names = self.own.copies.names;
+        let owed = names.min(self.owed);
+        self.owed -= owed;
+        names - owed
     }
 
     /// The operation given room is over.
     pub fn end_grant(&mut self) {
-        self.room = 0;
+        self.own.room = 0;
     }
 
     /// Runs `f`, an operation of the host, without asking for what it
     /// copies.
     pub fn unasked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let room = core::mem::replace(&mut self.room, u64::MAX);
+        let room = core::mem::replace(&mut self.own.room, u64::MAX);
         let out = f(self);
-        self.room = room;
+        self.own.room = room;
         // It may have removed names not counted yet.
         self.owed = self.owed.min(self.names);
         out
@@ -771,7 +817,7 @@ impl Tables {
     pub(crate) fn may_change(&mut self, inos: &[Ino]) -> Result<()> {
         // Room given is looked at too: others may have let go of a volume's
         // tables since they were asked for, and not of what is in them.
-        let own = self.room == u64::MAX
+        let own = self.own.room == u64::MAX
             || self.owed == 0 && inos.iter().all(|&i| holders(self.record(i)) == Holders::Us);
         match own {
             true => Ok(()),
@@ -783,7 +829,7 @@ impl Tables {
     /// is room for both.
     #[inline]
     pub(crate) fn may_replace(&mut self, ino: Ino) -> Result<()> {
-        if self.room == u64::MAX || holders(self.record(ino)) == Holders::Us {
+        if self.own.room == u64::MAX || holders(self.record(ino)) == Holders::Us {
             return Ok(());
         }
         let record = Copies {
@@ -840,7 +886,7 @@ impl Tables {
     /// the cell's own, or there is room for the copies.
     #[inline]
     pub(crate) fn may_close(&mut self, fd: Fd, d: u32) -> Result<()> {
-        match self.room == u64::MAX || self.objects.is_empty() {
+        match self.own.room == u64::MAX || self.objects.is_empty() {
             true => Ok(()),
             false => self.ask_close(fd, d),
         }
@@ -862,7 +908,7 @@ impl Tables {
     /// `gone`. A pipe counts whichever of its ends are among them, though
     /// one that stays open elsewhere does not change.
     pub(crate) fn may_close_all(&mut self, gone: impl Fn(Fd) -> bool) -> Result<()> {
-        if self.room == u64::MAX || self.objects.is_empty() {
+        if self.own.room == u64::MAX || self.objects.is_empty() {
             return Ok(());
         }
         let mut pipes = alloc::vec![false; self.objects.len()];
@@ -963,7 +1009,7 @@ impl Tables {
     #[cold]
     #[inline(never)]
     fn ask_inodes(&mut self, inos: &[Ino]) -> Result<()> {
-        if self.room > 0 {
+        if self.own.room > 0 {
             // Asked before, and its names counted: they are not walked again.
             let copied = |(at, &ino): (usize, &Ino)| {
                 let held = self.record(ino);
@@ -976,7 +1022,7 @@ impl Tables {
                     _ => 0,
                 }
             };
-            if inos.iter().enumerate().map(copied).sum::<u64>() <= self.room {
+            if inos.iter().enumerate().map(copied).sum::<u64>() <= self.own.room {
                 return Ok(());
             }
         }
@@ -1013,7 +1059,7 @@ impl Tables {
 
     /// The list of what the last operation asked for, empty, to fill again.
     fn no_sharing(&mut self) -> Vec<(Held, u64)> {
-        let mut sharing = core::mem::take(&mut self.sharing);
+        let mut sharing = core::mem::take(&mut self.own.sharing);
         sharing.clear();
         sharing
     }
@@ -1022,18 +1068,18 @@ impl Tables {
     /// caller to ask for, and what of it is `sharing`.
     fn ask(&mut self, c: Copies, sharing: Vec<(Held, u64)>) -> Result<()> {
         // With room given, its names were counted too.
-        if c == Copies::default() || self.room > 0 && c.bytes <= self.room {
+        if c == Copies::default() || self.own.room > 0 && c.bytes <= self.own.room {
             return Ok(());
         }
-        self.copies = c;
-        self.sharing = sharing;
+        self.own.copies = c;
+        self.own.sharing = sharing;
         Err(Error::NoMemory)
     }
 
     /// The cell has something new in the place of `held`: what was there it did
     /// not get, unless the operation under way copied it and counts it yet.
     pub(crate) fn is_new(&mut self, held: Held) {
-        if self.sharing.iter().all(|&(at, _)| at != held) {
+        if self.own.sharing.iter().all(|&(at, _)| at != held) {
             self.was_inherited(held);
         }
     }

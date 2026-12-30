@@ -184,7 +184,7 @@ mod tests {
     fn a_running_program_is_not_written_over() {
         let (mut source, mut cell) = started();
         assert_eq!(exe(&mut cell).unwrap(), b"PROGRAM");
-        cell.room = u64::MAX;
+        cell.own.room = u64::MAX;
         for name in [PATH, b"/bin/other"] {
             let _ = cell.rename(None, PATH, None, name);
             let emptied = OpenFlags {
@@ -208,7 +208,7 @@ mod tests {
     fn a_file_in_the_programs_place_is_not_the_program() {
         let (_, mut cell) = started();
         cell.own();
-        cell.room = u64::MAX;
+        cell.own.room = u64::MAX;
         let held = cell.data_bytes();
         cell.unlink(None, PATH, false).unwrap();
         cell.put_file(PATH, b"IMPOSTOR").unwrap();
@@ -239,7 +239,7 @@ mod tests {
         resumed.restore_program(named);
         assert_eq!(exe(&mut resumed).unwrap(), b"PROGRAM");
         // Open and without a name, it is saved as any open file.
-        cell.room = u64::MAX;
+        cell.own.room = u64::MAX;
         cell.unlink(None, PATH, false).unwrap();
         let mut loaded = reloaded(&cell);
         assert_eq!(loaded.read(fd, &mut out, None), Ok(7));
@@ -253,7 +253,7 @@ mod tests {
         for named in [true, false] {
             let (_, mut cell) = started();
             cell.own();
-            cell.room = u64::MAX;
+            cell.own.room = u64::MAX;
             cell.put_file(b"/bin/new", b"NEW").unwrap();
             if !named {
                 cell.unlink(None, PATH, false).unwrap();
@@ -283,7 +283,7 @@ mod tests {
     fn a_program_is_the_file_that_was_loaded() {
         let (_, mut cell) = started();
         cell.own();
-        cell.room = u64::MAX;
+        cell.own.room = u64::MAX;
         cell.put_file(b"/tmp", b"NAMELESS").unwrap();
         let fd = cell.open(None, b"/tmp", READ, 0).unwrap();
         cell.cloexec(fd, Some(true)).unwrap();

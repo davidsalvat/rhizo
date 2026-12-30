@@ -34,6 +34,13 @@ pub trait Files {
     /// ([`Fs::is_shared`]). A crew's always are.
     fn is_shared(&self) -> bool;
 
+    /// What the files hold. Of two readings the difference is what the calls
+    /// of this process changed between them, whatever others of its crew did.
+    fn sums(&mut self) -> Sums;
+
+    /// [`Tables::copied`], as [`sums`](Self::sums).
+    fn copied(&mut self) -> u64;
+
     /// [`Fs::sockets_left`].
     fn sockets_left(&mut self) -> usize;
 
@@ -72,6 +79,16 @@ impl Files for Fs {
     #[inline(always)]
     fn is_shared(&self) -> bool {
         Fs::is_shared(self)
+    }
+
+    #[inline(always)]
+    fn sums(&mut self) -> Sums {
+        Tables::sums(self)
+    }
+
+    #[inline(always)]
+    fn copied(&mut self) -> u64 {
+        Tables::copied(self)
     }
 
     #[inline(always)]
@@ -122,6 +139,14 @@ impl<L: CrewLock> Files for Process<L> {
         false
     }
 
+    fn sums(&mut self) -> Sums {
+        self.mine.sums
+    }
+
+    fn copied(&mut self) -> u64 {
+        self.mine.copied
+    }
+
     fn sockets_left(&mut self) -> usize {
         self.on(|t| t.sockets_left())
     }
@@ -131,11 +156,17 @@ impl<L: CrewLock> Files for Process<L> {
     }
 
     fn lend(&mut self, paid: u64) {
-        self.crew.with(|crew| crew.fs.lend(paid));
+        if paid > 0 {
+            let mut asked = core::mem::take(&mut self.mine.asked);
+            self.on(|t| t.lends(paid, |old| asked.push(old)));
+            self.mine.asked = asked;
+        }
     }
 
     fn end_lend(&mut self) -> u64 {
-        self.crew.with(|crew| crew.fs.end_lend())
+        // What is left of it was not copied.
+        let left = self.mine.asked.drain(..).map(|(_, _, bytes)| bytes);
+        left.sum::<u64>() + core::mem::take(&mut self.mine.back)
     }
 
     fn may_have_back(&mut self, short: bool) -> bool {
@@ -180,6 +211,44 @@ struct Mine {
     runs: Option<u32>,
     /// Whether a change it made is to wake others.
     wakes: bool,
+    /// What its pieces changed, added up from [`START`].
+    sums: Sums,
+    copied: u64,
+    /// What its operation under way may copy, with the bytes counted for it
+    /// ([`Fs::lent_in_crew`]), and those of them that count no more.
+    asked: Vec<copies::Old>,
+    back: u64,
+}
+
+/// Where the sums of a process start: far from 0, as it may let go of more
+/// than it took.
+const START: u64 = 1 << 40;
+
+impl Mine {
+    fn new(own: Own) -> Self {
+        Self {
+            own,
+            works: None,
+            runs: None,
+            wakes: false,
+            sums: Sums {
+                charged: START,
+                kept: START,
+                sockets: START,
+                pipes: START,
+            },
+            copied: START,
+            asked: Vec::new(),
+            back: 0,
+        }
+    }
+}
+
+/// What the tables were as a piece began.
+struct Before {
+    changes: u64,
+    sums: Sums,
+    copied: u64,
 }
 
 impl Own {
@@ -192,6 +261,9 @@ impl Own {
         program: None,
         crew: 0,
         others: false,
+        room: 0,
+        copies: Copies::NONE,
+        sharing: Vec::new(),
     };
 }
 
@@ -202,28 +274,50 @@ impl Crew {
         Arc::get_mut(&mut self.fs.tables).expect("a crew's tables are its own")
     }
 
-    /// Puts the half of a process in the tables; gives how often they
-    /// changed until now. In the code once, as [`leave`](Self::leave) is, and
+    /// Puts the half of a process in the tables; gives what they are until
+    /// now. In the code once, as [`leave`](Self::leave) is, and
     /// not with each piece.
     #[inline(never)]
-    fn enter(&mut self, mine: &mut Mine) -> u64 {
+    fn enter(&mut self, mine: &mut Mine) -> Before {
         mine.own.others = self.members > 1;
+        if !mine.asked.is_empty() {
+            mine.back += self.fs.lent_in_crew(&mut mine.asked, false);
+        }
         let t = self.tables();
         core::mem::swap(&mut t.own, &mut mine.own);
         mine.works.iter().for_each(|&d| t.works_at(d));
-        t.changes
+        Before {
+            changes: t.changes,
+            sums: t.sums(),
+            copied: t.copied,
+        }
     }
 
     /// Takes the half of a process back after a piece, and says whom to wake
-    /// if the tables changed since `seen`.
+    /// if the tables changed since `was`. What the piece added or took is
+    /// the process's to count, once the lock is let go of.
     #[inline(never)]
-    fn leave(&mut self, mine: &mut Mine, seen: u64) {
+    fn leave(&mut self, mine: &mut Mine, was: &Before) {
+        if !mine.asked.is_empty() {
+            mine.back += self.fs.lent_in_crew(&mut mine.asked, true);
+        }
         let t = self.tables();
         let cwd = (t.own.view_cwd).map_or(Target::Inode(t.own.cwd), Target::View);
         t.hold_place(&mut mine.works, Some(cwd));
         t.hold_place(&mut mine.runs, t.own.program.map(Target::Inode));
         core::mem::swap(&mut t.own, &mut mine.own);
-        if t.changes != seen {
+        let is = t.sums();
+        let sums = &mut mine.sums;
+        for (sum, was, is) in [
+            (&mut sums.charged, was.sums.charged, is.charged),
+            (&mut sums.kept, was.sums.kept, is.kept),
+            (&mut sums.sockets, was.sums.sockets, is.sockets),
+            (&mut sums.pipes, was.sums.pipes, is.pipes),
+            (&mut mine.copied, was.copied, t.copied),
+        ] {
+            *sum = sum.wrapping_add(is).wrapping_sub(was);
+        }
+        if t.changes != was.changes {
             self.woken.append(&mut self.waiting);
         }
         mine.wakes = !self.woken.is_empty();
@@ -281,12 +375,7 @@ impl<L: CrewLock> Process<L> {
         own.crew = 1;
         Self {
             crew: Arc::new(lock(crew)),
-            mine: Mine {
-                own,
-                works: None,
-                runs: None,
-                wakes: false,
-            },
+            mine: Mine::new(own),
         }
     }
 
@@ -298,9 +387,9 @@ impl<L: CrewLock> Process<L> {
     pub fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
         let Self { crew, mine } = self;
         crew.with(|crew| {
-            let seen = crew.enter(mine);
+            let was = crew.enter(mine);
             let done = piece(crew.tables());
-            crew.leave(mine, seen);
+            crew.leave(mine, &was);
             done
         })
     }
@@ -360,12 +449,7 @@ impl<L: CrewLock> Process<L> {
         });
         let mut child = Self {
             crew: self.crew.clone(),
-            mine: Mine {
-                own,
-                works: None,
-                runs: None,
-                wakes: false,
-            },
+            mine: Mine::new(own),
         };
         child.on(|_| {});
         Ok(child)

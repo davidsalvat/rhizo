@@ -292,7 +292,7 @@ impl Tables {
             && let Some(file) = self.through(fd)?
         {
             self.may_write(fd, file)?;
-            let done = file.change(self.room, |t, fd| match t.disk() {
+            let done = file.change(self.own.room, |t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
             });

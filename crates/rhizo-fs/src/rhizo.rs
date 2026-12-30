@@ -342,7 +342,7 @@ impl Tables {
     /// asked for at once. Nothing is looked up for a change that is not
     /// asked for ([`unasked`](Self::unasked)).
     fn may_change_rhizo(&mut self, sub: Option<&[u8]>) -> Result<()> {
-        if self.room == u64::MAX {
+        if self.own.room == u64::MAX {
             return Ok(());
         }
         let next = |dir, name| self.step(dir, name).unwrap_or(dir);

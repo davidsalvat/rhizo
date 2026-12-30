@@ -996,6 +996,9 @@ impl Tables {
                 program: None,
                 crew: 0,
                 others: false,
+                room: u64::MAX,
+                copies: Copies::NONE,
+                sharing: Vec::new(),
             },
             used,
             holes,
@@ -1024,9 +1027,6 @@ impl Tables {
             shares: false,
             owed: 0,
             own_bytes: 0,
-            room: u64::MAX,
-            copies: Default::default(),
-            sharing: Vec::new(),
             inherited: None,
         })
     }
