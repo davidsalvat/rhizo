@@ -3,13 +3,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: Balanced queues
-While all cells weigh the same, a preempted or yielding cell SHALL go back to the
-end of its CPU's queue unless that queue holds more cells than the shortest one;
-then to the end of the shortest. A new, resumed or forked cell SHALL join the
-shortest queue (the lowest-numbered CPU on ties). A sleeper whose time has come
-SHALL join the queue of the CPU that finds it. While cells share the CPUs by
-weight, queues SHALL be filled by weight instead ("Queues filled by weight"),
-until one domain alone has had work for 100 ms of CPU time.
+A preempted or yielding cell SHALL go back to the end of its CPU's queue unless
+that queue holds more cells than the shortest one; then to the end of the
+shortest. A new, resumed or forked cell SHALL join the shortest queue (the
+lowest-numbered CPU on ties). A sleeper whose time has come SHALL join the
+queue of the CPU that finds it. While cells share the CPUs by weight, "Queues
+filled by weight" holds instead.
 
 #### Scenario: Nobody starves
 - **WHEN** in every round each CPU takes a cell and gives it back, in any order
@@ -18,12 +17,12 @@ until one domain alone has had work for 100 ms of CPU time.
 ## ADDED Requirements
 
 ### Requirement: Queues filled by weight
-While cells of more than one domain share the CPUs by weight, a new, resumed or
-forked cell SHALL join the queue of the CPU, of those it may use, with the least
-weight. One that goes
-back or wakes SHALL go to another CPU only where that has much less weight, or
-gave more CPU time for a weight. What it is owed SHALL go along. A CPU SHALL not
-idle while a cell that may run there waits.
+While cells of more than one domain share the CPUs by weight, and until one
+domain alone has had work for 100 ms of CPU time, a new, resumed or forked cell
+SHALL join the queue of the CPU, of those it may use, with the least weight.
+One that goes back or wakes SHALL go to another CPU only where that has much
+less weight, or gave more CPU time for a weight. What it is owed SHALL go
+along. A CPU SHALL not idle while a cell that may run there waits.
 
 #### Scenario: Any weights
 - **WHEN** two to six domains with one to five cells each, of any weights, that always have work, share two to eight CPUs, however the cells came to the queues
@@ -36,6 +35,10 @@ idle while a cell that may run there waits.
 #### Scenario: One domain or two, over and over
 - **WHEN** a second domain gets work and leaves it, over and over, beside one whose cells always have work
 - **THEN** it gets no more than its part, and no cell of the other gets more than its due without it or than the length of the queues gives it, or waits longer than under the less favourable of the two ways to fill the queues
+
+#### Scenario: One domain alone
+- **WHEN** one domain alone has had work for 100 ms of CPU time
+- **THEN** its cells go by the length of the queues, as cells of one weight do
 
 #### Scenario: Cells made as roots
 - **WHEN** cells of a domain end once they ran, and each is followed by another that is a root of its own until it is put into the domain

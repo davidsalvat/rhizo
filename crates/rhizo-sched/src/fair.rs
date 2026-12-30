@@ -1990,10 +1990,8 @@ impl Fair {
             if load == was {
                 continue;
             }
-            clock.load = clock.load - was + load;
-            clock.inv = reciprocal(clock.load);
+            clock.set_load(clock.load - was + load);
             if load == 0 {
-                clock.set_load(clock.load);
                 dom.on &= !(1 << q);
                 dom.leave(q, clock.vtime);
                 continue;

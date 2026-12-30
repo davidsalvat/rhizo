@@ -780,7 +780,9 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             return;
         };
         let at = self.queues[cpu].partition_point(|e| e.0 < was);
-        if let Some((_, key, entry)) = self.queues[cpu].remove(at) {
+        let found = self.queues[cpu].remove(at);
+        debug_assert!(found.as_ref().is_some_and(|e| e.0 == was));
+        if let Some((_, key, entry)) = found {
             self.queue(to, key, entry);
         }
     }
