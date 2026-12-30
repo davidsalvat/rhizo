@@ -1,0 +1,86 @@
+name: lapb
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/lapb]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          sources: "true"
+      - run: |
+          set -e
+          mkdir out; git worktree add -f ../T d7485ea; mkdir -p ../T/target; cp -r target/tools target/cpython ../T/target/ 2>/dev/null || true
+          fix() { python3 - <<'P'
+          p='../T/xtask/src/lib.rs'; s=open(p).read()
+          a='build_kernel(Profile::from_args(rest), &[])'; assert s.count(a)==1; s=s.replace(a,'build_kernel(Profile::from_args(rest), &["bench-cell"])')
+          a='pub fn build_kernel(profile: Profile, features: &[&str]) -> Result<PathBuf> {\n'; assert s.count(a)==1
+          s=s.replace(a,a+'    if let Some(k) = std::env::var_os("KERNEL") {\n        return Ok(k.into());\n    }\n'); open(p,'w').write(s)
+          P
+          }
+          for c in d7485ea 9f9a700 544df4e c45d91b 0569cc8 a3318c4 1405776 a589c42 b37fc04 969509e; do for o in 0; do
+            (cd ../T && git checkout -q -f $c && git clean -qfd); fix
+            case $o in 0) ;; al) python3 - <<'P'
+          p='../T/.cargo/config.toml'; s=open(p).read(); a='[target.x86_64-unknown-none]\n# The kernel is loaded at a fixed physical address by the hypervisor.\nrustflags = ["-C", "relocation-model=static"'
+          assert s.count(a)==1; open(p,'w').write(s.replace(a,a+', "-C", "llvm-args=--align-all-functions=6"'))
+          P
+            ;; *) python3 probe/shuffle.py ../T $o;; esac
+            (cd ../T && CARGO_TARGET_DIR=$PWD/target cargo xtask --arch x86_64 build --release) > o.txt 2>&1 || { tail -40 o.txt; exit 1; }
+            cp "$(grep -E '^/[^ ]*/rhizo-kernel$' o.txt | tail -1)" "out/$c.$o"; echo "$c.$o $(sha256sum "out/$c.$o" | cut -c1-12) $SECONDS"
+          done; done
+          cp ../T/target/debug/xtask out/xt
+          test "$(sha256sum out/* | cut -c1-64 | sort -u | wc -l)" -ge 8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lapb-out
+          path: out
+          retention-days: 7
+  time:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - run: echo "::notice title=cpu::$(grep -m1 'model name' /proc/cpuinfo)"; grep -q 6975P-C /proc/cpuinfo && echo go=1 >> "$GITHUB_ENV" || true
+      - uses: actions/checkout@v4
+        if: env.go
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: env.go
+        with:
+          name: lapb-out
+          path: out
+      - if: env.go
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm; chmod +x out/*; git worktree add -f ../T d7485ea; mkdir res
+          grep -m1 'model name' /proc/cpuinfo > host.txt; all=($(ls out | grep -v xt))
+          for i in $(seq 40); do for j in $(seq 0 9); do
+              k=${all[$(( (j * (i % 2 ? 1 : 9) + i * 3) % 10 ))]}
+              [ $SECONDS -gt 2400 ] && continue
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload laptop --vmm qemu-microvm --accel kvm --output "$GITHUB_WORKSPACE/res/$k-$i.json") > one.log 2>&1 || { echo "$k $i"; tail -5 one.log; }
+              (cd ../T && KERNEL=$GITHUB_WORKSPACE/out/$k "$GITHUB_WORKSPACE/out/xt" --arch x86_64 bench --workload laptop --vmm qemu-q35 --accel kvm --output "$GITHUB_WORKSPACE/res/$k-q$i.json") > one.log 2>&1 || true
+          done; echo "$i $SECONDS"; done
+          ls res | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always() && env.go
+        with:
+          name: lapb-${{ matrix.n }}
+          path: |
+            host.txt
+            res
+            one.log
+          retention-days: 7
