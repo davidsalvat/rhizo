@@ -1505,6 +1505,15 @@ const SELF_CHECKS: &[SelfCheck] = &[
         output_aarch64: None,
     },
     SelfCheck {
+        step: "ktest-past-reserve",
+        option: "past-reserve",
+        description: "a test that takes the kernel past its reserve fails",
+        expected: VmResult::Failed,
+        timeout_secs: None,
+        output: &["PANIC at", "past the kernel's reserve"],
+        output_aarch64: None,
+    },
+    SelfCheck {
         step: "ktest-user-read",
         option: "user-read",
         description: "the kernel reading a user page faults (SMAP, PAN)",

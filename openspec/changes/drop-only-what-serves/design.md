@@ -122,6 +122,12 @@ for those it waits until another cell ends.
 What a cell counts for its queues is its own, as a page is (D5). So the check
 beside it is the same quarter of the reserve, where it was half.
 
+**In every test** the runner looks whether the kernel stayed within its reserve.
+In the test build only, the heap compares what is free with what is set aside
+for cells each time it grows, and a test that saw less free fails. What a test
+takes by hand of the reserve and of cells' frames is the test's, not the
+kernel's, and does not count until it is given back.
+
 ## D8. The cell's own part counts once
 
 Of what an operation sets aside, the cell's own part counts once. What a limit
