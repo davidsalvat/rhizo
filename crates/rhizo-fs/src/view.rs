@@ -1561,7 +1561,9 @@ impl Tables {
         let free = self.inodes.iter().filter(|i| i.is_none()).count()
             + INODES_MAX.saturating_sub(self.inodes.len());
         let held = File::held_among(&view.0, self.account);
-        if free < view.0.len() || self.used + held.blocks > DATA_MAX / BLOCK as u64 {
+        if free < view.0.len()
+            || self.used + self.apart + held.blocks + held.apart > DATA_MAX / BLOCK as u64
+        {
             return Err(Error::NoSpace);
         }
         self.may_change(&[dir])?;
@@ -1746,7 +1748,7 @@ impl Tables {
             let held = tree.new_desc(Target::Inode(n), 0);
             follow.push((None, tree.new_fd(held, 0, false)?));
         }
-        let gaps = self.gaps;
+        let holes = self.holes;
         // The subtree leaves this tree; its root stays, empty, as the
         // mount point.
         for &ino in &moved[1..] {
@@ -1756,7 +1758,7 @@ impl Tables {
             self.targets -= links::target_of(&self.inode(ino).node);
             self.empty(ino);
         }
-        tree.gaps = gaps - self.gaps;
+        (tree.gaps, tree.holes) = (tree.holes - (holes - self.holes), holes - self.holes);
         if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
             let names = names_of(entries);
             entries.clear();

@@ -60,11 +60,12 @@ impl core::ops::DerefMut for Content {
 /// Blocks and holes of files: what [`File::held`] finds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Sum {
+    /// Blocks the account asked about counts.
     pub(crate) blocks: u64,
+    /// Those another one counts, or none.
+    pub(crate) apart: u64,
     /// Slots of the block lists without a block.
     pub(crate) holes: u64,
-    /// How many of the blocks another account counts, or none.
-    pub(crate) apart: u64,
 }
 
 impl core::ops::AddAssign for Sum {
@@ -96,23 +97,37 @@ impl Tables {
     /// Lets go of the files `sum` is of.
     pub(crate) fn let_go(&mut self, sum: Sum) {
         self.used -= sum.blocks;
-        self.holes -= sum.holes;
         self.apart -= sum.apart;
-        // Those the cell counts go first.
-        self.gaps = self.gaps.min(self.holes);
+        self.drop_holes(sum.holes);
+    }
+
+    /// `holes` fewer: those the cell counts go first.
+    #[inline(always)]
+    pub(crate) fn drop_holes(&mut self, holes: u64) {
+        let counted = holes.min(self.holes);
+        self.holes -= counted;
+        self.gaps -= holes - counted;
+    }
+
+    /// The cell counts `blocks` of those it did not.
+    #[inline(always)]
+    pub(crate) fn take_blocks(&mut self, blocks: u64) {
+        self.apart -= blocks;
+        self.used += blocks;
     }
 
     /// From now on the cell counts none of the blocks it has, until it writes
     /// to them.
     pub(crate) fn count_none(&mut self) {
         self.account = Account::new();
-        (self.apart, self.gaps) = (self.used, self.holes);
+        self.apart += core::mem::take(&mut self.used);
+        self.gaps += core::mem::take(&mut self.holes);
     }
 
     /// Bytes of the blocks and the holes the cell counts.
     #[inline(always)]
     pub(crate) fn blocks_charged(&self) -> u64 {
-        (self.used - self.apart) * BLOCK_COST + (self.holes - self.gaps) * SLOT_COST
+        self.used * BLOCK as u64 + (self.used + self.holes) * SLOT_COST
     }
 
     /// [`charged`](Self::charged) and the blocks and holes others count.
@@ -166,17 +181,17 @@ impl Fs {
     /// What the cell has not counted, for its files once decoded; `None` if
     /// it counts all it has.
     pub fn uncounted_data(&self) -> Option<Box<Uncounted>> {
-        let holes = match self.counts() {
-            true => self.tables.gaps,
-            false => self.tables.holes,
+        let t = &self.tables;
+        let (blocks, holes) = match self.counts() {
+            true => (t.apart, t.gaps),
+            false => (t.apart + t.used, t.gaps + t.holes),
         };
-        let counts_all = self.counts() && self.tables.apart == 0;
         // Its volumes are asked only by the look at each block.
-        if holes == 0 && self.tables.views.is_none() && (self.tables.used == 0 || counts_all) {
+        if blocks + holes == 0 && t.views.is_none() {
             return None;
         }
         let (mut blocks, mut n) = (Vec::new(), 0);
-        self.tables.encoded_files(&mut |file, account| {
+        t.encoded_files(&mut |file, account| {
             for block in file.blocks.iter().flatten() {
                 if n % 64 == 0 {
                     blocks.push(0);
@@ -197,6 +212,7 @@ impl Fs {
         }
         let t = &mut **self;
         t.gaps = uncounted.holes.min(t.holes);
+        t.holes -= t.gaps;
         let mut bits =
             (uncounted.blocks.iter()).flat_map(|w| (0..64).map(move |i| w >> i & 1 != 0));
         for record in t.inodes.iter_mut().flatten() {
@@ -206,7 +222,9 @@ impl Fs {
             let held = f.held(t.account);
             // One it shares with the files cells start with it does not count.
             let Some(Node::File(f)) = Arc::get_mut(record).map(|r| &mut r.node) else {
-                bits.by_ref().take(held.blocks as usize).for_each(drop);
+                bits.by_ref()
+                    .take((held.blocks + held.apart) as usize)
+                    .for_each(drop);
                 continue;
             };
             for block in f.blocks.iter_mut().flatten() {
@@ -216,6 +234,7 @@ impl Fs {
                     block.account = Account::NONE;
                     f.by = Account::NONE;
                     t.apart += 1;
+                    t.used -= 1;
                 }
             }
         }

@@ -118,7 +118,7 @@ impl Tables {
                     };
                 }
                 // If no hole it counts is left, its slot counts now.
-                Some(None) if self.gaps == self.holes => BLOCK_COST,
+                Some(None) if self.holes == 0 => BLOCK_COST,
                 Some(None) => BLOCK as u64,
                 None => BLOCK as u64 + (b + 1 - file.blocks.len()) as u64 * SLOT_COST,
             },
@@ -180,7 +180,7 @@ impl Tables {
             return Ok(Some(0));
         }
         let new = index::get(&file.blocks, b).is_none_or(Option::is_none);
-        if new && self.used >= DATA_MAX / BLOCK as u64 {
+        if new && self.used + self.apart >= DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
         self.may_grow(ino, b)?;
@@ -209,19 +209,18 @@ impl Tables {
                 file.cut(slots, account);
             }
             self.copied += copied;
-            self.apart -= taken;
+            self.take_blocks(taken);
             return Ok(None);
         }
         file.size = file.size.max(end);
         file.public = false;
         self.copied += copied;
-        self.apart -= taken;
+        self.take_blocks(taken);
         if new {
             self.used += 1;
             // The block fills a hole, or ends the list after new ones.
             self.holes += (b + 1).max(slots) as u64 - slots as u64;
-            self.holes -= 1;
-            self.gaps = self.gaps.min(self.holes);
+            self.drop_holes(1);
         }
         Ok(Some(n))
     }
@@ -354,7 +353,7 @@ impl Tables {
         file.size = size;
         file.public = false;
         self.let_go(gone);
-        self.apart -= taken;
+        self.take_blocks(taken);
         self.kept += kept;
         self.copied += copied;
         Ok(())
@@ -526,9 +525,9 @@ impl Tables {
             let kept = file.held(self.account);
             let own = |b: &&Shared| !self.others_hold(ino, b);
             let alone = file.blocks.iter().flatten().filter(own).count() as u64;
-            let slots = (kept.blocks + kept.holes) * SLOT_COST;
-            held = (kept.blocks - kept.apart) * BLOCK_COST;
-            held += kept.holes.saturating_sub(self.gaps) * SLOT_COST;
+            let slots = (kept.blocks + kept.apart + kept.holes) * SLOT_COST;
+            held = kept.blocks * BLOCK_COST;
+            held += kept.holes.min(self.holes) * SLOT_COST;
             freed = alone * block + slots;
         }
         let new = names + blocks * (block + SLOT_COST);
@@ -564,6 +563,6 @@ impl Tables {
     /// Bytes of file data this cell holds, blocks it shares with a fork
     /// included (what [`DATA_MAX`] limits).
     pub fn data_bytes(&self) -> u64 {
-        self.used * BLOCK as u64
+        (self.used + self.apart) * BLOCK as u64
     }
 }

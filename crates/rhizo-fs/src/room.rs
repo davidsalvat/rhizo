@@ -159,7 +159,7 @@ impl Tables {
     /// Blocks of file data the cell counts, without its volumes', shared ones
     /// included.
     pub fn blocks(&self) -> u64 {
-        self.used - self.apart
+        self.used
     }
 
     /// Descriptors open.
@@ -207,7 +207,7 @@ pub(super) fn held_by_others(record: &Arc<Inode>, account: Account) -> u64 {
     match &record.node {
         Node::File(f) if Arc::strong_count(record) > 1 => {
             let held = f.held(account);
-            held.blocks - held.apart
+            held.blocks
         }
         Node::File(f) => (f.blocks.iter().flatten())
             .filter(|b| b.account() == account && held_elsewhere(b))

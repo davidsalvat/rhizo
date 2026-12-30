@@ -252,7 +252,7 @@ impl Tables {
             if block.account() != account {
                 let copied = counted::take_over(block, account);
                 f.count_by(account);
-                self.apart -= 1;
+                self.take_blocks(1);
                 return copied;
             }
             to_change(block, &mut copied);

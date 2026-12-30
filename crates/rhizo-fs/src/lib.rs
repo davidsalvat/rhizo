@@ -229,7 +229,7 @@ fn leave_record(record: Arc<Inode>, account: Account) -> u64 {
     };
     let held = f.held(account);
     match Arc::into_inner(record).map(|i| i.node) {
-        None => held.blocks - held.apart,
+        None => held.blocks,
         Some(Node::File(f)) => (f.blocks.into_iter().flatten())
             .map(|b| u64::from(b.account() == account) & u64::from(leave(b)))
             .sum(),
@@ -465,16 +465,17 @@ impl File {
 
     /// Its blocks and holes, for tables of `account`.
     fn held(&self, account: Account) -> Sum {
-        let blocks = self.blocks.iter().filter(|b| b.is_some()).count() as u64;
-        let others = |b: &&Shared| b.account() != account;
+        let all = self.blocks.iter().filter(|b| b.is_some()).count() as u64;
+        let ours = |b: &&Shared| b.account() == account;
+        let blocks = match self.by {
+            by if by == account => all,
+            Account::NONE => self.blocks.iter().flatten().filter(ours).count() as u64,
+            _ => 0,
+        };
         Sum {
             blocks,
-            holes: self.blocks.len() as u64 - blocks,
-            apart: match self.by {
-                by if by == account => 0,
-                Account::NONE => self.blocks.iter().flatten().filter(others).count() as u64,
-                _ => blocks,
-            },
+            apart: all - blocks,
+            holes: self.blocks.len() as u64 - all,
         }
     }
 
@@ -509,13 +510,11 @@ impl File {
                 break;
             }
             match self.blocks.pop().flatten() {
-                Some(b) => {
+                Some(b) if b.account() == account => {
                     sum.blocks += 1;
-                    match b.account() == account {
-                        true => kept += u64::from(leave(b)),
-                        false => sum.apart += 1,
-                    }
+                    kept += u64::from(leave(b));
                 }
+                Some(_) => sum.apart += 1,
                 None => sum.holes += 1,
             }
         }
@@ -729,9 +728,9 @@ pub struct Tables {
     holes: u64,
     /// Who counts the blocks the cell writes (module `counted`).
     account: Account,
-    /// How many of the blocks held another account counts, or none.
+    /// Blocks held besides that another account counts, or none.
     apart: u64,
-    /// How many of the holes the cell does not count: it got them so.
+    /// Holes held besides that the cell does not count: it got them so.
     gaps: u64,
     /// File blocks dropped so far that other files held ([`Tables::kept`]).
     kept: u64,

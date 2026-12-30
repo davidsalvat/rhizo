@@ -199,7 +199,7 @@ fn limited(live: &Live) -> bool {
 /// what they gave back that others hold, which freed nothing (as a call of
 /// the cell counts it, design D3 of `finite-default-limits`).
 fn holds(live: &Live) -> u64 {
-    rhizo_abi::files_hold(&live.fs) + kept(live)
+    live.fs.charged() + rhizo_abi::queues_hold(&live.fs) + kept(live)
 }
 
 fn kept(live: &Live) -> u64 {

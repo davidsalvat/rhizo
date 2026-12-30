@@ -987,16 +987,12 @@ impl Tables {
         }
         let (held, names) = match whole {
             Some(b) => {
-                let (blocks, holes) = (b.fs.used, b.fs.holes);
-                let apart = blocks;
-                (
-                    Sum {
-                        blocks,
-                        holes,
-                        apart,
-                    },
-                    b.fs.names,
-                )
+                let held = Sum {
+                    blocks: 0,
+                    apart: b.fs.used + b.fs.apart,
+                    holes: b.fs.holes + b.fs.gaps,
+                };
+                (held, b.fs.names)
             }
             None => (
                 File::held_among(inodes.iter().flatten(), account),
@@ -1101,7 +1097,7 @@ impl Tables {
             || (self.own.cwd != dev::DEV && self.links(self.own.cwd) != 1)
             || self.rhizo.is_some_and(|r| self.links(r) != 1)
             || self.own.fds.len() > FD_MAX
-            || self.used > DATA_MAX / BLOCK as u64
+            || self.used + self.apart > DATA_MAX / BLOCK as u64
         {
             return false;
         }
