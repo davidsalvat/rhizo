@@ -1,9 +1,10 @@
 // A pretend `rhizo web`, to work on the page with no VM, no model and no
-// Rust: `bun run dev`. It plays a recording of what the real one sends.
-// No part of it is in `rhizo`.
+// Rust: `bun run dev [RECORDING]`. It plays a recording of what the real one
+// sends, and answers each message with the same words. No part of it is in
+// `rhizo`.
 
 import page from "../index.html";
-import type { Event } from "../src/server.ts";
+import type { Event, Said, Task } from "../src/server.ts";
 
 /** A line of a recording: an event, and how long after the one before. */
 type Step = { after: number; event: Event };
@@ -16,42 +17,135 @@ export async function recording(name: string): Promise<Step[]> {
     .map((line) => JSON.parse(line) as Step);
 }
 
-/** Serves the page and plays `steps` to whoever opens it. */
-export function serve(steps: Step[], port: number) {
-  const token = "pretend";
-  let secret = "pretend";
-  return Bun.serve({
-    port,
-    hostname: "127.0.0.1",
-    development: { hmr: true },
-    routes: {
-      "/": page,
-      "/enter": {
-        async POST(request) {
-          const asked = (await request.json()) as { secret: string };
-          if (!secret || asked.secret !== secret) return new Response(null, { status: 403 });
-          secret = "";
-          return Response.json({ token });
+export class Pretend {
+  readonly token = "pretend";
+  private secret = "pretend";
+  private tasks = new Map<number, Task>();
+  private said: Said[] = [];
+  private listeners = new Set<(event: Event) => void>();
+  private n = 0;
+  /** How long an agent takes for each part of its answer, in milliseconds. */
+  slow = 700;
+  /** Whether requests for a conversation get no answer yet. */
+  held?: Promise<void>;
+  /** Whether every request fails. */
+  down = false;
+
+  /** Something happens. */
+  tell(event: Event) {
+    if ("tasks" in event) this.tasks = new Map(event.tasks.map((t) => [t.id, t]));
+    else if ("task" in event) this.tasks.set(event.task.id, event.task);
+    else {
+      const { said } = event;
+      this.n = Math.max(this.n, said.n);
+      this.said = [...this.said.filter((s) => s.n !== said.was), said];
+    }
+    for (const listener of this.listeners) listener(event);
+  }
+
+  async play(steps: Step[]) {
+    for (const { after, event } of steps) {
+      if (after) await Bun.sleep(after);
+      this.tell(event);
+    }
+  }
+
+  private says(task: number, kind: Said["kind"], text: string, more?: Partial<Said>): number {
+    this.tell({ said: { task, n: this.n + 1, kind, text, ...more } });
+    return this.n;
+  }
+
+  private stands(id: number, change: Partial<Task>) {
+    const none: Task = { id, name: "", state: "idle", busy_ms: null, answer: 0, cut: false };
+    this.tell({ task: { ...none, ...this.tasks.get(id), ...change } });
+  }
+
+  private async answer(task: number, text: string, was: number) {
+    this.says(task, "you", text, { was });
+    this.stands(task, { state: "working", busy_ms: 0 });
+    await Bun.sleep(this.slow);
+    this.says(task, "text", "This is a pretend answer: there is no agent.");
+    await Bun.sleep(this.slow);
+    const [agent_ns, model_ns] = [2.02e9, 2e9];
+    const answer = this.says(task, "turn", "", { total_ns: 2.05e9, model_ns, agent_ns });
+    this.stands(task, { state: "idle", busy_ms: null, answer });
+  }
+
+  private command(asked: { do: string; task?: number; text: string }): Response {
+    let id = asked.task ?? 0;
+    if (asked.do === "new") {
+      id = this.tasks.size + 1;
+      this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
+    }
+    const n = this.says(id, "waiting", asked.text);
+    void this.answer(id, asked.text, n);
+    return Response.json(asked.do === "new" ? { task: id } : { n });
+  }
+
+  private events(over: AbortSignal): Response {
+    const { listeners, tasks } = this;
+    const body = new ReadableStream<Uint8Array>({
+      start(to) {
+        const line = (event?: Event) =>
+          to.enqueue(new TextEncoder().encode(`${event ? JSON.stringify(event) : ""}\n`));
+        line({ fresh: true, tasks: [...tasks.values()] });
+        listeners.add(line);
+        const pulse = setInterval(line, 1000);
+        over.addEventListener("abort", () => {
+          clearInterval(pulse);
+          listeners.delete(line);
+          to.close();
+        });
+      },
+    });
+    return new Response(body);
+  }
+
+  /** How many pages hear what happens. */
+  get heard(): number {
+    return this.listeners.size;
+  }
+
+  serve(port: number) {
+    const mine = async (request: Request, does: () => Response | Promise<Response>) => {
+      if (this.down) return new Response(null, { status: 500 });
+      const known = request.headers.get("X-Rhizo-Token") === this.token;
+      return known ? does() : new Response(null, { status: 403 });
+    };
+    return Bun.serve({
+      port,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      development: { hmr: true },
+      routes: {
+        "/": page,
+        "/enter": {
+          POST: async (request) => {
+            const asked = (await request.json()) as { secret: string };
+            if (!this.secret || asked.secret !== this.secret)
+              return new Response(null, { status: 403 });
+            this.secret = "";
+            return Response.json({ token: this.token });
+          },
+        },
+        "/events": (request) => mine(request, () => this.events(request.signal)),
+        "/task": (request) =>
+          mine(request, async () => {
+            await this.held;
+            const id = Number(new URL(request.url).searchParams.get("id"));
+            return Response.json({ said: this.said.filter((s) => s.task === id) });
+          }),
+        "/do": {
+          POST: (request) =>
+            mine(request, async () => this.command((await request.json()) as never)),
         },
       },
-      "/events": (request) => {
-        if (request.headers.get("X-Rhizo-Token") !== token)
-          return new Response(null, { status: 403 });
-        async function* play() {
-          for (const { after, event } of steps) {
-            await Bun.sleep(after);
-            yield `${JSON.stringify(event)}\n`;
-          }
-          // The real one goes on until one of the two leaves.
-          await new Promise((end) => request.signal.addEventListener("abort", end));
-        }
-        return new Response(play() as unknown as BodyInit);
-      },
-    },
-  });
+    });
+  }
 }
 
 if (import.meta.main) {
-  const server = serve(await recording(process.argv[2] ?? "twenty-tasks"), 7447);
-  console.log(`${server.url}#pretend`);
+  const pretend = new Pretend();
+  console.log(`${pretend.serve(7447).url}#pretend`);
+  await pretend.play(await recording(process.argv[2] ?? "conversation"));
 }
