@@ -146,7 +146,7 @@ impl Lent {
 /// Which inodes, and then which objects, a cell got from a template or shares
 /// with one, a bit each, until it copies them: what it counts then counts
 /// until it ends (change `count-until-the-end`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Inherited {
     bits: Vec<u64>,
     inodes: usize,
@@ -155,20 +155,21 @@ pub(crate) struct Inherited {
 impl Inherited {
     /// Bytes it takes for all of `t`.
     fn size(t: &Tables) -> u64 {
-        ((t.inodes.len() + t.objects.len()).div_ceil(64) * size_of::<u64>()) as u64
+        let words = (t.inodes.len() + t.objects.len()).div_ceil(64);
+        (size_of::<Self>() + words * size_of::<u64>()) as u64
     }
 
-    fn all(t: &Tables) -> Self {
+    fn all(t: &Tables) -> Option<Box<Self>> {
         let (inodes, all) = (t.inodes.len(), t.inodes.len() + t.objects.len());
         let mut bits = alloc::vec![u64::MAX; all.div_ceil(64)];
         if let Some(last) = bits.last_mut() {
             *last >>= (64 - all % 64) % 64;
         }
-        Self { bits, inodes }
+        Some(Box::new(Self { bits, inodes }))
     }
 
     /// What others hold of `t`.
-    fn held(t: &Tables) -> Self {
+    fn held(t: &Tables) -> Option<Box<Self>> {
         fn shared<T>(slot: &Option<Arc<T>>) -> bool {
             slot.as_ref()
                 .is_some_and(|held| Arc::strong_count(held) > 1)
@@ -179,7 +180,7 @@ impl Inherited {
         for (at, held) in held.chain(t.objects.iter().map(shared)).enumerate() {
             bits[at / 64] |= u64::from(held) << (at % 64);
         }
-        Self { bits, inodes }
+        Some(Box::new(Self { bits, inodes }))
     }
 
     /// Whether `held` was one of them, which it is no more.
@@ -352,17 +353,15 @@ impl Fs {
     /// Bytes [`own`](Self::own) copies, 0 if nothing shares the tables now,
     /// and bytes of tables this cell has not counted against its memory.
     pub fn own_cost(&self) -> (u64, u64) {
-        let was = self.tables.size();
-        let size = match self.shared.get() & INHERITS {
-            0 => was,
-            _ => {
-                was - size_of_val(&self.tables.inherited.bits[..]) as u64
-                    + Inherited::size(&self.tables)
-            }
-        };
+        let mut size = self.tables.size();
+        let mut bits = 0;
+        if self.shared.get() & INHERITS != 0 {
+            bits = Inherited::size(&self.tables);
+            size = size - self.tables.inherited_bytes() + bits;
+        }
         let copied = match holders(&self.tables) {
-            Holders::Us => size.saturating_sub(was),
-            Holders::Lender => size_of::<Tables>() as u64 + COUNTS + size.saturating_sub(was),
+            Holders::Us => bits,
+            Holders::Lender => size_of::<Tables>() as u64 + COUNTS + bits,
             Holders::Others => size + self.tables.volumes_cost(),
         };
         (copied, size.saturating_sub(self.own_bytes()))
@@ -553,7 +552,10 @@ impl Fs {
             let now = self.tables.weak(*held);
             let copied = now.is_none_or(|now| now.as_ptr().cast::<()>() != old.as_ptr().cast());
             let still = old.strong_count() > 0;
-            if copied && Arc::make_mut(&mut self.tables).inherited.take(*held) {
+            if copied
+                && self.tables.inherited.is_some()
+                && Arc::make_mut(&mut self.tables).was_inherited(*held)
+            {
                 let counted = lent.remove(at);
                 lent.bytes += counted;
             } else if copied && still {
@@ -999,8 +1001,18 @@ impl Tables {
     /// not get, unless the operation under way copied it and counts it yet.
     pub(crate) fn is_new(&mut self, held: Held) {
         if self.sharing.iter().all(|&(at, _)| at != held) {
-            self.inherited.take(held);
+            self.was_inherited(held);
         }
+    }
+
+    /// Whether the cell got `held` from a template; it is its own now.
+    fn was_inherited(&mut self, held: Held) -> bool {
+        (self.inherited.as_mut()).is_some_and(|inherited| inherited.take(held))
+    }
+
+    fn inherited_bytes(&self) -> u64 {
+        let bytes = |i: &Inherited| size_of_val(i) + size_of_val(&i.bits[..]);
+        self.inherited.as_deref().map_or(0, bytes) as u64
     }
 
     /// Bytes [`Fs::inherit_held`] takes, and [`Fs::own`] for a copy of a
@@ -1023,7 +1035,7 @@ impl Tables {
             + size_of_val(&self.objects[..])) as u64
             + self.place_bytes
             + size_of_val(&self.locks[..]) as u64
-            + size_of_val(&self.inherited.bits[..]) as u64
+            + self.inherited_bytes()
             + self.views().map_or(0, view::Views::size)
     }
 }

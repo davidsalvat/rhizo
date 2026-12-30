@@ -1015,7 +1015,7 @@ impl Tables {
             room: u64::MAX,
             copies: Default::default(),
             sharing: Vec::new(),
-            inherited: Default::default(),
+            inherited: None,
         })
     }
 
