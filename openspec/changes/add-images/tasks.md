@@ -34,8 +34,8 @@ Not before section 3 is in: until then the cells of one image share `AT_RANDOM` 
 
 - [x] 4.1 Names, the token service, manifests and layers over verified TLS, redirects without credentials, the pin and `rhizo image pull` and `ls`. Verify: host tests against a fake registry that redirects, moves a tag and sends a wrong layer.
 - [x] 4.2 The reader in a confined child (D4). Verify: the proxy's confinement tests, for this child.
-- [ ] 4.3 `rhizo registry login` (D5). Verify: the fake registry sees the credential, and no other host, log or snapshot does.
+- [x] 4.3 `rhizo registry login` (D5). Verify: the fake registry sees the credential, and no other host, log or snapshot does.
 
 ## 5. After `add-cell-processes`
 
-- [ ] 5.1 Entrypoints that are shell scripts, and the images of D8. Verify: `node:22-slim` and `redis:8-alpine` start as they are.
+- [ ] 5.1 Entrypoints that are shell scripts, and the images of D8. Verify: `node:22-slim` and `redis:8-alpine` start as they are. Waits for `add-cell-processes` 6.1, 6.2 and 7.1, all of it: the entrypoint of `node:22-slim` stops at its line 7, a command substitution ("Cannot fork"), that of `redis:8-alpine` at its line 98 ("can't fork: Function not implemented"), both on x86_64 with the script given to `sh`. Until then `--entrypoint node` and `--entrypoint redis-server` run both: `node` evaluated an expression and talked to itself over TCP, `redis-server` came to accept connections, though no client was tried. What is left once there are processes: `run --image` no longer refuses such an entrypoint when it is given `--procs`.

@@ -2,7 +2,8 @@
 //! distribution protocol: kept as a saved image, which is then read as any
 //! other. What a registry sends is used only by the digest it was asked by.
 
-use super::name::{At, Name};
+use super::login::Credential;
+use super::name::{At, host};
 use super::saved::{
     Document, FILE_MAX, Hashed, Holds, INDEXES_MAX, JSON_MAX, Names, Part, Sum, for_arch, gzip,
     json, start,
@@ -27,12 +28,16 @@ const HOPS_MAX: usize = 5;
 const DOCUMENT: Duration = Duration::from_secs(60);
 const LAYER: Duration = Duration::from_secs(1800);
 
-/// The repository of an image, and the token it gave.
+/// A repository, and what its registry takes.
 pub struct Registry<'a> {
     agent: ureq::Agent,
-    name: &'a Name,
+    path: &'a str,
     base: String,
-    token: Option<String>,
+    /// What it was given for, by the operator.
+    login: Option<Credential>,
+    /// The `Authorization` of the requests to it: its token or, if it has no
+    /// token service, the login.
+    authorization: Option<String>,
 }
 
 /// An image whose documents were read and have their digests.
@@ -59,18 +64,33 @@ impl Found {
 }
 
 impl<'a> Registry<'a> {
-    pub fn new(agent: ureq::Agent, name: &'a Name) -> Self {
+    pub fn new(
+        agent: ureq::Agent,
+        registry: &str,
+        path: &'a str,
+        login: Option<Credential>,
+    ) -> Self {
         Self {
             agent,
-            name,
-            base: format!("https://{}", name.host()),
-            token: None,
+            path,
+            base: format!("https://{}", host(registry)),
+            login,
+            authorization: None,
         }
     }
 
-    /// The image of its name for `arch`, its layers not fetched yet.
-    pub fn find(&mut self, arch: &str) -> Result<Found, String> {
-        let (tag, mut digest) = match &self.name.at {
+    /// Whether it takes the login.
+    pub fn check(&mut self) -> Result<(), String> {
+        self.fetch("/v2/", "*/*", DOCUMENT)?;
+        match self.authorization {
+            Some(_) => Ok(()),
+            None => Err("answers everybody: it needs no login".into()),
+        }
+    }
+
+    /// The image `at` for `arch`, its layers not fetched yet.
+    pub fn find(&mut self, at: &At, arch: &str) -> Result<Found, String> {
+        let (tag, mut digest) = match at {
             At::Tag(tag) => (tag.clone(), None),
             At::Digest(digest) => (digest.to_string(), Some(*digest)),
         };
@@ -133,9 +153,19 @@ impl<'a> Registry<'a> {
         out.write_all(&[0; 2 * tar::BLOCK]).map_err(full)
     }
 
-    /// `what` of the repository, with a token if it asks for one.
+    /// `what` of the repository.
     fn get(&mut self, what: &str, accept: &str, limit: Duration) -> Result<Response<Body>, String> {
-        let url = format!("{}/v2/{}/{what}", self.base, self.name.path);
+        self.fetch(&format!("/v2/{}/{what}", self.path), accept, limit)
+    }
+
+    /// `path` of the registry, with a token or the login if it asks for one.
+    fn fetch(
+        &mut self,
+        path: &str,
+        accept: &str,
+        limit: Duration,
+    ) -> Result<Response<Body>, String> {
+        let url = format!("{}{path}", self.base);
         for asked in [false, true] {
             let (response, own) = self.follow(&url, accept, limit)?;
             match response.status().as_u16() {
@@ -143,9 +173,15 @@ impl<'a> Registry<'a> {
                 401 if own && !asked => {
                     let wants = response.headers().get("www-authenticate");
                     let wants = wants.and_then(|w| w.to_str().ok()).unwrap_or_default();
-                    self.token = Some(self.ask(wants)?);
+                    self.authorization = Some(self.ask(wants)?);
                 }
-                401 | 403 => return Err("is not there, or not for everybody".into()),
+                401 | 403 if self.login.is_some() => {
+                    return Err("is not there, or not for this login".into());
+                }
+                401 | 403 => {
+                    let why = "is not there, or not for everybody: `rhizo registry login`";
+                    return Err(why.into());
+                }
                 404 => return Err("is not there".into()),
                 429 => return Err("its registry answers no more for now: too many pulls".into()),
                 status => return Err(format!("its registry answered {status}")),
@@ -155,7 +191,8 @@ impl<'a> Registry<'a> {
     }
 
     /// GETs `url`, sent on to other hosts if the registry says so; whether it
-    /// was the registry that answered. The token goes to the registry alone.
+    /// was the registry that answered. What the registry takes goes to it
+    /// alone.
     fn follow(
         &self,
         url: &str,
@@ -169,8 +206,8 @@ impl<'a> Registry<'a> {
             let host = origin(&at).ok_or("was sent on to what is no https:// address")?;
             let own = Some(&host) == home.as_ref();
             let mut request = self.agent.get(&at).header("Accept", accept);
-            if let Some(token) = self.token.as_ref().filter(|_| own) {
-                request = request.header("Authorization", format!("Bearer {token}"));
+            if let Some(value) = self.authorization.as_ref().filter(|_| own) {
+                request = request.header("Authorization", value);
             }
             let request = request.config().timeout_global(Some(limit)).build();
             let response = request.call().map_err(|e| failed(&host, &e))?;
@@ -184,21 +221,30 @@ impl<'a> Registry<'a> {
         Err("was sent on too often".into())
     }
 
-    /// A token to pull with, of the service that `wants` names, which is told
-    /// no secret and not followed elsewhere.
+    /// What the registry takes, which says that it `wants` it: the login, or a
+    /// token of the service it names. That is told the login, if there is one,
+    /// and not followed elsewhere.
     fn ask(&self, wants: &str) -> Result<String, String> {
-        let wants = wants
-            .get(..7)
-            .filter(|w| w.eq_ignore_ascii_case("bearer "))
-            .and(wants.get(7..));
-        let wants = wants.ok_or("is not for everybody")?;
+        let basic = self.login.as_ref().map(Credential::basic);
+        let (scheme, wants) = wants.split_once(' ').unwrap_or((wants, ""));
+        if scheme.eq_ignore_ascii_case("basic") {
+            return basic.ok_or_else(|| "is not for everybody: `rhizo registry login`".into());
+        }
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err("is not for everybody".into());
+        }
         let realm = value(wants, "realm").unwrap_or_default();
         let host = origin(realm).ok_or("its token service has no https:// address")?;
         let mut request = self.agent.get(realm);
         if let Some(service) = value(wants, "service") {
             request = request.query("service", service);
         }
-        let request = request.query("scope", format!("repository:{}:pull", self.name.path));
+        if !self.path.is_empty() {
+            request = request.query("scope", format!("repository:{}:pull", self.path));
+        }
+        if let Some(basic) = basic {
+            request = request.header("Authorization", basic);
+        }
         let request = request.config().timeout_global(Some(DOCUMENT)).build();
         let response = request.call().map_err(|e| failed(&host, &e))?;
         if response.status() != 200 {
@@ -210,7 +256,8 @@ impl<'a> Registry<'a> {
         let token: Token = serde_json::from_slice(&bytes).map_err(|_| "got no token")?;
         let token = token.token.or(token.access_token);
         let fits = |t: &String| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic());
-        token.filter(fits).ok_or_else(|| "got no token".into())
+        let token = token.filter(fits).ok_or("got no token")?;
+        Ok(format!("Bearer {token}"))
     }
 }
 

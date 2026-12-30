@@ -493,17 +493,26 @@ own cell. `USER` in an image protects a shared kernel, which is not how cells
 are kept apart.
 
 **Credentials** (phase 4): anonymous first. The token service named by the
-registry must be HTTPS and is asked with no secret. Private registries come
-with `rhizo registry login`, a file of the state directory with mode 0600,
-read by the parent of D4's child, never by the child. `~/.docker/config.json`
-is not read: it can name programs to run.
+registry must be HTTPS and, without a login, is asked with no secret. `rhizo
+registry login` keeps a user and a password or token once the registry takes
+them, in `registries.json` of the state directory, mode 0600, as they are:
+whoever can read it as the operator can also use what the operator logs in to.
+They are read by the parent of D4's child, never by the child. They go to the
+registry they were given for and to the token service it names over verified
+TLS, which can be another host, as Docker's is; to no host either sends on to.
+`~/.docker/config.json` is not read: it can name programs to run.
+
+A registry may send the host on to any `https://` address, and name any as its
+token service, those of the operator's own network included. The host then
+asks there with a verified certificate and without a credential of anyone
+else's. Of what comes back it uses a part only if it has the digest asked for,
+and a token only as one to show that same registry.
 
 **Names** (phase 4). `run --image` takes a file at that path first, then an
 image pulled by that name; it fetches nothing itself. Names are read as
 `docker pull` reads them: without a registry they are Docker's, without a tag
-`latest`. `rhizo image pull` fetches what the
-name stands for now and keeps it in `<state>/images/` as an OCI layout in a tar
-archive, under the digest the name stood for, so one reader serves both ways
+`latest`. `rhizo image pull` fetches what the name stands for now and keeps it
+in `<state>/images/` as an OCI layout in a tar archive, under the digest the name stood for, so one reader serves both ways
 in. `pins.json` beside it says which digest each name is; only `pull` changes
 it, and an image no name stands for any more is removed. Every part is asked
 for by its digest and refused if it is another, and the archive takes its name
