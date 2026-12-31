@@ -126,6 +126,8 @@ struct Task {
     bare: bool,
     /// It was made from a sheet: it only prints, and nobody writes to it.
     made: bool,
+    /// One that is an agent, which is written to as any other.
+    talks: bool,
     /// Its agent only proposes cells.
     designer: Option<Designer>,
     /// The group its agent proposes them for, if any.
@@ -230,7 +232,7 @@ impl Task {
             summary["designer"] = json!(true);
             summary["group"] = json!(self.group);
         }
-        if self.made {
+        if self.made && !self.talks {
             summary["made"] = json!(true);
         }
         if let Some(model) = &self.model {
@@ -317,7 +319,11 @@ impl Tasks {
     /// an error while one of the first is answering.
     pub fn users(&self, model: &str) -> Result<Vec<Value>, String> {
         let mut users = Vec::new();
-        for task in self.tasks.iter().filter(|t| !t.ended && !t.made) {
+        for task in self
+            .tasks
+            .iter()
+            .filter(|t| !t.ended && (!t.made || t.talks))
+        {
             let known = task.model.as_deref();
             // How Ollama lists a name without a tag.
             let is = |m: &str| m == model || model.strip_suffix(":latest") == Some(m);
@@ -501,10 +507,11 @@ impl Tasks {
         self.open(&format!("Cell {cell}"), Some(cell), now)
     }
 
-    /// A task on a cell being made from the sheet `name`.
-    pub fn make(&mut self, name: &str, now: Instant) -> Result<u32, String> {
+    /// A task on a cell being made from the sheet `name`: an agent if it
+    /// `talks`.
+    pub fn make(&mut self, name: &str, talks: bool, now: Instant) -> Result<u32, String> {
         let id = self.open(name, None, now)?;
-        self.at(id).made = true;
+        (self.at(id).made, self.at(id).talks) = (true, talks);
         self.tell(id, now);
         Ok(id)
     }
@@ -532,6 +539,7 @@ impl Tasks {
             cell,
             bare: false,
             made: false,
+            talks: false,
             designer: None,
             group: None,
             model: None,
@@ -613,7 +621,7 @@ impl Tasks {
         if task.ended {
             return Err("its agent has ended".into());
         }
-        if task.made {
+        if task.made && !task.talks {
             return Err("it is no agent: nothing reads what is written to it".into());
         }
         if task.waiting.len() == MAX_WAITING {
@@ -789,6 +797,11 @@ impl Tasks {
         task.size += text.len();
         self.size += text.len();
         self.fit(id, now);
+    }
+
+    /// Whether the cell of task `id` is suspended.
+    pub fn is_suspended(&mut self, id: u32) -> bool {
+        self.find(id).is_some_and(|t| t.suspended)
     }
 
     /// `cell` was suspended, or runs again.

@@ -15,6 +15,7 @@ there is works.
 
 - [x] 2.1 The card and the form (D7), for the sessions there are: all of this computer. That a network session gets 403 is checked with the task that brings them (5.x of `add-web-chat`). Verify: a host test that an answer with another digest makes nothing; the browser test with a hostile cell puts marks, markup and characters that reorder text in the purpose and in the agent's words, and the card's figures stay those of the sheet.
 - [ ] 2.2 Files over 1 MiB, in parts. Tell the coordinator before starting: a protocol version. Verify: decoding tests; an in-kernel test of a cell that ends between parts and of no memory for one.
+- [x] 2.3 `[model]`: an agent to talk to, with its model and its skills, by `rhizo create`, on the page and within the rules of a group (D2, D5). Verify: host tests of what is refused beside it, of a server on another computer and of a group without models; a browser test; the `control` step makes one in a group, which answers with its model, reaches the gate alone and is given another model.
 
 ## 3. By talking
 

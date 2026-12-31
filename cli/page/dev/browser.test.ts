@@ -603,6 +603,33 @@ test("a cell is made from its form once its card was seen", async () => {
   expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
 });
 
+test("an agent with a model is made, and talked to", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Program/).fill("python");
+  await page.getByLabel(/^An agent to talk to/).selectOption("qwen3:8b");
+  // What an agent has no use for is not there, nor sent.
+  for (const gone of [/^Program/, /^Or image/, /^Arguments/, /^Network/])
+    expect(await page.getByLabel(gone).count()).toBe(0);
+  expect(await page.getByLabel("Memory").getAttribute("placeholder")).toBe("32M");
+  await page.getByLabel("csv").check();
+  const card = page.getByRole("region", { name: "Card" });
+  await card.getByText("qwen3:8b").waitFor();
+  await card.getByText("an agent to talk to").waitFor();
+  await page.getByRole("button", { name: "Make it" }).click();
+  await send(page, "Hello");
+  await log(page).getByText("This is a pretend answer").waitFor();
+  // And back to a program.
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^An agent to talk to/).selectOption("");
+  expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
+  await page.getByRole("button", { name: "Groups" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("talkers");
+  await page.getByLabel("qwen3:8b http://127.0.0.1:11434").check();
+  await card.getByText("qwen3:8b http://127.0.0.1:11434").waitFor();
+});
+
 test("an agent fills in the form, and its owner goes on from there", async () => {
   await using at = await open("conversation");
   const { page } = at;
