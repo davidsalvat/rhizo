@@ -3,17 +3,14 @@
 
 use super::chat::CHAT_STEP;
 use super::expected;
-<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
 use super::sheets::Run;
 use crate::{Result, hostnet};
-=======
-use crate::Result;
->>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
@@ -124,7 +121,6 @@ impl Page {
         }
     }
 
-<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
     /// The next thing that happens.
     fn event(&mut self) -> Result<Value> {
         let events = self.events.as_mut().expect("opened with them");
@@ -146,15 +142,9 @@ impl Page {
 
     /// What is said in the agent's task until `turns` answers ended, as the
     /// events tell it: not what the cells print that it had made.
-=======
-    /// What is said in the task until `turns` answers ended, as the events
-    /// tell it.
->>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
     fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
-        let events = self.events.as_mut().expect("opened with them");
         let mut said: Vec<Value> = Vec::new();
         while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
-<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
             let event = self.event().map_err(|e| format!("{e} after {said:?}"))?;
             if event["task"]["made"] == true && !self.made.contains(&event["task"]["id"]) {
                 self.made.push(event["task"]["id"].clone());
@@ -163,17 +153,6 @@ impl Page {
                 continue;
             }
             grow(&mut said, &event["more"])?;
-=======
-            let mut line = String::new();
-            match events.read_line(&mut line) {
-                Ok(n) if n > 0 => {}
-                other => return Err(format!("no more events: {other:?} after {said:?}")),
-            }
-            // The reply's head, and the empty lines of a quiet stream.
-            let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
->>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
             self.bare |= event["task"]["bare"] == true;
             if event["said"]["kind"] == "end" {
                 return Err(format!("the agent ended: {event}"));
@@ -185,6 +164,19 @@ impl Page {
         }
         Ok(said)
     }
+}
+
+/// Takes `more` of a line that is in `said`.
+fn grow(said: &mut [Value], more: &Value) -> Result {
+    let Some(line) = said.iter_mut().rfind(|l| l["n"] == more["n"]) else {
+        return Ok(());
+    };
+    let text = line["text"].as_str().unwrap_or_default();
+    if more["at"] != text.encode_utf16().count() {
+        return Err(format!("{more} does not go on {line}"));
+    }
+    line["text"] = (text.to_string() + more["text"].as_str().unwrap_or_default()).into();
+    Ok(())
 }
 
 /// The JSON after a reply's head.
@@ -246,7 +238,6 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
     Ok(())
 }
 
-<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
 /// Spec `cell-creator`, "What is approved is what is made": a cell made from
 /// the page's form shows what it prints, and one whose sheet is not the one
 /// of the card is not made.
@@ -533,8 +524,6 @@ pub(super) fn a_page_in_a_full_vm(
     ok(&["kill", rest]).map(|_| ())
 }
 
-=======
->>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 /// A conversation through the page's server (spec `web-chat`, "A page for
 /// conversations"): the recorded messages answered as in the terminal, a
 /// message sent in a turn given at its end, a model whose words look like a

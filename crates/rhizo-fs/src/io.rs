@@ -421,13 +421,13 @@ impl Tables {
 
     /// Whether socket handles wait to be released.
     pub fn has_released(&self) -> bool {
-        !self.released.is_empty()
+        !self.own.released.is_empty()
     }
 
     /// The socket handles whose last description closed since the last
     /// call: the caller releases them.
     pub fn take_released(&mut self) -> Vec<u32> {
-        core::mem::take(&mut self.released)
+        core::mem::take(&mut self.own.released)
     }
 
     /// One description of `target` (not a file or socket) is gone.
@@ -672,7 +672,7 @@ impl Tables {
         self.poll_target(desc.expect("listed while open").target, socket, nested)
     }
 
-    fn epoll_of(&self, fd: Fd) -> Result<u32> {
+    pub(crate) fn epoll_of(&self, fd: Fd) -> Result<u32> {
         match self.desc(fd)?.target {
             Target::Epoll(i) => Ok(i),
             _ => Err(Error::Invalid),

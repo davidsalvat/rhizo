@@ -23,6 +23,10 @@ its model when the command that started it ends, and while the VM runs.
 - **WHEN** `rhizo chat` is ended with Ctrl-C and `rhizo chat N` talks to its cell again
 - **THEN** the agent answers with the same model
 
+#### Scenario: Saved and loaded
+- **WHEN** an agent is saved, `rhizo down` and `rhizo up` follow, and it is loaded with `--egress model --llm gate`
+- **THEN** it answers with the model it had
+
 #### Scenario: A page in the browser
 - **WHEN** a page of another origin sends a request to a task's path
 - **THEN** it is refused and the model server gets nothing
@@ -30,6 +34,15 @@ its model when the command that started it ends, and while the VM runs.
 #### Scenario: Stop
 - **WHEN** a cell ends while a local model answers it
 - **THEN** the connection to the model server is closed
+
+### Requirement: No way around the gate
+The commands that start agents SHALL give an agent the gate's address and never
+the model server's. When the gate does not answer they SHALL wait for a bounded
+time and then say so; when there is none they SHALL say how to get one.
+
+#### Scenario: The gate does not answer
+- **WHEN** an agent is started while the gate is stopped and does not come back
+- **THEN** the command ends within its time, says that the gate did not answer, and no cell was started
 
 ### Requirement: Only this computer administers
 Choosing, changing and unloading models, and keys and limits, SHALL be

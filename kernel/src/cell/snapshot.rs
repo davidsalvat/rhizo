@@ -32,6 +32,19 @@ impl Host {
         }
     }
 
+    /// Counts what the suspend of cell `id` noted of its files, once what it
+    /// held for that is let go of: past the limit too, as it is there.
+    #[cold]
+    #[inline(never)]
+    fn count_note(&mut self, id: u32) {
+        if let Some(at) = self.suspended.iter().rposition(|s| s.id == id) {
+            let (was, heap) = (self.suspended[at].frames, self.suspended[at].heap);
+            self.recount(at, heap + self.suspended[at].note());
+            let s = &mut self.suspended[at];
+            s.first.0 += s.frames - was;
+        }
+    }
+
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
@@ -83,6 +96,10 @@ impl Host {
         }
         if accel::any_session() && handles > 0 {
             bytes += accel::sessions_room(id);
+        }
+        let to_note = live.fs.blocks_to_note();
+        if let Some(most) = to_note {
+            bytes += rhizo_fs::Uncounted::room(most);
         }
         // What its memory limit leaves is its own (design D4 of
         // `add-cell-hierarchy`): its snapshot stays charged to it. All set
@@ -137,7 +154,7 @@ impl Host {
             }
         }
         let (files, sockets) = export_sockets(&live.fs, id);
-        let uncounted = live.fs.uncounted_data();
+        let uncounted = to_note.map(|most| live.fs.uncounted_data(most));
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -193,6 +210,7 @@ impl Host {
         let queues = live.frames.queues();
         let heap =
             (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes() + live.fs.lent());
+        let noted = uncounted.is_some();
         // At most this many tables; of its pages, only a family tells.
         let most = 1 + 3 * snapshot.pages() as u64;
         let first = match mapped.is_some() {
@@ -231,6 +249,9 @@ impl Host {
         drop(files);
         self.end(live, Ending::Suspended);
         drop(aside);
+        if noted {
+            self.count_note(id);
+        }
         Some(snapshot)
     }
 }

@@ -105,7 +105,9 @@ Tried in a cell: the first stops `while (true) {}`, and the second an endless `a
 - a result is cut as today: 4,000 characters of output, 16,000 of a file;
 - control characters are written out before a terminal sees them.
 
-A snippet can still answer its own call with a lie. It was the model's own code.
+The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it.
+
+A snippet can still answer its own call, or one to come, with a lie. It was the model's own code.
 
 ## D7. What a copy repeats (B)
 

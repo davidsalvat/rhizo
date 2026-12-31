@@ -107,6 +107,112 @@ impl Drop for Chat<'_> {
     }
 }
 
+/// Spec `streamed-answers`, "A slow model": `rhizo chat` writes the first words
+/// while the model's server still holds the last one, and of the thinking only
+/// that there is some.
+pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let mut child = Command::new(rhizo)
+        .arg("--state")
+        .arg(state)
+        .args(["chat", "--llm", llm, "--model", "fake", "--tools", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run `rhizo chat`: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("stdin is piped")?;
+    let mut stdout = child.stdout.take().ok_or("stdout is piped")?;
+    let (tx, pieces) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            let _ = tx.send(buf[..n].to_vec());
+        }
+    });
+    let until = |end: &str| -> Result<String> {
+        let mut seen = String::new();
+        while !seen.contains(end) {
+            let piece = pieces.recv_timeout(CHAT_STEP);
+            let piece = piece.map_err(|_| format!("`rhizo chat` wrote no `{end}`: {seen}"))?;
+            seen += &String::from_utf8_lossy(&piece);
+        }
+        Ok(seen)
+    };
+    until("[rhizo] ready")?;
+    writeln!(stdin, "{}", crate::hostnet::SLOWLY).map_err(|e| e.to_string())?;
+    let first = until("[thinking]\nOne two")?;
+    crate::hostnet::go_on();
+    let rest = until("[rhizo] model ")?;
+    drop(stdin);
+    until(" exited 0")?;
+    let _ = child.wait();
+    match !first.contains("three") && !first.contains("I think") && rest.contains("three.\n") {
+        true => Ok(()),
+        false => Err(format!("wrote {first}, then {rest}")),
+    }
+}
+
+/// Asks the gate for each path it is given: how many answers there are, and
+/// the first line of one.
+const ASKS: &str = "import socket, sys
+body = b'{\"messages\": []}'
+said = set()
+for path in sys.argv[3:]:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+    head = 'POST /%s/v1/chat/completions HTTP/1.1\\r\\nHost: a\\r\\n' % path
+    head += 'Content-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n' % len(body)
+    s.sendall(head.encode() + body)
+    got = b''
+    while more := s.recv(4096):
+        got += more
+    said.add(got)
+print(len(said), 'answer:', said.pop().split(b'\\r\\n')[0].decode())
+";
+
+/// Spec `web-models`, "Another task's path": a cell that reaches the gate
+/// gets the same for a path that is nobody's and for all that the host's
+/// files say of the paths there are.
+pub(super) fn others_paths_say_nothing(
+    state: &Path,
+    host: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let read = |name: &str| {
+        let file = state.join(name);
+        std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))
+    };
+    let port = read("gate.port")?;
+    let port = port.trim();
+    let paths: serde_json::Value =
+        serde_json::from_str(&read("gate/gate.json")?).map_err(|e| format!("gate.json: {e}"))?;
+    let kept = paths[0]["path"].as_str().ok_or("no path is kept")?;
+    let gate = format!("http://{host}:{port}");
+    let file = format!("/app/asks.py={ASKS}");
+    let nobody = "0".repeat(32);
+    let out = ok(&[
+        "run",
+        "python",
+        "--egress",
+        "model",
+        "--llm",
+        &gate,
+        "--file",
+        &file,
+        "--",
+        "/app/asks.py",
+        host,
+        port,
+        &nobody,
+        kept,
+        &kept[..32],
+        &kept[..1],
+        "",
+    ])?;
+    match out.contains("1 answer: HTTP/1.1 404 ") {
+        true => Ok(()),
+        false => Err(format!("a path is told from another: {out}")),
+    }
+}
+
 /// `rhizo chat --tools none`, which needs no CPython in the kernel: the
 /// conversation goes on over a fork, the agent may add nothing, and no
 /// module is loaded for it. With no CPython, a chat with no `--tools` is
