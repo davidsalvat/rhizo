@@ -2,7 +2,7 @@
 //! condition holds, and collecting how they ended.
 
 use super::*;
-use rhizo_cap::Tree;
+use rhizo_cap::{Actor, Tree};
 
 /// A cell that ended, with its captured output.
 #[derive(Debug)]
@@ -43,6 +43,8 @@ const _: () = assert!(size_of::<Finished>() <= 64);
 #[derive(Debug)]
 pub(super) struct End {
     pub(super) id: u32,
+    /// How long it took to free, in ns, for its parent to pay.
+    pub(super) freed: u64,
     /// The CPU time it used.
     pub(super) cpu_ns: u64,
     /// The frames still set aside for it, which its parent gets back.
@@ -660,21 +662,22 @@ impl Host {
     /// [`collect`](Self::collect) once cells ended: out of line, so the run
     /// loop's look at them stays a test.
     #[inline(never)]
-    fn collect_ended(&mut self, ended: Vec<Finished>) {
+    fn collect_ended(&mut self, ended: Vec<(Finished, u64)>) {
         self.record_ended(ended);
         self.settle();
     }
 
-    fn record_ended(&mut self, ended: Vec<Finished>) {
-        for f in &ended {
+    fn record_ended(&mut self, ended: Vec<(Finished, u64)>) {
+        for (f, _) in &ended {
             self.cell_left(f.id, f.ending);
         }
-        self.ends.extend(ended.iter().map(|f| End {
+        self.ends.extend(ended.iter().map(|(f, freed)| End {
             id: f.id,
+            freed: *freed,
             cpu_ns: f.cpu_ns,
             aside: f.aside.into(),
         }));
-        self.finished.extend(ended);
+        self.finished.extend(ended.into_iter().map(|(f, _)| f));
     }
 
     /// A new live cell's record: its tag, nothing flushed yet, `used`
@@ -1101,8 +1104,16 @@ impl Host {
         {
             self.keep_count(live.cell.id, count);
         }
+        // What ends with another cell is paid for with that one's end.
+        let apart = ending != Ending::Suspended
+            && !self.settling
+            && !self.walks.in_part
+            && self.payer(live.cell.id) != Actor::Host;
+        let from = apart.then(now_ns);
         let finished = end(live, ending);
-        self.ended(&finished);
+        let freed = from.map_or(0, |from| now_ns() - from);
+        self.paid += freed;
+        self.ended(&finished, freed);
         self.finished.push(finished);
         self.settle();
     }

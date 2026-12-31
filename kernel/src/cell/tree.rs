@@ -243,156 +243,12 @@ impl Host {
         self.settling = true;
         let mut left = false;
         while let Some(end) = self.ends.pop() {
-            if self.walks.ends && self.ends_later(&end) {
-                continue;
-            }
-            let (id, mut used, mut aside) = (end.id, end.cpu_ns, end.aside);
-            let (parent, module) =
-                (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
-            let weighed = match self.by_weight {
-                true => {
-                    let tree = self.tree.get();
-                    (tree.root_of(id).unwrap_or(HOST), tree.lender(id))
-                }
-                false => (HOST, HOST),
+            let node = self.tree.get().get(end.id);
+            let at = node.map_or((HOST, false), |n| (n.parent(), n.is_module()));
+            left |= match at.0 {
+                HOST => self.settle_one(end, at),
+                _ => self.settle_for(end, at),
             };
-            let now = super::budgets::clock();
-            let ended = self.tree_mut(|t| t.end(id, now, &mut fresh_domain));
-            if self.tree.get().is_walked() {
-                let end = End {
-                    id,
-                    cpu_ns: used,
-                    aside,
-                };
-                match &ended {
-                    // Its node stays, and its charges on its parent, until
-                    // its walk comes (design D1 of `tree-in-parts`).
-                    Ok(_) if self.tree.get().get(id).is_some() => {
-                        self.walks.died(&end);
-                        continue;
-                    }
-                    // A walk is open below it, which ends first (D5).
-                    Err(TreeError::Closing) => {
-                        self.walks.wait_above(end);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            left = true;
-            let Ok(ended) = ended else {
-                shut_channels(&[id]);
-                memory::RESERVE.release(aside);
-                continue;
-            };
-            // Its own went at its end, on any CPU; a change of policy since
-            // then gave it one again.
-            forget_network(id);
-            for &gone in &ended.gone {
-                forget_network(gone);
-                self.cell_left(gone, Ending::Killed);
-                if let Some(at) = self.suspended.iter().position(|s| s.id == gone) {
-                    let (cpu_ns, held) = self.drop_waiting(at);
-                    (used, aside) = (used + cpu_ns, aside + held);
-                    self.forget_signals(gone);
-                    self.finished.push(Finished {
-                        id: gone,
-                        ending: Ending::Killed,
-                        output: Vec::new(),
-                        lost: 0,
-                        short: None,
-                        cpu_ns: 0,
-                        #[cfg(feature = "ktest")]
-                        cpus: 0,
-                        #[cfg(feature = "ktest")]
-                        peak: 0,
-                        aside: 0,
-                    });
-                } else if let Some((cpu_ns, held)) = self.remove_template(gone) {
-                    (used, aside) = (used + cpu_ns, aside + held);
-                } else if let Some((live, _)) = self.take_to_end(gone) {
-                    self.end(live, Ending::Killed);
-                }
-            }
-            // With their last slices.
-            if self.by_weight {
-                if !ended.owed.is_empty() {
-                    self.hand_down(&ended.owed);
-                }
-                self.end_told((id, parent), weighed, &ended);
-            }
-            // Those live until now, and those that ended before their
-            // parent and were not looked at yet.
-            if !ended.gone.is_empty() {
-                self.ends.retain(|e| {
-                    let gone = ended.gone.binary_search_by(|g| e.id.cmp(g)).is_ok();
-                    if gone {
-                        (used, aside) = (used + e.cpu_ns, aside + e.aside);
-                    }
-                    !gone
-                });
-            }
-            if used > 0 && parent != HOST {
-                self.tree_mut(|t| t.spend(parent, module, used));
-            }
-            for &(cell, why) in &ended.unfit {
-                tell_unkept(cell, why);
-            }
-            // Their former ancestors are no longer their trusted base: a
-            // subtree whose handles would now break an exposure ceiling
-            // (design D8), or whose check passes the bound of work the
-            // promotions share (D10 of `park-idle-cells`), ends, as a
-            // promotion asked for is refused.
-            let mut refused = ended.refused;
-            self.handles_admit_promoted(&ended.promoted, &mut refused);
-            if refused.len() > 1 {
-                refused.sort_unstable();
-            }
-            for &root in &ended.promoted {
-                self.pause_if_stopped(root);
-                self.adds_moved(root);
-                let sub = self.tree.get().subtree(root).unwrap_or_default();
-                // Under an ancestor with a CPU cap or an exclusive set it
-                // stays in its domain (design D3 of `bound-promotion`).
-                let to = self.tree.get().get(root).map_or(HOST, |n| n.parent());
-                tell_kept(root, to);
-                let admitted = refused.binary_search(&root).is_err();
-                for cell in sub {
-                    let more = self.sync(cell);
-                    memory::RESERVE.add(more);
-                    // It left its domain (design D21): a cell that cannot
-                    // take private copies of what it shared there ends,
-                    // suspended or not.
-                    let kept = !admitted
-                        || to != HOST
-                        || self.unshare(cell, Needs::Unasked) && self.own_all_files(cell);
-                    if !kept {
-                        tell_unkept(cell, "no memory for its own copies");
-                    }
-                    if !admitted || !kept {
-                        self.end_node(cell);
-                    }
-                }
-            }
-            // Its parent got its reservation back, less promoted ones: what
-            // was still set aside for those that ended goes in the same step.
-            let more = match any_handles() {
-                true => self.sync_up_with_channels((id, &ended.gone), (parent, module)),
-                false => self.sync_up(parent),
-            };
-            // A parent that ended too got nothing: its own end, whose record
-            // `sync_up` found, gives all of it to the next one up.
-            if aside != 0 {
-                let end = self.ends.iter_mut().find(|e| e.id == parent);
-                if let Some(kept) =
-                    end.map_or_else(|| self.walks.aside_of(parent), |e| Some(&mut e.aside))
-                {
-                    *kept += core::mem::take(&mut aside);
-                }
-            }
-            memory::RESERVE.add(more - aside as i64);
-            #[cfg(feature = "ktest")]
-            MOST_FREE.fetch_max(memory::free_for_cells(), Ordering::Relaxed);
         }
         self.settling = false;
         self.release_held();
@@ -402,6 +258,184 @@ impl Host {
         if self.reserved != Limits::ZERO {
             self.refresh_reserved();
         }
+    }
+
+    /// Who pays for the end of cell `id`: its parent, or nobody for a root's
+    /// (design D1 of `count-ends`).
+    pub(super) fn payer(&self, id: u32) -> Actor {
+        match self.tree.get().get(id).map(|n| n.parent()) {
+            None | Some(HOST) => Actor::Host,
+            Some(parent) => Actor::Cell(parent),
+        }
+    }
+
+    /// [`settle_one`](Self::settle_one), which the parent pays, and what the
+    /// cell took to free.
+    fn settle_for(&mut self, end: End, at: (u32, bool)) -> bool {
+        let (by, freed) = (at.0, end.freed);
+        if self.walks.in_part {
+            // The part is paid for as a whole.
+            if freed != 0 {
+                self.charge_moved(by, freed);
+            }
+            return self.settle_one(end, at);
+        }
+        self.costing_beside(by, freed, |h| h.settle_one(end, at)).0
+    }
+
+    /// Applies `end`, of a cell with this parent, a module or not; `false` if
+    /// it waits for a walk.
+    fn settle_one(&mut self, end: End, (parent, module): (u32, bool)) -> bool {
+        if self.walks.ends && self.ends_later(&end) {
+            return false;
+        }
+        let (id, mut used, mut aside) = (end.id, end.cpu_ns, end.aside);
+
+        let weighed = match self.by_weight {
+            true => {
+                let tree = self.tree.get();
+                (tree.root_of(id).unwrap_or(HOST), tree.lender(id))
+            }
+            false => (HOST, HOST),
+        };
+        let now = super::budgets::clock();
+        let ended = self.tree_mut(|t| t.end(id, now, &mut fresh_domain));
+        if self.tree.get().is_walked() {
+            let end = End {
+                id,
+                freed: 0,
+                cpu_ns: used,
+                aside,
+            };
+            match &ended {
+                // Its node stays, and its charges on its parent, until
+                // its walk comes (design D1 of `tree-in-parts`).
+                Ok(_) if self.tree.get().get(id).is_some() => {
+                    self.walks.died(&end);
+                    return false;
+                }
+                // A walk is open below it, which ends first (D5).
+                Err(TreeError::Closing) => {
+                    self.walks.wait_above(end);
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let Ok(ended) = ended else {
+            shut_channels(&[id]);
+            memory::RESERVE.release(aside);
+            return true;
+        };
+        // Its own went at its end, on any CPU; a change of policy since
+        // then gave it one again.
+        forget_network(id);
+        for &gone in &ended.gone {
+            forget_network(gone);
+            self.cell_left(gone, Ending::Killed);
+            if let Some(at) = self.suspended.iter().position(|s| s.id == gone) {
+                let (cpu_ns, held) = self.drop_waiting(at);
+                (used, aside) = (used + cpu_ns, aside + held);
+                self.forget_signals(gone);
+                self.finished.push(Finished {
+                    id: gone,
+                    ending: Ending::Killed,
+                    output: Vec::new(),
+                    lost: 0,
+                    short: None,
+                    cpu_ns: 0,
+                    #[cfg(feature = "ktest")]
+                    cpus: 0,
+                    #[cfg(feature = "ktest")]
+                    peak: 0,
+                    aside: 0,
+                });
+            } else if let Some((cpu_ns, held)) = self.remove_template(gone) {
+                (used, aside) = (used + cpu_ns, aside + held);
+            } else if let Some((live, _)) = self.take_to_end(gone) {
+                self.end(live, Ending::Killed);
+            }
+        }
+        // With their last slices.
+        if self.by_weight {
+            if !ended.owed.is_empty() {
+                self.hand_down(&ended.owed);
+            }
+            self.end_told((id, parent), weighed, &ended);
+        }
+        // Those live until now, and those that ended before their
+        // parent and were not looked at yet.
+        if !ended.gone.is_empty() {
+            self.ends.retain(|e| {
+                let gone = ended.gone.binary_search_by(|g| e.id.cmp(g)).is_ok();
+                if gone {
+                    (used, aside) = (used + e.cpu_ns, aside + e.aside);
+                }
+                !gone
+            });
+        }
+        if used > 0 && parent != HOST {
+            self.tree_mut(|t| t.spend(parent, module, used));
+        }
+        for &(cell, why) in &ended.unfit {
+            tell_unkept(cell, why);
+        }
+        // Their former ancestors are no longer their trusted base: a
+        // subtree whose handles would now break an exposure ceiling
+        // (design D8), or whose check passes the bound of work the
+        // promotions share (D10 of `park-idle-cells`), ends, as a
+        // promotion asked for is refused.
+        let mut refused = ended.refused;
+        self.handles_admit_promoted(&ended.promoted, &mut refused);
+        if refused.len() > 1 {
+            refused.sort_unstable();
+        }
+        for &root in &ended.promoted {
+            self.pause_if_stopped(root);
+            self.adds_moved(root);
+            let sub = self.tree.get().subtree(root).unwrap_or_default();
+            // Under an ancestor with a CPU cap or an exclusive set it
+            // stays in its domain (design D3 of `bound-promotion`).
+            let to = self.tree.get().get(root).map_or(HOST, |n| n.parent());
+            tell_kept(root, to);
+            let admitted = refused.binary_search(&root).is_err();
+            for cell in sub {
+                let more = self.sync(cell);
+                memory::RESERVE.add(more);
+                // It left its domain (design D21): a cell that cannot
+                // take private copies of what it shared there ends,
+                // suspended or not.
+                let kept = !admitted
+                    || to != HOST
+                    || self.unshare(cell, Needs::Unasked) && self.own_all_files(cell);
+                if !kept {
+                    tell_unkept(cell, "no memory for its own copies");
+                }
+                if !admitted || !kept {
+                    self.end_node(cell);
+                }
+            }
+        }
+        // Its parent got its reservation back, less promoted ones: what
+        // was still set aside for those that ended goes in the same step.
+        let more = match any_handles() {
+            true => self.sync_up_with_channels((id, &ended.gone), (parent, module)),
+            false => self.sync_up(parent),
+        };
+        // A parent that ended too got nothing: its own end, whose record
+        // `sync_up` found, gives all of it to the next one up.
+        if aside != 0 {
+            let end = self.ends.iter_mut().find(|e| e.id == parent);
+            if let Some(kept) =
+                end.map_or_else(|| self.walks.aside_of(parent), |e| Some(&mut e.aside))
+            {
+                *kept += core::mem::take(&mut aside);
+            }
+        }
+        memory::RESERVE.add(more - aside as i64);
+        #[cfg(feature = "ktest")]
+        MOST_FREE.fetch_max(memory::free_for_cells(), Ordering::Relaxed);
+        true
     }
 
     /// [`sync_up`](Self::sync_up) for `to.0`, to whose limit those of cell

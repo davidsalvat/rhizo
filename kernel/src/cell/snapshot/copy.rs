@@ -461,7 +461,12 @@ impl Host {
         let Some((cpu_ns, aside)) = self.remove_template(id) else {
             return false;
         };
-        self.ends.push(End { id, cpu_ns, aside });
+        self.ends.push(End {
+            id,
+            freed: 0,
+            cpu_ns,
+            aside,
+        });
         self.settle();
         true
     }
