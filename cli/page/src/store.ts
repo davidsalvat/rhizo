@@ -15,7 +15,7 @@ import {
   type Task,
 } from "./server.ts";
 import { message, type Note, sameLine, written } from "./notes.ts";
-import { Talk } from "./talk.ts";
+import { suggested, Talk } from "./talk.ts";
 
 /** How the page stands with its server. */
 export type Link = "waiting" | "inside" | "lost" | "outside";
@@ -41,6 +41,8 @@ type Open = {
   meanwhile: Change[];
   mine: Mine[];
   draft: string;
+  /** The suggestion that was put away. */
+  away?: string;
   /** The ideas being written, in the place of the draft. */
   ideas?: string[];
   /** Its files are shown, in the place of what was said. */
@@ -460,6 +462,19 @@ export class Store {
 
   write(id: number, draft: string) {
     this.open(id).draft = draft;
+    this.changed();
+  }
+
+  /** What the box of `task` suggests, while it is empty. */
+  suggests(task: Task): string | undefined {
+    const open = this.open(task.id);
+    if (open.draft || open.mine.length || task.state !== "idle") return undefined;
+    const reply = suggested(open.talk.lines());
+    return reply === open.away ? undefined : reply;
+  }
+
+  putAway(id: number, reply: string) {
+    this.open(id).away = reply;
     this.changed();
   }
 

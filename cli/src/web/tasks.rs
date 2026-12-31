@@ -1256,9 +1256,9 @@ impl Tasks {
                     }
                 }
                 Event::Lost { cell, channel } => self.at(id).lost = Some((cell, channel)),
+                Event::Explain { text, .. } => self.offers(id, "explain", &text, 60, now),
+                Event::Reply { text, .. } => self.offers(id, "reply", &text, 120, now),
                 // Any cell can print this line again: it says nothing then.
-                // The page has no place for them yet.
-                Event::Explain { .. } | Event::Reply { .. } => {}
                 Event::Ready { .. } => {
                     free |= std::mem::take(&mut self.at(id).starting);
                 }
@@ -1285,6 +1285,14 @@ impl Tasks {
     /// to be replaced.
     pub fn take_lost(&mut self, id: u32) -> Option<(u32, u64)> {
         self.find(id)?.lost.take()
+    }
+
+    /// Something that the agent of task `id` offers its owner: nothing that
+    /// is longer than an agent makes it.
+    fn offers(&mut self, id: u32, kind: &'static str, text: &str, most: usize, now: Instant) {
+        if text.chars().count() <= most {
+            self.add(id, kind, &shown(text.as_bytes()), json!({}), now);
+        }
     }
 
     /// Shows `text` on task `id`, a line of its own.
@@ -1825,6 +1833,29 @@ mod tests {
         let fits = &long[Level::Quick.line("").len() - 1..];
         assert!(tasks.say(id, at(Level::Quick, fits), now).is_ok());
         assert_eq!(Level::Quick.line(fits).len(), MAX_INPUT);
+    }
+
+    /// Spec `fitted-answers`, "What to say next": each is a line of its own,
+    /// and one that no agent of ours would print is none.
+    #[test]
+    fn what_comes_next_is_told_within_its_bounds() {
+        let (mut tasks, id, now) = joined();
+        given(tasks.say(id, "2 and 3?", now).unwrap().1);
+        let (long, longer) = ("a".repeat(120), "a".repeat(121));
+        let out = format!(
+            "It is 5.\n\x1eexplain How\n\x1eexplain {long}\n\x1ereply {longer}\n\
+             \x1ereply Now \u{202e}6\n{TURN}"
+        );
+        tasks.hear(id, output(7, &out), now);
+        let said = shown(&tasks, id);
+        let said: Vec<_> = said.iter().map(|(k, t)| (&**k, &**t)).collect();
+        let expected = [
+            ("text", "It is 5."),
+            ("explain", "How"),
+            ("reply", r"Now \u{202e}6"),
+            ("turn", ""),
+        ];
+        assert_eq!(said[said.len() - 4..], expected);
     }
 
     /// Spec `fitted-answers`, "Corrections".
