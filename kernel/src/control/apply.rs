@@ -345,6 +345,13 @@ impl Server {
             }
             Request::VolumeRemove(_) => Ok(Body::None),
             Request::Usage { from, cell } => self.usage(from, cell, None),
+            Request::Files { cell, path, after } => self.files(cell, &path, &after),
+            Request::ReadFile {
+                cell,
+                path,
+                at,
+                len,
+            } => self.read_file(cell, &path, at, len),
             Request::Stats => Ok(Body::Stats(self.stats())),
             Request::Shutdown => {
                 // No cell runs again: what they wrote stays.
@@ -509,6 +516,8 @@ pub(super) fn about(request: &Request) -> (&'static str, u32) {
         Request::Connect { cell, .. } => ("connect", *cell),
         Request::Bytes { .. } => ("bytes", 0),
         Request::Usage { cell, .. } => ("usage", *cell),
+        Request::Files { cell, .. } => ("files", *cell),
+        Request::ReadFile { cell, .. } => ("read file", *cell),
         Request::Volumes => ("volumes", 0),
         Request::VolumeCreate { .. } => ("volume create", 0),
         Request::VolumeGrow { .. } => ("volume grow", 0),

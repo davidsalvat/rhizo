@@ -756,6 +756,27 @@ impl Tables {
         Ok(())
     }
 
+    /// Takes the event of one-shot entry `of`, unless another process took
+    /// it, removed the entry or changed it since: only `keep` of what it
+    /// asks for stays.
+    pub fn epoll_claim(&mut self, epfd: Fd, of: &Interest, keep: u32) -> bool {
+        let listed = (self.epoll_interests(epfd)).is_ok_and(|list| list.contains(of));
+        listed && self.epoll_mask(epfd, of, keep).is_ok()
+    }
+
+    /// Undoes [`epoll_claim`](Self::epoll_claim), if the entry is as that
+    /// left it.
+    pub fn epoll_unclaim(&mut self, epfd: Fd, of: &Interest, kept: u32) {
+        let Ok(i) = self.epoll_of(epfd) else { return };
+        if let Object::Epoll(list) = self.object_mut(i)
+            && let Some(e) = list.iter_mut().find(|e| (e.fd, e.desc) == (of.fd, of.desc))
+            && (e.events, e.data) == (of.events & kept, of.data)
+        {
+            e.events = of.events;
+            self.changes += 1;
+        }
+    }
+
     /// Keeps only the flags `keep` of `epfd`'s entry `of` (a one-shot entry
     /// after it fired).
     pub fn epoll_mask(&mut self, epfd: Fd, of: &Interest, keep: u32) -> Result<()> {
