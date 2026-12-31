@@ -106,7 +106,7 @@ Tried in a cell: the first stops `while (true) {}`, and the second an endless `a
 
 - a message is at most 64 KiB, and one that is not the JSON expected is dropped;
 - each call has a number, and an answer to any other is dropped, whether early, late or a second one; after 64 dropped in one call the cell is taken as lost;
-- a result is cut as today: 4,000 characters of output, 16,000 of a file;
+- a result is cut: 4,000 characters of output, half from each end, 16,000 of a file;
 - control characters are written out before a terminal sees them.
 
 The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it. A call takes 30 s in all at most, with the 10 s it may wait for a new channel.
@@ -180,7 +180,7 @@ A copy takes under 0.1 MiB idle, and 6 to 13 MiB after a few snippets with impor
 
 So a snippet cannot start another Python with `subprocess`; it would have found no shell either. The description of the tool says that there are no other programs.
 
-**Snippets run in one namespace**, so variables stay. The value of a last expression is shown, as today. `print`, `sys.stdout` and `sys.stderr` give the output, cut at 4,000 characters. `input()` finds the end of the file.
+**Snippets run in one namespace**, so variables stay. The value of a last expression is shown, as today. `print`, `sys.stdout` and `sys.stderr` give the output, cut to its first and last 2,000 characters. `input()` finds the end of the file.
 
 A small model often ends a snippet with `return`, which Python refuses outside a function. The server takes it as Bun's does: it shows the value and ends the snippet, by an exception in its place, so names stay where they are. An `except:` without a name around it catches that exception, and the snippet goes on after the value is shown.
 
