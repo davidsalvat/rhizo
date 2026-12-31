@@ -1,8 +1,10 @@
 /** The part of Mermaid's language that the page reads (design D4 of
  * `draw-answers`): flowcharts and sequences, as models write them. */
 
+import { type Named, named } from "./icons.tsx";
+
 export type Shape = "box" | "round" | "circle" | "choice" | "store";
-export type Node = { id: string; text: string; shape: Shape };
+export type Node = { id: string; text: string; shape: Shape; icon?: string };
 export type Edge = { from: string; to: string; text: string; dashed: boolean; head: boolean };
 /** Nodes, and groups within it, that belong together: the whole is one. An
  * arrow may lead to a group too. */
@@ -16,7 +18,12 @@ export type Row =
   | { kind: "open"; text: string }
   | { kind: "else"; text: string }
   | { kind: "close" };
-export type Sequence = { type: "sequence"; who: string[]; rows: Row[] };
+export type Sequence = {
+  type: "sequence";
+  who: string[];
+  icons: (string | undefined)[];
+  rows: Row[];
+};
 
 export type Diagram = Flow | Sequence;
 
@@ -88,7 +95,9 @@ function flow(across: boolean, lines: string[]): Flow {
       const titled = /^([^\s[]+)\s*\[(.+)\]$/.exec(sub[1]!);
       const [, id, title] = titled ?? ["", sub[1]!.trim(), sub[1]!];
       const group = { id: id!, title: plain(title!), nodes: [], groups: [] };
-      if (groups.has(id!) || nodes.has(id!)) throw new None();
+      if (groups.has(id!)) throw new None();
+      // An arrow named it before: it was no node.
+      if (nodes.delete(id!)) open[0]!.nodes = open[0]!.nodes.filter((n) => n.id !== id);
       if (groups.add(id!).size > MOST_GROUPS || open.length > 4) throw new None();
       open.at(-1)!.groups.push(group);
       open.push(group);
@@ -108,7 +117,7 @@ function flow(across: boolean, lines: string[]): Flow {
       let known = nodes.get(id);
       if (!known) {
         if (nodes.size === MOST_NODES) throw new None();
-        known = { id, text: id, shape: "box" };
+        known = { id, ...named(id), shape: "box" };
         nodes.set(id, known);
         open.at(-1)!.nodes.push(known);
       }
@@ -122,7 +131,7 @@ function flow(across: boolean, lines: string[]): Flow {
         const ends = shape[1].map((end) => [line.indexOf(end, after), end.length] as const);
         const [end, long] = ends.filter(([i]) => i >= 0).sort(([a], [b]) => a - b)[0] ?? [];
         if (end === undefined) throw new None();
-        known.text = plain(line.slice(from, end)) || id;
+        Object.assign(known, { icon: undefined }, named(plain(line.slice(from, end)) || id));
         known.shape = shape[2];
         at = end + long!;
       }
@@ -158,13 +167,13 @@ const MESSAGE = /^([^:]+?)\s*(--?)(>>|>|x|X|\))\s*([+-]?)\s*([^:]+?)\s*(?::\s*(.
 const NOTE = /^note\s+(over|left of|right of)\s+([^:]+?)\s*:\s*(.*)$/i;
 
 function sequence(lines: string[]): Sequence {
-  const who: string[] = [];
+  const who: Named[] = [];
   const names: string[] = [];
   const of = (name: string) => {
     const at = names.indexOf(name);
     if (at >= 0) return at;
     if (!name || names.length === MOST_WHO) throw new None();
-    who.push(plain(name));
+    who.push(named(plain(name)));
     return names.push(name) - 1;
   };
   const rows: Row[] = [];
@@ -179,7 +188,7 @@ function sequence(lines: string[]): Sequence {
     const block = /^(loop|alt|opt|par|critical|break|else|and|option)\b\s*(.*)$/.exec(line);
     const note = NOTE.exec(line);
     if (actor) {
-      who[of(actor[1]!)] = plain(actor[2] ?? actor[1]!);
+      who[of(actor[1]!)] = named(plain(actor[2] ?? actor[1]!));
     } else if (block) {
       const [, kind, text] = block as unknown as [string, string, string];
       const more = ["else", "and", "option"].includes(kind);
@@ -215,7 +224,8 @@ function sequence(lines: string[]): Sequence {
     if (rows.length > MOST_EDGES) throw new None();
   }
   if (open !== 0 || !rows.some((r) => r.kind === "message")) throw new None();
-  return { type: "sequence", who, rows };
+  const icons = who.map((w) => w.icon);
+  return { type: "sequence", who: who.map((w) => w.text), icons, rows };
 }
 
 /** The statements of `text`: a line may have some, `;` between them. */

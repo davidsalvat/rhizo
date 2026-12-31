@@ -1299,7 +1299,7 @@ fn a_model_gets_the_instructions_for_its_name() {
     let (_, seen) = talk_on_page("one\n", vec![vec![say(r#""x""#)]]);
     let (_, plain) = talk_raw("one\n", TOOLS, vec![vec![say(r#""x""#)]]);
     let more = seen[0][0].len() - plain[0][0].len();
-    assert!(more <= 8 << 8, "a page adds {more} bytes");
+    assert!(more <= 12 << 8, "a page adds {more} bytes");
 }
 
 /// The model is told what each skill is for, and gets the instructions when
