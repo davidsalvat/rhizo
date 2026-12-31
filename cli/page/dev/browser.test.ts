@@ -631,6 +631,9 @@ test("the files of a task show, and what changed in them", async () => {
   const { files: list } = pretend.files as { files: ReturnType<typeof file>[] };
   pretend.files = { files: [...list, file("/tmp/new.txt", { change: "added" })], more: true };
   await send(page, "Write another");
+  // What was sent shows, not the files.
+  await log(page).getByText("Write another").waitFor();
+  await page.getByRole("button", { name: "Files" }).click();
   await entry("new.txt").waitFor();
   await files.getByText("It has more files than are listed.").waitFor();
 
@@ -644,6 +647,57 @@ test("the files of a task show, and what changed in them", async () => {
 
   await page.getByRole("button", { name: "Files" }).click();
   await log(page).getByText("Write another").waitFor();
+});
+
+test("notes on lines of two files are sent as one message", async () => {
+  await using site = await open("conversation");
+  const { page } = site;
+  const files = page.getByRole("region", { name: "Files" });
+  const entry = (name: string) => files.getByRole("listitem").filter({ hasText: name });
+  const notes = page.getByRole("region", { name: "Your notes" });
+  const note = async (name: string, line: string, text: string) => {
+    await entry(name).getByRole("button", { name: line, exact: true }).click();
+    await page.keyboard.type(text);
+  };
+  await row(page, "The checkout test").click();
+  await page.getByRole("button", { name: "Files" }).click();
+  for (const name of ["notes.md", "plan.md"]) await entry(name).getByText(name).click();
+  await note("plan.md", "Note on line 1", "Where to?");
+  await note("notes.md", "Note on line 2", "Call it Grace.");
+  await note("notes.md", "Note on line 2 as it was", "Say why.");
+  await note("notes.md", "Note on line 1", "Not this.");
+  await notes.getByRole("button", { name: "Remove the note on /tmp/notes.md, line 1" }).click();
+
+  // They stay while the files are read again, and what was said is looked at.
+  const button = page.getByRole("button", { name: "Files" });
+  await page.getByRole("button", { name: "Read again" }).click();
+  await button.click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  await button.click();
+  expect(await notes.getByRole("listitem").count()).toBe(3);
+  await entry("notes.md").getByText("notes.md").click();
+  expect(
+    await files.getByLabel("Note on /tmp/notes.md, line 2", { exact: true }).inputValue(),
+  ).toBe("Call it Grace.");
+
+  await notes.getByRole("button", { name: "Send 3 notes as one message" }).click();
+  const said = await log(page).getByText("Notes on your files:").innerText();
+  expect(said).toBe(`Notes on your files:
+
+/tmp/notes.md, line 2 as it was:
+> It has no name.
+Say why.
+
+/tmp/notes.md, line 2:
+> Its name is Ada.
+Call it Grace.
+
+/tmp/plan.md, line 1:
+> Set sail.
+Where to?`);
+  await button.click();
+  await entry("plan.md").waitFor();
+  expect(await notes.count()).toBe(0);
 });
 
 test("a long file shows what is near its changes, and then all", async () => {

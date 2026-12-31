@@ -13,6 +13,7 @@ import {
   type Sheet,
   type Task,
 } from "./server.ts";
+import { message, type Note, sameLine, written } from "./notes.ts";
 import { Talk } from "./talk.ts";
 
 /** How the page stands with its server. */
@@ -35,6 +36,8 @@ type Open = {
   ideas?: string[];
   /** Its files are shown, in the place of what was said. */
   files?: boolean;
+  /** Notes on lines of them, not sent yet. */
+  notes: Note[];
 };
 
 /** What happens in a conversation. */
@@ -137,7 +140,7 @@ export class Store {
   open(id: number): Open {
     let open = this.opens.get(id);
     if (!open) {
-      open = { talk: new Talk(), asked: "no", meanwhile: [], mine: [], draft: "" };
+      open = { talk: new Talk(), asked: "no", meanwhile: [], mine: [], draft: "", notes: [] };
       this.opens.set(id, open);
     }
     return open;
@@ -405,6 +408,7 @@ export class Store {
     if (!text) return;
     this.sent++;
     open.draft = "";
+    open.files = false;
     void this.say(this.current, text);
   }
 
@@ -431,6 +435,33 @@ export class Store {
   setFiles(id: number, files: boolean) {
     this.open(id).files = files;
     this.changed();
+  }
+
+  /** Writes `note` in task `id`, in the place of the one on its line. */
+  note(id: number, note: Note) {
+    const open = this.open(id);
+    const there = open.notes.some((n) => sameLine(n, note));
+    open.notes = there
+      ? open.notes.map((n) => (sameLine(n, note) ? note : n))
+      : [...open.notes, note];
+    this.changed();
+  }
+
+  forget(id: number, note: Note) {
+    const open = this.open(id);
+    open.notes = open.notes.filter((n) => !sameLine(n, note));
+    this.changed();
+  }
+
+  /** Sends the notes of task `id` as one message, and shows the conversation. */
+  sendNotes(id: number) {
+    const open = this.open(id);
+    if (!written(open.notes).length) return;
+    const text = message(open.notes);
+    this.sent++;
+    open.notes = [];
+    open.files = false;
+    void this.say(id, text);
   }
 
   setIdeas(id: number, ideas?: string[]) {

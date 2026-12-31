@@ -221,6 +221,10 @@ written on lines of a change SHALL be sent together, as one message.
 - **WHEN** a branch held more than 16 MiB of files at its fork, or reading them takes more than 10 seconds
 - **THEN** the page lists its files and says that it cannot tell what changed, and the origin's message waits no longer
 
+#### Scenario: Notes on two files
+- **WHEN** notes are written on lines of two files and sent
+- **THEN** the agent gets one message with the path, the number, the line and the note of each
+
 ### Requirement: This computer only by default
 Without `--lan`, `rhizo web` SHALL listen on 127.0.0.1 only and print a link
 whose secret works once and is part of no request's address. It SHALL refuse a
