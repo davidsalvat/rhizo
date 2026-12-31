@@ -435,12 +435,18 @@ the copies, and for a new conversation when the agent is ready:
 What was there belongs to the task: the copies Stop goes back to (D2) read
 nothing, and after a Stop the task is compared with what it was before.
 
-At most 1,000 files and 16 MiB: past that, or for a branch the page did not
+A cell made from a sheet, or that was there before the page, is not compared:
+nothing says when it began. The files kept for all tasks take 64 MiB at most;
+past that a task is not compared, and says so.
+
+At most 1,000 files, 16 MiB and 10 seconds: past that, or for a branch the page did not
 make, it lists the files and says that it cannot compare. A usual conversation
 has a few small files, one request each and one for each directory. The most is
-256 requests for the 16 MiB, or 1,000 for as many files. Task 6.2 measures how
-long the origin waits, for a usual conversation and at both bounds, and lowers
-the bounds if it is more than a second. Changed text files show their lines side
+1,000 requests for as many files. How long the origin waited, over the emulated
+serial line of a QEMU without KVM, which is the slowest link there is: 2 to 11 ms
+for a usual conversation, 1.3 s for 900 files, 2.1 s for 1.3 MB. The 16 MiB would
+take some 25 s there, so time has a bound of its own: a size says nothing of how
+fast the link is. Over vsock it was not measured. Changed text files show their lines side
 by side; others, that they changed. A note on a line stays in the page until
 all are sent, as one message with each file's path, line and text.
 

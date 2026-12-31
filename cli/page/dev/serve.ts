@@ -5,8 +5,11 @@
 
 import page from "../index.html";
 import type {
+  Both,
   Card,
   Event,
+  File,
+  Files,
   Group,
   Model,
   Models,
@@ -52,6 +55,11 @@ export function model(name: string, more?: Partial<Model>): Model {
   return { name, hosted: false, loaded: null, ...known, ...more };
 }
 
+/** A file with nothing to say of it, but for what `more` does. */
+export function file(path: string, more?: Partial<File>): File {
+  return { path, at: path, kind: "file", size: 0, change: null, ...more };
+}
+
 const SERVER = "http://127.0.0.1:11434";
 
 export class Pretend {
@@ -86,6 +94,27 @@ export class Pretend {
   noStop?: string;
   /** How many answers of each task were stopped. */
   private stops = new Map<number, number>();
+  /** What every task has as files, or why they are not read. */
+  files: Files | string = {
+    files: [
+      file("/tmp", { kind: "directory", size: null }),
+      file("/tmp/notes.md", { change: "changed", size: 34 }),
+      file("/tmp/plan.md", { change: "added", size: 11 }),
+      file("/tmp/ship.txt", { size: 7 }),
+      file("/tmp/old.txt", { change: "removed", size: 5 }),
+    ],
+    more: false,
+  };
+  /** What is in them. */
+  readonly contents: Record<string, Both> = {
+    "/tmp/notes.md": {
+      is: { text: "# The ship\nIts name is Ada.\n" },
+      was: { text: "# The ship\nIt has no name.\n" },
+    },
+    "/tmp/plan.md": { is: { text: "Set sail.\n" }, was: null },
+    "/tmp/ship.txt": { is: { text: "a ship\n" }, was: { text: "a ship\n" } },
+    "/tmp/old.txt": { is: { why: "no such file" }, was: { text: "gone\n" } },
+  };
   /** Whether every request fails. */
   down = false;
 
@@ -464,6 +493,13 @@ export class Pretend {
             await this.held;
             const id = Number(new URL(request.url).searchParams.get("id"));
             return Response.json({ said: this.said.filter((s) => s.task === id) });
+          }),
+        "/files": (request) =>
+          mine(request, () => {
+            const at = new URL(request.url).searchParams.get("at");
+            if (typeof this.files === "string")
+              return Response.json({ why: this.files }, { status: 409 });
+            return Response.json(at === null ? this.files : this.contents[at]);
           }),
         "/administer": {
           POST: (request) =>
