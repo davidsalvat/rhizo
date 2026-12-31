@@ -369,10 +369,7 @@ fn copied_of_a_volume(other: fn(&mut Host, u32)) -> (u64, [i64; 2]) {
     assert!(host.drop_template(template));
     host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
     other(&mut host, first);
-    let counted = |host: &mut Host| {
-        let frames = host.charged_frames(last).expect("live");
-        frames as i64 * FRAME_SIZE as i64 + host.charged_heap(last).expect("live") as i64
-    };
+    let counted = |host: &mut Host| (host.charged_frames(last).expect("live") * FRAME_SIZE) as i64;
     let before = counted(&mut host);
     let free = memory::free_bytes();
     assert!(host.write_file(last, b"/go", b""));
@@ -425,10 +422,10 @@ fn what_copies_share_of_a_templates_volume_stays() {
     assert_eq!(after, before, "gone with its last copy");
     for (taken, counted) in seen {
         assert!(taken >= MIB, "blocks of its own: {seen:?}");
-        assert!(
-            counted[0] >= 2 * MIB as i64,
-            "its pages and the file's blocks"
-        );
+        // The file's blocks, and little beside: its pages at its start, and
+        // what lists the blocks once it wrote them.
+        let one_file = MIB as i64..=(MIB + (128 << 10)) as i64;
+        assert!(counted.iter().all(|n| one_file.contains(n)), "{seen:?}");
         assert_eq!(counted, seen[0].1, "the same for each");
     }
 }
