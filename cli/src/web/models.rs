@@ -119,6 +119,18 @@ impl Models {
         list
     }
 
+    /// The names of those that a task may have, the one of the arguments first.
+    pub fn names(&self) -> Vec<String> {
+        self.list();
+        let last = lock(&self.last);
+        let there = last.models.iter().filter(|m| !m.hosted);
+        let others = there.map(|m| &m.name).filter(|n| **n != self.given);
+        std::iter::once(&self.given)
+            .chain(others)
+            .cloned()
+            .collect()
+    }
+
     /// The model that the page has as `name`, if a task may have it.
     pub fn choose(&self, name: &str) -> Result<String, String> {
         self.list();

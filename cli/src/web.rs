@@ -10,7 +10,7 @@ mod maker;
 mod models;
 mod tasks;
 
-use crate::chat::session::Session;
+use crate::chat::session::{Role, Session};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
@@ -394,7 +394,7 @@ impl Work {
                     (Some("say" | "start" | "delete" | "answer" | "wake"), None) => {
                         return Reply::status(404);
                     }
-                    (Some("choices"), _) => Ok(maker::choices(&self.dir)),
+                    (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
                     (Some("groups"), _) => maker::groups(&self.dir),
@@ -522,7 +522,7 @@ impl Work {
             });
             let mut session = Session::new(client);
             let started = match there {
-                Some(there) => (session.design(llm, model, &there, screen::say))
+                Some(there) => (session.giver((llm, model), Role::Design, &there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
                 None => session.start(llm, model, *agent, screen::say),
             };
@@ -575,6 +575,9 @@ impl Work {
     }
 
     fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
+        if self.board.with(|t| t.is_suspended(id)) {
+            self.wake(id)?;
+        }
         let (n, then) = self.board.with(|t| t.say(id, text, Instant::now()))?;
         match then {
             Then::Wait => {}

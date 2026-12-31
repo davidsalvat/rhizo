@@ -11,7 +11,9 @@ use crate::image::ask;
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
-use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
+use rhizo_control::{
+    Body, Budgets, Egress, Error, Limits, Message, OnDeadline, Request, Run, State,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
@@ -329,6 +331,42 @@ impl Heard {
     }
 }
 
+/// What an agent that only gives something to `rhizo` makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// A sheet, for as long as its owner talks to it.
+    Design,
+    /// The checks of a program.
+    Check,
+    /// A program.
+    Write,
+}
+
+impl Role {
+    /// As the agent's program knows it.
+    fn name(self) -> &'static str {
+        match self {
+            Role::Design => "design",
+            Role::Check => "check",
+            Role::Write => "write",
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Role::Design => "the designer of cells",
+            Role::Check => "who writes the checks",
+            Role::Write => "who writes the program",
+        }
+    }
+
+    /// The time it has, held by the kernel: a command that is stopped leaves
+    /// its agent behind.
+    fn time(self) -> Option<u64> {
+        (self != Role::Design).then_some(3_600_000_000_000)
+    }
+}
+
 pub struct Session<'a> {
     client: &'a mut Client,
     /// The branches known to this session, in the order met.
@@ -346,6 +384,10 @@ impl<'a> Session<'a> {
             watched: HashSet::new(),
             heard: Heard::default(),
         }
+    }
+
+    pub fn client(&mut self) -> &mut Client {
+        self.client
     }
 
     pub fn branches(&self) -> &[u32] {
@@ -455,19 +497,19 @@ impl<'a> Session<'a> {
         Ok((id, agent, way))
     }
 
-    /// As [`start`](Self::start), an agent that only proposes cells, made of
-    /// what `there` is. It has no tools, no files and no child.
-    pub fn design(
+    /// As [`start`](Self::start), an agent that only gives `rhizo` what its
+    /// `role` makes, of what `there` is. It has no tools, no files and no child.
+    pub fn giver(
         &mut self,
-        llm: &str,
-        model: &str,
+        (llm, model): (&str, &str),
+        role: Role,
         there: &str,
         say: fn(&str),
     ) -> Result<(u32, Way), Unstarted> {
         let way = crate::gate::open(self.client, llm, model)?;
         let url = way.url.as_str();
         let placement = agent::agent_placement(self.client, &way.endpoint)?;
-        let argv = ["chat", url, model, "design", there];
+        let argv = ["chat", url, model, role.name(), there];
         let run = Run {
             image: b"chat".to_vec(),
             argv: argv.iter().map(|w| w.as_bytes().to_vec()).collect(),
@@ -476,9 +518,13 @@ impl<'a> Session<'a> {
                 limits: BARE_LIMITS,
                 ..placement
             },
+            budgets: Budgets {
+                deadline: role.time().map(|ns| Some((ns, OnDeadline::Kill))),
+                ..Budgets::default()
+            },
             ..Run::default()
         };
-        let what = format!("the designer of cells, model `{model}` at {llm}");
+        let what = format!("{}, model `{model}` at {llm}", role.what());
         Ok((self.begin(run, None, &what, say)?, way))
     }
 

@@ -73,7 +73,12 @@ export type Sheet = {
   network: string;
   files: { from: string; at: string }[];
   skills: string[];
+  /** Of an agent to talk to, which has no program of its own. */
+  model?: Reached;
 };
+
+/** A model, and the address of its server. */
+export type Reached = { name: string; server: string };
 
 /** What of a sheet the rules of its group do not allow. */
 export type Beyond = { what: string; asks: string; allowed: string };
@@ -92,6 +97,7 @@ export type Choices = {
   images: string[];
   skills: { name: string; description: string; asks: string }[];
   groups: string[];
+  models: Reached[];
 };
 
 /** What a group's cells may have without asking, as its form has it. */
@@ -107,6 +113,8 @@ export type Rules = {
   programs: string[];
   images: string[];
   skills: string[];
+  /** Each a name and its server's address, with a space between. */
+  models: string[];
 };
 
 export type Widening = { code: string; rows: [string, string, string][] };
