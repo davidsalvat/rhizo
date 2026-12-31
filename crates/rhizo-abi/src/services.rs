@@ -64,6 +64,17 @@ pub trait Services: Console {
     /// The calling thread's FP/SIMD state in memory replaced the CPU's copy
     /// (`rt_sigreturn`): the CPU's registers no longer hold it.
     fn fp_replaced(&mut self) {}
+    /// Whether the cell may make processes (`rhizo run --procs`, design D1 of
+    /// `add-cell-processes`).
+    fn makes_processes(&mut self) -> bool {
+        false
+    }
+    /// The calling cell's thread `tid` asks for a process, and waits until
+    /// the host answers ([`Abi::replied`]). Only where
+    /// [cells make them](Self::makes_processes).
+    fn fork(&mut self, tid: u32, fork: Fork) {
+        let _ = (tid, fork);
+    }
     /// The frame of the AArch64 return page (design D5 of `add-signals`),
     /// with a reference for the mapping that takes it; `None` if there is
     /// none.

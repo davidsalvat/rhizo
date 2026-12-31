@@ -29,6 +29,7 @@ pub mod report;
 pub mod tools;
 mod versus;
 pub mod vmm;
+mod words;
 mod workloads;
 
 use report::Failure;
@@ -149,6 +150,8 @@ Commands:
                              RHIZO_CPYTHON_SRC (docs/demo.md)
   mutants                    Mutation testing of rhizo-mm and rhizo-core
                              (needs cargo-mutants; slow, runs weekly in CI)
+  opencode [--check]         Bring the newest instructions the chat agent takes
+                             from OpenCode's git; --check only says what is new
   help                       Show this message
 
 Global options:
@@ -199,6 +202,7 @@ pub fn main() -> ExitCode {
         Some("demo") => demo::cmd(rest),
         Some("compare") => versus::Options::parse(rest).and_then(|o| versus::cmd(&o)),
         Some("mutants") => cmd_mutants(),
+        Some("opencode") => words::cmd(rest),
         Some("help") | Some("--help") | Some("-h") | None => {
             print!("{HELP}");
             Ok(())

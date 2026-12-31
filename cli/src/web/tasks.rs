@@ -2382,6 +2382,73 @@ mod tests {
         r.is("conversation");
     }
 
+    /// Eight rounds of thinking and a tool before the answer, one of them
+    /// failed, and then an answer that the model did not finish.
+    #[test]
+    fn the_recorded_eight_rounds_are_what_the_server_sends() {
+        let now = Instant::now();
+        let tasks = Tasks {
+            fresh: true,
+            ..Tasks::default()
+        };
+        let mut r = Recorder::new(tasks, now);
+        let first = "How many primes are there below a million?";
+        r.does(200, |t, now| _ = t.new_task(first, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
+        r.prints(400, 1, 7, READY);
+        let sum = "let n = 0;\n      for (let i = 2; i < 100; i++) {\n        \
+                   if (prime(i)) n++;\n      }\n      console.log(n);";
+        let sieve = "const sieve = new Uint8Array(1e6);\n      console.log(sieve.length);";
+        let rounds = [
+            (
+                "A sieve will do.\nFirst what is there.",
+                "list_dir",
+                "/",
+                "notes.txt",
+            ),
+            ("There are notes.", "read_file", "/notes.txt", "Use Bun."),
+            (
+                "Try it below 100.",
+                "run_js",
+                sum,
+                "error: ReferenceError: prime is not defined",
+            ),
+            (
+                "The function is missing.",
+                "run_js",
+                "globalThis.prime = (n) => n > 1;",
+                "",
+            ),
+            ("Again.", "run_js", sum, "98"),
+            (
+                "98 is too many: it must divide.",
+                "run_js",
+                sieve,
+                "1000000",
+            ),
+            (
+                "Now count them.",
+                "run_js",
+                "console.log(count(1e6));",
+                "78498",
+            ),
+            ("Check it.", "run_js", "console.log(count(100));", "25"),
+        ];
+        for (thought, tool, given, result) in rounds {
+            for line in thought.lines() {
+                r.prints(350, 1, 7, &format!("\x1ethink {line}\n"));
+            }
+            r.prints(900, 1, 7, &format!("  [tool] {tool}\n      {given}\n"));
+            r.prints(110, 1, 7, &format!("  [tool] ->\n      {result}\n"));
+        }
+        let answer = "There are **78,498** primes below a million.\n";
+        r.prints(1500, 1, 7, &format!("{answer}{TURN}"));
+        r.does(500, |t, now| _ = t.say(1, "And below a billion?", now));
+        let cut = "[agent] the answer reached the model's limit";
+        r.prints(2000, 1, 7, &format!("Let me see: there are\n{cut}\n{TURN}"));
+        r.is("eight-rounds");
+    }
+
     #[test]
     fn the_recorded_twenty_tasks_are_what_the_server_sends() {
         let now = Instant::now();

@@ -5,6 +5,7 @@
 use crate::errors;
 use crate::far::Far;
 use crate::json::{self, Json};
+use crate::review::CALLS_LEFT;
 use crate::skills::Skills;
 use rhizo_control::Limits;
 use rhizo_control::cell::{Add, CellReply, CellRequest};
@@ -34,22 +35,36 @@ pub const BUN: &[Tool] = &[
         params: &["code"],
         told: r#"{"type": "function", "function": {"name": "run_js", "description": "Run a short JavaScript or TypeScript snippet in Bun and return what it prints and the value of its last expression (4000 characters at most, 10 seconds at most). Variables and files stay for the next one. `await` and `import` work. There is no network.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "The code."}}, "required": ["code"]}}}"#,
     },
-    Tool {
-        name: "read_file",
-        params: &["path"],
-        told: r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file (16000 bytes at most).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
-    },
-    Tool {
-        name: "write_file",
-        params: &["path", "content", APPEND],
-        told: r#"{"type": "function", "function": {"name": "write_file", "description": "Create or replace a text file, or add to its end.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}, "content": {"type": "string", "description": "Its text."}, "append": {"type": "boolean", "description": "Add to the end of the file instead of replacing it."}}, "required": ["path", "content"]}}}"#,
-    },
-    Tool {
-        name: "list_dir",
-        params: &["path"],
-        told: r#"{"type": "function", "function": {"name": "list_dir", "description": "List a directory (`/` for the root).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
-    },
+    READ_FILE,
+    WRITE_FILE,
+    LIST_DIR,
 ];
+/// Those of `--tools python`, the same.
+pub const PYTHON: &[Tool] = &[
+    Tool {
+        name: "run_python",
+        params: &["code"],
+        told: r#"{"type": "function", "function": {"name": "run_python", "description": "Run a short Python 3 snippet and return what it prints and the value of its last expression (4000 characters at most, 10 seconds at most). Variables and files stay for the next one. Only the standard library is there: no other programs, no pip and no network.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "The code."}}, "required": ["code"]}}}"#,
+    },
+    READ_FILE,
+    WRITE_FILE,
+    LIST_DIR,
+];
+const READ_FILE: Tool = Tool {
+    name: "read_file",
+    params: &["path"],
+    told: r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file (16000 bytes at most).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
+};
+const WRITE_FILE: Tool = Tool {
+    name: "write_file",
+    params: &["path", "content", APPEND],
+    told: r#"{"type": "function", "function": {"name": "write_file", "description": "Create or replace a text file, or add to its end.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}, "content": {"type": "string", "description": "Its text."}, "append": {"type": "boolean", "description": "Add to the end of the file instead of replacing it."}}, "required": ["path", "content"]}}}"#,
+};
+const LIST_DIR: Tool = Tool {
+    name: "list_dir",
+    params: &["path"],
+    told: r#"{"type": "function", "function": {"name": "list_dir", "description": "List a directory (`/` for the root).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
+};
 /// The one parameter that may be left out, and is no text.
 const APPEND: &str = "append";
 
@@ -78,11 +93,26 @@ pub const TOOLS: &[Tool] = &[
 ];
 
 /// Writes the list of `tools` a request carries.
-pub fn tell(out: &mut Vec<u8>, tools: &[Tool]) {
+///
+/// With `paced` each call may say how many more the model expects to need.
+pub fn tell(out: &mut Vec<u8>, tools: &[Tool], paced: bool) {
+    const PARAMS: &str = r#""properties": {"#;
     out.push(b'[');
     for (i, tool) in tools.iter().enumerate() {
         out.extend(if i > 0 { &b", "[..] } else { b"" });
-        out.extend(tool.told.as_bytes());
+        // After its own, which come first to the model.
+        match tool.told.rfind(r#"}, "required""#).filter(|_| paced) {
+            Some(end) => {
+                let (before, after) = tool.told.split_at(end);
+                out.extend(before.as_bytes());
+                if !before.ends_with(PARAMS) {
+                    out.extend(b", ");
+                }
+                out.extend(CALLS_LEFT.as_bytes());
+                out.extend(after.as_bytes());
+            }
+            None => out.extend(tool.told.as_bytes()),
+        }
     }
     out.push(b']');
 }
@@ -254,7 +284,11 @@ fn add(module: &str, label: &str) -> Result<(), i32> {
 /// a terminal would obey.
 fn run_far(far: &mut Far, tool: &Tool, args: Vec<Vec<u8>>) -> Outcome {
     // Room for what the server says of what it cut.
-    let most = if tool.name == "run_js" { 4_100 } else { 16_100 };
+    let most = if tool.name.starts_with("run_") {
+        4_100
+    } else {
+        16_100
+    };
     let args = tool
         .params
         .iter()
