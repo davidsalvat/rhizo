@@ -255,11 +255,8 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
 /// CPython agent against the host's fake model, its transcript checked.
 /// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
-    let only = std::env::var_os("BUNONLY").is_some();
-    if !only {
-        strangers_are_refused(vmm, accel, kernel, reproduce)?;
-        output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
-    }
+    strangers_are_refused(vmm, accel, kernel, reproduce)?;
+    output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
     let fail = |why: String| {
         Failure::new("control", "the kernel records each save before it sends it")
             .expected("one `saved` record a save, or none of its bytes sent")
@@ -496,16 +493,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
-    if only {
-        up_with(&["--memory", "1536"])?;
-        let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
-        let said = std::cell::RefCell::default();
-        let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
-        done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
-        println!("BUN PASSED\n{}", said.borrow());
-        ok(&["down"])?;
-        return Ok(());
-    }
     let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
