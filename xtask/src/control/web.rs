@@ -143,9 +143,29 @@ impl Page {
         }
     }
 
+    /// Asks `command` where the page asks it: those that administer apart.
+    fn command(&self, command: &Value) -> Result<(u16, String)> {
+        let talks = [
+            "new",
+            "say",
+            "start",
+            "stop",
+            "wake",
+            "ideas",
+            "use",
+            "bring-back",
+            "delete",
+        ];
+        let path = match talks.iter().any(|name| command["do"] == *name) {
+            true => "/do",
+            false => "/administer",
+        };
+        self.ask("POST", path, command)
+    }
+
     /// Does `command`: what it answers.
     fn does(&self, command: &Value) -> Result<Value> {
-        match self.ask("POST", "/do", command)? {
+        match self.command(command)? {
             (200, reply) => body(&reply),
             (_, reply) => Err(format!("{command} was refused: {reply}")),
         }
@@ -347,7 +367,7 @@ pub(super) fn a_page_makes_a_cell(rhizo: &Path, state: &Path, llm: &str) -> Resu
     asked["do"] = "make".into();
     asked["code"] = card["code"].clone();
     asked["sheet"]["memory"] = "17M".into();
-    let (status, reply) = page.ask("POST", "/do", &asked)?;
+    let (status, reply) = page.command(&asked)?;
     if status != 409 {
         return Err(format!("made another sheet than the card's: {reply}"));
     }
@@ -400,7 +420,7 @@ pub(super) fn a_page_has_a_cell_designed(
             return Err(format!("`{text}` gave another sheet: {said:?}"));
         }
         let card = json!({ "do": "sheet", "sheet": line["sheet"] });
-        let (status, reply) = page.ask("POST", "/do", &card)?;
+        let (status, reply) = page.command(&card)?;
         if (status == 200) != right {
             return Err(format!("the form has something else of it: {reply}"));
         }
@@ -521,7 +541,7 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     } });
     let card = page.does(&rules)?;
     (rules["do"], rules["code"]) = ("start-group".into(), "0".into());
-    let (status, _) = page.ask("POST", "/do", &rules)?;
+    let (status, _) = page.command(&rules)?;
     if status != 409 {
         return Err(format!("rules nobody saw were taken: {status}"));
     }
@@ -662,7 +682,7 @@ pub(super) fn a_page_makes_an_agent(rhizo: &Path, state: &Path, llm: &str, run: 
         return Err(format!("it reaches more than its model: {tree}"));
     }
     let change = json!({ "do": "model", "task": task, "model": "other" });
-    let (status, why) = page.ask("POST", "/administer", &change)?;
+    let (status, why) = page.command(&change)?;
     if status != 200 {
         return Err(format!("not changed: {status} {why}"));
     }
@@ -781,11 +801,10 @@ pub(super) fn two_models_at_once(
 ) -> Result {
     let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
     let mut page = Page::open(rhizo, state, &words)?;
-    let administer = |page: &Page, command: Value| page.ask("POST", "/administer", &command);
     let which = hostnet::WHICH;
     let there = listed(&ps()?).len();
 
-    let (_, list) = administer(&page, json!({ "do": "models" }))?;
+    let (_, list) = page.command(&json!({ "do": "models" }))?;
     let names: Vec<_> = body(&list)?["models"]
         .as_array()
         .map(|all| all.iter().map(|m| m["name"].clone()).collect())
@@ -795,11 +814,11 @@ pub(super) fn two_models_at_once(
     }
 
     let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
-    let new = json!({ "do": "new", "text": which, "model": "other" });
-    let (_, other) = administer(&page, new)?;
+    let new = json!({ "do": "new-with", "text": which, "model": "other" });
+    let (_, other) = page.command(&new)?;
     let got = printed(&page.said(1)?);
     let change = json!({ "do": "model", "task": slow, "model": "other" });
-    let (early, why) = administer(&page, change.clone())?;
+    let (early, why) = page.command(&change)?;
     // Whatever went wrong, the server is not left waiting.
     hostnet::go_on();
     if !got.contains("other: message 1.") {
@@ -813,7 +832,7 @@ pub(super) fn two_models_at_once(
     page.said(1)?;
 
     let before = cells(ps, there + 2)?;
-    let (status, why) = administer(&page, change)?;
+    let (status, why) = page.command(&change)?;
     if status != 200 {
         return Err(format!("not changed: {status} {why}"));
     }
@@ -921,7 +940,7 @@ pub(super) fn a_page_tries_ideas(
     }
     cells(&ps, there.len() + 3)?;
     // Cell numbers mean nothing to the page.
-    let (status, _) = page.ask("POST", "/do", &json!({ "do": "use", "task": 9999 }))?;
+    let (status, _) = page.command(&json!({ "do": "use", "task": 9999 }))?;
     if status != 404 {
         return Err(format!("no task was used: {status}"));
     }
@@ -932,11 +951,7 @@ pub(super) fn a_page_tries_ideas(
     if !got.contains("No tools: message 3.") {
         return Err(format!("the idea did not go on: {got}"));
     }
-    let (status, why) = page.ask(
-        "POST",
-        "/do",
-        &json!({ "do": "say", "task": red, "text": "x" }),
-    )?;
+    let (status, why) = page.command(&json!({ "do": "say", "task": red, "text": "x" }))?;
     if status != 409 || !why.contains("set aside") {
         return Err(format!("one set aside was written to: {status} {why}"));
     }
@@ -1177,7 +1192,7 @@ pub(super) fn a_page_with_bun(
     alone()?;
 
     let tries = json!({ "do": "ideas", "task": task, "texts": ["a", "b"] });
-    let (status, why) = page.ask("POST", "/do", &tries)?;
+    let (status, why) = page.command(&tries)?;
     if status != 409 || !why.contains("larger VM") {
         return Err(format!("two ideas had room: {status} {why}"));
     }
@@ -1377,10 +1392,16 @@ pub(super) fn a_page_in_a_full_vm(
 
     // Spec `web-chat`, "An idea makes room": what was set aside first goes.
     let rest = fill(3)?;
+    // At once after an answer, whose copy for Stop may not have ended yet.
+    let early = page.does(&json!({ "do": "new", "text": "Zero" }))?["task"].clone();
+    page.said(1)?;
+    page.does(&json!({ "do": "ideas", "task": early, "texts": ["a", "b"] }))?;
+    page.said(2)?;
+    page.deletes(&early)?;
     let origin = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
     page.said(1)?;
     let many = json!({ "do": "ideas", "task": origin, "texts": ["a", "b", "c", "d"] });
-    let (status, why) = page.ask("POST", "/do", &many)?;
+    let (status, why) = page.command(&many)?;
     if status != 409 || !why.contains("no memory for so many") {
         return Err(format!("four ideas had room: {status} {why}"));
     }
@@ -1394,7 +1415,7 @@ pub(super) fn a_page_in_a_full_vm(
     };
     // All that is set aside would not be enough: none of it goes.
     let many = json!({ "do": "ideas", "task": ideas[0], "texts": ["a", "b", "c", "d"] });
-    let (status, _) = page.ask("POST", "/do", &many)?;
+    let (status, _) = page.command(&many)?;
     if status != 409 || !there(&page, &origin)? || !there(&page, &ideas[1])? {
         return Err(format!("ended for ideas that were refused: {status}"));
     }
@@ -1463,7 +1484,7 @@ pub(super) fn a_page_talks_to_an_agent(
         (json!({ "do": "kill", "task": task }), 400),
         (json!({ "do": "new", "text": " " }), 409),
     ] {
-        let (got, _) = page.ask("POST", "/do", &command)?;
+        let (got, _) = page.command(&command)?;
         if got != status {
             return Err(format!("{command} gives {got}, not {status}"));
         }
