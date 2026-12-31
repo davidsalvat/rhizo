@@ -355,6 +355,8 @@ pub(super) fn a_page_in_a_full_vm(
         return Err(format!("`rhizo chat` does not say why: {chat_said}"));
     }
     page.does(&json!({ "do": "delete", "task": first }))?;
+    // Its cell's end is told before that, and is not of the second.
+    while page.event()?["gone"] != first {}
     page.does(&json!({ "do": "start", "task": second }))?;
     let got = printed(&page.said(1)?);
     if !got.starts_with("> Two\n") || !got.contains("No tools: message 1.") {
