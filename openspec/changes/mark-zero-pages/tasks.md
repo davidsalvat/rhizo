@@ -7,6 +7,7 @@
   `copies_made_while_zeros_are_marked`
 - [x] 1.3 `cell.thread_end_insns` and `workload.node_advice_bytes`: verify
   `cargo test -p xtask` and `cargo xtask bench --icount-only`
-- [ ] 1.4 On real machines: `workload.node_warm_us` against the kernel before
+- [x] 1.4 On real machines: `workload.node_warm_us` against the kernel before
   the advice, with and without marks, the longest step, the freeze, and the
-  whole paired benchmarks without a metric that gets worse
+  whole paired benchmarks without a metric that gets worse (but
+  `breakdown.laptop.resume_turn_max_us`, D6)
