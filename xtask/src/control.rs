@@ -556,6 +556,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
         sheets::check(&files, &ok, &rhizo_run)
             .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
+        sheets::groups(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a group within its totals and its rules"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");
