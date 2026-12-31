@@ -39,6 +39,8 @@ export class Store {
   /** The last answer of each task that was shown in this browser. */
   private seen: Record<number, number>;
   private keys = 0;
+  /** What was sent to the new task that is shown, while it begins. */
+  private later?: string[];
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -183,6 +185,7 @@ export class Store {
 
   go(id: number) {
     this.current = id;
+    this.later = undefined;
     this.ask(id);
     this.look();
     this.changed();
@@ -228,27 +231,49 @@ export class Store {
     const text = open.draft.trim();
     if (!text) return;
     open.draft = "";
-    this.say(this.current, text);
+    if (!this.later) return void this.say(this.current, text);
+    this.later.push(text);
+    this.changed();
+  }
+
+  /** Begins a task with `text`, and shows it if nothing else was since. */
+  private async begin(text: string) {
+    const open = this.open(NEW);
+    const later: string[] = [];
+    this.later = later;
+    try {
+      const task = await this.server.start(text);
+      if (this.later === later) {
+        this.open(task).draft = open.draft;
+        open.draft = "";
+        this.go(task);
+      }
+      // One by one, as they were sent; whether each arrived shows in the task.
+      void later.reduce((sent, text) => sent.then(() => this.say(task, text)), Promise.resolve());
+    } catch (e) {
+      open.draft = [...later, open.draft].filter(Boolean).join("\n");
+      if (this.later === later) this.later = undefined;
+      throw e;
+    }
   }
 
   /** Sends `text`, or `again` what did not arrive. */
-  say(id: number, text: string, again?: Mine) {
+  say(id: number, text: string, again?: Mine): Promise<void> {
     const open = this.open(id);
     const mine: Mine = { key: again?.key ?? ++this.keys, text };
     open.mine = [...open.mine.filter((m) => m !== again), mine];
     this.changed();
     const sent =
       id === NEW
-        ? this.server.start(text).then((task) => {
+        ? this.begin(text).then(() => {
             open.mine = open.mine.filter((m) => m !== mine);
-            if (this.current === NEW) this.go(task);
           })
         : this.server.say(id, text).then((n) => {
             open.mine = open.mine.flatMap((m) =>
               m !== mine ? [m] : open.talk.has(n) ? [] : [{ ...mine, n }],
             );
           });
-    void sent.then(
+    return sent.then(
       () => this.changed(),
       (e: unknown) => {
         const failed = e instanceof Refused ? e.message : "it may not have arrived";
