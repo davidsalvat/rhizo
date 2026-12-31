@@ -31,6 +31,7 @@ mod leaving;
 mod links;
 mod locks;
 mod names;
+mod outside;
 mod program;
 mod rhizo;
 mod room;
@@ -57,6 +58,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use leaving::{Leaving, Next, Templates};
 pub use links::TARGET_MAX;
 pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
+pub use outside::Found;
 pub use rhizo::{Kept, Place};
 pub use room::Sums;
 use store::commit::Stored;
@@ -946,6 +948,8 @@ mod links_tests;
 mod locks_tests;
 #[cfg(test)]
 mod locks_volume_tests;
+#[cfg(test)]
+mod outside_tests;
 #[cfg(test)]
 mod rhizo_tests;
 #[cfg(test)]
