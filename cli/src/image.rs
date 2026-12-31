@@ -5,6 +5,7 @@ mod ask;
 #[cfg(test)]
 mod ask_tests;
 mod layers;
+pub mod login;
 mod name;
 pub mod pull;
 pub mod reader;
@@ -12,7 +13,7 @@ mod registry;
 pub mod run;
 mod saved;
 #[cfg(test)]
-mod saved_tests;
+pub(crate) mod saved_tests;
 mod start;
 #[cfg(test)]
 mod start_tests;
@@ -22,8 +23,11 @@ mod tests;
 
 use crate::client::Client;
 use crate::size;
+use crate::state::Dir;
 use rhizo_cell::elf::Machine;
 use rhizo_control::{Body, CellInfo, Request, State};
+use saved::Saved;
+use std::path::Path;
 
 /// This host's architecture, as images call it and as the kernel does.
 fn host() -> (&'static str, Machine) {
@@ -31,6 +35,12 @@ fn host() -> (&'static str, Machine) {
         "x86_64" => ("amd64", Machine::X86_64),
         _ => ("arm64", Machine::Aarch64),
     }
+}
+
+/// The digest of the image that `run --image` starts `given` from.
+pub fn digest(dir: &Dir, given: &Path) -> Result<String, String> {
+    let saved = Saved::open(&pull::found(dir, given)?, host().0)?;
+    Ok(saved.digest.to_string())
 }
 
 /// What the kernel lists an image as, before its digest.

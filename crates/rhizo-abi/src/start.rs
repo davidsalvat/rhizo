@@ -173,7 +173,9 @@ impl Starting {
         };
         let program = found?;
         let main = fs.held_file(None, &program.file).map_err(ExecError::File);
-        match main.and_then(|main| Loading::new::<F>(fs, main, machine, mem, frames)) {
+        match main.and_then(|main| {
+            Loading::new::<F>(|path| fs.held_file(None, path), main, machine, mem, frames)
+        }) {
             Ok(loading) => self.loading = Some((program, loading)),
             Err(e) => return Err(NoStart::Refused(program.file, e)),
         }

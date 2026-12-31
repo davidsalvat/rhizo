@@ -57,6 +57,10 @@ pub(super) struct Live {
     /// Its memory may be shared with another cell, copy-on-write: it was
     /// forked, or is a fork.
     pub(super) shares: bool,
+    /// It left its domain with public pages it shares, which its tables alone
+    /// map for it: its first memory limit is to count what it holds, though
+    /// it needs no lock ([`shares`](Self::shares)) for them.
+    pub(super) shares_public: bool,
     pub(super) echo: bool,
     /// Its generator: none until it first asks for random bytes, never in a
     /// snapshot, and never shared with a fork (design D2 of
@@ -290,7 +294,7 @@ impl Live {
     /// Whether its first limit, were it given now, waits for
     /// [`Host::count_first`].
     pub(super) fn counts_first(&self) -> bool {
-        self.frames.limit() >= Quota::NONE.frames() && self.shares && !self.frames.is_family()
+        !self.frames.is_limited() && (self.shares || self.shares_public) && !self.frames.is_family()
     }
 }
 
@@ -304,9 +308,10 @@ impl Host {
         if self.with_live(id, |live| live.counts_first()) != Some(true) {
             return;
         }
-        let Some((live, wake)) = self.take_to_end(id) else {
+        let Some((mut live, wake)) = self.take_to_end(id) else {
             return; // it ended meanwhile
         };
+        live.shares_public = false; // the host's from now on
         let mut own = count_held(live.cell.root, live.parked.as_ref(), true);
         own.pages += park::tables(&live);
         live.frames.count_own(&own);
@@ -361,7 +366,7 @@ impl Lazy {
     /// Restores page `i` of the snapshot if it is still pending.
     #[inline]
     fn restore_at(&mut self, pt: &PageTable<Format>, meter: &Meter, i: usize) -> bool {
-        match meter.limit() < Quota::NONE.frames() {
+        match meter.is_limited() {
             false => {
                 let mut frames = Metered::<_, true> {
                     frames: KernelFrames,
@@ -517,6 +522,22 @@ impl Lazy {
         meter.expect(frames, there);
     }
 
+    /// The frames [`count_in`](Self::count_in) would count, for a cell of no
+    /// family without a limit.
+    pub(super) fn to_count(&self) -> u64 {
+        let mut tables = Tables::default();
+        let pending = (0..self.pending.len()).filter(|&i| self.pending[i] != DONE);
+        let frames = pending.map(|i| {
+            let page = self.snapshot.page(i);
+            let own = match page.data {
+                Data::Frame(phys) => !is_kept(phys) && !KernelFrames.is_shared(phys, page.size),
+                Data::Bytes(_) => true,
+            };
+            u64::from(own) * counts(page.size, false) + tables.of(&page)
+        });
+        frames.sum()
+    }
+
     /// Bytes of the pages still pending that need frames of their own (not
     /// those it shares).
     pub(super) fn pending_bytes(&self) -> u64 {
@@ -534,7 +555,7 @@ impl Lazy {
     /// it held no other page of the snapshot; one emptied by several calls
     /// stays counted until the last page is restored or dropped.
     pub(super) fn unmapped(&mut self, meter: &Meter, addr: u64, len: u64) {
-        if meter.limit() >= Quota::NONE.frames() {
+        if !meter.is_limited() {
             return self.discard(addr, len);
         }
         let first = self.snapshot.first_from(addr);

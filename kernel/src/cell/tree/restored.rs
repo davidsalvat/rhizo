@@ -82,8 +82,8 @@ impl Host {
                 let q = &mut cell.quota;
                 (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
             }
-            self.rekey_cap(origin, id);
-            self.reshare(ready);
+            self.rekey_shares(origin, id);
+            self.reshare(ready, core::iter::empty());
             return true;
         }
         // A snapshot of a cell this host still holds (a template's) makes a
@@ -142,7 +142,7 @@ impl Host {
             return false;
         };
         (cell.pid, cell.domain) = (pid, cell.id);
-        self.reshare(ready);
+        self.reshare(ready, [Told::Placed(cell.id)].into_iter());
         if reserved {
             self.refresh_reserved();
         }
@@ -170,13 +170,17 @@ impl Host {
             let more = self.sync_up(parent) - held as i64;
             self.put_aside(more);
             self.refresh_reserved();
+            if self.by_weight {
+                self.end_told((cell.id, parent), (HOST, HOST), &Ended::default());
+                self.reshare_ended();
+            }
         } else {
             self.tree_mut(|t| {
                 if t.rekey(cell.id, origin).is_some() {
                     signals::retarget(cell.id, origin);
                 }
             });
-            self.rekey_cap(cell.id, origin);
+            self.rekey_shares(cell.id, origin);
         }
     }
 

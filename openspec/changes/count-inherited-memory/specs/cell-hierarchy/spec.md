@@ -61,6 +61,26 @@ refused, and for nobody when the host asked.
 - **WHEN** a cell asks for a promotion that is refused for memory, and the host asks for the same
 - **THEN** the cell used CPU time by its request, and no cell did by the host's
 
+### Requirement: A program with its parent's files
+A child that runs a program of its parent's files, made at the request of a
+parent with a memory limit, SHALL count against its own limit the file data
+its parent counts, as a fork does, until it deletes it or ends. If its limit
+does not hold that data the request SHALL fail with `ENOMEM` and change
+nothing. Files the parent started with and does not count SHALL ask for no
+room.
+
+#### Scenario: The parent deletes the file
+- **WHEN** a cell with a limit writes a file, starts a program with its files as a child and deletes the file, three times
+- **THEN** each child counts the file until it ends, and the cell and its children together count no less than they hold and no more than the cell's limit
+
+#### Scenario: No room for the file data
+- **WHEN** a cell that wrote 2 MiB of files asks for such a child with 1 MiB
+- **THEN** it is refused with `ENOMEM`, and what the cell counts and what is set aside are as before
+
+#### Scenario: A large library
+- **WHEN** a cell started with 8 MiB of files, which it did not write, asks for such a child with 1 MiB
+- **THEN** the child runs
+
 ## MODIFIED Requirements
 
 ### Requirement: Pages still in the snapshot count

@@ -57,6 +57,9 @@
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
 //!   sleeps until it is ended.
+//! - `many MIB` (change `count-inherited-memory`): asks for copies of MIB MiB
+//!   of the template its handle `cell/tpl` controls until it is refused,
+//!   prints `made N` and sleeps until it is ended.
 //! - `inherits ALL MIB TIMES` (change `count-inherited-memory`): once it has
 //!   the file `/go`, takes ALL MiB, asks for a fork of itself with a limit of
 //!   MIB, printing `fork E`, and unmaps them, TIMES times or until refused;
@@ -545,6 +548,50 @@ fn flood() -> i32 {
     }
 }
 
+/// Mode `goes`: asks for a channel and ends once the answer is there.
+fn goes() -> i32 {
+    let k = open_kernel();
+    send(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+    while read_now(k, &mut [0; 256]) < 0 {}
+    0
+}
+
+/// Mode `each-wake`: each time it is woken, asks for a channel and prints
+/// `answered` once it has it.
+fn each_wake() -> i32 {
+    let k = kernel_now();
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let (e, ..) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+        line(b"answered", e);
+    }
+}
+
+/// Mode `tells`: each time it is woken, sends a word on its channel `peer`
+/// and asks for a channel at once.
+fn tells() -> i32 {
+    let k = kernel_now();
+    let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        check(write(peer, b"word") == 4, "send a word");
+        check(
+            ask(k, CHANNEL, &SEND.to_le_bytes(), &[]).0 == 0,
+            "a channel",
+        );
+    }
+}
+
+/// Mode `told`: prints `told` for each word that comes on its channel `peer`.
+fn told() -> i32 {
+    let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
+    let mut word = [0u8; 4];
+    while syscall(nr::READ, [peer, word.as_mut_ptr() as usize, 4, 0, 0, 0]) == 4 {
+        print(b"told\n");
+    }
+    0
+}
+
 fn denied() -> i32 {
     let k = open_kernel();
     let (e, _, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
@@ -671,6 +718,130 @@ fn programs() -> i32 {
     loop {
         rhizo_cells::sleep_ns(3_600_000_000_000);
     }
+}
+
+/// Asks for child `label` with `mib` MiB and as many sockets that runs this
+/// program, `/asker`, in `role`, and prints the error.
+fn asker_in(k: usize, role: &[u8], label: &[u8], mib: u64) {
+    let mut p = Payload::new();
+    p.u8(2).bytes(b"/asker").u32(2).bytes(b"asker").bytes(role);
+    child(&mut p, label, mib, 0, false, false, false);
+    line(b"program", ask(k, SPAWN, p.get(), &[]).0);
+}
+
+fn write_data() {
+    static DATA: [u8; 4096] = [7; 4096];
+    let path = c"/data".as_ptr() as usize;
+    let fd = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR | 0x40, 0o600, 0, 0]);
+    check(fd >= 0, "make a file");
+    for _ in 0..512 {
+        let wrote = write(fd as usize, &DATA);
+        check(wrote == DATA.len() as isize, "room for it");
+    }
+    syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+}
+
+fn unlink_data() -> isize {
+    let path = c"/data".as_ptr() as usize;
+    syscall(UNLINKAT, [AT_FDCWD, path, 0, 0, 0, 0])
+}
+
+/// As often as its second argument says: writes 2 MiB to `/data`, asks for a
+/// child with the MiB its first says, in the role its third names, and
+/// deletes the file, unless a fourth has it kept.
+fn rounds() -> i32 {
+    let number = |n: usize| arg(n).map_or(0, rhizo_cells::number);
+    let k = kernel_now();
+    for n in 0..number(3) as u8 {
+        write_data();
+        asker_in(
+            k,
+            arg(4).unwrap_or(b"stays"),
+            &[b'p', b'0' + n],
+            number(2) as u64,
+        );
+        if arg(5).is_none() {
+            check(unlink_data() == 0, "delete it");
+        }
+    }
+    print(b"rounds over\n");
+    stays()
+}
+
+fn stays() -> ! {
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+}
+
+/// Deletes `/data` once the host gave it a file `/go`.
+fn drops() -> ! {
+    let go = [AT_FDCWD, c"/go".as_ptr() as usize, 0, 0, 0, 0];
+    while syscall(nr::OPENAT, go) < 0 {
+        rhizo_cells::sleep_ns(1_000_000);
+    }
+    check(unlink_data() == 0, "delete it");
+    print(b"dropped\n");
+    stays()
+}
+
+/// Writes 2 MiB to `/data`, then asks for a child that runs this program each
+/// time it is woken: three times as it should be, three times each with more
+/// descendants than it may have, with rights it does not hold on a channel, and
+/// with two things under one label, and then as it should be again.
+fn late() -> ! {
+    let k = kernel_now();
+    let (_, ends, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+    write_data();
+    print(b"wrote\n");
+    for n in 0.. {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let (cells, pass, up) = match n / 3 {
+            1 => (99, None, false),
+            2 => (0, Some(!0), false),
+            3 => (0, Some(SEND), true),
+            _ => (0, None, false),
+        };
+        let mut p = Payload::new();
+        p.u8(2)
+            .bytes(b"/asker")
+            .u32(2)
+            .bytes(b"asker")
+            .bytes(b"stays");
+        p.bytes(b"late")
+            .u64(4 << 20)
+            .u64(u64::MAX)
+            .u32(4)
+            .u32(cells);
+        // As `child` has them, to the handles passed.
+        p.u8(0).u8(0).u8(0).u8(0).u32(pass.is_some() as u32);
+        if let Some(rights) = pass {
+            p.u8(0).u8(0).u16(rights).bytes(b"one");
+        }
+        match up {
+            true => p.u8(1).u16(SEND | RECEIVE).bytes(b"one"),
+            false => p.u8(0),
+        };
+        let fds = &ends[..pass.is_some() as usize];
+        line(b"program", ask(k, SPAWN, p.get(), fds).0);
+    }
+    stays()
+}
+
+/// Asks for two children of its own, once it has a kernel endpoint: one with
+/// less memory than `/data` takes, and one with more.
+fn parents() -> ! {
+    let path = c"/run/rhizo/kernel".as_ptr() as usize;
+    let k = loop {
+        match syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR, 0, 0, 0]) {
+            k if k >= 0 => break k as usize,
+            _ => rhizo_cells::sleep_ns(1_000_000),
+        }
+    };
+    asker_in(k, b"stays", b"small", 1);
+    asker_in(k, b"stays", b"large", 3);
+    print(b"parent\n");
+    stays()
 }
 
 /// Full of memory, asks for a child each time it is woken.
@@ -1081,6 +1252,19 @@ fn kinds() -> i32 {
     done(k, b"program", SPAWN, program(b"/hello", b"p").get());
     done(k, b"template", SPAWN, template(b"t", 8, 0).get());
     // Its children end with it.
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn many() -> i32 {
+    let k = kernel_now();
+    let mib = arg(2).map_or(0, rhizo_cells::number) as u64;
+    let made = (0..26).take_while(|n| {
+        let label = [b'a' + n];
+        ask(k, SPAWN, template(&label, mib, 0).get(), &[]).0 == 0
+    });
+    line(b"made", made.count() as isize);
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);
     }
@@ -1808,6 +1992,38 @@ fn child_each_wake() -> i32 {
     }
 }
 
+/// Mode `busy KIND N`: asks for `N` children that spin, `KIND` being `copy`,
+/// `program`, `template` or `module`, then prints `busy` and sleeps.
+fn busy() -> i32 {
+    let k = kernel_now();
+    let kind = rhizo_cells::arg(2).unwrap_or_default();
+    for i in 0..rhizo_cells::arg(3).map_or(0, rhizo_cells::number) {
+        let label = [b'b', b'0' + i as u8];
+        let mut p = Payload::new();
+        match kind {
+            b"copy" => _ = p.u8(0),
+            b"program" => _ = p.u8(2).bytes(b"/spin").u32(1).bytes(b"/spin"),
+            b"template" => _ = p.u8(1).bytes(b"tpl"),
+            _ => p = add(b"busy", b"", &label),
+        }
+        if kind != b"module" {
+            child(&mut p, &label, 4, 0, false, false, false);
+        }
+        send(k, if kind == b"module" { ADD } else { SPAWN }, p.get(), &[]);
+        let (n, buf, _, _) = reply_frame(k);
+        if n <= 0 {
+            loop {
+                core::hint::spin_loop(); // the copy
+            }
+        }
+        check(errno_of(&buf) == 0, "a child");
+    }
+    print(b"busy\n");
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+    }
+}
+
 /// Mode `full-lockfile`.
 fn full_lockfile() -> i32 {
     let k = open_kernel();
@@ -1871,6 +2087,10 @@ fn main() -> i32 {
         Some(b"basics") => basics(),
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
+        Some(b"goes") => goes(),
+        Some(b"each-wake") => each_wake(),
+        Some(b"tells") => tells(),
+        Some(b"told") => told(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
         Some(b"retry") => retry(),
@@ -1882,6 +2102,7 @@ fn main() -> i32 {
         Some(b"secret") => secret(rhizo_cells::arg(2).is_some()),
         Some(b"kinds") => kinds(),
         Some(b"copies") => copies(),
+        Some(b"many") => many(),
         Some(b"inherits") => inherits(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
@@ -1901,8 +2122,14 @@ fn main() -> i32 {
         Some(b"once") => once(),
         Some(b"root") => root(),
         Some(b"programs") => programs(),
+        Some(b"rounds") => rounds(),
+        Some(b"stays") => stays(),
+        Some(b"drops") => drops(),
+        Some(b"late") => late(),
+        Some(b"parents") => parents(),
         Some(b"twice") => twice(),
         Some(b"siblings") => siblings(),
+        Some(b"busy") => busy(),
         Some(b"files") => files(),
         Some(b"requester") => requester(),
         Some(b"delegator") => delegator(),

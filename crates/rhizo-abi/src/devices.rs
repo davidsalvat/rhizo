@@ -63,11 +63,11 @@ fn fill<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 
 /// Whether a read of device `fd` gives random bytes (else zeros).
 fn is_random<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-    cx: &Context<'_, F, M, T, A, S>,
+    cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
 ) -> bool {
     matches!(
-        cx.fs.kind(fd as u32),
+        cx.fs.look(|t| t.kind(fd as u32)),
         Ok(Kind::Device(Device::Random { .. }))
     )
 }

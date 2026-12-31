@@ -99,6 +99,10 @@ pub enum Error {
     /// The cell is in the subtree of a kill, suspend or end walking it
     /// (`EAGAIN`, design D1 of `tree-in-parts`): try again once it is done.
     Closing,
+    /// The cell is a process of a crew (`EBUSY`, design D11 of
+    /// `add-cell-processes`): only its lead is moved, copied, given limits,
+    /// policies or children, and holds or is named by handles.
+    Process,
 }
 
 #[cfg(test)]

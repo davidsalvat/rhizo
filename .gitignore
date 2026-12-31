@@ -4,6 +4,9 @@
 *.iso
 *.img
 
+# The tools of the page of `rhizo web` (cli/page); what they build is kept.
+node_modules/
+
 # --- Editors and OS ---
 .vscode/
 .idea/

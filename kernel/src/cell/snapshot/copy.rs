@@ -20,7 +20,7 @@ impl Host {
         } = live;
         fs.inherit();
         let root = self.is_root(cell.id);
-        let mut keeps = frames.is_family() || frames.limit() < Quota::NONE.frames();
+        let mut keeps = frames.is_family() || frames.is_limited();
         if keeps {
             let pt = PageTable::<Format>::from_root(cell.root);
             keeps = !(root && sharing(true, || frames.freeze(&pt, &DirectMap, &mut KernelFrames)));
@@ -45,7 +45,34 @@ impl Host {
             }
             self.held_aside.push((cell.id, frames));
         }
+        self.unmarked.push((cell.id, 0));
         self.templates.push((cell, fs, demand.wx));
+    }
+
+    /// Marks the zero pages of one 2 MiB of the template first in line, so
+    /// that a copy giving them up reads none (design D2 of
+    /// `mark-zero-pages`). For the boot CPU while no cell waits for one: no
+    /// lock is held, and copies may be made, written and ended on other CPUs
+    /// meanwhile ([`PageTable::mark_zeros`]).
+    pub(in crate::cell) fn mark_zeros(&mut self) {
+        let Some(&(id, from)) = self.unmarked.first() else {
+            return;
+        };
+        let next = (self.templates.iter())
+            .find(|(c, ..)| c.id == id)
+            .and_then(|(c, ..)| {
+                PageTable::<Format>::from_root(c.root).mark_zeros(&mut DirectMap, from)
+            });
+        match next {
+            Some(at) => self.unmarked[0].1 = at,
+            None => drop(self.unmarked.remove(0)), // done
+        }
+    }
+
+    /// Whether every template has its zero pages marked.
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    pub fn zeros_marked(&self) -> bool {
+        self.unmarked.is_empty()
     }
 
     /// Makes the pages of template `id`, whose tables are at `root`, the
@@ -124,6 +151,12 @@ impl Host {
     ) -> Option<Copies> {
         let siblings = own.is_none();
         let (mut parent, wake) = self.take_cell(id)?;
+        // Not of a crew: what it took counts for nobody else (design D5 of
+        // `add-cell-processes`).
+        if parent.frames.account().is_some() {
+            self.requeue(parent, wake);
+            return None;
+        }
         let memory = parent.cell.quota.memory;
         let limited = memory != u64::MAX;
         if limited || parent.frames.is_family() {
@@ -235,13 +268,16 @@ impl Host {
     pub(in crate::cell) fn child_of(
         &mut self,
         mut cell: Cell,
-        fs: Fs,
+        mut fs: Fs,
         wx: WxRanges,
         (capture, echo): (bool, bool),
         (wipe, limited): (bool, bool),
         meter: Option<Meter>,
     ) -> Option<Box<Live>> {
         let id = new_id()?;
+        if meter.as_ref().is_some_and(Meter::shares_files) {
+            fs.count_as_source();
+        }
         let pt = PageTable::<Format>::from_root(cell.root);
         // A copy for a cell with a memory limit takes its root out of what is
         // set aside: a queue that filled is no reason to refuse it.
@@ -294,7 +330,7 @@ impl Host {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
-        let undone = undo_cut(&mut live);
+        let undone = live.frames.account().is_none() && undo_cut(&mut live);
         let lazy = live.demand.lazy.as_mut();
         if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);
@@ -436,6 +472,7 @@ impl Host {
     pub(in crate::cell) fn remove_template(&mut self, id: u32) -> Option<(u64, u64)> {
         let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
         let (template, fs, _) = self.templates.swap_remove(index);
+        self.unmarked.retain(|&(unmarked, _)| unmarked != id);
         self.forget_modules(template.id);
         let mut meter = self.take_aside(template.id);
         let stay = self.end_template_memory(template.id, template.root, meter.as_ref());

@@ -50,6 +50,8 @@ mod budgets;
 mod changes;
 mod children;
 mod cpu;
+#[cfg(feature = "ktest")]
+mod crews;
 mod fault;
 mod files;
 mod fp;
@@ -115,16 +117,25 @@ pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
 #[cfg(feature = "ktest")]
-pub use budgets::{charged, next_deadline};
+pub use budgets::{charged, drag_work_for, next_deadline};
 #[cfg(feature = "ktest")]
 pub(crate) use changes::hold_past_limit;
 use changes::*;
 #[cfg(feature = "control")]
 pub(crate) use changes::{exported, hold, recorded_handles};
 use cpu::seen;
+#[cfg(feature = "ktest")]
+pub use crews::{
+    a_crew_counts_before_it_relies_on_a_look, a_crew_forks_and_ends_on_every_cpu,
+    a_crew_pays_for_its_copies, a_lead_and_its_limits, a_lead_is_captured_once,
+    a_leads_limit_moves_beside_its_processes,
+};
 use fault::*;
 #[cfg(feature = "ktest")]
-pub use fault::{groups_stop_at_the_low_mark, meter_balances_through_splits};
+pub use fault::{
+    counts_follow_writes, groups_stop_at_the_low_mark, meter_balances_through_splits,
+    writes_a_running_page,
+};
 pub use files::*;
 use fp::*;
 #[cfg(feature = "ktest")]

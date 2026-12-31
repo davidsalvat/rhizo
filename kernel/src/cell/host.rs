@@ -64,6 +64,8 @@ pub(super) struct Suspended {
     pub(super) heap: u64,
     /// How many of them are for queues (`Meter::queue`).
     pub(super) queues: u64,
+    /// The file data among what it has that is not in `heap`.
+    pub(super) uncounted: Option<Box<rhizo_fs::Uncounted>>,
     /// The sockets it holds.
     pub(super) sockets: u32,
     /// Its limits changed since: the snapshot has the old ones.
@@ -103,9 +105,23 @@ pub struct Host {
     /// shapes the scheduler, kept here so that a tree change on round
     /// robin tests one field, no lock.
     pub(super) by_weight: bool,
+    /// Whether a root has an exclusive CPU set.
+    pub(super) with_sets: bool,
     /// When to compute again the shares an end found no memory for, and how
     /// long that is after the last try.
     pub(super) late: Option<(u64, u64)>,
+    /// Of the time that work at a cell's cost takes ([`Host::at_cost_of`]),
+    /// what others pay already.
+    pub(super) paid: u64,
+    /// While cells share by weight and round robin would give each the same:
+    /// when it is round robin again, if that still holds.
+    pub(super) even_at: Option<u64>,
+    /// How long the scheduler took to learn the tree as cells came to share
+    /// by weight, the last time.
+    pub(super) learnt_in: u64,
+    /// How often that was (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub(super) learnt: u32,
     /// Cells that may enter before the scheduler's queues need more room:
     /// this many at least.
     pub(super) room_left: usize,
@@ -113,6 +129,9 @@ pub struct Host {
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
     pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
+    /// Those of `templates` whose zero pages are still to be marked, and
+    /// from which address on ([`mark_zeros`](Self::mark_zeros)).
+    pub(super) unmarked: Vec<(u32, u64)>,
     /// The snapshot with the files of the cell being resumed, if a save reads
     /// it ([`beside`](Self::beside)).
     pub(super) lent: Option<Snapshot>,
@@ -258,6 +277,7 @@ impl Host {
             }),
             finished: Vec::new(),
             templates: Vec::new(),
+            unmarked: Vec::new(),
             lent: None,
             modules: Vec::new(),
             approvals: None,
@@ -273,7 +293,13 @@ impl Host {
             looks_after: false,
             bundling: false,
             by_weight: false,
+            with_sets: false,
             late: None,
+            paid: 0,
+            even_at: None,
+            learnt_in: 0,
+            #[cfg(feature = "ktest")]
+            learnt: 0,
             room_left: 0,
             until: None,
             tree: TreeCell::new(),
@@ -668,6 +694,7 @@ impl Host {
             clean: 0,
             cpus: 0,
             shares: false,
+            shares_public: false,
             abi: Abi::new(user::ABI),
             output: output.then(Captured::default),
             echo,
@@ -747,6 +774,7 @@ impl Host {
             random,
         )?;
         let mut live = self.new_live(cell, capture, echo, files, used.used());
+        live.fs.count_what_it_writes();
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory);
@@ -808,6 +836,7 @@ impl Host {
     ) -> Result<u32, ExecError> {
         let id = cell.id;
         let mut live = self.new_live(cell, capture, echo, files, used);
+        live.fs.count_what_it_writes();
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory.into());
@@ -978,7 +1007,8 @@ impl Host {
     /// or until the card wants polling (design D4 of `add-virtio-net`). While
     /// the disk is busy it polls that too, whatever the cells wait for, and
     /// lets the run look at its stop condition after the last answer (design
-    /// D3 of `add-volumes`).
+    /// D3 of `add-volumes`). A step of the marking of zero pages takes the
+    /// place of a wait (design D2 of `mark-zero-pages`).
     /// Without `wake` it waits for a wake-up, unless `done` (no deadline
     /// anywhere) and no CPU runs a cell; in a run with a time limit, never
     /// past it. Returns `false` when nothing can ever wake a cell.
@@ -1003,6 +1033,15 @@ impl Host {
                 let soon = now.saturating_add(delay.max(1));
                 wake = Some(wake.map_or(soon, |w| w.min(soon)));
             }
+        }
+        if !self.unmarked.is_empty() {
+            // Only while no cell waits for a CPU, whichever may run it.
+            if !self.shared.with(|s| s.sched.has_runnable()) {
+                self.mark_zeros();
+                return true; // cells and the run's stop condition first
+            }
+            let soon = now.saturating_add(rhizo_sched::SLICE_NS);
+            wake = Some(wake.map_or(soon, |w| w.min(soon)));
         }
         // An add waiting for its approver is refused at its deadline.
         if let Some(due) = self.approvals_due() {

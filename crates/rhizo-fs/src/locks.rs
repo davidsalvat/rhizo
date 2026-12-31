@@ -66,17 +66,18 @@ impl Range {
 /// Who holds a locked range, or asks for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Holder {
-    /// The process (`F_SETLK`), which today is the cell.
+    /// The process (`F_SETLK`).
     Process,
     /// The description of the descriptor (`F_OFD_SETLK`).
     Description,
 }
 
 impl Holder {
-    /// As `cell`'s, or as its description `d`.
-    fn of(self, cell: u32, d: u32) -> By {
+    /// As process `process` of `cell`, or as its description `d`.
+    fn of(self, (cell, process): (u32, u32), d: u32) -> By {
         By {
             cell,
+            process: if self == Holder::Process { process } else { 0 },
             desc: (self == Holder::Description).then_some(d),
             flock: false,
         }
@@ -88,6 +89,8 @@ impl Holder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct By {
     cell: u32,
+    /// Of the cell's crew ([`Tables::process`]).
+    process: u32,
     desc: Option<u32>,
     flock: bool,
 }
@@ -180,7 +183,7 @@ impl Locks {
         let (d, ino) = t.lockable(fd)?;
         let by = By {
             flock: true,
-            ..Holder::Description.of(cell, d)
+            ..Holder::Description.of((cell, 0), d)
         };
         let mut whole = Range {
             first: 0,
@@ -432,6 +435,15 @@ fn shorten(held: &mut Vec<Lock>, volume: bool) {
 }
 
 impl Tables {
+    /// Which process of its crew the cell's calls are by, in what holds a
+    /// lock: 0 for the first, which may have locked before there were two.
+    fn process(&self) -> u32 {
+        match self.own.crew {
+            1 => 0,
+            n => n,
+        }
+    }
+
     /// The description of `fd` and its inode, if locks can be on it: a
     /// regular file or directory of these tables.
     fn lockable(&self, fd: Fd) -> Result<(u32, Ino)> {
@@ -510,16 +522,17 @@ impl Tables {
     /// The range, first in the file, that keeps `holder` from locking `range`
     /// of the file of `fd` (`F_GETLK`).
     pub fn lock_on(&self, fd: Fd, holder: Holder, range: Range, cell: u32) -> Result<Option<Held>> {
+        let process = self.process();
         match self.through(fd)? {
             Some(file) if !self.live(file.mount()).write => Err(Error::NoLocks),
             Some(file) => file.locks(|t, l, fd| {
                 t.disk_works()?;
                 let (d, ino) = t.lockable(fd)?;
-                Ok(held_on(&l.held, ino, holder.of(cell, d), range))
+                Ok(held_on(&l.held, ino, holder.of((cell, process), d), range))
             }),
             None => {
                 let (d, ino) = self.lockable(fd)?;
-                Ok(held_on(&self.locks, ino, holder.of(0, d), range))
+                Ok(held_on(&self.locks, ino, holder.of((0, process), d), range))
             }
         }
     }
@@ -538,6 +551,7 @@ impl Tables {
         // open for writing.
         let access = self.desc(fd)?.flags & 3;
         let refused = access == if range.exclusive { 0 } else { 1 };
+        let process = self.process();
         match self.locking(fd, cell)? {
             _ if refused => Err(Error::BadFd),
             Some(file) => {
@@ -545,7 +559,7 @@ impl Tables {
                 file.locks(|t, l, fd| {
                     t.disk_works()?;
                     let (d, ino) = t.lockable(fd)?;
-                    let by = holder.of(cell, d);
+                    let by = holder.of((cell, process), d);
                     let done = match excluding(&l.held, ino, by, range) {
                         Some(_) => Err(Error::Again),
                         None => l.relock(ino, by, range, true),
@@ -555,7 +569,7 @@ impl Tables {
             }
             None => {
                 let (d, ino) = self.lockable(fd)?;
-                let by = holder.of(0, d);
+                let by = holder.of((0, process), d);
                 match excluding(&self.locks, ino, by, range) {
                     Some(_) => Err(Error::Again),
                     None => self.relock(ino, by, range, true, LOCKS_MAX),
@@ -585,16 +599,16 @@ impl Tables {
     ) -> Result<()> {
         let Some(file) = self.through(fd)? else {
             let most = if room { LOCKS_MAX } else { self.locks.len() };
-            let (d, ino) = self.lockable(fd)?;
-            return self.relock(ino, holder.of(0, d), range, false, most);
+            let ((d, ino), process) = (self.lockable(fd)?, self.process());
+            return self.relock(ino, holder.of((0, process), d), range, false, most);
         };
-        let live = self.live(file.mount());
+        let (live, process) = (self.live(file.mount()), self.process());
         match live.locker {
             _ if !live.write => Err(Error::NoLocks),
             None => Ok(()), // it never had one there
             Some(_) => file.locks(|t, l, fd| {
                 let (d, ino) = t.lockable(fd)?;
-                l.relock(ino, holder.of(cell, d), range, false)
+                l.relock(ino, holder.of((cell, process), d), range, false)
             }),
         }
     }
@@ -643,9 +657,9 @@ impl Tables {
             Target::View(slot) => return self.leave_view_locks(slot),
             _ => return,
         };
-        let had = self.locks.len();
+        let (had, process) = (self.locks.len(), self.process());
         self.locks.retain(|l| match l.by.desc {
-            None => l.ino != ino,
+            None => l.ino != ino || l.by.process != process,
             Some(by) => !last || by != d,
         });
         if self.locks.len() < had || last && flags & FLOCK != 0 {
@@ -662,9 +676,10 @@ impl Tables {
             return;
         };
         if let Some(Locker { cell, .. }) = self.live(file.mount()).locker {
+            let by = Holder::Process.of((cell, self.process()), 0);
             file.locks(|t, l, fd| {
                 if let Ok((_, ino)) = t.lockable(fd) {
-                    l.leave(|l| l.ino == ino && l.by.cell == cell && l.by.desc.is_none());
+                    l.leave(|l| l.ino == ino && l.by == by);
                 }
             });
         }
@@ -706,7 +721,7 @@ impl Tables {
             if let Some(locker) = live.filter(|_| asked).and_then(|l| l.locker.take()) {
                 let holds = Holds::of(locker.cell, &locker.volume);
                 drop(locker);
-                self.revoke(|_, f| f.mount() == m && holds.has(f));
+                self.revoke(m, |_, f| holds.has(f));
             }
         }
     }
@@ -716,7 +731,7 @@ impl Tables {
         for (m, cell) in source.lockers() {
             let holds = Holds::of(cell, &source.live(m).volume);
             let file = |slot| source.views().and_then(|v| v.file(slot));
-            self.revoke(|slot, f| f.mount() == m && file(slot).is_some_and(|f| holds.has(f)));
+            self.revoke(m, |slot, _| file(slot).is_some_and(|f| holds.has(f)));
         }
     }
 

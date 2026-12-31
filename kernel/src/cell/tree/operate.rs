@@ -117,13 +117,17 @@ impl Host {
             };
         }
         let plain = parent == HOST && crate::cell::shares::plain_root(&spec);
-        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let capped = self.tree.get().cap_below(parent, spec.cpu_max);
+        let capped = usize::from(capped != u32::MAX);
+        let set = spec.cpus != 0;
         let ready = move |h: &mut Self, used| {
             h.ready(0, plain, move |h| Joins {
                 enter: 0,
                 to: h.joining(parent, 1),
                 capped,
+                top: id,
                 plain,
+                set,
                 own: h.left(parent, used),
                 within: false,
             })
@@ -147,8 +151,16 @@ impl Host {
         if parent == HOST && !self.admits_root(id, spec.limits) {
             return Err(TreeError::Budget);
         }
+        // What it has from the same cell is there again.
+        let has = if parent == old {
+            saved.limits.memory
+        } else {
+            0
+        };
+        let was = self.narrow(parent, spec.limits.memory.saturating_sub(has))?;
         // A leaf: allocates nothing.
         if let Err(e) = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)) {
+            self.widen(parent, was);
             self.put_aside(0);
             return Err(e);
         }
@@ -167,6 +179,7 @@ impl Host {
         });
         if let Err(e) = placed {
             told(e, parent);
+            self.widen(parent, was);
             // Back where it was, under the number it had.
             let _ = if old == HOST {
                 self.tree_mut(|t| t.add_root(id, saved, u32::from(old_pid == 2)))
@@ -180,7 +193,8 @@ impl Host {
             self.sync_networks(id);
             return Err(e);
         }
-        self.reshare(ready);
+        let told = [Told::Placed(id), Told::Left(old)];
+        self.reshare(ready, told.into_iter());
         let mut more = self.sync(id);
         self.sync_networks(id);
         more += self.sync_up(parent);
@@ -215,9 +229,13 @@ impl Host {
         if parent == HOST && !self.admits_root(id, limits) {
             return Err(TreeError::Budget);
         }
-        let (own, theirs) = (self.usage(id), self.usage(parent));
+        let (mut own, theirs) = (self.usage(id), self.usage(parent));
+        if let Some(frames) = self.counts_at_first(id) {
+            own.memory = frames * FRAME_SIZE;
+        }
         let usage = |c: u32| if c == id { own } else { theirs };
-        if let Err(e) = self.tree_mut(|t| t.set_limits(id, limits, by, &usage)) {
+        let set = |t: &mut Tree| t.set_limits(id, limits, by, &usage);
+        if let Err(e) = self.set_narrowed(id, limits, set) {
             self.put_aside(0);
             return Err(e);
         }
@@ -252,9 +270,15 @@ impl Host {
         policy: rhizo_cap::modules::Policy,
     ) -> Result<(), TreeError> {
         let used = self.usage(id);
-        self.tree_mut(|t| t.set_modules(id, policy, rhizo_cap::Actor::Host, &|_| used))?;
+        let had = (self.tree().get(id)).map_or(0, |n| n.modules().budget().memory);
+        let was = self.narrow(id, policy.budget().memory.saturating_sub(had))?;
+        self.tree_mut(|t| t.set_modules(id, policy, rhizo_cap::Actor::Host, &|_| used))
+            .inspect_err(|_| {
+                self.widen(id, was);
+                self.put_aside(0);
+            })?;
         let more = self.sync(id);
-        memory::RESERVE.add(more);
+        self.put_aside(more);
         Ok(())
     }
 
@@ -394,18 +418,25 @@ impl Host {
             && cpus == 0
             && !change.splits_weight()
             && crate::cell::shares::plain_as_root(self.tree.get(), id);
+        let root = self.tree.get().root_of(id).unwrap_or(HOST);
         // Leaving its domain, its subtree first takes private copies of
         // what it shares there, or the move is refused (design D21).
         let room = self.handles_room_to_move();
         let ready = move |h: &mut Self| {
             h.ready(0, plain, move |h| {
                 let holds = h.usage(whose);
-                let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
+                let tree = h.tree.get();
+                let moved = tree.subtree(id).map_or(0, |s| s.len());
+                // They get the cap there, if there is one.
+                let there = tree.get(to).map(|n| tree.standing(n).cpu_max);
+                let capped = there.is_some_and(|cap| cap != u32::MAX);
                 Joins {
                     enter: 0,
                     to: h.joining(to, moved),
-                    capped: 0,
+                    capped: if capped { moved } else { 0 },
+                    top: id,
                     plain,
+                    set: cpus != 0,
                     own: h.left(whose, holds),
                     within: by != Actor::Host && h.is_limited(whose),
                 }
@@ -422,6 +453,13 @@ impl Host {
                 return Err(e);
             }
         };
+        // Out of the limit of the cell above from here on, or nothing moves.
+        if to != old
+            && let Err(e) = self.narrow(to, limits.memory)
+        {
+            self.put_aside(0);
+            return Err(e);
+        }
         // What changed is listed already: nothing to allocate for it.
         let changed = self.tree.get().repoliced(&mut change);
         let sub = self.tree_mut(|t| t.make(change));
@@ -432,7 +470,8 @@ impl Host {
                 *counted = counted.saturating_sub(*paid);
             });
         }
-        self.reshare(ready);
+        let told = [Told::Placed(id), Told::Left(old), Told::Weighs(root)];
+        self.reshare(ready, told.into_iter());
         self.handles_moved(id);
         self.pause_if_stopped(id);
         self.adds_moved(id);

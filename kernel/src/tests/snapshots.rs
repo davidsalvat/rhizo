@@ -47,7 +47,7 @@ pub(super) const ALL: &[TestCase] = &[
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
 /// (a snapshot the kernel took holds frames, mapped at resume, change
 /// `incremental-suspend`).
-fn from_file(snapshot: &Snapshot) -> Snapshot {
+pub(super) fn from_file(snapshot: &Snapshot) -> Snapshot {
     let crc = crate::arch::mem::crc32c;
     let bytes = snapshot.export(&DirectMap, crc);
     Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")

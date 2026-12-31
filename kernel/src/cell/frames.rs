@@ -271,6 +271,25 @@ pub(super) fn is_kept(phys: u64) -> bool {
     SHARED.with(|s| s.is_kept((phys / FRAME_SIZE) as usize))
 }
 
+/// Has `live`, if it is the lead of a crew, count for itself again (design D5
+/// of `add-cell-processes`): what is parked or suspended is a cell like any
+/// other. `false`, changing nothing, if a process of its crew is left.
+#[inline]
+pub(super) fn counts_alone(live: &mut Live) -> bool {
+    live.frames.account().is_none() || end_crew(live)
+}
+
+#[cold]
+#[inline(never)]
+fn end_crew(live: &mut Live) -> bool {
+    let mut large = 0;
+    let pt = PageTable::<Format>::from_root(live.cell.root);
+    pt.for_each_held(&DirectMap, &mut KernelFrames, &mut |_, phys, size, _| {
+        large += u64::from(size != PageSize::Small && !is_kept(phys));
+    });
+    live.frames.end_crew(large)
+}
+
 /// A 4 KiB page for a cell without a memory limit that then holds `holds`
 /// frames ([`Frames::alloc_unlimited`]), as [`KernelFrames`] gives any.
 fn page_unlimited(holds: u64) -> Option<u64> {
@@ -535,11 +554,8 @@ fn free_parts(phys: u64, last: Bits, back: impl FnOnce(u64)) {
 /// limit leaves is set aside for it (design D4 of `add-cell-hierarchy`),
 /// only the rest must be free for cells.
 pub(super) fn may_take(meter: &Meter, bytes: u64) -> bool {
-    let room = match meter.limit() < Quota::NONE.frames() {
-        true => meter
-            .limit()
-            .saturating_sub(meter.used())
-            .saturating_mul(FRAME_SIZE),
+    let room = match meter.is_limited() {
+        true => meter.left().saturating_mul(FRAME_SIZE),
         false => 0,
     };
     bytes <= room || cells_may_take(bytes - room)
@@ -549,7 +565,7 @@ pub(super) fn may_take(meter: &Meter, bytes: u64) -> bool {
 /// fault. With a limit it does: the meter answers, and says who refused
 /// (design D1 of `drop-only-what-serves`).
 pub(super) fn may_take_page(meter: &Meter) -> bool {
-    meter.limit() < Quota::NONE.frames() || cells_may_take(FRAME_SIZE)
+    meter.is_limited() || cells_may_take(FRAME_SIZE)
 }
 
 /// The frames of a cell, counted by its meter against its memory quota

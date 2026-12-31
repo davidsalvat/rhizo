@@ -1582,6 +1582,7 @@ fn busy_spec() -> rhizo_cap::Spec {
             cells: 3,
         },
         on_parent_end: OnParentEnd::Promote,
+        procs: false,
         egress: Egress::rules(&rules).unwrap(),
         ceiling: Some(Egress::Full),
         label: Label::new(b"tools.v1").unwrap(),

@@ -16,6 +16,6 @@
 
 ## 3. Bun
 
-- [ ] 3.1 `tools::bun`, the packed files and step `ktest-bun` with the settings of D4 (D5): the demo compiled and with the JIT, copies of a warm template with random numbers of their own, `Bun.serve`, and no page of the compiled program writable and executable; verify `RHIZO_BUN=1 cargo xtask test --only ktest-bun` on both architectures
-- [ ] 3.2 Metrics beside Node.js's: cold start, fork from a warm template, memory of one cell and of ten copies; verify `RHIZO_BUN=1 cargo xtask bench --workload bun`
-- [ ] 3.3 `AGENTS.md`, `bench/README.md` and CI name `RHIZO_BUN`; verify `openspec validate add-bun-workload --strict`
+- [x] 3.1 `tools::bun`, the packed files and step `ktest-bun` with the settings of D4 (D5): the demo compiled and with the JIT, copies of a warm template with random numbers of their own, `Bun.serve`, and no page of the compiled program writable and executable; verify `RHIZO_BUN=1 cargo xtask test --only ktest-bun` on x86_64 (AArch64 is frozen: not run there)
+- [x] 3.2 Metrics beside Node.js's: cold start, fork from a warm template, memory of one cell and of ten copies; verify `RHIZO_BUN=1 cargo xtask bench --workload bun`. `bench.yml` does not set `RHIZO_BUN`, as its job has no minutes to spare: they are read by that command, whose figures on machines with KVM go in the pull request, and have no gate
+- [x] 3.3 `AGENTS.md`, `bench/README.md` and CI name `RHIZO_BUN`; verify `openspec validate add-bun-workload --strict`

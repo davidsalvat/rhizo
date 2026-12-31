@@ -1424,6 +1424,233 @@ fn zeroed_pages_in_both_formats() {
     zeroed_pages_lose_their_marks::<X86_64>();
 }
 
+/// Counts the frames asked whether they are zero.
+struct Looked<'a>(&'a mut FakePhysicalMemory, std::cell::Cell<u64>);
+
+impl PhysicalMemory for Looked<'_> {
+    fn read_u64(&self, phys: u64) -> u64 {
+        self.0.read_u64(phys)
+    }
+    fn write_u64(&mut self, phys: u64, value: u64) {
+        self.0.write_u64(phys, value);
+    }
+    fn is_zero_frame(&self, frame: u64) -> bool {
+        self.1.set(self.1.get() + 1);
+        self.0.is_zero_frame(frame)
+    }
+}
+
+/// [`PageTable::mark_zeros`] marks the zero pages of anonymous memory, 2
+/// MiB of them at most a step, and no other; a fork has the marks, and
+/// [`PageTable::zero_page`] reads none of those pages (spec
+/// `linux-abi`, "Advice on memory known to be zero").
+#[test]
+fn marked_pages_are_not_read() {
+    let small = LARGE + (2 << 20);
+    let end = small + 0x4000;
+    let mut w = World::<X86_64>::new();
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    for (i, flags) in [RW, CLEAN, WX, RW].into_iter().enumerate() {
+        w.map(&parent, small + i as u64 * 0x1000, PageSize::Small, flags);
+    }
+    w.map_file(&parent, end, PageSize::Small, RW);
+    w.map(&parent, end + 0x1000, PageSize::Small, RO);
+    assert!(w.write(&parent, small + 0x3ff8, 7));
+    // Shared already, as while copies are made.
+    let early = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    let held = w.frames.live();
+    let mut mem = Looked(&mut w.mem, 0.into());
+    let mut steps = 0;
+    let mut at = Some(0);
+    while let Some(from) = at {
+        mem.1.set(0);
+        at = parent.mark_zeros(&mut mem, from);
+        assert!(mem.1.get() <= 512, "{} frames in a step", mem.1.get());
+        steps += 1;
+    }
+    assert!(steps > 1, "the large page takes a step alone");
+    let zeros = vec![LARGE, small, small + 0x1000];
+    let late = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    assert_eq!(w.frames.live(), held + 1, "its root");
+    for pt in [&parent, &early, &late] {
+        assert_eq!(marked(&w, pt), zeros);
+        let mut mem = Looked(&mut w.mem, 0.into());
+        let (mut at, mut tlb) = (LARGE + 0x5000, RecordingTlb::default());
+        while at < small + 0x2000 {
+            let next = pt.zero_page(&mut mem, &mut w.frames, &mut tlb, at, small + 0x2000);
+            at = next.unwrap().expect("mapped");
+        }
+        assert_eq!(mem.1.get(), 0);
+    }
+    // A write takes the mark, of the part written alone in a page split.
+    assert!(w.write(&late, LARGE + 0x1008, 9) && w.write(&late, small + 0x1008, 9));
+    let left = marked(&w, &late);
+    assert_eq!((left.len(), left.contains(&(LARGE + 0x1000))), (512, false));
+    assert_eq!(marked(&w, &early), zeros);
+    // The advice after it reads and zeroes: never the bytes written.
+    for (at, end) in [(LARGE, small), (small + 0x1000, small + 0x2000)] {
+        let mut at = at;
+        while at < end {
+            let tlb = &mut RecordingTlb::default();
+            let next = late.zero_page(&mut w.mem, &mut w.frames, tlb, at, end);
+            at = next.unwrap().expect("mapped");
+        }
+    }
+    assert_eq!(
+        (w.read(&late, LARGE + 0x1008), w.read(&late, small + 0x1008)),
+        (0, 0)
+    );
+    for pt in [parent, early, late] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.live(), 0);
+}
+
+/// Where AArch64 has no bit for it, nothing is marked or read.
+#[test]
+fn nothing_is_marked_without_a_bit() {
+    let mut w = World::<Aarch64>::new();
+    let pt = w.table();
+    w.map(&pt, LARGE, PageSize::Small, RW);
+    let was = w.mem.read_u64(w.slot(&pt, LARGE));
+    let mut mem = Looked(&mut w.mem, 0.into());
+    assert_eq!(pt.mark_zeros(&mut mem, 0), None);
+    assert_eq!(mem.1.get(), 0);
+    assert_eq!(w.mem.read_u64(w.slot(&pt, LARGE)), was);
+}
+
+/// What [`marks_model`] does to one of up to four cells.
+#[derive(Debug, Clone)]
+enum MarkOp {
+    Write(usize, u64, u64),
+    /// Zeros so many pages from one on.
+    Zero(usize, u64, u64),
+    /// One step of the marking, from so many pages on.
+    Mark(usize, u64),
+    Split(usize),
+    Fork(usize),
+    Copy(usize),
+    RoundTrip(usize),
+    Destroy(usize),
+}
+
+/// Two 2 MiB pages of anonymous memory and 64 small ones, written, given
+/// back, marked, shared, split, joined, copied whole and parked in any
+/// order: every page reads what its cell last wrote, or zero if it was given
+/// back since, and one with the mark is zero in every byte.
+fn marks_model(ops: &[MarkOp]) {
+    const SMALL_FROM: u64 = LARGE + (4 << 20);
+    // Few enough to meet again, enough of one page to join it.
+    let page = |p: u64| match p {
+        0..48 => LARGE + p * 0x1000,
+        48..64 => LARGE + (2 << 20) + (p - 48) * 0x1_1000,
+        _ => SMALL_FROM + (p - 64) * 0x1000,
+    };
+    let mut w = World::<X86_64>::new();
+    let kernel = w.table();
+    let first = w.table();
+    for at in [LARGE, LARGE + (2 << 20)] {
+        w.map(&first, at, PageSize::Large, RW);
+    }
+    for p in 64..128 {
+        w.map(&first, page(p), PageSize::Small, RW);
+    }
+    let mut cells = vec![(first, BTreeMap::<u64, u64>::new())];
+    for op in ops {
+        let n = cells.len();
+        match *op {
+            MarkOp::Write(c, p, v) if c < n => {
+                assert!(w.write(&cells[c].0, page(p) + v % 512 * 8, v));
+                // One word a page: the others go back to zero.
+                let old = cells[c].1.insert(p, v);
+                if let Some(old) = old.filter(|old| old % 512 != v % 512) {
+                    assert!(w.write(&cells[c].0, page(p) + old % 512 * 8, 0));
+                }
+            }
+            MarkOp::Zero(c, p, len) if c < n => {
+                let pt = PageTable::<X86_64>::from_root(cells[c].0.root());
+                let (mut at, end) = (page(p), page(p) + len * 0x1000);
+                while at < end {
+                    let tlb = &mut RecordingTlb::default();
+                    let next = pt.zero_page(&mut w.mem, &mut w.frames, tlb, at, end);
+                    at = next.unwrap().unwrap_or(end);
+                }
+                let gone = page(p)..end;
+                cells[c].1.retain(|&p, _| !gone.contains(&page(p)));
+            }
+            MarkOp::Mark(c, p) if c < n => {
+                cells[c].0.mark_zeros(&mut w.mem, page(p));
+            }
+            MarkOp::Split(c) if c < n => {
+                let tlb = &mut RecordingTlb::default();
+                (cells[c].0.split_page(&mut w.mem, &mut w.frames, tlb, LARGE)).unwrap();
+            }
+            MarkOp::Fork(c) if c < n && n < 4 => {
+                let child = cells[c].0.fork_lower_half(&mut w.mem, &mut w.frames);
+                let model = cells[c].1.clone();
+                cells.push((child.unwrap(), model));
+            }
+            MarkOp::Copy(c) if c < n && n < 4 => {
+                let (mem, frames) = (&mut w.mem, &mut w.frames);
+                let copy = cells[c].0.copy_lower_half(mem, frames, &mut |_| false);
+                let model = cells[c].1.clone();
+                cells.push((copy.unwrap(), model));
+            }
+            MarkOp::RoundTrip(c) if c < n => {
+                let pt = PageTable::from_root(cells[c].0.root());
+                cells[c].0 = round_trip(&mut w, pt, &kernel);
+            }
+            MarkOp::Destroy(c) if c < n && n > 1 => {
+                cells
+                    .remove(c)
+                    .0
+                    .destroy_lower_half(&mut w.mem, &mut w.frames);
+            }
+            _ => {}
+        }
+        for (pt, model) in &cells {
+            assert_marked_pages_zero(&w, pt, op);
+            for p in 0..128 {
+                let t = pt.translate(&w.mem, page(p)).unwrap();
+                match model.get(&p) {
+                    Some(&v) => assert_eq!(w.mem.read_u64(t.phys + v % 512 * 8), v, "{op:?}"),
+                    None => assert!(w.mem.is_zero_frame(t.phys), "page {p} after {op:?}"),
+                }
+            }
+        }
+    }
+    for (pt, _) in cells {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    kernel.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0, "leaked frames");
+}
+
+fn mark_op() -> impl Strategy<Value = MarkOp> {
+    let page = || prop_oneof![0u64..48, 0u64..128];
+    prop_oneof![
+        8 => (0..4usize, page(), 1..5000u64).prop_map(|(c, p, v)| MarkOp::Write(c, p, v)),
+        4 => (0..4usize, page(), prop_oneof![1u64..20, Just(512), Just(1088)])
+            .prop_map(|(c, p, len)| MarkOp::Zero(c, p, len)),
+        4 => (0..4usize, prop_oneof![Just(0u64), page()]).prop_map(|(c, p)| MarkOp::Mark(c, p)),
+        1 => (0..4usize).prop_map(MarkOp::Split),
+        3 => (0..4usize).prop_map(MarkOp::Fork),
+        1 => (0..4usize).prop_map(MarkOp::Copy),
+        1 => (0..4usize).prop_map(MarkOp::RoundTrip),
+        1 => (0..4usize).prop_map(MarkOp::Destroy),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn marked_pages_read_zero(ops in proptest::collection::vec(mark_op(), 1..80)) {
+        marks_model(&ops);
+    }
+}
+
 /// A split page of a file, one part of it replaced by anonymous memory,
 /// is never made whole again, however many parts are written: a whole page
 /// has one mark. The part stays unmarked, and the others marked. So do the
@@ -2282,6 +2509,9 @@ enum Op {
     Write(usize, usize, u64),
     /// Zeros a page ([`PageTable::zero_page`]), unless it is a file's.
     Zero(usize, usize),
+    /// Marks a cell's zero pages, from its first or in the step after it
+    /// ([`PageTable::mark_zeros`]).
+    Mark(usize),
     Unmap(usize, usize),
     /// Maps a 2 MiB page at [`LARGE`] (design D1 of `cow-small-pages`).
     MapLarge(usize),
@@ -2323,6 +2553,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Fetch(c, a)),
         (0..4usize, 0..ADDRS.len(), 1..1000u64).prop_map(|(c, a, v)| Op::Write(c, a, v)),
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Zero(c, a)),
+        (0..4usize).prop_map(Op::Mark),
         (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Unmap(c, a)),
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Protect(c, a)),
         (0..4usize).prop_map(Op::Fork),
@@ -2359,6 +2590,40 @@ fn assert_shared_pages_marked<F: EntryFormat>(w: &World<F>, pt: &PageTable<F>, o
             !flags.is_writable() || !w.frames.is_shared(page, size),
             "{virt:#x} is shared and writable after {op:?}"
         );
+    }
+}
+
+/// Marks the zero pages of `pt`, in as many steps as it takes.
+fn mark_all<F: EntryFormat>(w: &mut World<F>, pt: &PageTable<F>) {
+    let mut at = Some(0);
+    while let Some(from) = at {
+        at = pt.mark_zeros(&mut w.mem, from);
+    }
+}
+
+/// The addresses of the pages of `pt` that carry the zero mark.
+fn marked<F: EntryFormat>(w: &World<F>, pt: &PageTable<F>) -> Vec<u64> {
+    (w.leaves(pt).iter())
+        .filter(|(virt, ..)| pt.leaf_slot(&w.mem, *virt).unwrap().1 & F::ZERO != 0)
+        .map(|&(virt, ..)| virt)
+        .collect()
+}
+
+/// A page with the zero mark reads zero, whole, takes no write as it is and
+/// is no file's.
+fn assert_marked_pages_zero<F: EntryFormat>(
+    w: &World<F>,
+    pt: &PageTable<F>,
+    op: &impl std::fmt::Debug,
+) {
+    for virt in marked(w, pt) {
+        let t = pt.translate(&w.mem, virt).unwrap();
+        let zero = (0..t.size.bytes())
+            .step_by(0x1000)
+            .all(|at| w.mem.is_zero_frame(t.phys + at));
+        assert!(zero, "{virt:#x} is marked, not zero, after {op:?}");
+        let file = pt.is_file(&w.mem, virt);
+        assert!(!t.flags.is_writable() && !file, "{virt:#x} after {op:?}");
     }
 }
 
@@ -2410,6 +2675,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                     cells[c].1.insert(ADDRS[a], 0);
                 }
             }
+            Op::Mark(c) if c < n => mark_all(&mut w, &cells[c].0),
             Op::Unmap(c, a) if c < n && cells[c].1.contains_key(&ADDRS[a]) => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
                 w.unmap(&pt, ADDRS[a]);
@@ -2528,6 +2794,7 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
         for (pt, model) in &cells {
             assert_never_wx(&w, pt);
             assert_shared_pages_marked(&w, pt, op);
+            assert_marked_pages_zero(&w, pt, op);
             for &a in &ADDRS {
                 match model.get(&a) {
                     Some(&v) => {

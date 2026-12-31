@@ -40,7 +40,7 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
-        if !undo_cut(&mut live) {
+        if !frames::counts_alone(&mut live) || !undo_cut(&mut live) {
             self.requeue(live, wake);
             return None;
         }
@@ -88,8 +88,8 @@ impl Host {
         // `add-cell-hierarchy`): its snapshot stays charged to it. All set
         // aside at once, until it is written (design D1 of
         // `resume-files-once`); the frames of pending pages beside it.
-        let left = live.frames.limit().saturating_sub(live.frames.used());
-        let left = (live.frames.limit() < Quota::NONE.frames()).then_some(left * FRAME_SIZE);
+        let limited = live.frames.is_limited();
+        let left = limited.then(|| live.frames.left() * FRAME_SIZE);
         let aside = hold_own(bytes, left);
         if aside.is_none() || pending > 0 && !may_take(&live.frames, pending) {
             drop(aside);
@@ -137,6 +137,7 @@ impl Host {
             }
         }
         let (files, sockets) = export_sockets(&live.fs, id);
+        let uncounted = live.fs.uncounted_data();
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -207,6 +208,7 @@ impl Host {
             // while others held the old ones is all its own then.
             heap,
             queues,
+            uncounted,
             sockets: live.fs.sockets_held(),
             resized: false,
         });

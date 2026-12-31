@@ -436,7 +436,7 @@ impl Host {
 }
 
 fn limited(meter: &Meter) -> bool {
-    meter.limit() < Quota::NONE.frames()
+    meter.is_limited()
 }
 
 /// Whether cells may take `frames` more, which are then set aside.
@@ -491,6 +491,12 @@ pub(super) fn unshare_live(
     }
     let old = PageTable::<Format>::from_root(live.cell.root);
     let shares = live.shares;
+    let mut keeps = false;
+    let public = &mut |phys| {
+        let public = public(phys);
+        keeps |= public;
+        public
+    };
     let copy = |used: &Meter| sharing(shares, || full_copy(&old, used, public));
     let done = aside.replace(&mut live.frames, (need, own), copy, |new, meter| {
         live.cell.root = new.root();
@@ -508,6 +514,7 @@ pub(super) fn unshare_live(
         }
     });
     live.shares &= !done;
+    live.shares_public |= done && keeps;
     done
 }
 

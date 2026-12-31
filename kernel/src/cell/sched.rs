@@ -819,7 +819,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
         if !park::release(&mut live) {
             user::release_user(live.cell.root, live.tag);
             let (pt, meter) = (PageTable::from_root(live.cell.root), &live.frames);
-            let counted = meter.limit() < Quota::NONE.frames() || meter.is_family();
+            let counted = meter.is_limited() || meter.is_family();
             sharing(live.shares, || match counted {
                 true => destroy_limited(pt, meter),
                 false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),

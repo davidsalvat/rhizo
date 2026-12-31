@@ -349,6 +349,34 @@ fn a_reserved_cell_changes_a_small_directory_when_the_kernel_is_short() {
     assert_eq!(w.call(34, &[AT_FDCWD, A, 0o700]).0, 0, "a source");
 }
 
+/// Design D5 of `add-cell-processes`: another process of the crew takes some
+/// of what the limit had left as the call looked. All that is to come out of
+/// it is counted before any is taken, so the call is refused and changes
+/// nothing, also where what stays counted would fit: here a longer block list,
+/// whose old one goes as it is copied.
+#[test]
+fn a_copy_is_refused_what_another_process_took_since_the_look() {
+    const LONG: u64 = 4096 * 4096;
+    let write = |limit| {
+        let mut w = world(Arch::Aarch64);
+        w.fs = w.fs.clone();
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        w.services.room = Some(0);
+        w.frames.metered = Some((0, 1024));
+        w.frames.kernel_limit = limit;
+        let before = (encoded(&w.fs), w.frames.kernel);
+        let got = w.call(68, &[FILE, DATA, 1, LONG]).0;
+        assert_eq!(w.services.aside, None);
+        let same = (encoded(&w.fs), w.frames.kernel) == before;
+        (got, same, w.frames.kernel)
+    };
+    let (got, _, counted) = write(u64::MAX);
+    assert_eq!(got, 1);
+    assert_eq!(write(counted), (-28, true, write(0).2), "ENOSPC");
+    let list = LONG / files::FILE_BLOCK * 8; // a slot for each block, or more
+    assert_eq!(write(counted + 4 * list), (1, false, counted));
+}
+
 /// The block list of a cell's own long file grows within what its memory
 /// limit leaves, whatever others took; without room there, or a limit, the
 /// kernel is asked.
@@ -676,4 +704,25 @@ fn inherited_names_count_against_the_limit_once() {
         assert_eq!(w.call(35, &[AT_FDCWD, A, 0x200]).0, 0, "round {i}");
         assert!(w.frames.kernel <= w.fs.charged() + tables, "round {i}");
     }
+}
+
+/// A copy counts the block whose end a truncation clears, as one it writes:
+/// without the room it is refused, and the file is as before.
+#[test]
+fn a_truncation_counts_the_block_it_changes() {
+    let mut w = world(Arch::X86_64);
+    let _source = w.fs.clone();
+    w.fs = w.fs.clone();
+    let tables = w.fs.own_cost().1;
+    let was = encoded(&w.fs);
+    let truncate = |w: &mut World| w.call(77, &[FILE, 10_000]).0;
+    w.frames.kernel_limit = tables + 1000;
+    assert_eq!(truncate(&mut w), -28, "ENOSPC");
+    assert_eq!(encoded(&w.fs), was);
+    let before = w.frames.kernel;
+    w.frames.kernel_limit = u64::MAX;
+    assert_eq!(truncate(&mut w), 0);
+    assert_eq!(w.frames.kernel, before + rhizo_fs::BLOCK_COST);
+    assert_eq!(truncate(&mut w), 0);
+    assert_eq!(w.frames.kernel, before + rhizo_fs::BLOCK_COST, "once");
 }

@@ -66,6 +66,10 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
             Error::Failed,
             "closing: its subtree is being killed, suspended or ended; try again once it is done",
         ),
+        cap::Error::Process => (
+            Error::Failed,
+            "it is a process: ask it of the cell that leads its crew",
+        ),
         // Refusals of handles and channels, which tree requests never make.
         cap::Error::TooManyHandles
         | cap::Error::Full
@@ -206,6 +210,7 @@ pub(super) fn spec_of(p: &Placement) -> Result<cap::Spec, (Error, String)> {
             wire::OnParentEnd::Cascade => cap::OnParentEnd::Cascade,
             wire::OnParentEnd::Promote => cap::OnParentEnd::Promote,
         },
+        procs: false,
         egress: egress_of(&p.egress)?,
         ceiling: p.ceiling.as_ref().map(egress_of).transpose()?,
         label,

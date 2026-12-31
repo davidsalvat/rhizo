@@ -43,7 +43,7 @@ fn an_image_spawned_again_starts_fresh() {
 }
 
 /// What `f` returns with every free frame cells may take taken meanwhile.
-fn without_free_frames<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn without_free_frames<T>(f: impl FnOnce() -> T) -> T {
     crate::heap::trim();
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
@@ -515,7 +515,7 @@ fn a_queue_fills_with_a_quarter_of_the_reserve() {
 
 /// Takes frames, as the kernel's heap would, until `leave` are left of its
 /// reserve.
-fn take_reserve(taken: &mut Vec<u64>, leave: u64) {
+pub(super) fn take_reserve(taken: &mut Vec<u64>, leave: u64) {
     while memory::reserve_left() > leave {
         taken.extend(memory::with_frames(|f| f.alloc_contiguous(1)).flatten());
     }

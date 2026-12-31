@@ -601,7 +601,7 @@ impl Tree {
     /// close. Only the host sets budgets (decision 4 of
     /// `add-budgets-v2`); the kernel checks a scoped client's narrowing.
     pub fn set_net(&mut self, id: u32, net: Option<NetBudget>) -> Result<(), Error> {
-        self.get(id).ok_or(Error::NotFound)?;
+        self.whole(id)?;
         self.unsealed(id)?;
         let net = normal(net);
         let old = self.extra(id).and_then(|e| e.net);
@@ -744,7 +744,7 @@ impl Tree {
         now: u64,
         live: bool,
     ) -> Result<(), Error> {
-        self.get(id).ok_or(Error::NotFound)?;
+        self.whole(id)?;
         if deadline.is_some() && self.extra(id).is_none() {
             reserve(&mut self.extras, 1)?;
         }

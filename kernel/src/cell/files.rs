@@ -144,6 +144,30 @@ pub fn node_files() -> Option<Fs> {
     decoded(&FILES, "node-files")
 }
 
+/// The files of the demo compiled by Bun (`bun-files`: the program, its
+/// interpreter and libraries; change `add-bun-workload`), as
+/// [`dynamic_files`]; embedded in the `bun` kernels only.
+#[cfg_attr(
+    not(any(feature = "bun", feature = "bench-cell")),
+    allow(dead_code, reason = "used by the Bun tests and benchmark")
+)]
+pub fn bun_files() -> Option<Fs> {
+    static FILES: Global<Option<Fs>> = Global::new(None);
+    decoded(&FILES, "bun-files")
+}
+
+/// The files of Bun itself (`bun-jit-files`: the official build, which runs
+/// `/app/demo.js` and `/app/serve.js` with its JIT), as [`bun_files`], in
+/// the test kernel only.
+#[cfg_attr(
+    not(all(feature = "bun", feature = "ktest")),
+    allow(dead_code, reason = "used by the Bun tests")
+)]
+pub fn bun_jit_files() -> Option<Fs> {
+    static FILES: Global<Option<Fs>> = Global::new(None);
+    decoded(&FILES, "bun-jit-files")
+}
+
 /// The file system packed as test image `name`, decoded into `slot` the
 /// first time; `None` when it was not packed.
 #[cfg_attr(

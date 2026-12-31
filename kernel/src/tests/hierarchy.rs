@@ -1214,7 +1214,7 @@ pub(super) fn counted_twice(host: &mut Host, cells: impl Iterator<Item = u32>) -
 }
 
 /// Checks that what is set aside for limits is [`left`], to the frame.
-fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) {
+pub(super) fn aside_is_what_is_left(host: &mut Host, away: Option<(u32, u64)>, step: &str) {
     let left = left(host, away);
     assert_eq!(memory::RESERVE.promised(), left, "{step}");
 }

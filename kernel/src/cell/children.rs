@@ -167,10 +167,7 @@ impl Host {
             let whose = self.needs_of(Actor::Cell(by));
             let list = self.public_frames_for(child, t, whose);
             let mut public = list.ok_or(ENOMEM)?;
-            let copied = self.at_cost_of(Actor::Cell(by), |_| {
-                unshare_live(child, &mut CopyRoom::default(), &mut public)
-            });
-            if !copied {
+            if !unshare_live(child, &mut CopyRoom::default(), &mut public) {
                 return Err(ENOMEM);
             }
             if let Some(t) = template {
@@ -243,8 +240,9 @@ impl Host {
     /// `argv` on a copy of them, its output kept as `by`'s is. What it takes
     /// to load counts in it, at most `limit` bytes of what `by` has left:
     /// past them it is refused with `ENOMEM` (design D1 of
-    /// `count-kept-file-pages`). They stay lent to it until it enters the
-    /// tree, or [`take_back`](Self::take_back).
+    /// `count-kept-file-pages`), and so does the file data `by` counts, with
+    /// a limit (design D7 of `count-inherited-memory`). They stay lent to it
+    /// until it enters the tree, or [`take_back`](Self::take_back).
     fn program_of(
         &mut self,
         by: u32,
@@ -253,19 +251,25 @@ impl Host {
         limit: u64,
     ) -> Result<Box<Live>, u16> {
         let id = new_id().ok_or(ENOMEM)?;
-        let (parent, wake) = self.take_cell(by).ok_or(ENOENT)?;
+        let (mut parent, wake) = self.take_cell(by).ok_or(ENOENT)?;
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
         let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         // From here to its place in the tree, that part of what is set aside
         // for `by` is its.
-        let used = Meter::new(0, u64::MAX);
+        let mut used = Meter::new(0, u64::MAX);
         let own = parent.frames.limit();
         let limited = own < Quota::NONE.frames();
         if limited {
-            let left = own.saturating_sub(parent.frames.counted());
-            let lent = left.min(limit / FRAME_SIZE);
-            memory::RESERVE.add(parent.frames.move_limit(own - lent) + used.move_limit(lent));
+            let blocks = parent.fs.blocks();
+            if blocks > parent.frames.left().min(limit / FRAME_SIZE) {
+                self.requeue(parent, wake);
+                return Err(ENOMEM);
+            }
+            // What the pot gets for them comes out of the same loan.
+            let _ = parent.frames.fork_files(&mut used, blocks);
+            // Set aside for it already.
+            let _ = used.move_limit(parent.frames.lend(limit / FRAME_SIZE));
         }
         let cell = rhizo_abi::exec::<Format, _, _>(
             id,
@@ -281,9 +285,6 @@ impl Host {
             &[],
             start_random(),
         );
-        if cell.is_err() && limited {
-            memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));
-        }
         let made = cell.map(|mut cell| {
             // It sees what its parent sees of the CPU (design D2 of
             // `add-cpu-profile`).
@@ -291,12 +292,21 @@ impl Host {
             // Without memory for its files it gets none, and ends below.
             let files = hold_for_copies(&parent.fs, false, 1, limited).map(|_held| {
                 let mut files = parent.fs.clone();
+                if used.shares_files() {
+                    files.count_as_source();
+                }
                 files.set_program(path);
                 fork_files(files, id)
             });
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
         });
+        if limited && !matches!(made, Ok((_, Some(_), ..))) {
+            used.gave_up_files(parent.fs.blocks());
+        }
+        if made.is_err() && limited {
+            memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));
+        }
         self.requeue(parent, wake);
         let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
         let refused = files.is_none();

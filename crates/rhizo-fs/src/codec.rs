@@ -466,6 +466,42 @@ impl Tables {
         count.0
     }
 
+    /// Hands `f` the files among the inodes, as the encoding has them, and
+    /// the account that counts them in their tables, if any.
+    pub(crate) fn encoded_files(&self, f: &mut dyn FnMut(&File, Option<Account>)) {
+        for (i, slot) in self.inodes.iter().enumerate() {
+            if let Some(inode) = slot
+                && let Node::File(file) = &inode.node
+                && !self.left_out(i as Ino, inode)
+            {
+                f(file, Some(self.account));
+            }
+        }
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts).iter();
+        let mut owned: Vec<_> = (mounts.flatten())
+            .filter_map(|m| Some((m.at, m.live.as_ref().filter(|l| l.owner)?)))
+            .collect();
+        owned.sort_by_key(|o| o.0);
+        for (_, live) in owned {
+            let counts = live.volume.counts();
+            live.volume.read(|t| {
+                let account = counts.then_some(t.account);
+                for inode in t.inodes[1..].iter().flatten().filter(|i| i.links > 0) {
+                    if let Node::File(file) = &inode.node {
+                        f(file, account);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Whether the encoding has not `inode`, numbered `i`: a grant's entry,
+    /// or the program's file once it has no name, unless it is open. Nothing
+    /// in the bytes would refer to it (module `program`).
+    fn left_out(&self, i: Ino, inode: &Inode) -> bool {
+        matches!(inode.node, Node::Kept(Kept::Grant(_))) || inode.links == 0 && !self.has_open(i)
+    }
+
     fn encode_to(&self, out: &mut impl Sink) {
         // The trees of the volumes this cell owns, each taken whole under
         // its lock, and the number its first inode takes after the cell's.
@@ -484,7 +520,7 @@ impl Tables {
             }
         }
         owned.sort_by_key(|o| o.0);
-        out.extend_from_slice(&self.cwd.to_le_bytes());
+        out.extend_from_slice(&self.own.cwd.to_le_bytes());
         out.extend_from_slice(&next.to_le_bytes());
         let grant = |ino: &Ino| {
             matches!(
@@ -496,11 +532,8 @@ impl Tables {
             )
         };
         for (i, slot) in self.inodes.iter().enumerate() {
-            // Nor the program's file once it has no name, unless it is open:
-            // nothing in the bytes would refer to it (module `program`).
-            let left_out =
-                |inode: &Inode| grant(&(i as Ino)) || inode.links == 0 && !self.has_open(i as Ino);
-            let Some(inode) = slot.as_deref().filter(|inode| !left_out(inode)) else {
+            let slot = slot.as_deref();
+            let Some(inode) = slot.filter(|inode| !self.left_out(i as Ino, inode)) else {
                 out.push(0);
                 continue;
             };
@@ -625,8 +658,8 @@ impl Tables {
             out.extend_from_slice(&d.flags.to_le_bytes());
             out.extend_from_slice(&d.refs.to_le_bytes());
         }
-        out.extend_from_slice(&(self.fds.len() as u32).to_le_bytes());
-        for slot in &self.fds {
+        out.extend_from_slice(&(self.own.fds.len() as u32).to_le_bytes());
+        for slot in &self.own.fds {
             match slot {
                 Some((desc, cloexec)) => {
                     out.push(1);
@@ -666,7 +699,7 @@ impl Tables {
                     out.push(2);
                     out.extend_from_slice(&(list.len() as u32).to_le_bytes());
                     for e in list {
-                        out.extend_from_slice(&e.fd.to_le_bytes());
+                        out.extend_from_slice(&e.fd().to_le_bytes());
                         out.extend_from_slice(&e.events.to_le_bytes());
                         out.extend_from_slice(&e.data.to_le_bytes());
                     }
@@ -679,7 +712,7 @@ impl Tables {
             }
         }
         out.extend_from_slice(&self.input.unwrap_or(u32::MAX).to_le_bytes());
-        if let Some(r) = self.reopened(self.views().and_then(|v| v.cwd), None) {
+        if let Some(r) = self.reopened(self.own.view_cwd, None) {
             encode_reopen(out, &r);
         }
     }
@@ -697,6 +730,7 @@ impl Tables {
         let mut inodes = Vec::with_capacity(count);
         let mut rhizo = None;
         let (mut kept_sockets, mut targets) = (0, 0);
+        let account = Account::new();
         // Snapshot view roots and live mount points (version 13).
         let mut views = Views::default();
         // The whole inode table as the base's (its count included): shared
@@ -803,7 +837,7 @@ impl Tables {
                     for _ in 0..count {
                         blocks.push(if r.flag()? {
                             let data: &Block = r.take(BLOCK)?.try_into().unwrap();
-                            Some(Arc::new(Box::new(*data)))
+                            Some(Content::new(*data, account))
                         } else {
                             None
                         });
@@ -811,10 +845,11 @@ impl Tables {
                     let mut file = File {
                         size,
                         blocks,
+                        by: account,
                         public: false,
                     };
                     let len = file.blocks.len();
-                    file.cut(len); // an older one may end in holes
+                    file.cut(len, account, &mut None); // an older one may end in holes
                     Node::File(file)
                 }
                 2 => Node::Socket(r.u64()?),
@@ -874,7 +909,11 @@ impl Tables {
             descs.push(Some(Desc {
                 target,
                 offset: r.u64()?,
-                flags: r.u32()?,
+                // A place is no open file, and no snapshot has one.
+                flags: match r.u32()? {
+                    flags if flags & PLACE == 0 => flags,
+                    _ => return Err(DecodeError::Corrupt),
+                },
                 refs: r.u32()?,
             }));
         }
@@ -920,11 +959,14 @@ impl Tables {
                     }
                     let mut list = Vec::with_capacity(count);
                     for _ in 0..count {
-                        list.push(Interest {
-                            fd: r.u32()?,
-                            events: r.u32()?,
-                            data: r.u64()?,
-                        });
+                        // A closed descriptor is in no list.
+                        let fd = r.u32()?;
+                        let open = fds.get(fd as usize).copied().flatten();
+                        let (desc, _) = open.ok_or(DecodeError::Corrupt)?;
+                        if desc as usize >= descs.len() {
+                            return Err(DecodeError::Corrupt);
+                        }
+                        list.push(Interest::new(fd, desc, r.u32()?, r.u64()?));
                     }
                     Object::Epoll(list)
                 }
@@ -943,10 +985,17 @@ impl Tables {
         if !r.0.is_empty() {
             return Err(DecodeError::Truncated);
         }
-        let ((used, holes), names) = match whole {
-            Some(b) => ((b.fs.used, b.fs.holes), b.fs.names),
+        let (held, names) = match whole {
+            Some(b) => {
+                let held = Sum {
+                    blocks: 0,
+                    apart: b.fs.used + b.fs.apart,
+                    holes: b.fs.holes + b.fs.gaps,
+                };
+                (held, b.fs.names)
+            }
             None => (
-                File::held_among(inodes.iter().flatten()),
+                File::held_among(inodes.iter().flatten(), account),
                 inodes
                     .iter()
                     .flatten()
@@ -978,14 +1027,29 @@ impl Tables {
             })
             .sum();
         Ok(Tables {
-            program: None,
             inodes,
             full: 0,
             descs,
-            fds,
-            cwd,
-            used,
-            holes,
+            own: Own {
+                fds,
+                fd_limit: FD_MAX as u32,
+                cwd,
+                view_cwd: None,
+                program: None,
+                crew: 0,
+                others: false,
+                room: u64::MAX,
+                copies: Copies::NONE,
+                sharing: Vec::new(),
+                released: Vec::new(),
+                dropped: Vec::new(),
+                aside: None,
+            },
+            used: held.blocks,
+            holes: held.holes,
+            account,
+            apart: held.apart,
+            gaps: 0,
             kept: 0,
             copied: 0,
             names,
@@ -993,12 +1057,9 @@ impl Tables {
             pipes,
             interests,
             objects,
-            released: Vec::new(),
-            fd_limit: FD_MAX,
             socket_limit: crate::SOCKETS_DEFAULT,
             input,
             rhizo,
-            dropped: Vec::new(),
             kept_sockets,
             opened: None,
             views: (!views.mounts.is_empty() || !views.detached.is_empty())
@@ -1012,9 +1073,6 @@ impl Tables {
             shares: false,
             owed: 0,
             own_bytes: 0,
-            room: u64::MAX,
-            copies: Default::default(),
-            sharing: Vec::new(),
             inherited: None,
         })
     }
@@ -1034,13 +1092,13 @@ impl Tables {
             )
         };
         if !is_dir(ROOT)
-            || !(is_dir(self.cwd) || self.cwd == dev::DEV)
+            || !(is_dir(self.own.cwd) || self.own.cwd == dev::DEV)
             || self.rhizo == Some(ROOT)
             // Neither goes while it is one of these.
-            || (self.cwd != dev::DEV && self.links(self.cwd) != 1)
+            || (self.own.cwd != dev::DEV && self.links(self.own.cwd) != 1)
             || self.rhizo.is_some_and(|r| self.links(r) != 1)
-            || self.fds.len() > FD_MAX
-            || self.used > DATA_MAX / BLOCK as u64
+            || self.own.fds.len() > FD_MAX
+            || self.used + self.apart > DATA_MAX / BLOCK as u64
         {
             return false;
         }
@@ -1073,7 +1131,7 @@ impl Tables {
         let mut open = vec![false; self.inodes.len()];
         let mut ends = vec![[0u32; 2]; self.objects.len()];
         let mut refs = vec![0u32; self.descs.len()];
-        for &(d, _) in self.fds.iter().flatten() {
+        for &(d, _) in self.own.fds.iter().flatten() {
             match refs.get_mut(d as usize) {
                 Some(r) if self.descs[d as usize].is_some() => *r += 1,
                 _ => return false,
@@ -1161,11 +1219,10 @@ impl Tables {
                 Some(Object::Handle(label)) => held == [1, 0] && is_label(label),
                 Some(Object::Epoll(list)) => {
                     held == [1, 0]
-                        && list.iter().all(|e| (e.fd as usize) < FD_MAX)
                         && list
                             .iter()
                             .enumerate()
-                            .all(|(n, e)| list[..n].iter().all(|o| o.fd != e.fd))
+                            .all(|(n, e)| list[..n].iter().all(|o| o.fd() != e.fd()))
                 }
             };
             if !ok {
@@ -1241,7 +1298,7 @@ impl Tables {
             && !views
                 .reopen
                 .iter()
-                .all(|r| self.is_received(r.at) && (r.desc.is_some() || r.at == self.cwd))
+                .all(|r| self.is_received(r.at) && (r.desc.is_some() || r.at == self.own.cwd))
         {
             return false;
         }

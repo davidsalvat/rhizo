@@ -24,10 +24,12 @@ mod ports;
 mod records;
 mod restart;
 mod scoped;
+mod sheets;
 mod timing;
 mod transfer;
 mod usage;
 mod volumes;
+mod web;
 
 use chat::*;
 pub use link::*;
@@ -143,7 +145,7 @@ fn python_module(vm: &mut Vm) -> Result {
     Ok(())
 }
 
-/// Starts the static chat agent (`cells/c/chat.c`) against the model at
+/// Starts the static chat agent (`cells/chat`) against the model at
 /// `url`, with the module policy and limits `rhizo chat` gives it, and
 /// watches it until it is ready; module `python` must be loaded.
 fn static_agent(vm: &mut Vm, url: &str, partial: &mut Vec<u8>) -> Result<u32> {
@@ -552,6 +554,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         reports("after `rhizo up`")?;
         images::check(&files, (rhizo, &state), &rhizo_run)
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
+        sheets::check(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");
@@ -1323,6 +1327,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         usage::cells_use(rhizo, &state, &ok)
             .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
+        usage::copies_use(&ok)
+            .map_err(|e| fail(&e, "a limited copy counts the pages it writes"))?;
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
@@ -1998,6 +2004,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the expiry",
             &format!("an `expired` line with `kill cell {doomed},`"),
         )?;
+        // A chat without tools needs no CPython; without CPython it is the
+        // one a chat gets (change `add-chat-tools`).
+        let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+        // A log of its own: the turns of the one below are counted.
+        let bare = std::cell::RefCell::default();
+        let done = chat::without_tools(rhizo, &state, &llm, &bare, &ok);
+        done.map_err(|e| fail(&format!("{e}\n{}", bare.borrow()), "a chat without tools"))?;
+        let cells = |listed: String| -> Vec<String> {
+            let running = listed.lines().filter(|l| l.contains(" running "));
+            running
+                .filter_map(|l| l.split(' ').next())
+                .map(String::from)
+                .collect()
+        };
+        let before = cells(ok(&["ps"])?);
+        web::a_page_without_tools(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a page without tools"))?;
+        for cell in cells(ok(&["ps"])?) {
+            if !before.contains(&cell) {
+                ok(&["kill", &cell])?;
+            }
+        }
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;
@@ -2596,6 +2624,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             )?;
             for other in children[1..].iter().chain([&parent]) {
                 ok(&["kill", other])?;
+            }
+            let cells = web::a_page_talks_to_an_agent(rhizo, &state, &llm, &|| ok(&["ps"]))
+                .map_err(|e| fail(&e, "a conversation through `rhizo web`"))?;
+            for cell in &cells {
+                ok(&["kill", cell])?;
             }
             // Snapshots as files (spec `snapshots`, change
             // `snapshots-on-disk`): a conversation frozen into a template

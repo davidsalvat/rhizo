@@ -242,6 +242,29 @@ pub(super) fn make_file() -> u64 {
     bench_ns(made).unwrap_or(0) / 16
 }
 
+/// `cell.thread_end`: a thread made, run and ended in a copy of a template,
+/// with the advice glibc gives on its stack as it ends, the mean of 8 (change
+/// `mark-zero-pages`). The host runs until it has marked the template.
+pub(super) fn thread_end() -> u64 {
+    let mut host = Host::new();
+    let mut files = Fs::new();
+    files.host_input().expect("standard input");
+    let argv: &[&[u8]] = &[b"thread_ends", b"8"];
+    let image = test_image("thread_ends");
+    let id = host.spawn_with_files(image, argv, files, false, false);
+    let id = id.expect("spawn");
+    host.run(|h| h.waits(id));
+    assert!(host.freeze(id));
+    host.run(|h| h.zeros_marked());
+    let copy = host.spawn_from_template(id, false, false).expect("copy");
+    assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+    let t0 = bench_clock();
+    host.run(|h| h.finished(copy).is_some());
+    let took = bench_clock() - t0;
+    assert_eq!(host.finished[0].ending, Ending::Exit(0), "every thread ran");
+    bench_ns(took).unwrap_or(0) / 8
+}
+
 /// Robust figures (see [`robust`]) of the time per round trip: `piper`
 /// writing one byte into a pipe and reading it back, and the two threads
 /// of a `loopback pair` cell exchanging a 64-byte message over TCP on
@@ -855,6 +878,35 @@ pub(super) fn switch_domains_ns() -> u64 {
     }
     rounds.sort_unstable();
     rounds[2]
+}
+
+/// [`switch_domains_ns`] among 1,000 domains that all have work (change
+/// `pick-domains-from-a-tree`).
+pub(super) fn switch_1k_domains_ns() -> u64 {
+    const DOMAINS: u32 = 1000;
+    const TURNS: u32 = 4 * DOMAINS;
+    let mut host = Host::new();
+    let mut spawn = |name: &'static str| {
+        host.spawn(test_image(name), &[name.as_bytes()], false, false)
+            .expect("spawn")
+    };
+    let (first, idle) = (spawn("yielder"), spawn("idle"));
+    (1..DOMAINS).for_each(|_| _ = spawn("yielder"));
+    bounded(&mut host, first, 1);
+    host.adopt(idle, first, child_spec(), rhizo_cap::Actor::Host)
+        .expect("placed");
+    // A round first: every cell started, the domains in order.
+    let mut turns = |n| {
+        let mut left = n;
+        host.run(|_| {
+            left -= 1;
+            left == 0
+        });
+    };
+    turns(DOMAINS);
+    let t0 = bench_clock();
+    turns(TURNS);
+    bench_ns(bench_clock() - t0).unwrap_or(0) / u64::from(TURNS)
 }
 
 /// The share of one CPU a domain of one spinning cell gets next to a

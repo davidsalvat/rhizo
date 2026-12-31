@@ -84,6 +84,15 @@ the cell alone holds. A cell that never shared pages is not walked, nor is a
 copy of a template whose pages are the host's, so a module's start does not
 pay for this.
 
+What asks for the walk is a mark of its own, not the one that asks for the
+lock of shared tables: a cell whose tables are all its own takes no such lock,
+and may share pages all the same. The first count clears it.
+A resumed cell has the mark always, without a look at any page.
+
+A first limit where the cell is, is held against what it then counts: the pages
+it has, those still to come back, the page tables of both and its kernel
+memory; for a suspended cell what its snapshot alone holds.
+
 The count goes on beside other cells: no CPU runs the counted one, so what it
 alone holds stays its own, and what its copies do meanwhile only takes their
 references away. The walk does not skip what is below a table marked as the
@@ -215,6 +224,12 @@ there is nothing to admit. Giving one of
 these pages back credits nobody, and a copy of one is counted
 (`CopyFrames`, as #367 does for cached pages). A copy of the template
 starts with count 1.
+
+A copy of a 2 MiB page counts its 512 frames, and the limit is asked for all of
+them first. Without room for them the page is split and the cell copies the
+4 KiB parts it writes, until it is at its limit. The eight parts of a group
+(`cow-groups`) are counted once they are mapped, so the limit is asked for a
+whole group before each. The tables on the way to a copy count too.
 
 **After such a template ended** what its copies share with it is still the
 host's. They count what they counted before, in one domain or in several.
@@ -461,8 +476,7 @@ by reading; task 3.1 tests it).
   a second pot, in whole frames, made at the first fork that shares some. It
   is an object of its own: a cell that leaves the family of its pages (a move
   into another domain copies them) still shares its file blocks.
-- It is not exact: a block from a template looks like one from a cell. So it
-  never goes below zero. An error there can refuse a file write, never a
+- It never goes below zero. An error there can refuse a file write, never a
   write to memory. What is left in it goes with its last member.
 - The file system says how many blocks a change gave up that another holder
   keeps, and whether a write left the block it copied to one. The drop
@@ -482,14 +496,18 @@ by reading; task 3.1 tests it).
   its blocks, so it can only look: what a copy gives up meanwhile on another
   CPU may be taken twice, one frame a block, and a later file write of the
   family counts a new block instead.
+- A child that runs a program of its parent's files counts the file data its
+  parent counts, as a fork does, and shares the pot, though not its pages:
+  so `spawn` may refuse it with `ENOMEM`. The room comes out of the limit the
+  parent lends it, looked at before the program is loaded. What the parent
+  counts beside file data (names, tables, queues) is known and left out, so
+  that a parent that wrote little asks for little. A program file the parent
+  wrote itself counts as file data and again as the pages the child maps.
 - Bytes no copy can hold (thread records, queued signals, channel rooms,
   lockfiles) and blocks nobody shares are credited as today, at once. A
   cell that never forks sees no difference.
-- A limited cell that never forked, made from a template, copies its blocks
-  uncounted as before (known gaps of `bound-file-copies`).
-
-What stays open is in the proposal: blocks inherited from a template and
-from a cell look alike.
+- Blocks a cell got and does not count, from a template or from a cell without
+  a limit, are told apart by `count-written-blocks`.
 
 ## D8. What was considered
 

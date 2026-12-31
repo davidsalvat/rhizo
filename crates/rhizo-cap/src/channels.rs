@@ -251,6 +251,7 @@ impl Channels {
         let owner = match by {
             Actor::Host => HOST,
             Actor::Cell(c) => {
+                tree.whole(c)?;
                 let free = tree.free_budget(c, usage(c)).ok_or(Error::NotFound)?;
                 if free.memory < ROOM {
                     return Err(Error::Budget);

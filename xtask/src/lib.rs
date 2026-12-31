@@ -41,6 +41,8 @@ use vmm::{Accel, Guest, RunOptions, VmResult, VmRun, Vmm};
 const KERNEL_PACKAGE: &str = "rhizo-kernel";
 /// Test programs run as cells (bare-metal targets only).
 const CELLS_PACKAGE: &str = "rhizo-cells";
+/// The chat agent, a cell that uses the standard library.
+const CHAT_PACKAGE: &str = "rhizo-chat";
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30;
 /// A test VM runs for this many times the limit on its silence at most, 10
 /// minutes by default (spec `kernel-testing`). On CI the longest takes 6.4
@@ -470,6 +472,7 @@ fn test_steps() -> Vec<&'static str> {
         "ktest-icount",
         "ktest-node",
         "ktest-packages",
+        "ktest-bun",
         "control",
     ];
     if arch::current() == arch::Arch::X86_64 {
@@ -719,6 +722,31 @@ fn cmd_test(args: &RunArgs, q35: bool) -> Result {
             )),
         }
     }
+    if args.wants("ktest-bun") {
+        match bun_unavailable_reason() {
+            Some(why) => report::text(&format!("[xtask] Bun tests not run: {why}")),
+            None => jobs.push(Job::vm(
+                args.vmm,
+                format!("Bun in cells on {} CPUs", NODE_CPUS),
+                keep_kernel(
+                    "ktest-bun",
+                    &build_kernel(Profile::Debug, &["ktest", "bun"])?,
+                )?,
+                RunOptions {
+                    network: true,
+                    cpus: NODE_CPUS,
+                    memory_mib: BUN_TEST_MEMORY_MIB,
+                    leave_free: true,
+                    ..opts
+                },
+                Check::Ktest {
+                    cpus: NODE_CPUS,
+                    egress: false,
+                },
+                args.reproduce("ktest-bun"),
+            )),
+        }
+    }
     if args.wants("ktest-packages") {
         match packages_unavailable_reason() {
             Some(why) => report::text(&format!("[xtask] package tests not run: {why}")),
@@ -800,6 +828,23 @@ pub(crate) fn node_unavailable_reason() -> Option<String> {
     env::var_os("RHIZO_NODE")
         .is_none()
         .then(|| "RHIZO_NODE is not set".into())
+}
+
+/// Memory of the VM that tests Bun (change `add-bun-workload`): as Node.js's
+/// ([`NODE_MEMORY_MIB`]) for each of two programs, 44 and 152 MiB.
+const BUN_TEST_MEMORY_MIB: u32 = 2048;
+
+/// Why the Bun kernels are not built, if they are not: Bun is downloaded
+/// only with `RHIZO_BUN` set, and compiles only for its own platform
+/// (design D5 of `add-bun-workload`).
+pub(crate) fn bun_unavailable_reason() -> Option<String> {
+    if env::var_os("RHIZO_BUN").is_none() {
+        return Some("RHIZO_BUN is not set".into());
+    }
+    if arch::current() != arch::Arch::X86_64 {
+        return Some("on x86_64 only for now".into());
+    }
+    differential::unavailable_reason()
 }
 
 /// Memory of the VMs that run the packages' CPython (design D4 of
@@ -1619,20 +1664,25 @@ fn kernel_fresh(messages: &str) -> Option<bool> {
 /// architecture) and returns the directory holding them. They have their own
 /// target directory so their link flags never invalidate the kernel build.
 pub(crate) fn build_cells() -> Result<PathBuf> {
-    let target = arch::current().target();
+    let (target, std_target) = (arch::current().target(), arch::current().std_target());
     let dir = target_dir().join("cells");
     let dir_str = dir.to_string_lossy().into_owned();
-    cargo(&[
-        "build",
-        "-p",
-        CELLS_PACKAGE,
-        "--target",
-        target,
-        "--release",
-        "--target-dir",
-        &dir_str,
-    ])?;
+    for (package, target) in [(CELLS_PACKAGE, target), (CHAT_PACKAGE, std_target)] {
+        cargo(&[
+            "build",
+            "-p",
+            package,
+            "--target",
+            target,
+            "--release",
+            "--target-dir",
+            &dir_str,
+        ])?;
+    }
     let out = cells_dir();
+    let chat = dir.join(std_target).join("release").join("chat");
+    std::fs::copy(&chat, out.join("chat"))
+        .map_err(|e| format!("cannot copy {}: {e}", chat.display()))?;
     build_c_cells(&out)?;
     build_micropython(&out)?;
     cpython::build(&out)?;

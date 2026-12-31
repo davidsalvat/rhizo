@@ -3,15 +3,15 @@
 ## ADDED Requirements
 
 ### Requirement: Processes are cells
-A process SHALL be a cell in the domain of the cell that made it, numbered
-there, with its own address space and threads. A cell SHALL be allowed to
+A process SHALL be a cell in the domain of the cell that made it, with its
+own address space and threads. A cell SHALL be allowed to
 make processes only when its creator allowed it, and its processes SHALL
 be allowed too. How deep processes nest SHALL NOT be bounded by the depth
 of the cell tree.
 
 #### Scenario: A process in the tree
 - **WHEN** a cell allowed processes forks
-- **THEN** `rhizo ps --tree` shows the child under it as a process, with the number `getpid` returns in the child
+- **THEN** `rhizo ps --tree` shows the child under it as a process, with the number `getpid` returns in the child beside the one it has in the domain
 
 #### Scenario: Nested processes
 - **WHEN** a process forks a child that forks a child, 40 times over

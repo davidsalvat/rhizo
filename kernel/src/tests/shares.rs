@@ -13,10 +13,16 @@ use rhizo_sched::SLICE_NS;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(domains_share_by_weight, 45),
     ktest_case!(root_weights_share_a_cpu, 25),
+    ktest_case!(children_a_cell_asks_for_share_its_part, 50),
+    ktest_case!(children_a_capped_cell_asks_for_are_within_its_cap, 50),
+    ktest_case!(cells_run_below_a_capped_one_are_within_its_cap, 25),
+    ktest_case!(children_that_come_and_go_have_the_tree_learnt_once, 50),
+    ktest_case!(a_first_child_without_memory_changes_nothing, 50),
     ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
     ktest_case!(cells_that_come_and_go_get_no_more, 25),
     ktest_case!(every_cell_of_every_domain_runs, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
+    ktest_case!(a_cell_already_at_its_pause_waits_for_no_step),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(cpu_cap_holds_a_gang, 25),
     ktest_case!(a_cap_holds_over_time, 45),
@@ -37,6 +43,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(idle_cpus_outside_a_set_wait, 25),
     ktest_case!(deadlines_in_a_set_are_met, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
+    ktest_case!(an_end_in_a_set_leaves_the_shares_of_the_rest, 25),
     ktest_case!(a_set_given_while_suspended_holds, 25),
     ktest_case!(cells_kept_stay_within_the_cap, 25),
     ktest_case!(promoted_copies_weigh_no_more, 25),
@@ -187,6 +194,258 @@ pub(super) fn domains_share_by_weight() {
     assert!(host.tree().is_empty());
 }
 
+/// A cell that asks for `n` children that spin, as mode `busy` of the
+/// `asker` cell does, once it has them; and what was frozen for it.
+fn busy_family(host: &mut Host, kind: &[u8], n: u8, cpu_max: u32) -> (u32, Option<u32>) {
+    use super::modules::{TWO, entry};
+    use rhizo_cap::modules::{Approver, Budget, Policy};
+    use rhizo_control::cell::kernel;
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/spin", crate::cell::test_image("spin"))
+        .expect("a program in its files");
+    let count = [b'0' + n];
+    let args: &[&[u8]] = &[b"asker", b"busy", kind, &count];
+    let image = crate::cell::test_image("asker");
+    let id = host
+        .spawn_with_files(image, args, files, true, false)
+        .expect("spawn asker");
+    let budget = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, budget, 8), "a budget for children");
+    let spec = Spec {
+        cpu_max,
+        ..host.tree().spec(id).expect("in the tree")
+    };
+    host.place(id, HOST, spec, 0).expect("capped");
+    host.grant_kernel(id, kernel::ALL).expect("kernel endpoint");
+    let frozen = matches!(kind, b"template" | b"module").then(|| {
+        let spin = spawn(host, "spin", &[]);
+        assert!(host.freeze(spin));
+        spin
+    });
+    match (kind, frozen) {
+        (b"template", Some(spin)) => {
+            let control = rhizo_cap::Rights::CONTROL;
+            host.grant(Actor::Host, id, spin, control, b"tpl")
+                .expect("a control handle on the template");
+        }
+        (b"module", Some(spin)) => {
+            let budget = Budget {
+                children: n.into(),
+                memory: 16 * MIB,
+                sockets: 16,
+                ..TWO
+            };
+            let entries = [entry(b"busy", b"", None)];
+            let policy = Policy::new(budget, Approver::Parent, &entries).expect("a policy");
+            host.set_modules(id, policy).expect("its policy");
+            let least = Limits {
+                memory: MIB,
+                sockets: 1,
+                ..Limits::ZERO
+            };
+            let none = rhizo_cap::Egress::None;
+            host.load_module(spin, b"busy", b"1", &[0; 64], false, none, least)
+                .expect("a module");
+        }
+        _ => {}
+    }
+    host.run(|h| said(h, id, "busy\n") && h.asleep(id));
+    assert_eq!(host.tree().children(id).count(), usize::from(n), "asked");
+    (id, frozen)
+}
+
+/// Spec `scheduling`, "Children a cell asks for": however it asks for them,
+/// they and the cell share its domain's part. On one CPU a cell with two or
+/// eight busy children gets half beside one busy root; on several, an even
+/// part beside as many roots as fill them.
+fn children_a_cell_asks_for_share_its_part() {
+    let families: [(&[u8], u8); 5] = [
+        (b"copy", 2),
+        (b"program", 2),
+        (b"template", 2),
+        (b"module", 2),
+        (b"copy", 8),
+    ];
+    for (kind, n) in families {
+        let mut host = Host::new();
+        let (id, frozen) = busy_family(&mut host, kind, n, u32::MAX);
+        assert!(host.shares_by_weight(), "with children");
+        let name = core::str::from_utf8(kind).expect("text");
+        let cpus = crate::smp::count();
+        let roots: Vec<u32> = (0..2 * cpus - 1)
+            .map(|_| spawn(&mut host, "spin", &[]))
+            .collect();
+        let all = |h: &mut Host| {
+            let charged = |h: &mut Host, id| h.charged_ns(id).expect("shared by weight");
+            let roots: u64 = roots.iter().map(|&r| charged(h, r)).sum();
+            (charged(h, id), roots)
+        };
+        let before = all(&mut host);
+        // A hundred slices as they are counted, and twenty of the longest one:
+        // what a domain has not paid of such a one is then little.
+        host.run(|h| {
+            let counted = h.counted_slice_ns().expect("shared").max(SLICE_NS);
+            let longest = h.longest_slice_ns().expect("shared");
+            let now = all(h);
+            now.0 + now.1 - before.0 - before.1 > cpus as u64 * (100 * counted + 20 * longest)
+        });
+        let now = all(&mut host);
+        let (a, rest) = (now.0 - before.0, now.1 - before.1);
+        let even = (a + rest) / (2 * cpus as u64);
+        assert!(
+            a * 100 <= even * 120 && a * 100 >= even * 80,
+            "{name} {n}: {a} of {even}"
+        );
+        host.kill_tree(id, Actor::Host).expect("ended");
+        assert!(roots.into_iter().all(|r| host.kill(r)));
+        if let Some(spin) = frozen.filter(|_| kind == b"template") {
+            assert!(host.drop_template(spin));
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "CPU caps per subtree": a capped cell gets the
+/// children it asks for, of each kind, and all of them together with it stay
+/// within its cap.
+fn children_a_capped_cell_asks_for_are_within_its_cap() {
+    const CAP: u32 = 250;
+    for kind in [&b"copy"[..], b"program", b"template", b"module"] {
+        let mut host = Host::new();
+        let (id, frozen) = busy_family(&mut host, kind, 2, CAP);
+        let name = core::str::from_utf8(kind).expect("text");
+        for n in host.tree().children(id) {
+            let max = host.tree().spec(n).expect("a child").cpu_max;
+            assert_eq!(max, CAP, "{name}");
+        }
+        keeps_to_its_cap(&mut host, id, CAP, name);
+        host.kill_tree(id, Actor::Host).expect("ended");
+        if let Some(spin) = frozen.filter(|_| kind == b"template") {
+            assert!(host.drop_template(spin));
+        }
+    }
+}
+
+/// The domain of root `id`, capped at `cpu_max` and spinning, gets for two
+/// seconds no more than that.
+fn keeps_to_its_cap(host: &mut Host, id: u32, cpu_max: u32, name: &str) {
+    let before = host.charged_ns(id).expect("shared by weight");
+    let t0 = now_ns();
+    host.run_until(t0 + 2_000_000_000, |_| false);
+    let wall = now_ns() - t0;
+    let used = host.charged_ns(id).expect("shared by weight") - before;
+    // A period more that the run is in, and a slice past the cap on each CPU.
+    let longest = host.longest_slice_ns().expect("shared");
+    let most = (wall + 100_000_000) * u64::from(cpu_max) / 1000
+        + crate::smp::count() as u64 * longest.max(SLICE_NS);
+    assert!(used > 0 && used <= most, "{name}: {used} of {most}");
+}
+
+/// The same requirement for cells the operator runs below a capped one
+/// without a cap: a child, a grandchild, and one with a cap of its own.
+fn cells_run_below_a_capped_one_are_within_its_cap() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 8);
+    let spec = Spec {
+        cpu_max: 250,
+        ..host.tree().spec(root).expect("in the tree")
+    };
+    host.place(root, HOST, spec, 0).expect("capped");
+    let none = u32::MAX;
+    let below = spinner_under(&mut host, root, child(4, 1 << 40, 1, none));
+    let last = spinner_under(&mut host, below, child(1, 1 << 38, 0, none));
+    let own = spinner_under(&mut host, root, child(1, 1 << 38, 0, 100));
+    let cap = |host: &Host, id| host.tree().spec(id).expect("a child").cpu_max;
+    let caps = [below, last, own].map(|c| cap(&host, c));
+    assert_eq!(caps, [250, 250, 100]);
+    // A copy has its source's own cap.
+    let twin = host.fork(own, 1).expect("a copy")[0];
+    assert_eq!(cap(&host, twin), 100, "a copy");
+    // One loaded from a file, saved without a cap, has its new parent's.
+    let saved = spawn(&mut host, "spin", &[]);
+    let snapshot = host.suspend(saved).expect("suspended");
+    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+    let file = Snapshot::from_bytes(bytes, arch::user::MACHINE, crate::arch::mem::crc32c)
+        .expect("a snapshot");
+    assert_eq!(file.tree().spec.cpu_max, none, "saved without");
+    let loaded = host
+        .resume(file, Resume::Eager, false, false)
+        .unwrap_or_else(|_| panic!("not loaded"));
+    let spec = child(1, 1 << 38, 0, none);
+    host.place(loaded, root, spec, 0).expect("placed");
+    assert_eq!(cap(&host, loaded), 250, "from a file");
+    let wide = spawn(&mut host, "idle", &[]);
+    let refused = host.adopt(wide, root, child(1, 1 << 38, 0, 251), Actor::Host);
+    assert_eq!(refused, Err(TreeError::Denied), "a wider cap");
+    assert!(host.kill(wide));
+    keeps_to_its_cap(&mut host, root, 250, "run");
+    host.kill_tree(root, Actor::Host).expect("ended");
+}
+
+/// An `asker` that asks for a child each time the host wakes it, asleep.
+fn asker_of_one(host: &mut Host) -> u32 {
+    let id = spawn(host, "asker", &[b"child", b"goes-on"]);
+    let budget = Quota {
+        memory: 32 * MIB,
+        sockets: 32,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, budget, 1), "room for a child");
+    host.grant_kernel(id, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    host.run(|h| h.asleep(id));
+    assert!(!host.shares_by_weight(), "a cell alone");
+    id
+}
+
+/// Spec `scheduling`, "Round robin comes back after a while": a cell that
+/// asks for a child and lets it end, a thousand times, has the scheduler
+/// learn the tree once.
+fn children_that_come_and_go_have_the_tree_learnt_once() {
+    let mut host = Host::new();
+    let id = asker_of_one(&mut host);
+    for _ in 0..1_000 {
+        assert!(host.wake(id));
+        host.run(|h| !h.take_finished().is_empty());
+        host.run(|h| h.asleep(id));
+        assert!(host.shares_by_weight(), "its child only just ended");
+    }
+    assert_eq!(host.shares_learnt().0, 1);
+    host.even_sooner(1_000_000_000);
+    assert!(host.shares_by_weight(), "not a while yet");
+    host.even_sooner(u64::MAX);
+    assert!(!host.shares_by_weight(), "nothing needs weights any more");
+    assert!(host.kill(id));
+}
+
+/// Spec `scheduling`, "A first child without memory": with no room for the
+/// shares of a large tree, a cell's first child is refused, the tree and
+/// round robin stay, and once there is memory it is made.
+fn a_first_child_without_memory_changes_nothing() {
+    let mut host = Host::new();
+    let id = asker_of_one(&mut host);
+    host.crowd(32_000);
+    let before = host.tree().clone();
+    crate::cell::drop_images();
+    let full = Full::new(true);
+    assert!(host.wake(id));
+    host.run(|h| said(h, id, "refused 12\n") && h.asleep(id));
+    let same = *host.tree() == before;
+    full.free();
+    assert!(same, "a refused child changes nothing");
+    assert!(!host.shares_by_weight(), "round robin still");
+    assert!(host.wake(id));
+    host.run(|h| !h.take_finished().is_empty());
+    assert!(host.shares_by_weight(), "with memory");
+    host.crowd(0);
+    assert!(host.kill(id));
+}
+
 /// Spec `cell-hierarchy`, "CPU weights between domains": on one CPU, two
 /// spinning roots placed with weights 300 and 100 (protocol version 4,
 /// `run --cpu-weight`) get three quarters and one quarter of the CPU time
@@ -294,18 +553,22 @@ fn every_cell_of_every_domain_runs() {
         });
         for round in 0..5 {
             let before = cells.map(|c| host.cpu_ns(c).expect("live"));
-            let used = cpu_of(&mut host, &cells);
-            let enough = |h: &mut Host| {
+            let charged = |h: &mut Host| -> u64 {
+                let of = roots.map(|r| h.charged_ns(r).expect("shared by weight"));
+                of.iter().sum()
+            };
+            let used = charged(&mut host);
+            // One cell a look, which is as short as the control kernel's
+            // between two slices: each may wait for the cell's CPU.
+            let mut left = cells.iter().zip(before).peekable();
+            host.run(|h| {
                 let longest = h.longest_slice_ns().expect("shared by weight");
-                cpu_of(h, &cells) - used > 200 * longest.max(SLICE_NS)
-            };
-            let all = |h: &mut Host| {
-                cells
-                    .iter()
-                    .zip(before)
-                    .all(|(&c, b)| h.cpu_ns(c) > Some(b))
-            };
-            host.run(|h| all(h) || enough(h));
+                if charged(h) - used > 200 * longest.max(SLICE_NS) {
+                    return true;
+                }
+                left.next_if(|&(&c, b)| h.cpu_ns(c) > Some(b));
+                left.peek().is_none()
+            });
             // A sign of life for each round: a busy host takes seconds for one.
             arch::console::BootConsole.write_bytes(b".");
             let after = cells.map(|c| host.cpu_ns(c).expect("live"));
@@ -319,6 +582,21 @@ fn every_cell_of_every_domain_runs() {
         }
         assert!(host.tree().is_empty());
     }
+}
+
+/// A cell that got to its pause while the host ran others is there when the
+/// host asks for it: no other cell runs first, and none is waited for.
+fn a_cell_already_at_its_pause_waits_for_no_step() {
+    let mut host = Host::new();
+    let (cell, other) = (spawn(&mut host, "idle", &[]), spawn(&mut host, "spin", &[]));
+    parent(&mut host, other, 0);
+    host.run(|h| h.asleep(cell));
+    let used = host.cpu_ns(other);
+    for pause in [Pause::Waits, Pause::Slice] {
+        host.run_to_pause(cell, b"idle", pause).expect("there");
+        assert_eq!(host.cpu_ns(other), used, "nothing ran before {pause:?}");
+    }
+    assert!(host.kill(cell) && host.kill(other));
 }
 
 /// While cells share by weight, a cell the host runs slice after slice to
@@ -1356,6 +1634,28 @@ fn deadlines_in_a_set_are_met() {
     }
 }
 
+/// A cell below another ends in a domain with an exclusive CPU set: test
+/// builds compare the shares of those left with what the whole tree gives.
+/// Needs a second CPU.
+fn an_end_in_a_set_leaves_the_shares_of_the_rest() {
+    if crate::smp::count() < 2 {
+        return;
+    }
+    let mut host = Host::new();
+    let root = spawn(&mut host, "spin", &[]);
+    parent(&mut host, root, 4);
+    let spec = Spec {
+        limits: host.tree().get(root).expect("live").limits(),
+        cpus: 0b10,
+        ..Spec::default()
+    };
+    host.place(root, HOST, spec, 0).expect("a set");
+    let mid = spinner_under(&mut host, root, child(4, 1 << 50, 2, u32::MAX));
+    let cells = [0; 2].map(|_| spinner_under(&mut host, mid, child(1, 1 << 40, 0, u32::MAX)));
+    assert!(host.kill(cells[1]));
+    assert!(host.kill(cells[0]) && host.kill(mid) && host.kill(root));
+}
+
 /// Spec `isolation`, "Exclusive CPU sets per domain" (design D17), through
 /// `reparent` to root with a CPU set (control protocol version 5, `rhizo
 /// reparent --cpus`): a spinning cell under a parent, with a spinning
@@ -1554,6 +1854,7 @@ fn promoted_copies_weigh_no_more() {
         assert!(host.kill(id));
     }
     assert_eq!(host.tree().get(root).expect("live").weight(), 100);
+    host.even_sooner(u64::MAX);
     assert!(!host.shares_by_weight(), "back to round robin");
     // A successor has all of its weight, as nobody else used it.
     let heir = Spec {
@@ -1563,7 +1864,8 @@ fn promoted_copies_weigh_no_more() {
     let heir = spinner_under(&mut host, root, heir);
     assert!(host.kill(root));
     assert_eq!(host.tree().get(heir).expect("kept").weight(), 100);
-    assert!(!host.shares_by_weight(), "still round robin");
+    host.even_sooner(u64::MAX);
+    assert!(!host.shares_by_weight(), "round robin again");
     assert!(host.kill(heir) && host.kill(other));
 
     // Nothing is left to give of a weight of 1: refused and audited.
@@ -1697,6 +1999,8 @@ fn shares_without_memory_are_refused() {
     };
     part("refused");
     moves_with_nothing_left_are_refused();
+    part("capped");
+    a_move_under_a_cap_takes_all_its_room_first();
     part("uncopied");
     a_move_the_scheduler_has_no_room_for_copies_nothing();
     part("asked");
@@ -1746,6 +2050,41 @@ fn moves_with_nothing_left_are_refused() {
     assert_eq!(*host.tree(), before, "a refused move changes nothing");
     host.kill_tree(asker, Actor::Host).expect("ended");
     host.crowd(0);
+}
+
+/// With no memory free, the host's move of several cells under a parent with
+/// a CPU cap, which each of them gets then, is refused, and changes nothing:
+/// it takes the room for everything it changes before it changes anything.
+fn a_move_under_a_cap_takes_all_its_room_first() {
+    let mut host = Host::new();
+    let top = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 84 * MIB,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(top, quota, 80), "a budget");
+    let capped = spinner_under(&mut host, top, child(42, 1 << 60, 40, 500));
+    let moved = spinner_under(&mut host, top, child(36, 1 << 50, 32, u32::MAX));
+    for _ in 0..32 {
+        let id = spawn(&mut host, "idle", &[]);
+        let spec = child(1, 1 << 40, 0, u32::MAX);
+        host.adopt(id, moved, spec, Actor::Host).expect("placed");
+    }
+    let before = host.tree().clone();
+    let full = Full::new(false);
+    let refused = host.reparent(moved, capped, Actor::Host);
+    full.free();
+    assert_eq!(refused, Err(TreeError::NoMemory));
+    assert_eq!(*host.tree(), before, "a refused move changes nothing");
+    assert_eq!(host.reparent(moved, capped, Actor::Host), Ok(()));
+    let cap = |id| {
+        host.tree()
+            .standing(host.tree().get(id).expect("there"))
+            .cpu_max
+    };
+    assert!(host.tree().children(moved).all(|id| cap(id) == 500));
+    host.kill_tree(top, Actor::Host).expect("ended");
 }
 
 /// A cell with nothing left of its limit, and no memory free but what is set

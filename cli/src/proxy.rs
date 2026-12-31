@@ -558,12 +558,14 @@ fn verified(roots: &[String]) -> Result<ureq::config::Config, String> {
             Ok(Certificate::from_der(&der).to_owned())
         })
         .collect::<Result<_, String>>()?;
-    // ring rather than aws-lc-rs: much smaller, and the files are public,
-    // checked by their pinned hashes, so post-quantum key exchange (what
-    // the deprecation is about) buys nothing here.
+    // ring rather than aws-lc-rs: much smaller, but without post-quantum key
+    // exchange (what the deprecation is about). Package files are public and
+    // checked by their hashes. A registry login recorded today could be read
+    // by whoever breaks the exchange one day, so it is to be a token that can
+    // only pull and can be changed (design D5 of `add-images`).
     #[allow(
         deprecated,
-        reason = "ring has no post-quantum key exchange; not needed"
+        reason = "ring has no post-quantum key exchange; see above"
     )]
     let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
@@ -581,7 +583,7 @@ fn verified(roots: &[String]) -> Result<ureq::config::Config, String> {
 }
 
 /// Reads from a client until a deadline, however often it sends.
-struct Until<'a>(&'a TcpStream, Instant);
+pub struct Until<'a>(pub &'a TcpStream, pub Instant);
 
 impl Read for Until<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -632,7 +634,7 @@ fn status_text(status: u16) -> &'static str {
 
 /// Writes to a client while `left` gives time, at most `idle` for each
 /// write.
-struct While<'a, F>(&'a TcpStream, Duration, F);
+pub struct While<'a, F>(pub &'a TcpStream, pub Duration, pub F);
 
 impl<F: Fn() -> io::Result<Duration>> Write for While<'_, F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -1468,6 +1470,9 @@ pub mod tests {
             let words: Vec<String> = std::env::args().skip(1).collect();
             match &words[..] {
                 [command, given @ ..] if command == COMMAND => child::main(given),
+                [command, given @ ..] if command == crate::gate::COMMAND => {
+                    crate::gate::serve(given)
+                }
                 [command, args @ ..] if command == crate::confine::tests::COMMAND => {
                     crate::confine::tests::run(args)
                 }

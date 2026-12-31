@@ -10,7 +10,7 @@ const DOCKER: (&str, &str) = ("docker.io", "registry-1.docker.io");
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     /// `host` or `host:port`, in lower case.
-    registry: String,
+    pub registry: String,
     /// The repository there.
     pub path: String,
     pub at: At,
@@ -46,9 +46,7 @@ impl Name {
             Some(_) => (DOCKER.0.into(), rest.to_string()),
             None => (DOCKER.0.into(), format!("library/{rest}")),
         };
-        if !is_host(&registry) {
-            return Err(bad("its registry is no host"));
-        }
+        let registry = self::registry(&registry)?;
         if path.len() > 255 || !path.split('/').all(is_part) {
             return Err(bad(
                 "a repository has lower-case letters, digits and single `.`, `_`, `-` or `/` \
@@ -61,13 +59,21 @@ impl Name {
         };
         Ok(Self { registry, path, at })
     }
+}
 
-    /// The host that answers for its registry, with its port if it gives one.
-    pub fn host(&self) -> &str {
-        match self.registry == DOCKER.0 {
-            true => DOCKER.1,
-            false => &self.registry,
-        }
+/// `text` as a [`Name::registry`].
+pub fn registry(text: &str) -> Result<String, String> {
+    match is_host(text) {
+        true => Ok(text.to_ascii_lowercase()),
+        false => Err(format!("`{}` is no registry: it is a host", start(text))),
+    }
+}
+
+/// The host that answers for `registry`, with its port if it gives one.
+pub fn host(registry: &str) -> &str {
+    match registry == DOCKER.0 {
+        true => DOCKER.1,
+        false => registry,
     }
 }
 
@@ -152,7 +158,10 @@ mod tests {
             ),
         ] {
             let name = Name::parse(text).unwrap();
-            assert_eq!((name.to_string().as_str(), name.host()), (is, host));
+            assert_eq!(
+                (name.to_string().as_str(), super::host(&name.registry)),
+                (is, host)
+            );
             assert_eq!(Name::parse(is), Ok(name), "what is shown can be typed");
         }
     }

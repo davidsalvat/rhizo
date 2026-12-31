@@ -59,13 +59,16 @@ pub enum Count {
     /// Each is a scheduling latency, and starts again with them
     /// ([`settle`]).
     Requeued,
+    /// Frames read to know whether they are zero: for `MADV_DONTNEED`, and
+    /// to mark a template's (change `mark-zero-pages`).
+    ZeroLooks,
     /// Interrupts taken while cell code ran that found the cell's timer due
     /// (in-kernel tests).
     #[cfg(feature = "ktest")]
     DueTicks,
 }
 
-const COUNTS: usize = 13 + cfg!(feature = "ktest") as usize;
+const COUNTS: usize = 14 + cfg!(feature = "ktest") as usize;
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// When a system call last changed a socket (nanoseconds since boot).
 static NET_CHANGED_AT: AtomicU64 = AtomicU64::new(0);

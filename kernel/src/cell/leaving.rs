@@ -127,7 +127,8 @@ fn own_changed(
     while let Some(next) = live.fs.next_shared(at, templates) {
         let own = match next {
             Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
-            Next::Block => own_block(live, at),
+            Next::Block(true) => own_block(live, at),
+            Next::Block(false) => take_block(live, at),
             Next::More => true,
         };
         if !own {
@@ -137,13 +138,14 @@ fn own_changed(
             return Owned::Part; // it went on, by one at least
         }
     }
-    // What it left to templates, or is public.
-    let room = (live.frames.limit()).saturating_sub(live.frames.used());
-    let left = is_limited(live).then(|| room.saturating_mul(FRAME_SIZE));
-    // An end that promotes it may come while this CPU holds memory.
+    // What it left to templates, or is public. An end that promotes it may
+    // come while this CPU holds memory.
     let bits = memory::beside(|| {
-        let _aside = changes::hold_own(live.fs.held_cost(base), left)?;
-        Some(live.fs.inherit_held(base))
+        let bytes = live.fs.held_cost(base);
+        let (_aside, counted) = changes::hold_live(&live.frames, bytes, changes::hold_own)?;
+        let bits = live.fs.inherit_held(base);
+        live.frames.credit(counted);
+        Some(bits)
     });
     let Some(bits) = bits else {
         return Owned::NoMemory;
@@ -154,7 +156,22 @@ fn own_changed(
 }
 
 fn is_limited(live: &Live) -> bool {
-    live.frames.limit() < Quota::NONE.frames()
+    live.frames.is_limited()
+}
+
+/// Copies the block at `at`, which the cell did not count and does from now
+/// on: its limit refuses none of what it gets, only the kernel's memory does.
+fn take_block(live: &mut Live, at: &Leaving) -> bool {
+    let holds = match is_limited(live) {
+        true => 0,
+        false => live.frames.counted(),
+    };
+    if !image::cell_may_hold(BLOCK as u64, holds) {
+        return false;
+    }
+    live.fs.own_block(at);
+    live.frames.bring(rhizo_fs::BLOCK_COST);
+    true
 }
 
 /// Copies the block at `at` out of what is set aside for it, as a write of

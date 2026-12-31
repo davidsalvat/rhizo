@@ -37,6 +37,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(unmapped_page_is_gone_on_every_cpu, 74),
     ktest_case!(part_of_a_large_page_changes_on_every_cpu),
     ktest_case!(memory_no_longer_needed_reads_zero_on_every_cpu),
+    ktest_case!(copies_made_while_zeros_are_marked),
     ktest_case!(a_cell_on_several_cpus_survives_suspend_and_fork, 95),
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(long_calls_and_the_host_that_waits),
@@ -577,6 +578,55 @@ fn memory_no_longer_needed_reads_zero_on_every_cpu() {
             assert!(out.ends_with("advice ok\n"), "{out}");
         }
     });
+    assert_eq!(free_or_in_heap(), before, "every frame returned");
+}
+
+/// Spec `linux-abi`, "Memory a cell no longer needs": copies of a template
+/// made, written and ended on other CPUs while the boot CPU marks its zero
+/// pages, and copies made after it. Each fills them and gives them up over
+/// and over, with threads that write there: none finds a byte of its own
+/// where it gave up memory, or zeros elsewhere, and every frame comes back.
+fn copies_made_while_zeros_are_marked() {
+    use rhizo_mm::paging::EntryFormat;
+    fn round() {
+        let mut host = Host::new();
+        let mut files = rhizo_fs::Fs::new();
+        files.host_input().expect("standard input");
+        let image = crate::cell::test_image("advice");
+        let argv: &[&[u8]] = &[b"advice", b"late"];
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        let mut template = id.expect("spawn");
+        host.run(|h| h.waits(template));
+        assert!(host.freeze(template));
+        let snapshot = host.template_snapshot(template).expect("memory");
+        // Looks at the host with a copy alive and zeros still to mark.
+        let (mut beside, mut made) = (0, 0);
+        let marks = crate::arch::platform::Format::ZERO != 0;
+        while made < 3 || marks && beside < 6 {
+            made += 1;
+            for marked in [false, true] {
+                if marked {
+                    host.run(|h| h.zeros_marked());
+                }
+                let copy = host.spawn_from_template(template, true, false);
+                let copy = copy.expect("copy");
+                assert_eq!(host.input(copy, Some(b"x")), Some(Ok(())));
+                host.run(|h| {
+                    beside += u64::from(!h.zeros_marked());
+                    h.finished(copy).is_some()
+                });
+                let (ending, out) = ended(&host, copy);
+                assert_eq!(ending, Ending::Exit(0), "{out}");
+                assert!(out.ends_with("advice ok\n"), "{out}");
+            }
+            assert!(host.drop_template(template));
+            let snapshot = snapshots::from_file(&snapshot);
+            template = host.load_template(snapshot).expect("memory");
+        }
+    }
+    round();
+    let before = free_or_in_heap();
+    in_both_table_modes(round);
     assert_eq!(free_or_in_heap(), before, "every frame returned");
 }
 

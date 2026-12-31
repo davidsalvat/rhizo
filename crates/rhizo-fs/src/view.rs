@@ -83,6 +83,9 @@ pub struct Tree {
     closed: Vec<Fd>,
     /// The file locks on it, which no copy has.
     locks: Locks,
+    /// Whether the cell that has it counts none of the blocks the tables
+    /// others share have: those it writes, once the tables are its own.
+    apart: bool,
 }
 
 impl Tree {
@@ -92,6 +95,7 @@ impl Tree {
             shared: None,
             closed: Vec::new(),
             locks: Locks::default(),
+            apart: false,
         }
     }
 
@@ -104,6 +108,7 @@ impl Tree {
             own,
             shared,
             closed,
+            apart,
             ..
         } = self;
         own.get_or_insert_with(|| {
@@ -111,6 +116,9 @@ impl Tree {
             let mut tables = Arc::unwrap_or_clone(shared);
             for fd in core::mem::take(closed) {
                 let _ = tables.close(fd);
+            }
+            if core::mem::take(apart) {
+                tables.count_none();
             }
             tables
         })
@@ -145,6 +153,7 @@ impl Tree {
             shared: self.shared.clone(),
             closed: self.closed.clone(),
             locks: Locks::default(),
+            apart: self.apart,
         }
     }
 }
@@ -234,21 +243,28 @@ impl Volume {
         out.expect("a volume's lock runs the closure")
     }
 
-    /// Runs `f`, a cell's change of it, with `room` for what it copies of
-    /// what other volumes share (module `copies`), less what its tables take
-    /// of it from then on; without enough, what it needs, and nothing
-    /// changed.
+    /// Runs `f`, a change of it by the cell or process that `own` is of, with
+    /// its room for what it copies of what other volumes share (module
+    /// `copies`), less what the tables take of it from then on; without
+    /// enough, what it needs, and nothing changed.
     fn change<R>(
         &self,
-        room: &mut u64,
+        own: &mut Own,
         f: impl FnOnce(&mut Tables) -> Result<R>,
     ) -> core::result::Result<Result<R>, Copies> {
         let mut f = Some(f);
         let mut out = None;
-        let mut run = |t: &mut Tables, room| {
-            let was = core::mem::replace(&mut t.room, room);
+        let mut run = |t: &mut Tables, own: &mut Own, room| {
+            let was = core::mem::replace(&mut t.own.room, room);
+            let crew = own.aside.is_some();
+            if crew {
+                core::mem::swap(&mut t.own.aside, &mut own.aside);
+            }
             let done = f.take().map(|f| f(t));
-            t.room = was;
+            if crew {
+                core::mem::swap(&mut t.own.aside, &mut own.aside);
+            }
+            t.own.room = was;
             out = done.map(|done| match done {
                 Err(Error::NoMemory) => Err(t.copies()),
                 done => Ok(done),
@@ -256,19 +272,23 @@ impl Volume {
         };
         let mut needs = None;
         let tree = self.tree(&mut |t| match t.cost() {
-            bytes if bytes > *room => {
+            bytes if bytes > own.room => {
                 needs = Some(Copies {
                     bytes,
                     ..Copies::default()
                 })
             }
             bytes => {
-                *room -= if *room == u64::MAX { 0 } else { bytes };
-                run(t.tables(), *room)
+                let room = match own.room {
+                    u64::MAX => u64::MAX,
+                    room => room - bytes,
+                };
+                own.room = room;
+                run(t.tables(), own, room)
             }
         });
         if !tree {
-            self.0.tree.with(&mut |t| run(t, u64::MAX));
+            self.0.tree.with(&mut |t| run(t, own, u64::MAX));
         }
         match needs {
             Some(needs) => Err(needs),
@@ -329,10 +349,39 @@ impl Volume {
         self.0.limit.store(bytes, Ordering::Relaxed);
     }
 
-    /// Kernel memory the volume holds, charged to its owner: its file
-    /// blocks and names.
+    /// Kernel memory the volume holds, charged to its owner: the file
+    /// blocks it counts and the names.
     pub fn charged(&self) -> u64 {
-        self.read(|t| t.charged())
+        self.blocks_charged() + self.read(|t| t.charged() - t.blocks_charged())
+    }
+
+    /// The part of [`charged`](Self::charged) that is blocks.
+    pub(crate) fn blocks_charged(&self) -> u64 {
+        match self.counts() {
+            true => self.read(Tables::blocks_charged),
+            false => 0,
+        }
+    }
+
+    /// Kernel memory the volume holds, whoever counts it.
+    pub fn holds(&self) -> u64 {
+        self.read(|t| t.holds())
+    }
+
+    /// Whether the cell that has it counts the blocks its tables say.
+    pub(crate) fn counts(&self) -> bool {
+        let mut apart = false;
+        self.0.tree.tree(&mut |t| apart = t.apart);
+        !apart
+    }
+
+    /// The cell that has it, a copy of the one that had it, counts none of
+    /// its blocks until it writes to them.
+    pub(crate) fn count_none(&self) {
+        self.0.tree.tree(&mut |t| match &mut t.own {
+            Some(tables) => tables.count_none(),
+            None => t.apart = true,
+        });
     }
 
     /// Bytes of its memory ([`Shape::memory`](store::format::Shape::memory))
@@ -551,13 +600,16 @@ impl ViewFd {
         self.volume.read(|t| f(t, self.fd))
     }
 
-    /// [`Volume::change`] through this descriptor.
+    /// [`Volume::change`] through this descriptor, which leaves the room.
     pub(crate) fn change<R>(
         &self,
-        room: u64,
+        own: &mut Own,
         f: impl FnOnce(&mut Tables, Fd) -> Result<R>,
     ) -> core::result::Result<Result<R>, Copies> {
-        self.volume.change(&mut { room }, |t| f(t, self.fd))
+        let room = own.room;
+        let done = self.volume.change(own, |t| f(t, self.fd));
+        own.room = room;
+        done
     }
 }
 
@@ -671,10 +723,7 @@ pub(crate) struct Detached {
 pub(crate) struct Views {
     pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
-    open: Vec<Option<ViewFd>>,
-    /// The working directory when it is in a live view (an index of
-    /// `open`); [`Tables::cwd`] is then the view's mount point.
-    pub(crate) cwd: Option<u32>,
+    pub(crate) open: Vec<Option<ViewFd>>,
     /// Live mount points decoded from a snapshot (format version 13), in
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
@@ -717,7 +766,6 @@ impl Clone for Views {
         Self {
             open: self.open.iter().map(|f| f.as_ref().map(open)).collect(),
             mounts,
-            cwd: self.cwd,
             detached: self.detached.clone(),
             reopen: self.reopen.clone(),
             disk: self.disk.clone(),
@@ -895,6 +943,12 @@ impl Fs {
     }
 }
 
+/// Live mount `m` of `views`.
+fn live_of(views: Option<&Views>, m: u32) -> &Live {
+    let views = views.expect("routed to a live view");
+    views.mount(m).live.as_ref().expect("a live mount")
+}
+
 impl Tables {
     pub(crate) fn views(&self) -> Option<&Views> {
         self.views.as_deref()
@@ -914,7 +968,7 @@ impl Tables {
                     Target::Revoked => return Err(Error::Io),
                     _ => None,
                 },
-                None => views.cwd,
+                None => self.own.view_cwd,
             };
             if let Some(i) = slot {
                 let file = views.file(i).ok_or(Error::Io)?;
@@ -998,6 +1052,20 @@ impl Tables {
         Ok(views.and_then(|v| v.open[slot as usize].as_mut()))
     }
 
+    /// The live view's file that `fd`, open for writing, is open on, if it
+    /// is open on one, and what of the tables its change needs beside it.
+    pub(crate) fn file_to_write(&mut self, fd: Fd) -> Result<Option<(&ViewFd, &mut Own)>> {
+        let Some(file) = self.through(fd)? else {
+            return Ok(None);
+        };
+        self.may_write(fd, file)?;
+        let Target::View(slot) = self.desc(fd)?.target else {
+            return Ok(None);
+        };
+        let file = self.views.as_deref().and_then(|v| v.file(slot));
+        Ok(file.map(|file| (file, &mut self.own)))
+    }
+
     /// [`write_with`](Self::write_with) through a live view, within its
     /// volume's limit. Out of line: most writes are to a cell's own files.
     #[inline(never)]
@@ -1008,10 +1076,9 @@ impl Tables {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<Option<usize>> {
-        let file = self.through(fd)?.ok_or(Error::Io)?;
-        self.may_write(fd, file)?;
+        let (file, own) = self.file_to_write(fd)?.ok_or(Error::Io)?;
         let limit = &file.volume.0.limit;
-        let done = file.change(self.room, |t, fd| {
+        let done = file.change(own, |t, fd| {
             match t.write_cost(fd, at).0 {
                 0 => {}
                 _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
@@ -1031,8 +1098,8 @@ impl Tables {
         done.unwrap_or_else(|mut needs| {
             // What others hold of a volume is not the cell's to count.
             needs.list += core::mem::take(&mut needs.lent).min(1024);
-            self.copies = needs;
-            self.sharing.clear();
+            self.own.copies = needs;
+            self.own.sharing.clear();
             Err(Error::NoMemory)
         })
     }
@@ -1055,13 +1122,13 @@ impl Tables {
         grow: u64,
         f: impl FnOnce(&mut Tables) -> Result<R>,
     ) -> Result<R> {
-        let live = self.live(m);
+        let Self { views, own, .. } = self;
+        let live = live_of(views.as_deref(), m);
         if change && !live.write {
             return Err(Error::ReadOnly);
         }
         let limit = &live.volume.0.limit;
-        let mut room = self.room;
-        let done = live.volume.change(&mut room, |t| {
+        let done = live.volume.change(own, |t| {
             t.disk_works()?;
             if change {
                 t.admit_change()?;
@@ -1071,13 +1138,11 @@ impl Tables {
             }
             f(t)
         });
-        self.room = room;
         self.changed(done)
     }
 
     pub(crate) fn live(&self, m: u32) -> &Live {
-        let views = self.views().expect("routed to a live view");
-        views.mount(m).live.as_ref().expect("a live mount")
+        live_of(self.views(), m)
     }
 
     pub(crate) fn live_mut(&mut self, m: u32) -> &mut Live {
@@ -1091,7 +1156,15 @@ impl Tables {
             .views
             .as_mut()
             .and_then(|v| v.open[slot as usize].take());
-        drop(file); // closes the volume's descriptor, outside its lock
+        // It closes the volume's descriptor, outside its lock.
+        Aside::file(&mut self.own.aside, file);
+    }
+
+    /// Opens again what is open at `slot`, for another process of the crew.
+    pub(crate) fn copy_view_slot(&mut self, slot: u32) -> u32 {
+        let views = self.views.as_mut().expect("a live view");
+        let file = views.file(slot).expect("open").clone();
+        views.add_open(file)
     }
 
     /// Refuses an `openat` of `path` in a read-only view that would change
@@ -1151,9 +1224,7 @@ impl Tables {
             locked: false,
         };
         let slot = self.views.get_or_insert_default().add_open(file);
-        let desc = self.new_desc(Target::View(slot), access);
-        self.new_fd(desc, 0, false)
-            .inspect_err(|_| self.free_desc(desc))
+        self.open_target(Target::View(slot), access, false)
     }
 
     pub(crate) fn stat_view(
@@ -1235,8 +1306,8 @@ impl Tables {
         let views = self.views.as_mut().expect("routed to a live view");
         let at = views.mount(m).at;
         let slot = views.add_open(file);
-        let old = views.cwd.replace(slot);
-        self.cwd = at;
+        let old = self.own.view_cwd.replace(slot);
+        self.own.cwd = at;
         if let Some(old) = old {
             self.drop_view_slot(old);
         }
@@ -1245,7 +1316,7 @@ impl Tables {
 
     /// Leaves a working directory in a live view (a `chdir` elsewhere).
     pub(crate) fn leave_view_cwd(&mut self) {
-        if let Some(old) = self.views.as_mut().and_then(|v| v.cwd.take()) {
+        if let Some(old) = self.own.view_cwd.take() {
             self.drop_view_slot(old);
         }
     }
@@ -1254,7 +1325,7 @@ impl Tables {
     /// (from the volume's root, `/` for the root).
     pub(crate) fn view_cwd(&self) -> Option<Result<Vec<u8>>> {
         let views = self.views()?;
-        let file = views.file(views.cwd?)?;
+        let file = views.file(self.own.view_cwd?)?;
         Some(file.read(|t, fd| match t.desc(fd).map(|d| d.target) {
             Ok(Target::Inode(ino)) => t.path_of(ino),
             _ => Ok(b"/".to_vec()),
@@ -1383,6 +1454,20 @@ impl Tables {
                 .map(|l| l.volume.read(|t| of(t)))
                 .sum()
         })
+    }
+
+    /// [`Volume::charged`] of the volumes this cell owns.
+    pub(crate) fn volumes_charged(&self) -> u64 {
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        let live = mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        (live.filter(|l| l.owner)).map(|l| l.volume.charged()).sum()
+    }
+
+    /// The volumes that are this cell's alone.
+    pub(crate) fn alone_volumes(&self) -> impl Iterator<Item = &Volume> {
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        let live = mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        live.filter(|l| l.owner && l.alone).map(|l| &l.volume)
     }
 
     /// The absolute path of directory `ino` (`/` for the root), written from
@@ -1526,8 +1611,10 @@ impl Tables {
         let (dir, name, there) = self.mount_point(at)?;
         let free = self.inodes.iter().filter(|i| i.is_none()).count()
             + INODES_MAX.saturating_sub(self.inodes.len());
-        let (blocks, holes) = File::held_among(&view.0);
-        if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
+        let held = File::held_among(&view.0, self.account);
+        if free < view.0.len()
+            || self.used + self.apart + held.blocks + held.apart > DATA_MAX / BLOCK as u64
+        {
             return Err(Error::NoSpace);
         }
         self.may_change(&[dir])?;
@@ -1569,8 +1656,7 @@ impl Tables {
             };
             self.inodes[numbers[i] as usize] = Some(record);
         }
-        self.used += blocks;
-        self.holes += holes;
+        self.take_in(held);
         self.link(dir, name, numbers[0]);
         self.add_mount(Mount {
             at: numbers[0],
@@ -1659,7 +1745,8 @@ impl Tables {
         }
         let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
         let mut tree = Tables::new();
-        tree.fd_limit = usize::MAX;
+        tree.account = self.account;
+        tree.own.fd_limit = u32::MAX;
         tree.opened = Some(Box::default());
         tree.inodes.clear();
         let mut inner_names = 0;
@@ -1685,9 +1772,7 @@ impl Tables {
                 }
                 node => {
                     if let Node::File(f) = node {
-                        let (held, holes) = f.held();
-                        tree.used += held;
-                        tree.holes += holes;
+                        tree.take_in(f.held(tree.account));
                     }
                     tree.targets += links::target_of(node);
                     Arc::clone(held)
@@ -1710,21 +1795,21 @@ impl Tables {
                 follow.push((Some(d), tree.new_fd(held, 0, false)?));
             }
         }
-        if let Some(n) = number.get(self.cwd as usize).copied().flatten() {
+        if let Some(n) = number.get(self.own.cwd as usize).copied().flatten() {
             let held = tree.new_desc(Target::Inode(n), 0);
             follow.push((None, tree.new_fd(held, 0, false)?));
         }
+        let holes = self.holes;
         // The subtree leaves this tree; its root stays, empty, as the
         // mount point.
         for &ino in &moved[1..] {
             if let Node::File(f) = &self.inode(ino).node {
-                let (held, holes) = f.held();
-                self.used -= held;
-                self.holes -= holes;
+                self.let_go(f.held(self.account));
             }
             self.targets -= links::target_of(&self.inode(ino).node);
             self.empty(ino);
         }
+        (tree.gaps, tree.holes) = (tree.holes - (holes - self.holes), holes - self.holes);
         if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
             let names = names_of(entries);
             entries.clear();
@@ -1758,8 +1843,8 @@ impl Tables {
             match d.and_then(|d| self.descs[d].as_mut()) {
                 Some(desc) => desc.target = Target::View(slot),
                 None => {
-                    views.cwd = Some(slot);
-                    self.cwd = root;
+                    self.own.view_cwd = Some(slot);
+                    self.own.cwd = root;
                 }
             }
         }
@@ -1853,16 +1938,19 @@ impl Tables {
 
     /// Takes out what the cell, captured and about to end, has open on
     /// volumes on disk, to hold it open: nothing is allocated. What was open
-    /// through any view is revoked here.
+    /// through any view is [revoked](Self::revoke) here.
     pub fn park(&mut self) -> Parked {
         let Some(views) = self.views.as_mut() else {
             return Parked(Vec::new());
         };
         let mut open = core::mem::take(&mut views.open);
-        views.cwd = None;
+        self.own.view_cwd = None;
         for desc in self.descs.iter_mut().flatten() {
-            if let Target::View(_) = desc.target {
-                desc.target = Target::Revoked;
+            if let Target::View(slot) = desc.target {
+                desc.target = match &open[slot as usize] {
+                    Some(f) if desc.flags & PLACE != 0 => Target::Inode(views.mount(f.mount).at),
+                    _ => Target::Revoked,
+                };
             }
         }
         open.retain(|f| f.as_ref().is_some_and(|f| f.node().is_some()));
@@ -1950,7 +2038,7 @@ impl Tables {
         if written {
             volume.set_written();
         }
-        let cwd_here = self.cwd == at;
+        let cwd_here = self.own.cwd == at;
         if owner {
             self.drop_snapshot(at);
         }
@@ -1964,7 +2052,7 @@ impl Tables {
                 locker: None,
             }),
         });
-        if cwd_here || self.cwd == at {
+        if cwd_here || self.own.cwd == at {
             self.chdir_view(m, None, b".")?;
         }
         self.reopen(at, m, volume);
@@ -1998,7 +2086,7 @@ impl Tables {
             match r.desc.and_then(|d| self.descs[d as usize].as_mut()) {
                 Some(desc) => desc.target = Target::View(slot),
                 None => {
-                    if let Some(old) = views.cwd.replace(slot) {
+                    if let Some(old) = self.own.view_cwd.replace(slot) {
                         self.drop_view_slot(old);
                     }
                 }
@@ -2122,30 +2210,35 @@ impl Tables {
             Some(_) => {}
             None => self.drop_snapshot(ino),
         }
+        self.revoke(m, |_, _| true);
         let views = self.views.as_mut().expect("mounted");
         views.mounts[m as usize] = None;
-        self.revoke(|_, f| f.mount == m);
         Ok(())
     }
 
-    /// Closes the live-view files `lost` says, by slot; what was open through
-    /// them fails with `Io` from now on.
-    pub(crate) fn revoke(&mut self, lost: impl Fn(u32, &ViewFd) -> bool) {
+    /// Closes the files of live mount `m` that `lost` says, by slot; what was
+    /// open through them fails with `Io` from now on, and a process that works
+    /// in one does so at the mount point.
+    pub(crate) fn revoke(&mut self, m: u32, lost: impl Fn(u32, &ViewFd) -> bool) {
         let Some(views) = self.views.as_mut() else {
             return;
         };
+        let at = views.mount(m).at;
         for (slot, file) in (0..).zip(&mut views.open) {
             // Dropped, it closes the volume's descriptor.
-            file.take_if(|f| lost(slot, f));
+            file.take_if(|f| f.mount == m && lost(slot, f));
         }
-        if views.cwd.is_some_and(|c| views.open[c as usize].is_none()) {
-            views.cwd = None;
+        if (self.own.view_cwd).is_some_and(|c| views.open[c as usize].is_none()) {
+            self.own.view_cwd = None;
         }
         for desc in self.descs.iter_mut().flatten() {
             if let Target::View(i) = desc.target
                 && views.open[i as usize].is_none()
             {
-                desc.target = Target::Revoked;
+                desc.target = match desc.flags & PLACE {
+                    0 => Target::Revoked,
+                    _ => Target::Inode(at),
+                };
             }
         }
     }
@@ -2165,19 +2258,20 @@ impl Tables {
             if let Target::Inode(ino) = desc.target
                 && gone.contains(&ino)
             {
-                desc.target = Target::Revoked;
+                desc.target = match desc.flags & PLACE {
+                    0 => Target::Revoked,
+                    _ => Target::Inode(root),
+                };
             }
         }
-        if gone.contains(&self.cwd) {
-            self.cwd = root;
+        if gone.contains(&self.own.cwd) {
+            self.own.cwd = root;
         }
         for &ino in &gone {
             match &self.inode(ino).node {
                 Node::Dir { entries, .. } => self.names -= names_of(entries),
                 Node::File(f) => {
-                    let (held, holes) = f.held();
-                    self.used -= held;
-                    self.holes -= holes;
+                    self.let_go(f.held(self.account));
                 }
                 Node::Link(target) => self.targets -= target.len() as u64,
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) | Node::Device(_) => {}

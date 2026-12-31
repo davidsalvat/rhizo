@@ -90,12 +90,14 @@ pub fn now() -> u64 {
 
 /// `N` bytes from the kernel's random source.
 pub fn random<const N: usize>() -> Result<[u8; N], String> {
-    use std::io::Read;
+    const { assert!(N <= 256, "more may come in parts") };
     let mut out = [0; N];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut out))
-        .map_err(|e| format!("/dev/urandom: {e}"))?;
-    Ok(out)
+    // The kernel's own, with no file: a confined process has none.
+    // SAFETY: `out` is writable for its `N` bytes.
+    match unsafe { libc::getrandom(out.as_mut_ptr().cast(), N, 0) } {
+        n if n == N as isize => Ok(out),
+        _ => Err(format!("random bytes: {}", std::io::Error::last_os_error())),
+    }
 }
 
 /// scrypt's `log2(N)`, `r` and `p` for libsodium's limits, as

@@ -11,8 +11,9 @@ use super::*;
 pub(in crate::cell) use admit::*;
 use alloc::string::String;
 pub(in crate::cell) use operate::by_steps;
-use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Standing, Tree};
+use rhizo_cap::{Actor, Egress, Ended, Error as TreeError, HOST, Limits, Spec, Standing, Tree};
 use rhizo_control::audit::Kind;
+use rhizo_sched::fair::Told;
 
 /// Sockets and cells the reserved roots hold.
 #[cfg(feature = "ktest")]
@@ -87,7 +88,7 @@ impl Host {
         };
         cell.renumber(pid);
         cell.domain = cell.id;
-        self.reshare(ready);
+        self.reshare(ready, [Told::Placed(cell.id)].into_iter());
         true
     }
 
@@ -114,20 +115,29 @@ impl Host {
         }
         let used = self.usage(parent);
         let by = Actor::Cell(parent);
-        let capped = usize::from(spec.cpu_max != u32::MAX);
-        let ready = self.ready(1, true, move |h| Joins {
-            enter: 1,
+        let capped = self.tree.get().cap_below(parent, spec.cpu_max);
+        let capped = usize::from(capped != u32::MAX);
+        // A cell with a child shares by weight.
+        let ready = self.ready(1, false, move |h| Joins {
             to: h.joining(parent, 1),
             capped,
-            plain: true,
+            plain: false,
             own: h.left(parent, used),
             within: h.is_limited(parent),
+            ..Joins::ROOT
         })?;
+        let was = match module {
+            true => None,
+            false => self.narrow(parent, spec.limits.memory)?,
+        };
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
             false => t.add_child(id, parent, spec, by, &|_| used),
         })
-        .inspect_err(|e| told(*e, parent))?;
+        .inspect_err(|e| {
+            self.widen(parent, was);
+            told(*e, parent);
+        })?;
         let tree = self.tree.get();
         let (Some(n), Some((own, budget))) = (tree.get(id), tree.own_with_modules(id)) else {
             unreachable!("just entered");
@@ -158,7 +168,7 @@ impl Host {
         child.fs.set_limits(q.files() as usize, q.sockets as usize);
         let more = more + self.sync_up(parent);
         self.put_aside(more);
-        self.reshare(ready);
+        self.reshare(ready, [Told::Placed(id)].into_iter());
         Ok(())
     }
 
@@ -169,7 +179,10 @@ impl Host {
         let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
         let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
         self.take_back(child, parent);
-        self.reshare_ended();
+        if self.by_weight {
+            self.end_told((id, parent), (HOST, HOST), &Ended::default());
+            self.reshare_ended();
+        }
     }
 
     /// Gives `parent` back, in one step, what is set aside for `child`, which
@@ -236,6 +249,13 @@ impl Host {
             let (id, mut used, mut aside) = (end.id, end.cpu_ns, end.aside);
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
+            let weighed = match self.by_weight {
+                true => {
+                    let tree = self.tree.get();
+                    (tree.root_of(id).unwrap_or(HOST), tree.lender(id))
+                }
+                false => (HOST, HOST),
+            };
             let now = super::budgets::clock();
             let ended = self.tree_mut(|t| t.end(id, now, &mut fresh_domain));
             if self.tree.get().is_walked() {
@@ -295,8 +315,11 @@ impl Host {
                 }
             }
             // With their last slices.
-            if self.by_weight && !ended.owed.is_empty() {
-                self.hand_down(&ended.owed);
+            if self.by_weight {
+                if !ended.owed.is_empty() {
+                    self.hand_down(&ended.owed);
+                }
+                self.end_told((id, parent), weighed, &ended);
             }
             // Those live until now, and those that ended before their
             // parent and were not looked at yet.
@@ -592,10 +615,8 @@ impl Host {
             return false;
         }
         let usage = |c: u32| if c == id { Limits::ZERO } else { used };
-        if self
-            .tree_mut(|t| t.set_limits(id, limits, Actor::Host, &usage))
-            .is_err()
-        {
+        let set = |t: &mut Tree| t.set_limits(id, limits, Actor::Host, &usage);
+        if self.set_narrowed(id, limits, set).is_err() {
             self.put_aside(0);
             return false;
         }

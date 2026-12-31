@@ -487,8 +487,8 @@ impl Grants {
     }
 
     /// The checks every new grant passes, whoever makes it: rights of its
-    /// kind, a live holder and object, control never delivered to the
-    /// cell it names or a descendant (design D2), its chain and its
+    /// kind, a live holder and object, neither a process, control never
+    /// delivered to the cell it names or a descendant (design D2), its chain and its
     /// holder's handles within bounds (D19).
     fn valid(&self, tree: &Tree, g: &Grant) -> Result<(), Error> {
         if !g.object.rights().contains(g.rights) {
@@ -497,13 +497,9 @@ impl Grants {
         if !matches!(g.object, Object::Accel(_)) && g.accel != AccelTerms::default() {
             return Err(Error::Invalid);
         }
-        if tree.get(g.holder).is_none() {
-            return Err(Error::NotFound);
-        }
+        tree.whole(g.holder)?;
         if let Object::Cell(x) = g.object {
-            if tree.get(x).is_none() {
-                return Err(Error::NotFound);
-            }
+            tree.whole(x)?;
             if g.rights.any(Rights::CONTROL) && (g.holder == x || tree.is_ancestor(x, g.holder)) {
                 return Err(Error::Denied);
             }
@@ -1526,11 +1522,11 @@ impl Grants {
             if !g.object.rights().contains(g.rights) {
                 return Err("a right of another kind");
             }
-            if tree.get(g.holder).is_none() {
-                return Err("a holder not in the tree");
+            if tree.whole(g.holder).is_err() {
+                return Err("a holder not in the tree, or a process");
             }
             let live = match g.object {
-                Object::Cell(x) => tree.get(x).is_some(),
+                Object::Cell(x) => tree.whole(x).is_ok(),
                 Object::Endpoint(e) => channels.owner(e >> 1).is_some(),
                 Object::Accel(a) => self.accel(a).is_some(),
                 // The kernel's: a view lives while a handle names it.

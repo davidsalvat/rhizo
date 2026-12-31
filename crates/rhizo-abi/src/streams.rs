@@ -19,7 +19,7 @@ pub(crate) fn is_stream<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M,
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
 ) -> bool {
-    match cx.fs.kind(fd as u32) {
+    match cx.fs.look(|t| t.kind(fd as u32)) {
         Ok(Kind::Pipe) => true,
         Ok(Kind::Socket) => matches!(socket_of(cx, fd), Ok((_, _, Type::Stream))),
         _ => false,
@@ -47,14 +47,14 @@ pub(crate) fn go_on<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     let mut moved = first != 0;
     let mut at = u64::from(core::mem::take(done)) + first;
     if at >= total {
-        return match cx.fs.pipe_room(fd as u32) {
+        return match cx.fs.look(|t| t.pipe_room(fd as u32)) {
             // The read end of a pipe takes not even nothing.
             Err(e @ rhizo_fs::Error::BadFd) if at == 0 => err(e),
             _ => at as i64,
         };
     }
     while at < total {
-        let n = match cx.fs.kind(fd as u32) {
+        let n = match cx.fs.look(|t| t.kind(fd as u32)) {
             Ok(Kind::Pipe) => pipe(cx, fd as u32, iov, at, total),
             Ok(Kind::Socket) => socket(cx, fd, iov, at, total, flags, moved),
             // Another file took the descriptor's number.
@@ -63,7 +63,7 @@ pub(crate) fn go_on<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         if n <= 0 {
             // A broken pipe also raises `SIGPIPE`; a socket that took bytes
             // does not.
-            let raises = n == -EPIPE && matches!(cx.fs.kind(fd as u32), Ok(Kind::Pipe));
+            let raises = n == -EPIPE && matches!(cx.fs.look(|t| t.kind(fd as u32)), Ok(Kind::Pipe));
             if at == 0 || n == BLOCK || raises {
                 *done = at as u32; // at most `MAX_COUNT`
                 return n;
@@ -84,14 +84,14 @@ fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     at: u64,
     total: u64,
 ) -> i64 {
-    let room = match cx.fs.pipe_room(fd) {
+    let room = match cx.fs.look(|t| t.pipe_room(fd)) {
         Ok(room) => room as u64,
         Err(e) => return err(e),
     };
     // A write of at most `PIPE_BUF` bytes, all its buffers together, is
     // written whole.
     if room == 0 || total <= PIPE_BUF as u64 && room < total {
-        let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+        let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
         return would_wait(cx, nonblocking, None);
     }
     if cx.fs.is_shared() && !cx.own_tables() {
@@ -103,7 +103,7 @@ fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         return -ENOBUFS;
     }
     gather(cx, iov, at, n, |cx, bytes| {
-        cx.copying(|cx| cx.fs.write_pipe(fd, bytes))
+        cx.copying(|cx| cx.fs.on(|t| t.write_pipe(fd, bytes)))
             .map_or_else(err, |n| n as i64)
     })
 }

@@ -17,10 +17,21 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pipes_count),
     ktest_case!(mapped_file_pages_count),
     ktest_case!(a_program_of_private_files_counts_in_each_child),
+    ktest_case!(a_child_program_counts_its_parents_files),
+    ktest_case!(who_deletes_a_file_a_child_program_has),
+    ktest_case!(a_child_program_without_room_for_its_files),
+    ktest_case!(a_child_program_refused_late_changes_nothing),
     ktest_case!(file_holes_count),
+    ktest_case!(names_of_sockets_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
     ktest_case!(the_meter_counts_split_pages),
+    ktest_case!(a_crew_pays_for_its_copies),
+    ktest_case!(a_crew_forks_and_ends_on_every_cpu),
+    ktest_case!(a_crew_counts_before_it_relies_on_a_look),
+    ktest_case!(a_lead_and_its_limits),
+    ktest_case!(a_lead_is_captured_once),
+    ktest_case!(a_leads_limit_moves_beside_its_processes),
     ktest_case!(a_cell_without_a_limit_leaves_memory_free),
     ktest_case!(cells_without_a_limit_leave_room_together),
     ktest_case!(kernel_memory_leaves_memory_free),
@@ -45,6 +56,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(the_rule_waits_for_a_report),
     ktest_case!(memory_set_aside_counts_at_once),
     ktest_case!(groups_stop_at_the_low_mark),
+    ktest_case!(a_copy_counts_the_pages_it_writes, 60),
+    ktest_case!(copies_that_write_2_mib_pages, 60),
+    ktest_case!(many_copies_that_write_2_mib_pages, 60),
     ktest_case!(what_the_host_writes_into_files_counts),
     ktest_case!(memory_a_copy_still_holds_is_not_set_aside),
     ktest_case!(a_cell_that_forks_itself_stays_within_its_limit),
@@ -63,6 +77,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_first_limit_while_suspended),
     ktest_case!(a_first_limit_while_running),
     ktest_case!(a_first_limit_as_it_moves),
+    ktest_case!(a_first_limit_counts_what_a_copy_writes),
+    ktest_case!(a_first_limit_on_a_resumed_cell, 120),
+    ktest_case!(a_copy_writes_a_running_2_mib_page),
+    ktest_case!(a_first_limit_below_what_a_cell_holds),
     ktest_case!(a_first_limit_while_parked),
     ktest_case!(a_first_limit_while_copies_run),
     ktest_case!(what_a_first_limit_counts_comes_back),
@@ -75,6 +93,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_without_room_for_its_files_is_refused),
     ktest_case!(a_suspend_without_room_for_its_files_is_refused),
     ktest_case!(a_resumed_cell_holds_its_files_once),
+    ktest_case!(a_copy_counts_the_file_data_it_writes),
+    ktest_case!(a_suspended_copy_counts_its_file_data_once),
     ktest_case!(a_cell_that_never_forks_is_never_refused),
 ];
 
@@ -96,6 +116,8 @@ fn what_the_host_writes_into_files_counts() {
         ..Quota::NONE
     };
     assert!(host.set_quota(limited, quota));
+    // Those of cells that ended would be dropped to make room for a write.
+    crate::cell::drop_images();
     for id in [limited, open] {
         let before = used(&mut host, id);
         // Two names, in at most a frame more than the data.
@@ -135,6 +157,89 @@ fn the_meter_counts_split_pages() {
     assert_eq!(memory::free_bytes(), before, "every frame returned");
 }
 
+/// Design D5 of `add-cell-processes`: the frames that the processes of a crew
+/// share and copy count once each against their lead's limit.
+fn a_crew_pays_for_its_copies() {
+    crate::cell::a_crew_pays_for_its_copies();
+}
+
+/// [`crate::cell::a_crew_forks_and_ends_on_every_cpu`].
+fn a_crew_forks_and_ends_on_every_cpu() {
+    crate::cell::a_crew_forks_and_ends_on_every_cpu();
+}
+
+/// [`crate::cell::a_crew_counts_before_it_relies_on_a_look`].
+fn a_crew_counts_before_it_relies_on_a_look() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    crate::cell::a_crew_counts_before_it_relies_on_a_look(&mut host, id);
+    assert!(host.kill(id));
+}
+
+/// A cell of 8 MiB, which may have processes or not, under one of 32 MiB.
+fn under_a_parent(host: &mut Host, procs: bool) -> u32 {
+    let parent = spawn(host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8), "a budget");
+    let id = spawn(host, "idle", &[]);
+    let spec = rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory: 8 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 4,
+        },
+        procs,
+        ..Default::default()
+    };
+    host.place(id, parent, spec, 0).expect("placed");
+    id
+}
+
+/// [`crate::cell::a_lead_and_its_limits`].
+fn a_lead_and_its_limits() {
+    let mut host = Host::new();
+    let [lead, plain] = [true, false].map(|procs| under_a_parent(&mut host, procs));
+    let spare = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    crate::cell::a_lead_and_its_limits(&mut host, lead, plain, spare);
+}
+
+/// [`crate::cell::a_lead_is_captured_once`], and then both run on.
+fn a_lead_is_captured_once() {
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let both = [(); 2].map(|()| limited(&mut host, &[b"inherits", b"4", b"2"], 12));
+    let say = |host: &mut Host, id, line: &[u8]| until_said(host, id, line);
+    for id in both {
+        say(&mut host, id, b"filled\n");
+    }
+    let both = crate::cell::a_lead_is_captured_once(&mut host, both[0], both[1]);
+    for id in both {
+        assert!(host.write_file(id, b"/0", b""));
+        host.run(|h| {
+            h.output(id)
+                .is_some_and(|o| o.ends_with(b"dropped\nfilled\n"))
+        });
+    }
+    let used = both.map(|id| host.charged_frames(id));
+    assert_eq!(used[0], used[1]);
+    for id in both {
+        assert!(host.kill(id));
+    }
+    assert_eq!(memory::RESERVE.frames(), before);
+}
+
+/// [`crate::cell::a_leads_limit_moves_beside_its_processes`].
+fn a_leads_limit_moves_beside_its_processes() {
+    let mut host = Host::new();
+    let lead = under_a_parent(&mut host, true);
+    let spare = spawn(&mut host, "idle", &[]);
+    crate::cell::a_leads_limit_moves_beside_its_processes(&mut host, lead, spare);
+}
+
 /// Design D4 of `cow-groups`: a group copies its parts only above the
 /// low mark and within the cell's limit, the written part always; run
 /// twice, the second round gives every frame back.
@@ -143,6 +248,181 @@ fn groups_stop_at_the_low_mark() {
     let before = memory::free_bytes();
     crate::cell::groups_stop_at_the_low_mark();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// Spec `isolation`, "A copy counts the pages it writes", for random writes;
+/// run again, every frame comes back.
+fn a_copy_counts_the_pages_it_writes() {
+    for processes in [1, 2] {
+        crate::cell::counts_follow_writes(1..=8, processes);
+        let before = memory::free_bytes();
+        crate::cell::counts_follow_writes(1..=2, processes);
+        assert_eq!(memory::free_bytes(), before, "every frame returned");
+    }
+}
+
+/// A `hog` that holds 16 MiB, most of it in 2 MiB pages, of which each of
+/// its copies writes `mib` as it is told to; it has a limit if `limited`.
+fn holds_16_mib(host: &mut Host, mib: &[u8], limited: bool) -> u32 {
+    let id = spawn(host, "hog", &[b"shared", b"16", mib]);
+    until_said(host, id, b"filled\n");
+    super::cells::step_until(host, "it to wait", |h| h.asleep(id));
+    let quota = Quota {
+        memory: 24 << 20,
+        ..Quota::NONE
+    };
+    assert!(!limited || host.set_quota(id, quota));
+    id
+}
+
+/// Tells copy `id` of [`holds_16_mib`] to write; checks that it did, or, if
+/// that `fits` not, that it was refused.
+fn writes(host: &mut Host, id: u32, fits: bool, what: &str) {
+    assert!(host.write_file(id, b"/go", b""));
+    let said = |h: &mut Host| h.output(id).is_some_and(|o| o.ends_with(b"exhausted\n"));
+    host.run(|h| h.finished(id).is_some() || said(h));
+    let ending = host.finished(id).map(|f| f.ending);
+    if !fits {
+        assert_eq!(ending, Some(Ending::Fault), "{what}");
+        return;
+    }
+    assert_eq!(ending, None, "{what}");
+    super::cells::step_until(host, "it to wait again", |h| {
+        !h.is_parked(id) && h.asleep(id)
+    });
+}
+
+/// [`writes`]; checks that copy `id` counts what it holds then.
+fn writes_its_part(host: &mut Host, id: u32, fits: bool, what: &str) {
+    writes(host, id, fits, what);
+    if !fits {
+        return;
+    }
+    let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+    let counts = host.charged_frames(id).expect("live") - heap;
+    let holds = host.held_frames(id).expect("live");
+    assert!(holds >= 1024, "{what}: {holds}");
+    // Held, a 2 MiB page is one more ([`Host::held_frames`]).
+    let right = counts <= holds && holds - counts <= holds / 512;
+    assert!(right, "{what}: {counts} of {holds}");
+}
+
+/// Spec `isolation`, "A copy that writes 2 MiB pages": whatever made it, a
+/// copy of a cell of 16 MiB counts the 4 MiB it writes, and is refused all 16
+/// where its limit has no room for them.
+fn copies_that_write_2_mib_pages() {
+    use rhizo_cap::HOST;
+    let limit = Quota {
+        memory: 8 << 20,
+        ..Quota::NONE
+    };
+    for how in ["fork", "copy", "root", "child", "asked", "added"] {
+        // A child is placed as the copy of a limited cell.
+        for limited in [how == "child", true] {
+            for mib in [&b"4"[..], b"16"] {
+                let mut host = Host::new();
+                let source = holds_16_mib(&mut host, mib, limited && how != "fork");
+                assert!(how == "fork" || host.freeze(source));
+                let id = match how {
+                    "fork" => {
+                        let id = host.fork(source, 1).expect("a copy")[0];
+                        assert!(host.set_quota(id, limit));
+                        id
+                    }
+                    "copy" => {
+                        let id = host.spawn_from_template(source, true, true);
+                        let id = id.expect("a copy");
+                        assert!(host.set_quota(id, limit));
+                        id
+                    }
+                    "asked" => asks_for_a_copy(&mut host, source),
+                    "added" => super::modules::adds_a_copy(&mut host, source).0,
+                    _ => {
+                        assert_eq!(host.publish(source, false), Ok(()));
+                        let id = host.spawn_from_template(source, true, true);
+                        let id = id.expect("a copy");
+                        let parent = match how {
+                            "root" => HOST,
+                            _ => {
+                                let parent = spawn(&mut host, "idle", &[]);
+                                let quota = Quota {
+                                    memory: 32 << 20,
+                                    sockets: 32,
+                                    ..Quota::NONE
+                                };
+                                assert!(host.set_limits(parent, quota, 4));
+                                parent
+                            }
+                        };
+                        let spec = super::hierarchy::child(8, 0);
+                        host.place(id, parent, spec, 0).expect("placed");
+                        id
+                    }
+                };
+                let what = alloc::format!("{how}, {limited}");
+                writes_its_part(&mut host, id, mib == b"4", &what);
+            }
+        }
+    }
+    // The fork of a cell that has a limit.
+    let mut host = Host::new();
+    let source = holds_16_mib(&mut host, b"16", true);
+    let id = host.fork(source, 1).expect("a copy")[0];
+    writes(&mut host, id, true, "of a limited cell");
+    // It counts what it still shares with the source as well.
+    let (counts, holds) = (host.charged_frames(id), host.held_frames(id));
+    assert!(
+        counts >= holds && holds >= Some(4096),
+        "{counts:?} of {holds:?}"
+    );
+}
+
+/// Spec `isolation`, "Many copies that write 2 MiB pages": also beside a cell
+/// that took all it could, the copies a cell asks for, as many as its limit
+/// has room for, write 4 MiB each within that limit, or are refused 16;
+/// another root still takes all of its own.
+fn many_copies_that_write_2_mib_pages() {
+    for (mib, full) in [
+        (&b"4"[..], true),
+        (b"16", true),
+        (b"4", false),
+        (b"16", false),
+    ] {
+        let mut host = Host::new();
+        let promised = limited(&mut host, &[b"wait", b"hold"], 32);
+        let source = holds_16_mib(&mut host, mib, false);
+        assert!(host.freeze(source));
+        let asker = spawn(&mut host, "asker", &[b"many", b"5"]);
+        let quota = Quota {
+            memory: 24 << 20,
+            sockets: 1000,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(asker, quota, 8));
+        host.grant_kernel(asker, rhizo_control::cell::kernel::ALL)
+            .expect("kernel endpoint");
+        assert_eq!(host.publish(source, false), Ok(()));
+        let control = rhizo_cap::Rights::CONTROL;
+        host.grant(rhizo_cap::Actor::Host, asker, source, control, b"tpl")
+            .expect("a control handle on the template");
+        host.run(|h| {
+            let said = h.output(asker).unwrap_or(b"");
+            said.windows(5).any(|w| w == b"made ") && said.ends_with(b"\n")
+        });
+        let copies: Vec<u32> = host.tree().children(asker).collect();
+        assert_eq!(copies.len(), 4, "of 5 MiB each");
+        if full {
+            refused_hog(&mut host, &[b"hold"]);
+        }
+        for &id in &copies {
+            writes_its_part(&mut host, id, mib == b"4", "one of many");
+            aside_is_free();
+        }
+        let held = |h: &mut Host, id| h.held_frames(id).unwrap_or(0);
+        let all: u64 = copies.iter().map(|&id| held(&mut host, id)).sum();
+        assert!(all * FRAME_SIZE <= 24 << 20, "{all} frames");
+        takes(&mut host, promised, 32);
+    }
 }
 
 /// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
@@ -304,6 +584,218 @@ fn programs(published: bool) -> Vec<u64> {
     host.run(|h| h.finished(asker).is_some());
     crate::cell::withdraw_pages(&pages);
     ran.into_iter().map(|(_, frames)| frames).collect()
+}
+
+/// A cell with a limit of 12 MiB that runs `asker` as `argv` says, with that
+/// program and a large file in its files, which it did not write.
+fn maker(host: &mut Host, argv: &[&[u8]], memory: u64) -> u32 {
+    let image = crate::cell::test_image("asker");
+    let mut files = rhizo_fs::Fs::new();
+    files.put_file(b"/asker", image).expect("its program");
+    files
+        .put_file(b"/library", &alloc::vec![7; 8 << 20])
+        .expect("its library");
+    let id = host
+        .spawn_with_files(image, argv, files, true, false)
+        .expect("spawn asker");
+    let quota = Quota {
+        memory,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, quota, 8));
+    use rhizo_control::cell::kernel;
+    host.grant_kernel(id, kernel::SPAWN | kernel::CHANNEL)
+        .expect("kernel endpoint");
+    id
+}
+
+/// What the cells of `host` count, their children's with it, is within
+/// `limit` and no less than the `took` bytes the kernel gave away; what is
+/// set aside is what their limits leave.
+fn counted_is_taken(host: &mut Host, free: u64, limit: u64, step: &str) {
+    let live: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+    let counted: u64 = live.iter().filter_map(|&id| host.charged_frames(id)).sum();
+    let took = free.saturating_sub(memory::free_bytes());
+    let counted = counted * FRAME_SIZE;
+    assert!(
+        took <= counted + SLACK && counted <= limit,
+        "{step}: {took} bytes taken, {counted} counted, of {limit}"
+    );
+    let mut pots: Vec<_> = live.iter().filter_map(|&id| host.file_pot(id)).collect();
+    pots.sort_unstable();
+    pots.dedup();
+    let shared: u64 = pots.iter().map(|p| p.1).sum();
+    let left = super::hierarchy::left(host, None);
+    assert_eq!(memory::RESERVE.promised(), left + shared, "{step}");
+}
+
+/// Spec `cell-hierarchy`, "A program with its parent's files": a cell writes a
+/// file, starts a program with its files and deletes the file, again and
+/// again. The children count what they hold, all within the cell's limit. The
+/// first run grows the kernel's tables, which keep their room.
+fn a_child_program_counts_its_parents_files() {
+    rounds_of_children();
+    let before = memory_balance();
+    rounds_of_children();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+fn rounds_of_children() {
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    // Children of 3 MiB: the budget has room for three, with a file each.
+    let id = maker(&mut host, &[b"asker", b"rounds", b"3", b"3"], LIMIT);
+    let free = memory::free_bytes();
+    until_said(&mut host, id, b"rounds over\n");
+    let out = "program 0\n".repeat(3) + "rounds over\n";
+    assert_eq!(host.output(id), Some(out.as_bytes()));
+    counted_is_taken(&mut host, free, LIMIT, "three rounds");
+    let children: Vec<u32> = host.tree().children(id).collect();
+    for child in children {
+        assert!(host.charged_frames(child) >= Some(512), "it holds the file");
+        assert!(host.kill(child));
+        host.run(|h| h.finished(child).is_some());
+        counted_is_taken(&mut host, free, LIMIT, "a child ended");
+    }
+    assert!(free.saturating_sub(memory::free_bytes()) <= SLACK);
+    assert!(host.kill(id));
+    host.run(|h| h.finished(id).is_some());
+}
+
+/// Of a parent and the child that runs a program of its files, either deletes
+/// a file first: each counts it until it does, and the other goes on.
+fn who_deletes_a_file_a_child_program_has() {
+    const LIMIT: u64 = 12 << 20;
+    const FILE: u64 = 512;
+    for child_first in [true, false] {
+        let mut host = Host::new();
+        let mut argv: Vec<&[u8]> = alloc::vec![b"asker", b"rounds", b"4", b"1", b"drops"];
+        if child_first {
+            argv.push(b"keep");
+        }
+        let id = maker(&mut host, &argv, LIMIT);
+        let free = memory::free_bytes();
+        until_said(&mut host, id, b"rounds over\n");
+        let child = host.tree().children(id).next().expect("a child");
+        let counts = |h: &mut Host| [id, child].map(|c| h.charged_frames(c) >= Some(FILE));
+        assert_eq!(counts(&mut host), [child_first, true]);
+        assert!(host.write_file(child, b"/go", b""));
+        until_said(&mut host, child, b"dropped\n");
+        assert_eq!(counts(&mut host), [child_first, false]);
+        counted_is_taken(&mut host, free, LIMIT, "deleted by the child");
+        assert!(host.kill(id));
+        host.run(|h| h.finished(id).is_some());
+    }
+}
+
+/// A child whose limit has no room for the file data its parent counts is
+/// refused, and changes nothing; what the parent only started with asks for
+/// no room. So for a child of a child.
+fn a_child_program_without_room_for_its_files() {
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    // One that cannot hold the file, and one that has no room beside it for
+    // the program.
+    for mib in [&b"1"[..], b"2"] {
+        let id = maker(&mut host, &[b"asker", b"rounds", mib, b"2"], LIMIT);
+        let free = memory::free_bytes();
+        until_said(&mut host, id, b"rounds over\n");
+        assert_eq!(
+            host.output(id),
+            Some(&b"program 12\nprogram 12\nrounds over\n"[..])
+        );
+        assert_eq!(host.file_pot(id).map_or(0, |p| p.1), 0);
+        assert!(host.charged_frames(id) < Some(512), "its files are gone");
+        counted_is_taken(&mut host, free, LIMIT, "refused");
+        assert!(host.kill(id));
+    }
+    // Without a file of its own, the small one is made.
+    let id = maker(&mut host, &[b"asker", b"parents"], LIMIT);
+    until_said(&mut host, id, b"parent\n");
+    let made = |h: &mut Host, id| h.output(id).map(<[u8]>::to_vec);
+    assert_eq!(
+        made(&mut host, id).as_deref(),
+        Some(&b"program 0\nprogram 0\nparent\n"[..])
+    );
+    assert!(host.kill(id));
+    // The file a child has from its parent counts for its own children.
+    let argv: [&[u8]; 5] = [b"asker", b"rounds", b"8", b"1", b"parents"];
+    let id = maker(&mut host, &argv, 16 << 20);
+    let free = memory::free_bytes();
+    until_said(&mut host, id, b"rounds over\n");
+    let child = host.tree().children(id).next().expect("a child");
+    let cells = rhizo_cap::Limits {
+        cells: 2,
+        ..host.tree().get(child).expect("a cell").limits()
+    };
+    host.set_tree_limits(child, cells, rhizo_cap::Actor::Host)
+        .expect("children of its own");
+    host.grant_kernel(child, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    until_said(&mut host, child, b"parent\n");
+    assert_eq!(
+        made(&mut host, child).as_deref(),
+        Some(&b"program 12\nprogram 0\nparent\n"[..])
+    );
+    counted_is_taken(&mut host, free, 16 << 20, "a child of the child");
+}
+
+/// A child refused once its program is loaded changes nothing: for want of
+/// the kernel's own memory, by the tree, for a handle it is passed and for its
+/// channel. The next one, with room, is made.
+fn a_child_program_refused_late_changes_nothing() {
+    use super::images::{take_reserve, without_free_frames};
+    const LIMIT: u64 = 12 << 20;
+    let mut host = Host::new();
+    let id = maker(&mut host, &[b"asker", b"late"], LIMIT);
+    until_said(&mut host, id, b"wrote\n");
+    let goes_on = |host: &mut Host| {
+        while !host.asleep(id) {
+            assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+            host.step();
+        }
+    };
+    goes_on(&mut host);
+    let holds = |host: &mut Host| {
+        let pot = host.file_pot(id).map_or(0, |p| p.1);
+        let counts = host.charged_frames(id).expect("live");
+        (counts, pot, memory::RESERVE.promised())
+    };
+    let was = holds(&mut host);
+    assert_eq!(was.1, 0);
+    // Three times: the first may grow the kernel's tables.
+    let refused = |host: &mut Host, step: &str| {
+        let mut free = 0;
+        for n in 0..3 {
+            assert!(host.wake(id));
+            goes_on(host);
+            assert_eq!(host.tree().children(id).count(), 0, "{step}");
+            assert_eq!(holds(host), was, "{step}");
+            let now = memory::free_bytes();
+            assert!(n < 2 || now >= free, "{step}: {free} free, then {now}");
+            free = now;
+        }
+    };
+    without_free_frames(|| {
+        let whole = memory::reserve_left();
+        let mut taken = Vec::with_capacity(whole as usize);
+        take_reserve(&mut taken, whole / 4);
+        refused(&mut host, "without the kernel's memory");
+        for frame in taken {
+            memory::with_frames(|f| f.free_contiguous(frame, 1));
+        }
+    });
+    let said = host.output(id).map_or(0, <[u8]>::len);
+    refused(&mut host, "by the tree");
+    refused(&mut host, "for a handle");
+    refused(&mut host, "for its channel");
+    assert!(host.wake(id));
+    goes_on(&mut host);
+    let out = "program 122\n".repeat(3) + &"program 13\n".repeat(3) + &"program 17\n".repeat(3);
+    let said = &host.output(id).expect("live")[said..];
+    assert_eq!(said, (out + "program 0\n").as_bytes());
+    let child = host.tree().children(id).next().expect("a child");
+    assert!(host.charged_frames(child) >= Some(512), "it holds the file");
 }
 
 /// A cell with an 8 MiB memory quota maps one file writable 1024 times and
@@ -581,6 +1073,28 @@ fn file_holes_count() {
     assert!(host.set_quota(hog, quota));
     exhausted_within(&mut host, hog, free, QUOTA + SLACK);
     drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with a memory limit makes names until refused, gives a few back,
+/// and binds sockets to names that it removes: it may make as many names as
+/// it gave back.
+fn names_of_sockets_count() {
+    let run = || {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "namer", &[b"sockets"]);
+        let quota = Quota {
+            memory: 2 << 20,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(id, quota));
+        host.run(|_| false);
+        let done = (Ending::Exit(0), "as many names\n".into());
+        assert_eq!(ended(&host, id), done);
+    };
+    run(); // the first sockets make tables the kernel keeps
+    let before = memory_balance();
+    run();
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
@@ -1498,8 +2012,9 @@ fn inheriting(host: &mut Host, args: [&[u8]; 3], mib: u64) -> u32 {
 /// or of what a VM with less memory has for the 16 parts of both roots.
 fn a_cell_that_forks_itself_stays_within_its_limit() {
     let mut host = Host::new();
-    // Beside the limits, the two cells before they have one.
-    let part = (((free_for_cells() >> 20) - 1) / 16).min(8);
+    // Beside the limits, the two cells before they have one, and what the
+    // cell without a limit takes.
+    let part = (((free_for_cells() >> 20) - 4) / 16).min(8);
     let [all, own, child, other] = [12, 5, 6, 4].map(|parts| parts * part);
     let promised = limited(&mut host, &[b"wait", b"hold"], other);
     let [own, child] = [own, child].map(|mib| alloc::format!("{mib}"));
@@ -2123,6 +2638,356 @@ fn a_first_limit_as_it_moves() {
     }
 }
 
+/// 8 MiB in frames.
+const LIMIT: u64 = (8 << 20) / FRAME_SIZE;
+
+/// How a copy of a published template gets its first memory limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FirstLimit {
+    /// Where its template is; then it becomes a root of its own.
+    Before,
+    /// As it becomes one.
+    AsRoot,
+    /// Once it is one.
+    AfterRoot,
+    /// Once it is one and wrote its pages.
+    Written,
+    /// The same, parked.
+    Parked,
+    /// As it becomes a child of another cell.
+    AsChild,
+    /// A root of its own already, as it moves below a parent.
+    Moved,
+    /// None yet, a root of its own.
+    Never,
+    /// A cell asked for it, as a child.
+    Asked,
+    /// A cell added it, as a module.
+    Added,
+}
+
+/// A copy of a new published template that shares 256 pages with it, which
+/// it writes as soon as it runs, given 8 MiB as `how` says; the template has
+/// a sibling with a limit if `family`. The copy, and its parent if it has one.
+fn first_limited(host: &mut Host, family: bool, how: FirstLimit) -> (u32, u32) {
+    let template = spawn(host, "scoped", &[b"write", b"1", b"/work", b"wait"]);
+    until_said(host, template, b"ready\n");
+    super::cells::step_until(host, "the template to wait", |h| h.asleep(template));
+    if family {
+        first_limit(host, template, 4 * LIMIT);
+        host.fork(template, 1).expect("a sibling");
+    }
+    assert!(host.freeze(template));
+    let (id, parent) = match how {
+        FirstLimit::Asked => {
+            let id = asks_for_a_copy(host, template);
+            (id, host.tree().get(id).expect("a cell").parent())
+        }
+        FirstLimit::Added => super::modules::adds_a_copy(host, template),
+        _ => placed_copy(host, template, family, how),
+    };
+    assert!(!family || host.drop_template(template));
+    aside_is_free();
+    (id, parent)
+}
+
+/// A cell with 32 MiB that may have children.
+fn a_parent(host: &mut Host) -> u32 {
+    let parent = spawn(host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        sockets: 32,
+        ..Quota::NONE
+    };
+    assert!(host.set_limits(parent, quota, 4));
+    parent
+}
+
+/// [`first_limited`], placed by the host.
+fn placed_copy(host: &mut Host, template: u32, family: bool, how: FirstLimit) -> (u32, u32) {
+    use rhizo_cap::{Actor, HOST, Spec};
+    assert_eq!(host.publish(template, false), Ok(()));
+    let id = host.spawn_from_template(template, true, true);
+    let id = id.expect("a copy");
+    if family {
+        first_limit(host, id, u64::MAX);
+    }
+    if how == FirstLimit::Before {
+        first_limit(host, id, LIMIT);
+    }
+    let mut spec = Spec::default();
+    let mut parent = HOST;
+    if how == FirstLimit::AsChild || how == FirstLimit::Moved {
+        parent = a_parent(host);
+    }
+    match how {
+        FirstLimit::AsRoot => spec.limits.memory = LIMIT * FRAME_SIZE,
+        FirstLimit::AsChild => spec = super::hierarchy::child(8, 0),
+        _ => {}
+    }
+    let to = if how == FirstLimit::AsChild {
+        parent
+    } else {
+        HOST
+    };
+    host.place(id, to, spec, 0).expect("placed");
+    match how {
+        FirstLimit::Moved => host
+            .adopt(id, parent, super::hierarchy::child(8, 0), Actor::Host)
+            .expect("moved"),
+        FirstLimit::AfterRoot => first_limit(host, id, LIMIT),
+        FirstLimit::Written | FirstLimit::Parked => {
+            wrote(host, id);
+            if how == FirstLimit::Parked {
+                super::density::park_when_waiting(host, id);
+            }
+            first_limit(host, id, LIMIT);
+        }
+        _ => {}
+    }
+    (id, parent)
+}
+
+/// Runs `host` until `id`, of [`first_limited`], wrote its pages.
+fn wrote(host: &mut Host, id: u32) {
+    super::cells::step_until(host, "the cell to write its pages", |h| {
+        !h.is_parked(id) && h.held_frames(id).is_none_or(|n| n >= 256) && h.asleep(id)
+    });
+    assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+}
+
+/// Spec `isolation`, "A first limit wherever a cell runs": a copy of a
+/// published template counts each page it writes, however it got its first
+/// limit, and no page twice as it gets others; what its limit and its
+/// parent's leave is set aside, and all of it comes back when it ends.
+fn a_first_limit_counts_what_a_copy_writes() {
+    use FirstLimit::*;
+    for family in [false, true] {
+        for how in [
+            Before, AsRoot, AfterRoot, Written, Parked, AsChild, Moved, Asked, Added,
+        ] {
+            let mut host = Host::new();
+            let aside = |host: &mut Host, when: &str| {
+                let when = alloc::format!("{when}, {how:?}, a sibling: {family}");
+                super::hierarchy::aside_is_what_is_left(host, None, &when);
+            };
+            let (id, parent) = first_limited(&mut host, family, how);
+            if how == Parked {
+                assert!(host.is_parked(id), "limited as it is");
+                host.wake(id);
+            }
+            wrote(&mut host, id);
+            let limit = host.tree().get(id).expect("live").limits().memory / FRAME_SIZE;
+            for limit in [limit, limit - 256, limit] {
+                first_limit(&mut host, id, limit);
+                let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+                let counts = host.charged_frames(id).expect("live") - heap;
+                assert_eq!(Some(counts), host.held_frames(id), "{how:?}, {family}");
+                aside(&mut host, "it wrote");
+            }
+            assert!(host.kill(id));
+            aside(&mut host, "it ended");
+            assert!(parent == rhizo_cap::HOST || host.kill(parent));
+            aside(&mut host, "its parent ended");
+        }
+    }
+}
+
+/// What was suspended in [`a_first_limit_on_a_resumed_cell`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Was {
+    /// A copy of a published template, placed as a root.
+    Placed,
+    /// A fork, its source alive or ended.
+    Fork,
+    Orphan,
+    /// A cell nobody copied, resumed from its snapshot or from a file.
+    Alone,
+    Loaded,
+}
+
+/// A cell that filled 3 MiB, of which it writes some as it is told to.
+fn filled_as(host: &mut Host, was: Was, args: &[&[u8]]) -> u32 {
+    let source = spawn(host, "hog", args);
+    until_said(host, source, b"filled\n");
+    super::cells::step_until(host, "it to wait", |h| h.asleep(source));
+    match was {
+        Was::Alone | Was::Loaded => source,
+        Was::Fork | Was::Orphan => {
+            let id = host.fork(source, 1).expect("a copy")[0];
+            assert!(was == Was::Fork || host.kill(source));
+            id
+        }
+        Was::Placed => {
+            assert!(host.freeze(source));
+            assert_eq!(host.publish(source, false), Ok(()));
+            let id = host
+                .spawn_from_template(source, true, true)
+                .expect("a copy");
+            let spec = rhizo_cap::Spec::default();
+            host.place(id, rhizo_cap::HOST, spec, 0).expect("placed");
+            id
+        }
+    }
+}
+
+/// The file a cell waits for, and what it prints once it did what it says.
+type Step = (&'static [u8], &'static [u8]);
+
+/// Spec `isolation`, "A first limit on a resumed cell": it counts what the
+/// cell holds, each frame once, whether its pages came back, are still to
+/// come or were unmapped meanwhile, and so does the next limit; one below
+/// that is refused, and the cell goes on as before.
+fn a_first_limit_on_a_resumed_cell() {
+    use rhizo_cap::{Actor, Error as TreeError, Limits};
+    let crc = crate::arch::mem::crc32c;
+    let step = |host: &mut Host, id: u32, (file, said): Step| {
+        assert!(host.write_file(id, file, b""));
+        until_said(host, id, said);
+        super::cells::step_until(host, "it to wait", |h| !h.is_parked(id) && h.asleep(id));
+    };
+    let programs: [(&[&[u8]], &[Step]); 2] = [
+        (
+            &[b"shared", b"3", b"1"],
+            &[(b"/go", b"exhausted\n"), (b"/back", b"gone\n")],
+        ),
+        (&[b"inherits", b"3", b"1"], &[(b"/0", b"dropped\n")]),
+    ];
+    for was in [Was::Placed, Was::Fork, Was::Orphan, Was::Alone, Was::Loaded] {
+        for (args, steps) in programs {
+            // Steps before the suspend; then those before the limit, none
+            // for one that the suspended cell gets.
+            for (ran, mode) in [
+                (0, Resume::Lazy),
+                (0, Resume::Eager),
+                (1, Resume::Lazy),
+                (1, Resume::Eager),
+            ] {
+                for limited in 0..=steps.len() - ran + 1 {
+                    if was == Was::Loaded && limited == 0 {
+                        continue; // a new cell, which its file does not limit
+                    }
+                    let what = alloc::format!("{was:?}, {args:?}, {ran}, {mode:?}, {limited}");
+                    let mut host = Host::new();
+                    let id = filled_as(&mut host, was, args);
+                    steps[..ran].iter().for_each(|&s| step(&mut host, id, s));
+                    let mut snapshot = host.suspend(id).expect("suspended");
+                    // Whether 128 frames are refused, which changes nothing.
+                    let limit = |host: &mut Host, id: u32| {
+                        let old = host.tree().get(id).expect("a cell").limits();
+                        let to = |frames| Limits {
+                            memory: frames * FRAME_SIZE,
+                            ..old
+                        };
+                        let small = host.set_tree_limits(id, to(128), Actor::Host);
+                        if small.is_err() {
+                            assert_eq!(small, Err(TreeError::Budget), "{what}");
+                            assert_eq!(host.tree().get(id).expect("a cell").limits(), old);
+                        }
+                        let large = host.set_tree_limits(id, to(2048), Actor::Host);
+                        assert_eq!(large, Ok(()), "{what}");
+                        small.is_err()
+                    };
+                    let mut refused = None;
+                    if limited == 0 {
+                        host.count_suspended(&snapshot);
+                        refused = Some(limit(&mut host, id));
+                    }
+                    if was == Was::Loaded {
+                        let bytes = snapshot.export(&memory::DirectMap, crc);
+                        let machine = crate::arch::user::MACHINE;
+                        snapshot = Snapshot::from_bytes(bytes, machine, crc).expect("valid");
+                    }
+                    let id = host.resume(snapshot, mode, true, true).expect("resumed");
+                    let counts = |host: &mut Host| {
+                        let heap = host.charged_heap(id).expect("live").div_ceil(FRAME_SIZE);
+                        let counts = host.charged_frames(id).expect("live") - heap;
+                        assert_eq!(Some(counts), host.held_frames(id), "{what}");
+                        super::hierarchy::aside_is_what_is_left(host, None, &what);
+                    };
+                    for (done, at) in
+                        (0..).zip(core::iter::once(None).chain(steps[ran..].iter().map(Some)))
+                    {
+                        if let Some(&s) = at {
+                            step(&mut host, id, s);
+                        }
+                        if done + 1 == limited {
+                            refused = Some(limit(&mut host, id));
+                        }
+                        if done + 1 >= limited {
+                            counts(&mut host);
+                        }
+                        // Those still to come count too.
+                        if let Some(refused) = refused.take() {
+                            let counts = host.counted_frames(id).expect("live");
+                            assert_eq!(refused, counts > 128, "{what}: {counts}");
+                        }
+                    }
+                    for limit in [2048 + 256, 2048] {
+                        first_limit(&mut host, id, limit);
+                        counts(&mut host);
+                    }
+                    assert!(host.kill(id));
+                    super::hierarchy::aside_is_what_is_left(&mut host, None, &what);
+                }
+            }
+        }
+    }
+}
+
+/// Spec `isolation`, "A copy that writes 2 MiB pages", for one that runs:
+/// beside a full machine a copy writes its parts until it is at its limit.
+fn a_copy_writes_a_running_2_mib_page() {
+    crate::cell::writes_a_running_page(take_all, |taken| {
+        memory::with_frames(|f| taken.iter().for_each(|&p| f.free(p)));
+    });
+}
+
+/// Spec `isolation`, "A first limit below what a cell holds": a copy of a
+/// published template that wrote its pages is refused a limit they do not
+/// fit in where it is, and writes on; as it moves below a parent it gets one,
+/// keeps its pages and gets no more.
+fn a_first_limit_below_what_a_cell_holds() {
+    use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, Spec};
+    for moves in [false, true] {
+        let mut host = Host::new();
+        let id = first_limited(&mut host, false, FirstLimit::Never).0;
+        wrote(&mut host, id);
+        // It writes 256 blocks of the file next.
+        assert!(host.write_file(id, b"/work", b""));
+        assert!(host.write_file(id, b"/go", b""));
+        let parent = a_parent(&mut host);
+        let below = super::hierarchy::child(8, 0);
+        let limits = Limits {
+            memory: 128 * FRAME_SIZE,
+            ..below.limits
+        };
+        match moves {
+            false => {
+                let old = host.tree().get(id).expect("live").limits();
+                let refused = host.set_tree_limits(id, limits, Actor::Host);
+                assert_eq!(refused, Err(TreeError::Budget));
+                assert_eq!(host.tree().get(id).expect("live").limits(), old);
+            }
+            true => host
+                .adopt(id, parent, Spec { limits, ..below }, Actor::Host)
+                .expect("moved"),
+        }
+        let holds = host.held_frames(id).expect("live");
+        assert!(holds >= 256, "{holds} frames");
+        host.run(|h| {
+            h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"written\n"))
+        });
+        let ending = host.finished(id).map(|f| f.ending);
+        assert_eq!(ending, moves.then_some(Ending::Exit(1)), "moves: {moves}");
+        assert!(host.kill(parent));
+        assert_eq!(
+            host.tree().get(id).map(|n| n.parent()),
+            (!moves).then_some(HOST)
+        );
+    }
+}
+
 /// Spec `isolation`, "First limit while parked": a parked cell counts what
 /// a live one does at its first limit, alone or beside a copy, also while a
 /// notice waits for it, and wakes beside a full machine.
@@ -2585,4 +3450,133 @@ fn a_resumed_cell_holds_its_files_once() {
     assert!(held < 1 << 20, "{held} bytes more than the file it is from");
     assert!(has_files(&mut host, id));
     takes(&mut host, id, FILES + 4);
+}
+
+/// Megabytes of memory and of `/data` that [`copy_with_data`] shares.
+const DATA: u64 = 4;
+
+/// How a copy of a cell with files got its memory limit.
+#[derive(Debug, Clone, Copy)]
+enum LimitedAs {
+    /// Its template had it.
+    Template,
+    /// The host gave it to the copy.
+    Copy,
+    /// The host gave it to a fork of the copy.
+    Fork,
+}
+
+/// A copy of a template with [`DATA`] MiB of memory and as much in `/data`,
+/// limited to `limit` bytes, which has written its memory, and writes a word in
+/// each page of the file once it has the file `/go`.
+fn copy_with_data(host: &mut Host, how: LimitedAs, limit: u64) -> u32 {
+    let source = spawn(host, "scoped", &[b"write", b"4", b"/data", b"wait"]);
+    until_said(host, source, b"ready\n");
+    super::cells::step_until(host, "the source to wait", |h| h.asleep(source));
+    let data = alloc::vec![7; (DATA << 20) as usize];
+    assert!(host.write_file(source, b"/data", &data));
+    let frames = limit / FRAME_SIZE;
+    if let LimitedAs::Template = how {
+        first_limit(host, source, frames);
+    }
+    assert!(host.freeze(source));
+    let copy = host.spawn_from_template(source, true, false);
+    let copy = copy.expect("a copy");
+    // It looks for `/go`, then sleeps a while, again and again.
+    let looks = |host: &mut Host, id| {
+        super::cells::step_until(host, "the copy to look for its file", |h| h.asleep(id));
+    };
+    looks(host, copy);
+    match how {
+        LimitedAs::Template => copy,
+        LimitedAs::Copy => {
+            first_limit(host, copy, frames);
+            copy
+        }
+        LimitedAs::Fork => {
+            let fork = host.fork(copy, 1).expect("a fork")[0];
+            first_limit(host, fork, frames);
+            looks(host, fork);
+            fork
+        }
+    }
+}
+
+/// Spec `isolation`, "A copy writes the files it got": it counts the
+/// blocks as it writes them, whenever it got its limit, and past the limit the
+/// write is refused.
+fn a_copy_counts_the_file_data_it_writes() {
+    // What has no room for half the file: a copy holds its memory besides, a
+    // fork shares it with the copy, and the template holds both itself.
+    for (how, tight) in [
+        (LimitedAs::Template, None),
+        (LimitedAs::Copy, Some(DATA + DATA / 2)),
+        (LimitedAs::Fork, Some(DATA / 2)),
+    ] {
+        for limit in [Some(4 * DATA), tight].into_iter().flatten() {
+            let fits = Some(limit) != tight;
+            let step = alloc::format!("{how:?}, limit {limit}");
+            let mut host = Host::new();
+            let id = copy_with_data(&mut host, how, limit << 20);
+            let count = |h: &mut Host| h.charged_frames(id).expect("live") * FRAME_SIZE;
+            let (before, free) = (count(&mut host), memory::free_bytes());
+            assert!(host.write_file(id, b"/go", b""));
+            if !fits {
+                host.run(|h| h.finished(id).is_some());
+                let said = &host.finished(id).expect("ended").output;
+                assert!(!said.ends_with(b"written\n"), "{step}: it has no room");
+                continue;
+            }
+            until_said(&mut host, id, b"written\n");
+            let took = free - memory::free_bytes();
+            let more = count(&mut host) - before;
+            assert!(took >= DATA << 20, "{step}: {took} bytes for its copies");
+            assert!(
+                took <= more + SLACK,
+                "{step}: {more} counted of {took} taken"
+            );
+            assert!(host.write_file(id, b"/data", b""));
+            let less = before + more - count(&mut host);
+            assert!(
+                less.abs_diff(DATA << 20) <= SLACK,
+                "{step}: {less} given back"
+            );
+        }
+    }
+}
+
+/// Spec `isolation`, "A copy is suspended with file data it did not write", or
+/// that it did: it counts each block once, and what it empties
+/// gives back what it counted.
+fn a_suspended_copy_counts_its_file_data_once() {
+    for (writes, after) in [(false, false), (true, false), (false, true)] {
+        let step = alloc::format!("written before: {writes}, after: {after}");
+        let mut host = Host::new();
+        let mut id = copy_with_data(&mut host, LimitedAs::Copy, (4 * DATA) << 20);
+        let count = |h: &mut Host, id| h.charged_heap(id).expect("live");
+        if writes {
+            assert!(host.write_file(id, b"/go", b""));
+            until_said(&mut host, id, b"written\n");
+        }
+        let before = count(&mut host, id);
+        let snapshot = host.suspend(id).expect("suspended");
+        let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+        id = resumed.unwrap_or_else(|_| panic!("not resumed"));
+        let back = count(&mut host, id);
+        assert!(
+            back.abs_diff(before) <= SLACK,
+            "{step}: {before}, now {back}"
+        );
+        if after {
+            assert!(host.write_file(id, b"/go", b""));
+            until_said(&mut host, id, b"written\n");
+            let more = count(&mut host, id) - back;
+            assert!(more.abs_diff(DATA << 20) <= SLACK, "{step}: {more} more");
+        }
+        let wrote = u64::from(writes || after) * (DATA << 20);
+        let full = count(&mut host, id);
+        assert!(host.write_file(id, b"/data", b""));
+        let less = full - count(&mut host, id);
+        assert!(less.abs_diff(wrote) <= SLACK, "{step}: {less} given back");
+    }
 }
