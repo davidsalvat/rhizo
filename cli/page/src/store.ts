@@ -37,7 +37,7 @@ type Change = { said: Said } | { more: More };
 /** The task that is not one yet: an empty box. */
 export const NEW = 0;
 
-const BLANK: Sheet = {
+export const BLANK: Sheet = {
   name: "",
   purpose: "",
   program: "",
@@ -47,6 +47,7 @@ const BLANK: Sheet = {
   cpus: "",
   "cpu-time": "",
   ends: "",
+  unused: "",
   network: "",
   files: [],
   skills: [],
@@ -83,8 +84,10 @@ export class Store {
   private begins = new Map<number, Task>();
   /** Whether a narrow page shows its tasks, in the place of one of them. */
   list = false;
-  /** The form of a new cell, and whether it is what the page shows. */
-  maker = { shown: false, sheet: BLANK, group: "" };
+  /** What the page shows. */
+  view: "task" | "cell" | "groups" = "task";
+  /** The form of a new cell. */
+  maker = { sheet: BLANK, group: "" };
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -255,20 +258,29 @@ export class Store {
 
   setMaker(change: Partial<Store["maker"]>) {
     this.maker = { ...this.maker, ...change };
-    if (change.shown) this.setList(false);
     this.changed();
+  }
+
+  show(view: Store["view"]) {
+    this.view = view;
+    this.setList(false);
+  }
+
+  /** Has an agent propose the cell for `text`, and goes to it. */
+  async design(text: string, group: string): Promise<void> {
+    this.go(await this.server.design(text, group));
   }
 
   /** Makes the cell whose card has `code`, and goes to it. */
   async make(sheet: Sheet, group: string, code: string): Promise<void> {
     const task = await this.server.make(sheet, group, code);
-    this.maker = { shown: false, sheet: BLANK, group };
+    this.maker = { sheet: BLANK, group };
     this.go(task);
   }
 
   go(id: number) {
     this.current = id;
-    this.maker = { ...this.maker, shown: false };
+    this.view = "task";
     void this.ask(id);
     this.setList(false);
   }

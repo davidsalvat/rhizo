@@ -645,8 +645,12 @@ pub fn end_of(dir: &Path, cell: u32, mut read: Place, wait: Duration) -> Option<
     }
 }
 
-/// The records [`tail`] shows.
-fn records(dir: &Path, filter: &Filter, mut read: Place) -> Result<(Vec<Value>, Place), String> {
+/// The records [`tail`] shows, as they are.
+pub fn records(
+    dir: &Path,
+    filter: &Filter,
+    mut read: Place,
+) -> Result<(Vec<Value>, Place), String> {
     let mut found = Vec::new();
     let files = files(dir);
     read.retain(|path, _| files.contains(path));

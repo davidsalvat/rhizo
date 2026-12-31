@@ -76,7 +76,7 @@ impl Rules {
             match (key, value) {
                 ("rhizo-rules", Value::Bare(v)) if v == "1" => {}
                 ("name", Value::Text(name)) if is_label(&name) => rules.name = name,
-                ("cells", Value::Bare(n)) => {
+                ("cells", Value::Bare(n) | Value::Text(n)) => {
                     rules.cells = (n.parse().ok())
                         .filter(|n| (1..=CELLS_MAX).contains(n))
                         .ok_or_else(|| at(format!("`cells` is 1 to {CELLS_MAX}")))?;
@@ -108,7 +108,7 @@ impl Rules {
 
     /// Puts digests where the owner wrote names: what the rules allow is what
     /// was there when they were approved. Images are those of `dir`.
-    fn resolve(mut self, dir: &Dir) -> Result<Self, String> {
+    pub fn resolve(mut self, dir: &Dir) -> Result<Self, String> {
         for skill in self.skills.iter_mut().filter(|s| !s.contains('@')) {
             *skill = format!("{skill}@{}", Skill::ours(skill)?.digest());
         }
@@ -149,13 +149,23 @@ impl Rules {
         )
     }
 
-    fn code(&self) -> String {
+    pub fn code(&self) -> String {
         module::sha256(self.text().as_bytes())[..32].into()
     }
 
     fn card(&self) -> String {
         let mut out = format!("group {}\n", self.name);
-        let mut field = |name: &str, text: &str| out += &row(name, text);
+        for (name, text) in self.rows() {
+            out += &row(name, &text);
+        }
+        out += "cells within this are made without asking; your files are always asked\n";
+        out
+    }
+
+    /// The lines of its card: a name, and what the rules have.
+    pub fn rows(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        let mut field = |name, text: &str| rows.push((name, text.to_string()));
         let or_none = |of: &[String]| match of.is_empty() {
             true => "none".into(),
             false => foreign(of.join("\n").as_bytes()),
@@ -179,8 +189,7 @@ impl Rules {
         field("programs", &or_none(&self.programs));
         field("images", &or_none(&self.images));
         field("skills", &or_none(&self.skills));
-        out += "cells within this are made without asking; your files are always asked\n";
-        out
+        rows
     }
 
     /// Each line of `of` that these rules do not allow: none, and it is made
@@ -260,6 +269,46 @@ impl Rules {
         out
     }
 
+    /// These rules with what `of` asks for, which is outside them, allowed to
+    /// every cell of the group from now on.
+    pub fn widened(&self, of: &Resolved) -> Result<Self, String> {
+        let (mut to, s) = (self.clone(), &of.sheet);
+        to.each.memory = to.each.memory.max(s.memory);
+        to.each.cpus = to.each.cpus.max(s.cpus);
+        to.each.cpu_ns = to.each.cpu_ns.max(s.cpu_ns);
+        to.each.sockets = to.each.sockets.max(s.sockets);
+        to.each.ends = to.each.ends.max(s.ends);
+        let add = |list: &mut Vec<String>, one: String| match list.len() {
+            LIST_MAX => Err(format!("a rule has at most {LIST_MAX} names")),
+            _ if list.contains(&one) => Ok(()),
+            _ => {
+                list.push(one);
+                Ok(())
+            }
+        };
+        match &s.image {
+            None => add(&mut to.programs, s.program.clone())?,
+            Some(image) => {
+                let digest = image.pinned.as_deref().unwrap_or_default();
+                if self.outside(of).iter().any(|o| o.what == "image") {
+                    add(&mut to.images, format!("{digest} {}", image.name))?;
+                }
+            }
+        }
+        for skill in of.skill_names() {
+            add(&mut to.skills, skill)?;
+        }
+        match to.outside(of).first() {
+            None => Ok(to),
+            Some(o) if o.what == "file" => Err("your files are always asked".into()),
+            Some(o) => Err(format!(
+                "{}: that is a total of the group, which it has from its start: stop it, and \
+                 start one with more",
+                o.what
+            )),
+        }
+    }
+
     /// The `run` of the cell that holds the totals.
     fn run(&self) -> Run {
         let mut all = self.all.clone();
@@ -307,16 +356,22 @@ fn files(dir: &Dir, name: &str) -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Which VM the cells of `client` are of.
-fn vm(client: &Client) -> String {
+pub(super) fn vm(client: &Client) -> String {
     format!("{} {}", client.info.vmm_pid, client.info.boot_ms)
 }
 
-/// The rules of group `name`, and its cell if it runs in this VM.
-fn read(client: &mut Client, name: &str) -> Result<(Rules, Option<u32>), String> {
-    let (rules, cell) = files(&client.dir, name)?;
+/// The rules kept of group `name`.
+pub fn kept(dir: &Dir, name: &str) -> Result<Rules, String> {
+    let (rules, _) = files(dir, name)?;
     let source = std::fs::read_to_string(&rules)
         .map_err(|_| format!("no group `{name}`: `rhizo group start RULES` makes one"))?;
-    let rules = Rules::parse(&source).map_err(|e| format!("{}: {e}", rules.display()))?;
+    Rules::parse(&source).map_err(|e| format!("{}: {e}", rules.display()))
+}
+
+/// The rules of group `name`, and its cell if it runs in this VM.
+pub(super) fn read(client: &mut Client, name: &str) -> Result<(Rules, Option<u32>), String> {
+    let rules = self::kept(&client.dir, name)?;
+    let (_, cell) = files(&client.dir, name)?;
     let kept = std::fs::read_to_string(&cell).unwrap_or_default();
     let cell = (kept.strip_prefix(&vm(client))).and_then(|c| c.trim().parse().ok());
     let Some(cell) = cell else {
@@ -343,21 +398,35 @@ pub fn start(dir: &Dir, file: &Path, code: Option<&str>, check: bool) -> Result<
     }
     let rules = Rules::parse(&source).and_then(|r| r.resolve(dir));
     let rules = rules.map_err(at)?;
-    let (to, cell) = files(dir, &rules.name)?;
+    files(dir, &rules.name)?;
     if check {
         print!("{}", rules.card());
         return Ok(());
     }
     let mut client = Client::connect(dir)?;
-    if let Ok((_, Some(cell))) = read(&mut client, &rules.name) {
-        return Err(format!(
+    stands(&mut client, &rules)?;
+    let given = (code, &*rules.code());
+    decide(&rules.card(), "Start it?", given, "group start").map_err(at)?;
+    begin(&mut client, &rules)
+}
+
+/// Refuses the start of a group that runs.
+fn stands(client: &mut Client, rules: &Rules) -> Result<(), String> {
+    match read(client, &rules.name) {
+        Ok((_, Some(cell))) => Err(format!(
             "the group {} runs already, as cell {cell}: `rhizo group stop {}` ends it and all \
              its cells",
             rules.name, rules.name
-        ));
+        )),
+        _ => Ok(()),
     }
-    let given = (code, &*rules.code());
-    decide(&rules.card(), "Start it?", given, "group start").map_err(at)?;
+}
+
+/// Starts the group of `rules`, which its owner approved.
+pub fn begin(client: &mut Client, rules: &Rules) -> Result<(), String> {
+    stands(client, rules)?;
+    let dir = &client.dir;
+    let (to, cell) = files(dir, &rules.name)?;
     audit::append_host(
         &audit::dir(&dir.0),
         &json!({ "kind": "group-started", "code": rules.code(), "rules": rules.text() }),
@@ -365,18 +434,58 @@ pub fn start(dir: &Dir, file: &Path, code: Option<&str>, check: bool) -> Result<
     Dir(dir.0.join("groups")).create()?;
     private::write(&to, rules.text().as_bytes())?;
     let id = crate::cmd_run(dir, &rules.run())?;
-    private::write(&cell, format!("{} {id}\n", vm(&client)).as_bytes())
+    private::write(&cell, format!("{} {id}\n", vm(client)).as_bytes())
+}
+
+/// Puts `rules` in the place of those of their group, which goes on: they
+/// have its totals. The owner approved them.
+pub fn change(dir: &Dir, rules: &Rules) -> Result<(), String> {
+    let (to, _) = files(dir, &rules.name)?;
+    audit::append_host(
+        &audit::dir(&dir.0),
+        &json!({ "kind": "group-changed", "code": rules.code(), "rules": rules.text() }),
+    )?;
+    private::write(&to, rules.text().as_bytes())
 }
 
 /// `rhizo group stop NAME`: its cell ends, and with it all of the group.
 pub fn stop(dir: &Dir, name: &str) -> Result<(), String> {
-    let mut client = Client::connect(dir)?;
-    let (_, Some(cell)) = read(&mut client, name)? else {
-        return Err(format!("the group {name} does not run"));
-    };
-    client.call(&Request::KillTree(cell))?;
+    end(&mut Client::connect(dir)?, name)?;
     println!("the group {name} ended, and all its cells");
     Ok(())
+}
+
+/// Ends the cell of group `name`, and with it all of the group.
+pub fn end(client: &mut Client, name: &str) -> Result<(), String> {
+    let (_, Some(cell)) = read(client, name)? else {
+        return Err(format!("the group {name} does not run"));
+    };
+    client.call(&Request::KillTree(cell)).map(drop)
+}
+
+/// The groups whose rules are kept, and the cells of each that runs.
+pub fn all(client: &mut Client) -> Result<Vec<(Rules, Option<usize>)>, String> {
+    let names = names(&client.dir);
+    let mut groups = Vec::with_capacity(names.len());
+    for name in names {
+        // One whose rules a hand broke says so where it is used.
+        let Ok((rules, cell)) = read(client, &name) else {
+            continue;
+        };
+        let cells = match cell {
+            None => None,
+            Some(cell) => {
+                let Body::List(there) = client.call(&Request::List)?.body else {
+                    return Err("unexpected reply to `list`".into());
+                };
+                let of = |t: &rhizo_control::TreeInfo| t.root == cell && t.parent != 0;
+                let there = there.iter().filter_map(|c| c.tree.as_ref());
+                Some(there.filter(|t| of(t)).count())
+            }
+        };
+        groups.push((rules, cells));
+    }
+    Ok(groups)
 }
 
 /// The names of the groups whose rules are kept.
@@ -390,7 +499,7 @@ pub fn names(dir: &Dir) -> Vec<String> {
 }
 
 /// The group `name` and its cell, for a sheet to be made in.
-pub(super) fn running(dir: &Dir, name: &str) -> Result<(Rules, u32), String> {
+pub fn running(dir: &Dir, name: &str) -> Result<(Rules, u32), String> {
     let mut client = Client::connect(dir)?;
     match read(&mut client, name)? {
         (rules, Some(cell)) => Ok((rules, cell)),

@@ -5,6 +5,7 @@
 
 use crate::args::Agent;
 use crate::client::{Client, Reply};
+use crate::gate::Way;
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
@@ -12,7 +13,6 @@ use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
-use xtask::vmm::Vmm;
 
 /// What the `python` module the static agent adds needs at least, and
 /// the module budget `rhizo chat` gives the agent: room for one. A module
@@ -159,6 +159,9 @@ pub enum Event {
         text: String,
         end: bool,
     },
+    /// Its agent proposes the cell of `sheet`, and waits for a line that says
+    /// what of it is wrong. Any cell can print this: it grants nothing.
+    Proposed { cell: u32, sheet: String },
     /// Its agent reads its input from now on.
     Ready { cell: u32 },
     /// The answer to the message given to it is whole, `total` after it.
@@ -182,6 +185,8 @@ enum Kind {
 
 /// How a line of thinking starts.
 const THINK: &str = "\x1ethink ";
+/// How a line with a proposal does.
+const PROPOSE: &str = "\x1epropose ";
 
 impl Kind {
     /// What the line that starts with `text` is, if that says it already. One
@@ -286,6 +291,9 @@ impl Heard {
                             text,
                             end,
                         }
+                    } else if let Some(sheet) = text.strip_prefix(PROPOSE) {
+                        let sheet = sheet.into();
+                        Event::Proposed { cell, sheet }
                     } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
@@ -352,9 +360,6 @@ impl<'a> Session<'a> {
         agent: Agent,
         say: fn(&str),
     ) -> Result<(u32, Agent), Unstarted> {
-        let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
-        let url = format!("http://{endpoint}");
-        let placement = agent::agent_placement(self.client, &endpoint)?;
         let agent = match agent {
             Agent::Static if !python_module(self.client, say)? => {
                 say("no Python in this kernel: the agent has no tools (`--tools none`)");
@@ -362,6 +367,8 @@ impl<'a> Session<'a> {
             }
             agent => agent,
         };
+        let Way { endpoint, url } = crate::gate::open(self.client, llm, model)?;
+        let placement = agent::agent_placement(self.client, &endpoint)?;
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
         let run = match agent {
             Agent::Python => Run {
@@ -414,6 +421,43 @@ impl<'a> Session<'a> {
                 }
             }
         };
+        let what = match agent {
+            Agent::Python => "CPython with `agent_chat.py`",
+            Agent::Static => "the static agent",
+            Agent::Bare => "the static agent without tools",
+        };
+        let id = self.begin(run, &format!("{what}, model `{model}` at {llm}"), say)?;
+        Ok((id, agent))
+    }
+
+    /// As [`start`](Self::start), an agent that only proposes cells, made of
+    /// what `there` is. It has no tools, no files and no child.
+    pub fn design(
+        &mut self,
+        llm: &str,
+        model: &str,
+        there: &str,
+        say: fn(&str),
+    ) -> Result<u32, Unstarted> {
+        let Way { endpoint, url } = crate::gate::open(self.client, llm, model)?;
+        let placement = agent::agent_placement(self.client, &endpoint)?;
+        let argv = ["chat", &url, model, "design", there];
+        let run = Run {
+            image: b"chat".to_vec(),
+            argv: argv.iter().map(|w| w.as_bytes().to_vec()).collect(),
+            input: true,
+            placement: rhizo_control::Placement {
+                limits: BARE_LIMITS,
+                ..placement
+            },
+            ..Run::default()
+        };
+        let what = format!("the designer of cells, model `{model}` at {llm}");
+        self.begin(run, &what, say)
+    }
+
+    /// Starts `run`, which is `what`, as a new branch.
+    fn begin(&mut self, run: Run, what: &str, say: fn(&str)) -> Result<u32, Unstarted> {
         let needs = run.placement.limits.memory;
         let reply = match self.client.call(&Request::Run(run)) {
             Ok(reply) => reply,
@@ -423,17 +467,12 @@ impl<'a> Session<'a> {
             return Err(format!("unexpected reply {:?}", reply.body).into());
         };
         say(&format!(
-            "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
-            match agent {
-                Agent::Python => "CPython with `agent_chat.py`",
-                Agent::Static => "the static agent",
-                Agent::Bare => "the static agent without tools",
-            },
+            "chat cell {id}: {what}; started in {}",
             reply.timing()
         ));
         self.branches.push(id);
         self.watch(id)?;
-        Ok((id, agent))
+        Ok(id)
     }
 
     /// Why an agent that has `needs` bytes set aside did not start, which the

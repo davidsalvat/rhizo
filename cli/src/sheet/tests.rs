@@ -86,6 +86,7 @@ fn a_line_that_is_not_known_or_past_a_bound_is_refused() {
         "cpus = 0",
         "cpu-time = \"0s\"",
         "ends = \"never\"",
+        "unused = \"0s\"",
         "sockets = 4294967295",
         "network = \"model\"",
         "network = \"example.com\"",
@@ -367,6 +368,7 @@ proptest! {
             sockets,
             network: if full { Egress::Full } else { Egress::None },
             ends: ms * 1_000_000,
+            unused: u64::from(full) * ms * 1_000_000,
             files: Vec::new(),
             skills: Vec::new(),
         };

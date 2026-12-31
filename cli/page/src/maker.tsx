@@ -2,11 +2,11 @@
 // and the card what the server read in it. Only the server draws figures.
 
 import { type ReactNode, useEffect, useState } from "react";
-import { type Card, type Choices, Outside, Refused, type Sheet } from "./server.ts";
+import { type Beyond, type Card, type Choices, Outside, Refused, type Sheet } from "./server.ts";
 import type { Store } from "./store.ts";
 
 /** How long the form rests before its card is asked for, in milliseconds. */
-const REST = 300;
+export const REST = 300;
 
 const NONE: Choices = { images: [], skills: [], groups: [] };
 
@@ -16,12 +16,21 @@ const LIMITS = [
   ["cpus", "CPUs", "1"],
   ["cpu-time", "CPU time", "10m"],
   ["ends", "Ends after", "24h"],
+  ["unused", "Suspended without work after", "1h"],
 ] as const;
 
-const FIELD =
+export const FIELD =
   "w-full rounded-md border border-line bg-bg px-2.5 py-1.5 outline-none placeholder:text-muted focus:border-edge max-md:text-base compact:px-2 compact:py-1";
 
-function Field({ name, note, children }: { name: string; note?: string; children: ReactNode }) {
+export function Field({
+  name,
+  note,
+  children,
+}: {
+  name: string;
+  note?: string;
+  children: ReactNode;
+}) {
   return (
     <label className="block">
       <span className="text-sm font-medium">{name}</span>
@@ -31,9 +40,115 @@ function Field({ name, note, children }: { name: string; note?: string; children
   );
 }
 
+/** The form filled in by an agent, from what one says. */
+function Asker({ store, groups }: { store: Store; groups: string[] }) {
+  const [text, setText] = useState("");
+  const [why, setWhy] = useState("");
+  const [busy, setBusy] = useState(false);
+  const ask = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    try {
+      await store.design(text, store.maker.group);
+    } catch (e) {
+      setWhy(reason(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="mb-6"
+      aria-label="Ask for a cell"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void ask();
+      }}
+    >
+      <Field
+        name="Say what you need"
+        note={
+          store.maker.group
+            ? `The model proposes it. Within the rules of ${store.maker.group} it is made at once; you are asked for anything else.`
+            : "The model fills in the form, and you go on from there."
+        }
+      >
+        <textarea
+          className={`${FIELD} field-sizing-content max-h-60 min-h-16`}
+          value={text}
+          placeholder="A cell that prints the first hundred primes with Python, without internet"
+          onChange={(e) => setText(e.target.value)}
+        />
+      </Field>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        <button className="button" disabled={!text.trim() || busy}>
+          {busy ? "Asking" : store.maker.group ? "Have it made" : "Fill it in for me"}
+        </button>
+        {groups.length > 0 && (
+          <label className="flex items-center gap-2 text-sm">
+            For the group
+            <select
+              className="rounded-md border border-line bg-bg px-2 py-1 outline-none focus:border-edge"
+              value={store.maker.group}
+              onChange={(e) => store.setMaker({ group: e.target.value })}
+            >
+              <option value="">none</option>
+              {groups.map((name) => (
+                <option key={name}>{name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      {why && (
+        <p className="mt-1 text-sm wrap-anywhere text-danger" role="alert">
+          {why}
+        </p>
+      )}
+    </form>
+  );
+}
+
 /** The sheet as it is sent: no empty rows. */
 function clean(sheet: Sheet): Sheet {
   return { ...sheet, files: sheet.files.filter((f) => f.from.trim() || f.at.trim()) };
+}
+
+/** What the server read, line by line. */
+export function Rows({ rows }: Pick<Card, "rows">) {
+  return (
+    <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+      {rows.map(([name, text], i) => (
+        <div
+          key={i}
+          className={`col-span-2 grid grid-cols-subgrid ${name === "CAREFUL" ? "font-semibold text-danger" : ""}`}
+        >
+          <dt className={name === "CAREFUL" ? "" : "text-muted"}>{name.trim()}</dt>
+          <dd className="wrap-anywhere whitespace-pre-line">{text}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** Why the server did not do something, for people. */
+export function reason(e: unknown): string {
+  if (e instanceof Outside) return "This browser is not let in any more.";
+  return e instanceof Refused ? e.message : "The server does not answer.";
+}
+
+/** What the rules of a group do not allow. */
+export function Beyonds({ of }: { of: Beyond[] }) {
+  if (!of.length) return null;
+  return (
+    <ul className="mt-2 rounded-md border border-danger px-3 py-2 text-sm">
+      {of.map((o, i) => (
+        <li key={i} className="wrap-anywhere">
+          <strong className="text-danger">Outside the group's rules: {o.what}.</strong> Asks for{" "}
+          {o.asks}; allowed: {o.allowed}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 /** The card, and what of it is outside the group's rules. */
@@ -41,27 +156,8 @@ function Shown({ card }: { card: Card }) {
   return (
     <>
       <h2 className="font-semibold">What {card.name} gets</h2>
-      {card.outside.length > 0 && (
-        <ul className="mt-2 rounded-md border border-danger px-3 py-2 text-sm">
-          {card.outside.map((o, i) => (
-            <li key={i} className="wrap-anywhere">
-              <strong className="text-danger">Outside the group's rules: {o.what}.</strong> Asks for{" "}
-              {o.asks}; allowed: {o.allowed}
-            </li>
-          ))}
-        </ul>
-      )}
-      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-        {card.rows.map(([name, text], i) => (
-          <div
-            key={i}
-            className={`col-span-2 grid grid-cols-subgrid ${name === "CAREFUL" ? "font-semibold text-danger" : ""}`}
-          >
-            <dt className={name === "CAREFUL" ? "" : "text-muted"}>{name.trim()}</dt>
-            <dd className="wrap-anywhere whitespace-pre-line">{text}</dd>
-          </div>
-        ))}
-      </dl>
+      <Beyonds of={card.outside} />
+      <Rows rows={card.rows} />
     </>
   );
 }
@@ -80,8 +176,7 @@ export function Maker({ store }: { store: Store }) {
 
   const failed = (e: unknown) => {
     setCard(undefined);
-    if (e instanceof Outside) setWhy("This browser is not let in any more.");
-    else setWhy(e instanceof Refused ? e.message : "The server does not answer.");
+    setWhy(reason(e));
   };
 
   // The card is of what the form says now, or there is none.
@@ -128,20 +223,21 @@ export function Maker({ store }: { store: Store }) {
   };
 
   return (
-    <form
-      className="mx-auto w-full max-w-5xl flex-1 overflow-y-auto p-6 max-md:p-4 compact:p-4"
-      aria-label="New cell"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void make();
-      }}
-    >
+    <div className="mx-auto w-full max-w-5xl flex-1 overflow-y-auto p-6 max-md:p-4 compact:p-4">
       <h1 className="text-2xl compact:text-xl">New cell</h1>
       <p className="mb-4 text-sm text-muted">
-        It begins closed: no network, no files of yours, and little of everything. Nothing is made
-        until you have seen what it gets.
+        It begins closed: no network, no files of yours, and little of everything. You see what it
+        gets before it is made, unless it is within the rules of a group.
       </p>
-      <div className="grid gap-x-8 gap-y-6 md:grid-cols-2">
+      {store.fresh && <Asker store={store} groups={choices.groups} />}
+      <form
+        className="grid gap-x-8 gap-y-6 md:grid-cols-2"
+        aria-label="New cell"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void make();
+        }}
+      >
         <div className="space-y-4 compact:space-y-3">
           <Field name="Program" note="One that Rhizo brings, such as python.">
             {text("program", { disabled: sheet.image !== "", placeholder: "python" })}
@@ -271,7 +367,7 @@ export function Maker({ store }: { store: Store }) {
             </button>
           </div>
         </div>
-      </div>
-    </form>
+      </form>
+    </div>
   );
 }

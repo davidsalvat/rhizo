@@ -3,13 +3,14 @@
 
 use super::chat::CHAT_STEP;
 use super::expected;
+use super::sheets::Run;
 use crate::{Result, hostnet};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
@@ -20,6 +21,8 @@ struct Page {
     events: Option<BufReader<TcpStream>>,
     /// Whether an event told of a task whose agent has no tools.
     bare: bool,
+    /// The tasks that are cells made from a sheet, as events told.
+    made: Vec<Value>,
 }
 
 impl Drop for Page {
@@ -53,6 +56,7 @@ impl Page {
             keys: String::new(),
             events: None,
             bare: false,
+            made: Vec::new(),
         };
         let mut line = String::new();
         let _ = out.read_line(&mut line);
@@ -136,12 +140,18 @@ impl Page {
         Err(format!("nothing happened in {CHAT_STEP:?}"))
     }
 
-    /// What is said in the task until `turns` answers ended, as the events
-    /// tell it.
+    /// What is said in the agent's task until `turns` answers ended, as the
+    /// events tell it: not what the cells print that it had made.
     fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
         let mut said: Vec<Value> = Vec::new();
         while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
             let event = self.event().map_err(|e| format!("{e} after {said:?}"))?;
+            if event["task"]["made"] == true && !self.made.contains(&event["task"]["id"]) {
+                self.made.push(event["task"]["id"].clone());
+            }
+            if self.made.contains(&event["said"]["task"]) {
+                continue;
+            }
             grow(&mut said, &event["more"])?;
             self.bare |= event["task"]["bare"] == true;
             if event["said"]["kind"] == "end" {
@@ -263,6 +273,207 @@ pub(super) fn a_page_makes_a_cell(rhizo: &Path, state: &Path, llm: &str) -> Resu
     match said.contains("hello from a cell") && said.contains("exited 0") {
         true => Ok(()),
         false => Err(format!("not what the cell printed: {said}")),
+    }
+}
+
+/// Spec `cell-creator`, "Agents propose and do not make": the designer's sheet
+/// fills in the form, one that is wrong is corrected or, after three tries,
+/// left to the form, and its cell reaches its model alone and makes nothing.
+pub(super) fn a_page_has_a_cell_designed(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let task = page.does(&json!({ "do": "design", "text": "A cell that greets" }))?["task"].clone();
+    for (text, memory) in [
+        ("", "16M"),
+        (hostnet::CORRECTED, "16M"),
+        (hostnet::NEVER_RIGHT, "lots"),
+    ] {
+        if !text.is_empty() {
+            page.does(&json!({ "do": "say", "task": task, "text": text }))?;
+        }
+        let said = page.said(1)?;
+        let sheets: Vec<_> = said.iter().filter(|s| s["kind"] == "sheet").collect();
+        let [line] = sheets[..] else {
+            return Err(format!("`{text}` gave no one sheet: {said:?}"));
+        };
+        let right = line["why"].is_null();
+        if line["sheet"]["memory"] != memory
+            || line["sheet"]["program"] != "hello"
+            || right != (memory == "16M")
+            || !said.iter().any(|s| s["text"] == "It prints a line.")
+        {
+            return Err(format!("`{text}` gave another sheet: {said:?}"));
+        }
+        let card = json!({ "do": "sheet", "sheet": line["sheet"] });
+        let (status, reply) = page.ask("POST", "/do", &card)?;
+        if (status == 200) != right {
+            return Err(format!("the form has something else of it: {reply}"));
+        }
+    }
+    let made = ok(&["audit", "tail"])?;
+    let mut made = made.lines().filter(|l| l.contains(" created "));
+    let its = made.next_back().unwrap_or_default();
+    if !its.contains("run chat, a root") || its.matches("Rule").count() != 2 {
+        return Err(format!("the last cell made is not the designer's: {its}"));
+    }
+    page.does(&json!({ "do": "delete", "task": task }))
+        .map(drop)
+}
+
+/// Spec `cell-creator`, "Rules once, then exceptions": within the rules of its
+/// group a designer's cell is made without asking; outside them its owner is
+/// asked, a no is remembered, and "always" shows the rule it changes. The
+/// totals hold without the page.
+pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let mut rules = json!({ "do": "rules", "rules": {
+        "name": "paged", "memory": "40M", "each-memory": "16M", "programs": ["hello", "idle"],
+    } });
+    let card = page.does(&rules)?;
+    (rules["do"], rules["code"]) = ("start-group".into(), "0".into());
+    let (status, _) = page.ask("POST", "/do", &rules)?;
+    if status != 409 {
+        return Err(format!("rules nobody saw were taken: {status}"));
+    }
+    rules["code"] = card["code"].clone();
+    page.does(&rules)?;
+
+    let design = json!({ "do": "design", "text": "A cell that greets", "group": "paged" });
+    let task = page.does(&design)?["task"].clone();
+    let sheet = |said: &[Value]| -> Result<Value> {
+        // The last: one before it is told again once it is answered.
+        let line = said.iter().rfind(|s| s["kind"] == "sheet");
+        line.cloned().ok_or_else(|| format!("no sheet: {said:?}"))
+    };
+    let ask = |page: &mut Page, size: &str| {
+        let text = format!("{}{size}", hostnet::SIZED);
+        page.does(&json!({ "do": "say", "task": task, "text": text }))?;
+        sheet(&page.said(1)?)
+    };
+    let made = |line: &Value| line["made"].is_u64() && line["outside"].is_null();
+    let line = sheet(&page.said(1)?)?;
+    if !made(&line) {
+        return Err(format!("asked for one within the rules: {line}"));
+    }
+    let line = ask(&mut page, "24M")?;
+    let outside = &line["outside"];
+    if outside.as_array().map(Vec::len) != Some(1)
+        || outside[0]["what"] != "memory"
+        || outside[0]["asks"] != "24 MiB"
+        || !line["made"].is_null()
+    {
+        return Err(format!("not asked for its memory alone: {line}"));
+    }
+    let answer = |line: &Value, answer: &str| json!({ "do": "answer", "task": task, "n": line["n"], "answer": answer });
+    page.does(&answer(&line, "no"))?;
+    if page.does(&answer(&line, "once")).is_ok() {
+        return Err("a card was answered twice".into());
+    }
+    let line = ask(&mut page, "24M")?;
+    let why = line["why"].as_str().unwrap_or_default();
+    if !why.contains("said no to this") {
+        return Err(format!("a no was not remembered: {line}"));
+    }
+    let line = ask(&mut page, "20M")?;
+    let mut always = answer(&line, "always");
+    let change = page.does(&always)?;
+    let rows = change["rows"].as_array().map_or(&[][..], |r| r);
+    let [row] = rows else {
+        return Err(format!("more than one rule changes: {change}"));
+    };
+    let has = |at: usize, text: &str| row[at].as_str().is_some_and(|t| t.contains(text));
+    if row[0] != "each" || !has(1, "16 MiB") || !has(2, "20 MiB") {
+        return Err(format!("not the rule that changes: {change}"));
+    }
+    always["code"] = change["code"].clone();
+    if !page.does(&always)?["task"].is_u64() {
+        return Err("approved, and not made".into());
+    }
+    let line = ask(&mut page, "20M")?;
+    if !made(&line) {
+        return Err(format!("asked again after an always: {line}"));
+    }
+    summary_is(&mut page, "paged", "3", "0 once, 1 always, 1 no")?;
+    page.does(&json!({ "do": "delete", "task": task }))?;
+
+    drop(page);
+    let member = state.join("paged.toml");
+    let sheet = "rhizo-cell = 1\nname = \"m\"\nprogram = \"idle\"\nmemory = \"16M\"\n";
+    std::fs::write(&member, sheet).map_err(|e| format!("{}: {e}", member.display()))?;
+    let of = member.display().to_string();
+    let create = ["create", "--group", "paged", &of];
+    for fits in [true, true, false] {
+        let (made, out) = run(&create)?;
+        if made != fits || !made && !out.contains("memory") {
+            return Err(format!("not up to the total and no further: {out}"));
+        }
+    }
+    std::fs::remove_file(&member).map_err(|e| format!("{of}: {e}"))?;
+    match run(&["group", "stop", "paged"])? {
+        (true, _) => Ok(()),
+        (false, out) => Err(format!("the group does not stop: {out}")),
+    }
+}
+
+/// Once its `cells` ended, as each prints a line, the summary of `group` says
+/// that they were made and how its cards were answered.
+fn summary_is(page: &mut Page, group: &str, cells: &str, answers: &str) -> Result {
+    let started = Instant::now();
+    loop {
+        let summary = page.does(&json!({ "do": "summary", "group": group }))?;
+        let is = |name: &str, text: &str| {
+            let mut rows = summary["rows"].as_array().into_iter().flatten();
+            rows.any(|r| r[0] == name && r[1] == text)
+        };
+        if !is("cells made", cells) || !is("you answered", answers) {
+            return Err(format!("not what the group did: {summary}"));
+        }
+        if is("cells ended", cells) {
+            return Ok(());
+        }
+        if started.elapsed() > CHAT_STEP {
+            return Err(format!("its cells do not end: {summary}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Spec `cell-creator`, "Cells nobody uses end": one that does nothing is
+/// suspended, says so on the page and goes on when asked; one that computes
+/// is not, and ends at its deadline.
+pub(super) fn a_page_suspends_what_nobody_uses(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let make = |page: &mut Page, program: &str, ends: &str| {
+        let mut asked = json!({ "do": "sheet", "sheet":
+            { "program": program, "memory": "16M", "unused": "2s", "ends": ends } });
+        asked["code"] = page.does(&asked)?["code"].clone();
+        asked["do"] = "make".into();
+        page.does(&asked).map(|made| made["task"].clone())
+    };
+    let until = |page: &mut Page, task: &Value, states: &[&str]| loop {
+        let event = page.event()?;
+        let state = event["task"]["state"].as_str().unwrap_or_default();
+        if event["task"]["id"] == *task && states.contains(&state) {
+            return Ok::<_, String>(state.to_string());
+        }
+    };
+    let idle = make(&mut page, "idle", "1h")?;
+    until(&mut page, &idle, &["suspended"])?;
+    page.does(&json!({ "do": "wake", "task": idle }))?;
+    until(&mut page, &idle, &["idle"])?;
+    until(&mut page, &idle, &["suspended"])?;
+    page.does(&json!({ "do": "delete", "task": idle }))?;
+    let busy = make(&mut page, "spin", "8s")?;
+    match &*until(&mut page, &busy, &["suspended", "ended"])? {
+        "ended" => Ok(()),
+        _ => Err("a cell that computes was taken for unused".into()),
     }
 }
 

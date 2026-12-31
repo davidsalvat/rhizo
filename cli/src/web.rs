@@ -12,6 +12,7 @@ use crate::chat::session::Session;
 use crate::client::Client;
 use crate::floor::Floor;
 use crate::proxy::Until;
+use crate::sheet::unused;
 use crate::state::Dir;
 use crate::{args, screen};
 use door::{Door, Visit};
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tasks::{Give, Tasks, Then};
 use xtask::vmm::Vmm;
@@ -344,6 +345,8 @@ struct Work {
     agent: Option<(String, String, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
+    /// Whether the VM has Python, once a designer was told.
+    python: OnceLock<bool>,
 }
 
 impl Work {
@@ -366,13 +369,23 @@ impl Work {
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
+                    (Some("design"), _) => self.design(command),
                     (Some("say"), Some(id)) => self.say(id, text),
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
-                    (Some("say" | "start" | "delete"), None) => return Reply::status(404),
+                    (Some("wake"), Some(id)) => self.wake(id),
+                    (Some("answer"), Some(id)) => self.answer_card(id, command),
+                    (Some("say" | "start" | "delete" | "answer" | "wake"), None) => {
+                        return Reply::status(404);
+                    }
                     (Some("choices"), _) => Ok(maker::choices(&self.dir)),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
+                    (Some("groups"), _) => maker::groups(&self.dir),
+                    (Some("rules"), _) => maker::rules_card(&self.dir, command),
+                    (Some("start-group"), _) => maker::start_group(&self.dir, command),
+                    (Some("summary"), _) => maker::summary(&self.dir, command),
+                    (Some("stop-group"), _) => maker::stop_group(&self.dir, command),
                     _ => return Reply::status(400),
                 }
             }
@@ -383,10 +396,15 @@ impl Work {
         }
     }
 
-    fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
-        if self.agent.is_none() {
-            return Err("started with no model: `rhizo web --llm URL --model NAME`".into());
+    fn has_model(&self) -> Result<(), String> {
+        match self.agent {
+            Some(_) => Ok(()),
+            None => Err("started with no model: `rhizo web --llm URL --model NAME`".into()),
         }
+    }
+
+    fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
+        self.has_model()?;
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
         self.start(id);
         Ok(json!({ "task": id }))
@@ -399,8 +417,17 @@ impl Work {
         };
         self.listen(id, move |work, client| {
             let one = lock(&work.starting);
+            let (designs, group) = work.board.with(|t| (t.designs(id), t.group(id)));
+            let there = designs.then(|| {
+                let python = *work.python.get_or_init(|| maker::has_python(client));
+                maker::there(&work.dir, python, group.as_deref())
+            });
             let mut session = Session::new(client);
-            let started = session.start(&llm, &model, agent, screen::say);
+            let started = match there {
+                Some(there) => (session.design(&llm, &model, &there, screen::say))
+                    .map(|cell| (cell, args::Agent::Bare)),
+                None => session.start(&llm, &model, agent, screen::say),
+            };
             drop(one);
             let (cell, agent) = started.map_err(|e| e.words(tasks::DELETE))?;
             let bare = agent == args::Agent::Bare;
@@ -420,19 +447,33 @@ impl Work {
         Ok(json!({}))
     }
 
+    /// Resumes the cell of task `id`.
+    fn wake(&self, id: u32) -> Result<Value, String> {
+        let cell = self.board.with(|t| t.cell(id));
+        let cell = cell.ok_or("it has no cell")?;
+        Session::new(&mut Client::connect(&self.dir)?).wake(cell)?;
+        self.board
+            .with(|t| t.suspended(cell, false, Instant::now()));
+        Ok(json!({}))
+    }
+
     /// Ends the agent of task `id`, and forgets it.
     fn delete(&self, id: u32) -> Result<Value, String> {
-        if let Some(cell) = self.board.with(|t| t.cell(id)) {
-            let ended = Client::connect(&self.dir).and_then(|mut c| c.call(&Request::Kill(cell)));
-            // Somebody may have ended it from a terminal.
-            if let Err(why) = ended
-                && !why.starts_with(Error::NoCell.as_str())
-            {
-                return Err(why);
-            }
-        }
-        self.board.with(|t| t.delete(id));
+        let ended = self.board.with(|t| t.cell(id));
+        ended.map_or(Ok(()), |cell| self.kill(cell))?;
+        // One that started meanwhile has no task any more.
+        let left = self.board.with(|t| t.delete(id));
+        let left = left.filter(|_| ended.is_none());
+        left.map_or(Ok(()), |cell| self.kill(cell))?;
         Ok(json!({}))
+    }
+
+    fn kill(&self, cell: u32) -> Result<(), String> {
+        match Client::connect(&self.dir)?.call(&Request::Kill(cell)) {
+            // Somebody may have ended it from a terminal.
+            Err(why) if !why.starts_with(Error::NoCell.as_str()) => Err(why),
+            _ => Ok(()),
+        }
     }
 
     fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
@@ -479,6 +520,7 @@ impl Work {
                 let (_, message) = client.next()?;
                 let ended = matches!(message, rhizo_control::Message::Ended { .. });
                 let give = (work.board).with(|t| t.hear(id, message, Instant::now()));
+                work.look(id);
                 if ended {
                     return Ok(());
                 }
@@ -516,6 +558,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
+        python: OnceLock::new(),
     };
     let mut joined = None;
     match web.chat {
@@ -534,6 +577,14 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     if let Some((id, cell)) = joined {
         work.listen(id, move |_, client| {
             Session::new(client).join(cell).map(|_| ())
+        });
+    }
+    {
+        let work = Arc::clone(&work);
+        std::thread::spawn(move || {
+            unused::keep(&work.dir, |cell, is| {
+                work.board.with(|t| t.suspended(cell, is, Instant::now()));
+            });
         });
     }
     let server = Arc::new(Server::new(at, PAGE, LIMIT, move |asked| {

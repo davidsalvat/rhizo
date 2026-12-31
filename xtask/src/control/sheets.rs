@@ -3,7 +3,7 @@
 use super::*;
 
 /// Runs `rhizo` with these words: whether it succeeded, and what it said.
-type Run<'a> = &'a dyn Fn(&[&str]) -> Result<(bool, String)>;
+pub(super) type Run<'a> = &'a dyn Fn(&[&str]) -> Result<(bool, String)>;
 
 /// The code on a sheet's card.
 pub(super) fn code_in(card: &str) -> Result<String> {

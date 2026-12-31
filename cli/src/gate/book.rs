@@ -2,6 +2,7 @@
 //! agent finds its model after the gate, or the VM, ended.
 
 use super::model::Server;
+use super::pieces::Thinking;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fs;
@@ -29,6 +30,10 @@ struct Entry {
     model: Model,
     #[serde(skip)]
     open: usize,
+    /// The name its server last had for what its model thinks. Not kept: it
+    /// goes back to it within a turn only.
+    #[serde(skip)]
+    thinking: Option<Thinking>,
 }
 
 #[derive(Debug)]
@@ -74,6 +79,7 @@ impl Book {
             path: digest(&path),
             model,
             open: 0,
+            thinking: None,
         });
         self.write().inspect_err(|_| {
             self.entries.pop();
@@ -106,15 +112,23 @@ impl Book {
         Some(path)
     }
 
-    /// Begins a request of what [`find`](Self::find) found: its model, or
-    /// `None` if there are as many as there may be.
-    pub fn begin(&mut self, found: &str) -> Option<Model> {
+    /// Begins a request of what [`find`](Self::find) found: its model
+    /// and the name its server has for the thinking, or `None` if there are
+    /// as many as there may be.
+    pub fn begin(&mut self, found: &str) -> Option<(Model, Option<Thinking>)> {
         let entry = self.entries.iter_mut().find(|e| e.path == found)?;
         if entry.open == MAX_OPEN {
             return None;
         }
         entry.open += 1;
-        Some(entry.model.clone())
+        Some((entry.model.clone(), entry.thinking))
+    }
+
+    /// The server of `found` has the name `thinking` for the thinking.
+    pub fn thinks(&mut self, found: &str, thinking: Thinking) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == found) {
+            entry.thinking = Some(thinking);
+        }
     }
 
     /// A request that [`begin`](Self::begin) let begin ended.

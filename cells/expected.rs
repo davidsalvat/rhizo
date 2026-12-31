@@ -438,6 +438,26 @@ branch 2
 branch 2 value=360156
 branch 2 turn call_9848ba8f n=635 seed=988 value=305130 notes=5 sha=fb723766 conn_requests=1
 ";
+/// [`AGENT_TRANSCRIPT`] when the agent goes through the model gate (change
+/// `add-web-models`): the fake model answers by the bytes of each request,
+/// which the gate writes anew, and does not say how many it had. A Linux
+/// process prints the same through it.
+#[allow(dead_code)]
+pub const AGENT_GATE_TRANSCRIPT: &str = "\
+turn 1 call_a3540483 n=639 seed=965 value=286563 notes=1 sha=6e76675f conn_requests=0
+turn 2 call_6aa6c9b2 n=598 seed=898 value=272060 notes=2 sha=b01d40d7 conn_requests=0
+turn 3 call_ad69f68a n=718 seed=30 value=12892 notes=3 sha=5fd72ec9 conn_requests=0
+fork
+branch 0
+branch 0 value=12892
+branch 0 turn call_0293bdc8 n=996 seed=129 value=57286 notes=5 sha=604a62cd conn_requests=0
+branch 1
+branch 1 value=12605
+branch 1 turn call_36ee0a73 n=755 seed=126 value=48509 notes=5 sha=d2589dc4 conn_requests=0
+branch 2
+branch 2 value=10522
+branch 2 turn call_db892fc6 n=982 seed=328 value=146091 notes=5 sha=54cf12c5 conn_requests=0
+";
 /// What the `control` test step types into `rhizo chat` (change
 /// `add-interactive-chat`): two messages, a fork into two branches and a
 /// switch to the first, a message there, a suspend, and after `rhizo chat`
@@ -460,28 +480,28 @@ pub const CHAT_MESSAGES: [&str; 6] = [
 pub const CHAT_TRANSCRIPT: &str = "\
 > What is the sum of the squares below some number?
   [tool] run_python
-      print(sum(i * i for i in range(641)))
+      print(sum(i * i for i in range(654)))
   [tool] ->
-      87586240
-The snippet printed 87586240.
+      93028339
+The snippet printed 93028339.
 > And with another number?
   [tool] run_python
-      print(sum(i * i for i in range(715)))
+      print(sum(i * i for i in range(230)))
   [tool] ->
-      121586465
-The snippet printed 121586465.
+      4029255
+The snippet printed 4029255.
 > On a branch now: once more?
   [tool] run_python
-      print(sum(i * i for i in range(712)))
+      print(sum(i * i for i in range(513)))
   [tool] ->
-      120061356
-The snippet printed 120061356.
+      44870400
+The snippet printed 44870400.
 > After the resume: one more time?
   [tool] run_python
-      print(sum(i * i for i in range(928)))
+      print(sum(i * i for i in range(810)))
   [tool] ->
-      265962480
-The snippet printed 265962480.
+      176819085
+The snippet printed 176819085.
 > What is the square root of 18 times 8?
   [tool] run_python
       import math

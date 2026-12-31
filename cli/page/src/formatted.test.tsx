@@ -92,31 +92,45 @@ test("lists and quotes go eight deep, and then are text", () => {
   expect(depth(shown("- ".repeat(5000) + "a"), "ul")).toBe(9);
 });
 
-// Anything that looked for a mark again from each other one would take
-// minutes with these, and the test its 30 s.
-test("no text of the most the page keeps takes long", () => {
-  const units = ["*", "* ", "*a ", "a*", "**a", "_a_", "`", "`a``b```", "[", "](", "[a](", "[a](b"];
-  units.push(">", "> ", "|", "|\n", "|-|\n", "- ", "-\n", "- a\n\n", "  - a\n", "1. ", "#", "\\");
-  units.push(
-    "```\n",
-    "~~~a\n",
-    " ",
-    " \n",
-    "\n",
-    "(",
-    "[a]",
-    "***a** ",
-    "a|b\n-|-\n",
-    "-",
-    "- a\n b\n",
-  );
-  for (const unit of units)
-    for (const [first, last] of [
-      ["", "a"],
-      ["*[a](", ")*"],
-      ["- a\n", "\n|a"],
-    ] as const) {
-      const text = first + unit.repeat((MOST - 16) / unit.length) + last;
-      expect(shown(text).length).toBeGreaterThan(0);
+const units = ["*", "* ", "*a ", "a*", "**a", "_a_", "`", "`a``b```", "[", "](", "[a](", "[a](b"];
+units.push(">", "> ", "|", "|\n", "|-|\n", "- ", "-\n", "- a\n\n", "  - a\n", "1. ", "#", "\\");
+units.push(
+  "```\n",
+  "~~~a\n",
+  " ",
+  " \n",
+  "\n",
+  "(",
+  "[a]",
+  "***a** ",
+  "a|b\n-|-\n",
+  "-",
+  "- a\n b\n",
+);
+
+/** The processor's time, not the clock's, to show `size` characters. */
+function cost(unit: string, first: string, last: string, size: number): number {
+  const text = first + unit.repeat(size / unit.length) + last;
+  const from = process.cpuUsage();
+  expect(shown(text).length).toBeGreaterThan(0);
+  const { user, system } = process.cpuUsage(from);
+  return user + system;
+}
+
+// Four times the text takes some four times as long. Anything that looked for
+// a mark again from each other one would take sixteen, in every round.
+test.each(units)("no text of the most the page keeps takes long: %j", (unit) => {
+  for (const [first, last] of [
+    ["", "a"],
+    ["*[a](", ")*"],
+    ["- a\n", "\n|a"],
+  ] as const) {
+    const size = MOST - 16;
+    let least = Infinity;
+    for (let round = 0; round < 5 && least > 8; round++) {
+      const part = cost(unit, first, last, size / 4);
+      least = Math.min(least, cost(unit, first, last, size) / part);
     }
+    expect(least).toBeLessThan(8);
+  }
 });

@@ -18,14 +18,14 @@ there is works.
 
 ## 3. By talking
 
-- [ ] 3.1 The designer (D8). Verify: the `control` step with the fake model: a good sheet, one corrected, one that never is, which opens the form; its cell reaches nothing but its model.
+- [x] 3.1 The designer (D8). Verify: the `control` step with the fake model: a good sheet, one corrected, one that never is, which opens the form; its cell reaches nothing but its model.
 - [ ] 3.2 Tried by the owner: 20 requests on their model, and each skill with and without. Verify: the table is in the pull request, and D8's rule is followed.
 
 ## 4. Groups and their rules
 
 - [x] 4.1 The group's cell and its rules, by `rhizo group` and `rhizo create --group` (D4, D5). Verify: a property test that a sheet made without asking is within the rules line by line; host tests of files, of files with network and of rules for what is always asked; the `control` step has two cells that together ask for more than the total, and one is refused, also with the owner's yes, and stopping ends all.
-- [ ] 4.2 Groups on the page: their button, the cards that wait and the answers (D5). Verify: host tests of a no that is remembered, of the ninth card and that work goes on while a card waits; the total holds after `rhizo web` is killed.
-- [ ] 4.3 Unused cells, the end and the summary (D10). Verify: host tests with the time passed in; the `control` step has an unused cell suspended, one that polls ended by its deadline, and the summary equal to the audit log.
+- [x] 4.2 Groups on the page: their button, the cards that wait and the answers (D5). Verify: host tests of a no that is remembered, of the ninth card and that work goes on while a card waits; the total holds after `rhizo web` is killed.
+- [x] 4.3 Unused cells, the end and the summary (D10). Verify: host tests with the time passed in; the `control` step has an unused cell suspended, one that polls ended by its deadline, and the summary equal to the audit log.
 - [ ] 4.4 Children: the `spawn` right from the host, in a protocol version of the coordinator's. Verify: decoding and in-kernel tests; a child past its mother's limits or network is refused.
 
 ## 5. Builder and tester
