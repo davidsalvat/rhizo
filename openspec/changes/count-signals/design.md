@@ -18,3 +18,6 @@ caps above it and its CPU-time limit.
 ## D2. Cost
 Two readings of the clock and one charge for each notice between cells. A signal
 a cell sends itself is posted in its own call and pays nothing more.
+`signal.rtt_insns` goes from 19,308 to 19,552, and `signal.rtt_ns` on real
+machines from 3,317 to 3,396 ns, +2.45 % (95 % range +2.15 to +2.74; 112 pairs
+of boots, AMD EPYC 9V74 and Intel Xeon 6975P-C, run 52940961082).
