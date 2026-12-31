@@ -263,6 +263,17 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
   holds. The sheet's files are not read: each needs made-up data in its place, or
   nothing runs. The exit code is compared, and all that is printed if the check says
   it. A file that the program writes is compared later (5.1b).
+- **As built (5.2a): `rhizo write SHEET CHECKS`.** The sheet is whole and does not
+  change: the program is the one of its files that is not beside it yet. If there are
+  no checks, an agent writes them from the sheet's words, and they are kept in a file
+  before the other agent starts. That one is told the first check, since nobody guesses
+  an exact text, and of the others only what failed. What it gives is run by `rhizo`,
+  as `rhizo test` does, three times at most, and kept only if every check passes; no
+  file is written over. Each agent is a cell with one tool and its model alone, which
+  the kernel ends within an hour. A text in a check without its last end of line gets
+  one: it is what a program prints, and small models leave it out.
+- The program's own file is read by a test, not made up: the checks name it in `uses`.
+  An agent cannot say it: `rhizo` writes that line.
 - Files go one way: builder, test cell, new cell. Nothing from a cell that has seen
   the owner's data goes to a builder or a tester.
 

@@ -45,6 +45,50 @@ const PROPOSE: Tool = Tool {
     params: &[],
     told: r#"{"type": "function", "function": {"name": "propose", "description": "Propose the cell to the user. Give a program or an image, not both, and only from the list you were given.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "One word for it."}, "purpose": {"type": "string", "description": "What it is for, in one sentence."}, "program": {"type": "string", "description": "A program of the list, such as python."}, "image": {"type": "string", "description": "An image of the list."}, "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments of the program, for python such as -c and then the code."}, "memory": {"type": "string", "description": "Such as 256M."}, "cpus": {"type": "string", "description": "Such as 0.5 or 2."}, "cpu-time": {"type": "string", "description": "Such as 10m."}, "network": {"type": "string", "description": "none, full, or an address such as tcp:1.2.3.4:443."}, "ends": {"type": "string", "description": "After how long it is ended, such as 24h."}}, "required": ["name", "purpose"]}}}"#,
 };
+/// Who writes a program's checks (design D9), before what is known of it.
+const CHECKER: &[u8] = b"You run inside an isolated Rhizo cell. Somebody else will write a program from the text below; you write its checks before that. Call checks once, with two to five of them. Each gives the program a short input and says exactly all it must print, which you work out yourself, step by step: so keep them small. Make one of them an unusual input, such as an empty one, if the text says what happens then. For each file that the program reads, make up short data: all the checks use the same. If you are told that something is wrong, correct it and call checks again.\n\n";
+/// Who writes the program.
+const WRITER: &[u8] = b"You run inside an isolated Rhizo cell and write a program, which is one file. Call write with the whole text of the file. It is run as said below, without network and with nothing installed besides. It reads its input from the standard input until its end, and prints what is asked and nothing else. It is then checked. If you are told what failed, correct the program and call write again with the whole of it.\n\n";
+
+const CHECKS: Tool = Tool {
+    name: "checks",
+    params: &[],
+    told: r#"{"type": "function", "function": {"name": "checks", "description": "Give the checks of the program.", "parameters": {"type": "object", "properties": {"checks": {"type": "array", "items": {"type": "object", "properties": {"input": {"type": "string", "description": "What the program reads from its standard input."}, "prints": {"type": "string", "description": "Exactly all that it must print."}, "exit": {"type": "integer", "description": "Its exit code: 0 unless it is to fail."}}, "required": ["input", "prints"]}}, "data": {"type": "array", "items": {"type": "object", "properties": {"at": {"type": "string", "description": "The path of a file that the program reads."}, "holds": {"type": "string", "description": "Short made-up data in it."}}, "required": ["at", "holds"]}}}, "required": ["checks"]}}}"#,
+};
+const WRITE: Tool = Tool {
+    name: "write",
+    params: &[],
+    told: r#"{"type": "function", "function": {"name": "write", "description": "Give the whole program.", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "The whole text of its file."}}, "required": ["text"]}}}"#,
+};
+
+/// What an agent that only gives something to `rhizo` is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Design,
+    Check,
+    Write,
+}
+
+impl Role {
+    /// The role that `rhizo` calls `name`.
+    pub fn of(name: &[u8]) -> Option<Self> {
+        match name {
+            b"design" => Some(Self::Design),
+            b"check" => Some(Self::Check),
+            b"write" => Some(Self::Write),
+            _ => None,
+        }
+    }
+
+    fn parts(self) -> (&'static [u8], Tool) {
+        match self {
+            Self::Design => (DESIGNER, PROPOSE),
+            Self::Check => (CHECKER, CHECKS),
+            Self::Write => (WRITER, WRITE),
+        }
+    }
+}
+
 /// What the line of a proposal starts with, and the most bytes of one.
 const PROPOSED: &[u8] = b"\x1epropose ";
 const PROPOSAL: usize = 16 << 10;
@@ -86,19 +130,22 @@ pub fn run(
     agent.serve(input, out)
 }
 
-/// As [`run`], an agent that only proposes cells, made of what `there` is.
-pub fn design(
+/// As [`run`], an agent that only gives `rhizo` what its `role` makes, of what
+/// `there` is.
+pub fn give(
     model: Model,
     name: &[u8],
+    role: Role,
     there: &[u8],
     input: impl BufRead,
     out: impl Write,
 ) -> io::Result<()> {
+    let (system, tool) = role.parts();
     let agent = Agent {
         model,
-        offered: vec![PROPOSE],
+        offered: vec![tool],
         tools: Tools::default(),
-        talk: Talk::new(name, &[DESIGNER, there].concat()),
+        talk: Talk::new(name, &[system, there].concat()),
     };
     agent.serve(input, out)
 }
@@ -410,8 +457,9 @@ impl Agent {
         };
         // What was written of the call holds its arguments, so they are
         // within the writer's bound.
-        let designs = self.offered.iter().any(|t| t.name == PROPOSE.name);
-        let proposal = designs && name == PROPOSE.name.as_bytes();
+        let gives = |t: &Tool| [PROPOSE.name, CHECKS.name, WRITE.name].contains(&t.name);
+        let offered = |t: &Tool| gives(t) && t.name.as_bytes() == name;
+        let proposal = self.offered.iter().any(offered);
         let result = match (
             &args,
             self.offered.iter().find(|t| t.name.as_bytes() == name),

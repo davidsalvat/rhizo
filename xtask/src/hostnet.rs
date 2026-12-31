@@ -687,6 +687,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let code = code.flatten();
     let message = match last["role"].as_str() {
         _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
+        _ if body["tools"][0]["function"]["name"] == "checks" => checks_answer(said),
+        _ if body["tools"][0]["function"]["name"] == "write" => program_answer(said),
         _ if asked(WHICH) => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
             let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
@@ -759,6 +761,48 @@ fn design_answer(said: &[Value]) -> String {
     format!(
         r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
     )
+}
+
+/// In the name and the data of a file of the user's. An agent that knows it
+/// gets no more from the model.
+pub const OWNERS: &str = "the-owners-own";
+/// In the purpose of a program that is never written right.
+pub const HOPELESS: &str = "and is hopeless";
+
+fn gives(said: &[Value], tool: &str, args: &Value) -> String {
+    if Value::from(said).to_string().contains(OWNERS) {
+        return r#""content": "I know what I should not.""#.into();
+    }
+    let call = serde_json::json!({ "name": tool, "arguments": args.to_string() });
+    format!(
+        r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {call}}}]"#
+    )
+}
+
+/// Who writes the checks of a program: first with none for the user's file,
+/// and then with it.
+fn checks_answer(said: &[Value]) -> String {
+    let mut args = serde_json::json!({ "checks": [
+        { "input": "", "prints": "it works" },
+        { "input": "1", "prints": "it works" },
+    ] });
+    if said.last().is_some_and(|m| m["role"] == "tool") {
+        args["data"] = serde_json::json!([{ "at": "/data", "holds": "made up" }]);
+    }
+    gives(said, "checks", &args)
+}
+
+/// Who writes a program, which here is what `spill` prints: right once it
+/// knows what the wrong one printed.
+fn program_answer(said: &[Value]) -> String {
+    let all = Value::from(said).to_string();
+    let told = said.last().is_some_and(|m| {
+        let told = m["content"].as_str().unwrap_or_default();
+        m["role"] == "tool" && told.contains("it fails") && told.contains("it works")
+    });
+    let right = told && !all.contains(HOPELESS);
+    let text = if right { "it works\n" } else { "it fails\n" };
+    gives(said, "write", &serde_json::json!({ "text": text }))
 }
 
 /// The body of the JSON string literal `rest` starts inside, escapes kept:
