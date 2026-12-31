@@ -262,10 +262,16 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
 - What `rhizo` says has its own place and look, where no cell's text goes.
 
 **The test that tries to break it** runs a real browser without a window on the
-page (the runner's Chrome, named by `RHIZO_BROWSER`), with a fake kernel whose
-cell prints tags, scripts, event handlers, `javascript:` links, JSON and header
-breaks, and gives its files such names. It reads the page the browser built:
+built page and the real server (Playwright's Chromium, when `RHIZO_BROWSER` is
+set, as in CI), with a cell's output that holds tags, scripts, event handlers,
+`javascript:` links, JSON and header breaks; from section 6 on, names of files
+too. It reads the page the browser built:
 the text is there, no element is new, and a listener beside it got no request.
+
+**A cell that prints without end.** The page keeps the last 256 KiB of a task,
+where the server keeps 1 MiB, and says that what was said first is not kept. It
+draws at most 20 times a second and holds nothing of tasks not opened, which it
+asks for when they are. So its box goes on taking messages.
 
 ## D8. The files, and the request they need
 
