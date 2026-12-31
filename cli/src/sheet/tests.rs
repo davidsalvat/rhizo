@@ -8,6 +8,11 @@ fn why(more: &str) -> String {
 }
 
 /// A folder of this test's own.
+/// No state directory.
+fn nowhere() -> Dir {
+    Dir("/nowhere".into())
+}
+
 pub(super) fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rhizo-sheet-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -20,7 +25,7 @@ pub(super) fn folder(name: &str) -> std::path::PathBuf {
 fn what_a_sheet_leaves_out_is_closed() {
     let sheet = Sheet::parse("rhizo-cell = 1\nprogram = \"python\"").unwrap();
     assert_eq!(sheet.name, "python");
-    let resolved = sheet.resolve(Path::new("/")).unwrap();
+    let resolved = sheet.resolve(Path::new("/"), &nowhere()).unwrap();
     let run = resolved.run();
     let place = run.place.placement(None).unwrap();
     assert_eq!(place.egress, Egress::None);
@@ -43,7 +48,12 @@ fn a_sheet_gives_what_it_says() {
     let sheet = Sheet::parse(sheet).unwrap();
     assert_eq!(sheet.purpose, "say \"hi\" #1");
     assert_eq!(sheet.args, ["-c", "print(1)\n"]);
-    let place = (sheet.resolve(Path::new("/")).unwrap().run().place).placement(None);
+    let place = (sheet
+        .resolve(Path::new("/"), &nowhere())
+        .unwrap()
+        .run()
+        .place)
+        .placement(None);
     let place = place.unwrap();
     assert_eq!(
         tree::show_egress(&place.egress),
@@ -129,7 +139,11 @@ fn a_file_changed_after_it_was_shown_has_another_code() {
     let data = dir.join("data.bin");
     std::fs::write(&data, [0xff, 0, 1]).unwrap();
     let sheet = format!("{LEAST}[[file]]\nfrom = \"data.bin\"\nat = \"/data/in\"\n");
-    let read = |source: &str| Sheet::parse(source).unwrap().resolve(&dir);
+    let read = |source: &str| {
+        Sheet::parse(source)
+            .unwrap()
+            .resolve(&dir, &Dir(dir.clone()))
+    };
     let shown = read(&sheet).unwrap();
     let (code, fixed) = (shown.code(), shown.text());
     assert_eq!(read(&sheet).unwrap().code(), code);
@@ -153,7 +167,7 @@ fn only_files_of_a_bounded_size_are_read() {
     let read = |more: &str| {
         let read = Sheet::parse(&format!("{LEAST}{more}"))
             .unwrap()
-            .resolve(&dir);
+            .resolve(&dir, &Dir(dir.clone()));
         read.map(|r| r.contents.iter().map(Vec::len).sum::<usize>())
     };
     std::fs::write(dir.join("half"), vec![7; CONTENTS_MAX / 2]).unwrap();
@@ -187,7 +201,7 @@ fn words_do_not_pass_for_figures() {
     let more = "purpose = \"fine\\n  network:     none\"\nnetwork = \"full\"\n\
                 args = [\"\\n  memory:      1 MiB\"]\n";
     let sheet = Sheet::parse(&format!("{LEAST}{more}")).unwrap();
-    let card = sheet.resolve(Path::new("/")).unwrap().card();
+    let card = sheet.resolve(Path::new("/"), &nowhere()).unwrap().card();
     let lines = |start: &str| card.lines().filter(|l| l.starts_with(start)).count();
     assert_eq!((lines("  network:"), lines("  memory:")), (1, 1));
     assert!(card.contains("  network:     full\n"), "{card}");
@@ -201,7 +215,11 @@ fn files_that_could_leave_are_said() {
     std::fs::write(dir.join("f"), "x").unwrap();
     let card = |network: &str, file: &str| {
         let sheet = Sheet::parse(&format!("{LEAST}{network}{file}")).unwrap();
-        sheet.resolve(&dir).unwrap().card().contains("CAREFUL")
+        sheet
+            .resolve(&dir, &Dir(dir.clone()))
+            .unwrap()
+            .card()
+            .contains("CAREFUL")
     };
     let (network, file) = (
         "network = \"full\"\n",
@@ -209,6 +227,53 @@ fn files_that_could_leave_are_said() {
     );
     assert!(card(network, file));
     assert!(!card(network, "") && !card("", file));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An image is approved by its digest, and is the only thing that runs.
+#[test]
+fn a_sheet_names_an_image_by_what_it_is() {
+    use crate::image::saved_tests::{layers, one};
+    let dir = folder("image");
+    std::fs::write(dir.join("bun:1.5"), one().bytes()).unwrap();
+    let read = |source: &str| {
+        let sheet = Sheet::parse(source).unwrap();
+        sheet.resolve(&dir, &Dir(dir.clone()))
+    };
+    let sheet = "rhizo-cell = 1\nimage = \"bun:1.5\"\nargs = [\"-v\"]\n";
+    let shown = read(sheet).unwrap();
+    let (code, fixed, card) = (shown.code(), shown.text(), shown.card());
+    assert_eq!(read(&fixed).unwrap().text(), fixed);
+    assert!(
+        card.starts_with("cell bun\n") && card.contains("sha256:"),
+        "{card}"
+    );
+    let run = shown.run();
+    let image = run.image.unwrap();
+    assert!(image.yes && card.contains(&image.digest.unwrap()));
+    assert_eq!(
+        (image.file, run.args),
+        (dir.join("bun:1.5"), vec!["-v".into()])
+    );
+
+    // The same name, another image.
+    let mut other = one();
+    other.0.clear();
+    let image = other.image("amd64", &layers()[..1]);
+    other.index(&[image]);
+    std::fs::write(dir.join("bun:1.5"), other.bytes()).unwrap();
+    assert_ne!(read(sheet).unwrap().code(), code);
+    assert!(
+        read(&fixed)
+            .unwrap_err()
+            .contains("not the one the sheet says")
+    );
+
+    let none = "rhizo-cell = 1\nimage = \"python:3.13\"\n";
+    assert!(read(none).unwrap_err().contains("rhizo image pull"));
+    assert!(why("image = \"x\"").contains("not both"));
+    let neither = Sheet::parse("rhizo-cell = 1\nname = \"a\"\n").unwrap_err();
+    assert!(neither.contains("or `image`"), "{neither}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -226,7 +291,11 @@ fn a_sheet_brings_its_skills() {
     };
     put("Do it.", "memory = \"100M\"");
     let sheet = format!("{LEAST}[[skill]]\nname = \"csv\"\n[[skill]]\nfrom = \"mine\"\n");
-    let read = |source: &str| Sheet::parse(source).unwrap().resolve(&dir);
+    let read = |source: &str| {
+        Sheet::parse(source)
+            .unwrap()
+            .resolve(&dir, &Dir(dir.clone()))
+    };
     let shown = read(&sheet).unwrap();
     let (code, fixed, card) = (shown.code(), shown.text(), shown.card());
     assert_eq!(read(&fixed).unwrap().text(), fixed);
@@ -290,6 +359,7 @@ proptest! {
             name: "n".into(),
             purpose: words,
             program: "p".into(),
+            image: None,
             args,
             memory,
             cpus,
@@ -300,9 +370,9 @@ proptest! {
             files: Vec::new(),
             skills: Vec::new(),
         };
-        let fixed = sheet.clone().resolve(Path::new("/")).unwrap();
+        let fixed = sheet.clone().resolve(Path::new("/"), &nowhere()).unwrap();
         let back = Sheet::parse(&fixed.text());
         prop_assert_eq!(back.as_ref(), Ok(&sheet));
-        prop_assert_eq!(back.unwrap().resolve(Path::new("/x")).unwrap().code(), fixed.code());
+        prop_assert_eq!(back.unwrap().resolve(Path::new("/x"), &nowhere()).unwrap().code(), fixed.code());
     }
 }

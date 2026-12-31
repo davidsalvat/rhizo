@@ -5,13 +5,13 @@
 //! [`Sheet::resolve`] reads the files it names, and [`Resolved::text`] writes
 //! all of it in one fixed form: itself a sheet, with each file's size and hash.
 //! Its digest is what is approved, and the cell is made from what was read
-//! (design D2). A program, files and skills for now; images and a model come
-//! with the tasks that give them.
+//! (design D2). A program or an image, files and skills for now; a model comes
+//! with the task that gives it.
 
 use crate::approvals::{bytes, count, foreign, row, time};
 use crate::args::{FileValue, Run};
 use crate::state::Dir;
-use crate::{audit, module, tree};
+use crate::{audit, image, module, tree};
 use rhizo_control::{Egress, OnDeadline};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
@@ -38,7 +38,9 @@ pub struct Sheet {
     pub name: String,
     /// Words, shown as words: they decide nothing.
     pub purpose: String,
+    /// Empty with an image.
     pub program: String,
+    pub image: Option<Image>,
     pub args: Vec<String>,
     pub memory: u64,
     /// In thousandths of a CPU.
@@ -50,6 +52,14 @@ pub struct Sheet {
     pub ends: u64,
     pub files: Vec<File>,
     pub skills: Vec<Asked>,
+}
+
+/// A saved image, by its file or the name it was pulled by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Image {
+    pub name: String,
+    /// The digest a sheet in the fixed form gives, or the one found.
+    pub pinned: Option<String>,
 }
 
 /// A skill a sheet names: one that `rhizo` brings, or one in a folder.
@@ -194,6 +204,7 @@ impl Sheet {
             name: String::new(),
             purpose: String::new(),
             program: String::new(),
+            image: None,
             args: Vec::new(),
             memory: 128 << 20,
             cpus: 1000,
@@ -264,7 +275,14 @@ impl Sheet {
             return Err("`rhizo-cell = 1` is missing: is it a sheet?".into());
         }
         if sheet.name.is_empty() {
-            sheet.name.clone_from(&sheet.program);
+            sheet.name = match &sheet.image {
+                // `oven/bun:1.5.0` is `bun`.
+                Some(image) => {
+                    let last = image.name.rsplit('/').next().unwrap_or_default();
+                    last.split([':', '@']).next().unwrap_or_default().into()
+                }
+                None => sheet.program.clone(),
+            };
         }
         sheet.check()?;
         Ok(sheet)
@@ -293,6 +311,14 @@ impl Sheet {
             "rhizo-cell" => return Err("this `rhizo` reads sheets of version 1".into()),
             "name" => self.name = text(value)?,
             "purpose" => self.purpose = text(value)?,
+            "image" | "image-digest" => {
+                let value = text(value)?;
+                let image = self.image.get_or_insert_default();
+                match key {
+                    "image" => image.name = value,
+                    _ => image.pinned = Some(value),
+                }
+            }
             "program" => self.program = text(value)?,
             "args" => match value {
                 Value::List(l) if l.len() <= ARGS_MAX && l.iter().all(|a| a.len() <= TEXT_MAX) => {
@@ -357,8 +383,17 @@ impl Sheet {
         if !is_label(&self.name) {
             return Err("`name` is 1 to 64 letters, digits, `.`, `_` or `-`".into());
         }
-        if !is_label(&self.program) {
-            return Err("`program` names one, such as \"python\"".into());
+        match &self.image {
+            None if !is_label(&self.program) => {
+                return Err("`program` names one, such as \"python\", or `image` an image".into());
+            }
+            Some(_) if !self.program.is_empty() => {
+                return Err("`program` or `image`, not both".into());
+            }
+            Some(image) if image.name.is_empty() => {
+                return Err("`image` is a file, or the name it was pulled by".into());
+            }
+            _ => {}
         }
         if self.args.iter().any(|a| a.contains('\0')) {
             return Err("`args` holds a zero byte".into());
@@ -382,7 +417,23 @@ impl Sheet {
     }
 
     /// Reads its files, those of a relative path from `folder`.
-    pub fn resolve(mut self, folder: &Path) -> Result<Resolved, String> {
+    ///
+    /// Images pulled are those of the state directory `dir`.
+    pub fn resolve(mut self, folder: &Path, dir: &Dir) -> Result<Resolved, String> {
+        if let Some(image) = &mut self.image {
+            if folder.join(&image.name).is_file() {
+                image.name = whole(folder, &image.name)?;
+            }
+            let digest = image::digest(dir, Path::new(&image.name))
+                .map_err(|e| format!("the image {}: {e}", crate::shown(image.name.as_bytes())))?;
+            if image.pinned.as_ref().is_some_and(|p| *p != digest) {
+                return Err(format!(
+                    "the image {}: it is not the one the sheet says",
+                    crate::shown(image.name.as_bytes())
+                ));
+            }
+            image.pinned = Some(digest);
+        }
         let mut contents = Vec::new();
         let mut left = CONTENTS_MAX;
         for f in &mut self.files {
@@ -475,12 +526,19 @@ impl Resolved {
         let s = &self.sheet;
         let ms = |ns: u64| format!("\"{}ms\"", ns / 1_000_000);
         let args: Vec<_> = s.args.iter().map(|a| quoted(a)).collect();
+        let of = match &s.image {
+            None => format!("program = {}\n", quoted(&s.program)),
+            Some(image) => format!(
+                "image = {}\nimage-digest = {}\n",
+                quoted(&image.name),
+                quoted(image.pinned.as_deref().unwrap_or_default())
+            ),
+        };
         let mut out = format!(
-            "rhizo-cell = 1\nname = {}\npurpose = {}\nprogram = {}\nargs = [{}]\nmemory = {}\n\
+            "rhizo-cell = 1\nname = {}\npurpose = {}\n{of}args = [{}]\nmemory = {}\n\
              cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n",
             quoted(&s.name),
             quoted(&s.purpose),
-            quoted(&s.program),
             args.join(", "),
             s.memory,
             s.cpus / 1000,
@@ -523,7 +581,13 @@ impl Resolved {
         let mut out = format!("cell {}\n", s.name);
         let mut field = |name: &str, text: &str| out += &row(name, text);
         field("code", &self.code());
-        field("program", &s.program);
+        match &s.image {
+            None => field("program", &s.program),
+            Some(image) => {
+                field("image", &foreign(image.name.as_bytes()));
+                field("  digest", image.pinned.as_deref().unwrap_or_default());
+            }
+        }
         for (i, a) in s.args.iter().enumerate() {
             field(
                 if i == 0 { "arguments" } else { "" },
@@ -587,6 +651,13 @@ impl Resolved {
         });
         Run {
             template: s.program,
+            // Who approves the sheet approves its image, by the digest.
+            image: s.image.map(|image| image::run::Image {
+                file: image.name.into(),
+                digest: image.pinned,
+                yes: true,
+                ..image::run::Image::default()
+            }),
             args: s.args,
             files: (files.chain(skills))
                 .map(|(at, held)| (at, FileValue::Read(held)))
@@ -628,7 +699,7 @@ pub fn approved(
         .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
         .map_err(|e| at(e.to_string()))?;
     let folder = file.parent().unwrap_or(Path::new(""));
-    let sheet = (Sheet::parse(&source).and_then(|s| s.resolve(folder))).map_err(at)?;
+    let sheet = (Sheet::parse(&source).and_then(|s| s.resolve(folder, dir))).map_err(at)?;
     let code = sheet.code();
     if check {
         print!("{}", sheet.card());
