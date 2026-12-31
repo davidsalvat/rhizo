@@ -537,15 +537,84 @@ fn a_change_is_an_edge_of_what_else_is_ready_too() {
     assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0);
 }
 
-/// Sockets stay level-triggered.
+/// A connection in one cell, its two ends listed one in each of two `epoll`
+/// instances for both edges: `[(end, instance); 2]`.
+fn connection_with_edges(w: &mut World, port: u16) -> [(u64, u64); 2] {
+    let l = w.tcp_listener(port);
+    let c = w.tcp_connect(port);
+    let s = w.call(ACCEPT4, &[l, 0, 0, O_NONBLOCK]).0 as u64;
+    w.call(FCNTL, &[c, 4, O_NONBLOCK]);
+    let ends = [c, s].map(|end| (end, w.call(EPOLL_CREATE1, &[0]).0 as u64));
+    for (end, ep) in ends {
+        let events = EPOLLIN | EPOLLOUT | EPOLLET;
+        assert_eq!(epoll_ctl(w, ep, 1, end, events), 0);
+    }
+    ends
+}
+
+/// The events of the one entry of `ep`, 0 if it is not reported.
+fn edge(w: &mut World, ep: u64) -> u32 {
+    match w.call(EPOLL_PWAIT, &[ep, OUT, 4, 0, 0]).0 {
+        0 => 0,
+        n => {
+            assert_eq!(n, 1);
+            u32::from_le_bytes(w.peek(OUT, 4).try_into().unwrap())
+        }
+    }
+}
+
+/// An idle connection is reported once, though it can always be written to;
+/// then at each change of its own, with all that is ready (change
+/// `report-socket-edges`).
 #[test]
-fn epoll_reports_a_ready_socket_each_time() {
+fn epoll_reports_an_edge_of_a_socket_once() {
     let mut w = World::new(Arch::Aarch64);
-    let _listener = w.tcp_listener(7000);
-    let c = w.tcp_connect(7000);
+    let [(c, at_c), (s, at_s)] = connection_with_edges(&mut w, 7000);
+    let [(other, at_other), _] = connection_with_edges(&mut w, 7001);
+    for ep in [at_c, at_s, at_other] {
+        assert_eq!([edge(&mut w, ep), edge(&mut w, ep)], [EPOLLOUT, 0]);
+    }
+    for _ in 0..2 {
+        // The second while the first is unread.
+        assert_eq!(w.send(c, b"x"), 1);
+        let both = EPOLLIN | EPOLLOUT;
+        assert_eq!([edge(&mut w, at_s), edge(&mut w, at_s)], [both, 0]);
+    }
+    assert_eq!(edge(&mut w, at_c), 0, "sending is no edge of the sender");
+    assert_eq!(w.recv(s, 1), Ok(b"x".to_vec()));
+    assert_eq!([edge(&mut w, at_s), edge(&mut w, at_c)], [0, 0]);
+    // Room again after a full queue.
+    let full = [b'y'; 256];
+    while w.send(c, &full) > 0 {}
+    assert_eq!(edge(&mut w, at_c), 0, "no room");
+    while w.recv(s, 256).is_ok_and(|data| !data.is_empty()) {}
+    assert_eq!([edge(&mut w, at_c), edge(&mut w, at_c)], [EPOLLOUT, 0]);
+    assert_eq!(edge(&mut w, at_other), 0, "another connection's changes");
+    let _ = edge(&mut w, at_s);
+    assert_eq!(w.call(SHUTDOWN, &[c, 1]).0, 0);
+    let end = EPOLLIN | EPOLLOUT;
+    assert_eq!([edge(&mut w, at_s), edge(&mut w, at_s)], [end, 0]);
+    w.call(CLOSE, &[other]);
+}
+
+/// A socket listed before it connects, and one opened under the numbers of a
+/// closed one, are told of.
+#[test]
+fn epoll_reports_a_new_socket_under_old_numbers() {
+    let mut w = World::new(Arch::Aarch64);
+    let _l = w.tcp_listener(7000);
     let ep = w.call(EPOLL_CREATE1, &[0]).0 as u64;
-    assert_eq!(epoll_ctl(&mut w, ep, 1, c, EPOLLOUT | EPOLLET), 0);
-    assert!(reported(&mut w, ep) && reported(&mut w, ep));
+    let mut last = None;
+    for _ in 0..3 {
+        let c = w.call(SOCKET, &[2, 1, 0]).0 as u64;
+        assert_eq!(*last.get_or_insert(c), c, "the same number");
+        assert_eq!(epoll_ctl(&mut w, ep, 1, c, EPOLLOUT | EPOLLET), 0);
+        let _ = edge(&mut w, ep); // not connected: `EPOLLHUP`
+        w.poke(ADDR, &sin([127, 0, 0, 1], 7000));
+        assert_eq!(w.call(CONNECT, &[c, ADDR, 16]).0, 0);
+        assert_eq!([edge(&mut w, ep), edge(&mut w, ep)], [EPOLLOUT, 0]);
+        w.call(CLOSE, &[c]);
+    }
 }
 
 #[test]

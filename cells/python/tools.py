@@ -20,7 +20,7 @@ import types
 
 RHIZO = "/run/rhizo"
 MESSAGE = 64 << 10  # a channel's longest message
-OUTPUT = 4000  # characters of a snippet's output kept
+OUTPUT = 4000  # characters of a snippet's output kept, half from each end
 READ = 16000  # bytes of a file or a list kept
 SECONDS = 10
 SNIPPET = "<snippet>"
@@ -35,24 +35,32 @@ typing unittest urllib.parse urllib.request uuid xml.etree.ElementTree zipfile z
 
 
 class Printed(io.TextIOBase):
-    """What a snippet prints: its first `OUTPUT` characters."""
+    """What a snippet prints: all of it, or its two ends, where errors and
+    totals are."""
 
-    kept = ""
-    dropped = 0
+    start = rest = ""
+    length = 0
 
     def writable(self):
         return True
 
     def write(self, text):
-        room = OUTPUT - len(self.kept)
-        self.kept += text[:room]
-        self.dropped += max(len(text) - room, 0)
+        self.length += len(text)
+        room = OUTPUT // 2 - len(self.start)
+        self.start += text[:room]
+        self.rest += text[room:]
+        # Not at each line: it copies what it keeps.
+        if len(self.rest) > 4 * OUTPUT:
+            self.rest = self.rest[-OUTPUT // 2 :]
         return len(text)
 
     def take(self):
-        more = f"\n[{self.dropped} more characters dropped]" if self.dropped else ""
-        text = self.kept + more
-        self.kept, self.dropped = "", 0
+        text = self.start + self.rest
+        if self.length > OUTPUT:
+            out = f"\n[{self.length - OUTPUT} characters left out: this is not the whole output]\n"
+            text = self.start + out + self.rest[-OUTPUT // 2 :]
+        self.start = self.rest = ""
+        self.length = 0
         return text
 
 
@@ -208,6 +216,7 @@ def answer(message):
 
 def channel_after(last):
     """The newest channel of the host's, once there is one after `last`."""
+    copy, looks = None, 0
     while True:
         try:
             names = os.listdir(f"{RHIZO}/chan")
@@ -221,7 +230,11 @@ def channel_after(last):
                 if n < newest:
                     os.unlink(f"{RHIZO}/chan/tools-{n}")
             return newest
-        time.sleep(0.02)
+        # Often just after a copy, whose channel is on its way; then seldom.
+        now = generation()
+        looks = looks + 1 if now == copy else 0
+        copy = now
+        time.sleep(0.001 if looks < 50 else 0.02)
 
 
 def settle_in():

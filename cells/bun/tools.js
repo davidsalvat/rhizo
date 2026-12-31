@@ -14,7 +14,7 @@ import { isMainThread, parentPort, Worker } from "node:worker_threads";
 
 const RHIZO = "/run/rhizo";
 const MESSAGE = 64 << 10; // a channel's longest message
-const OUTPUT = 4000; // characters of a snippet's output kept
+const OUTPUT = 4000; // characters of a snippet's output kept, half from each end
 const READ = 16000; // bytes of a file or a list kept
 const SECONDS = 10;
 // The lines of an error's stack that are of this file, not of the snippet.
@@ -22,20 +22,38 @@ const OURS = /\n +at (?:runInContext |[^\n]*\/tools\.js:)[^\n]*/g;
 
 // ---- The thread that runs snippets
 
-/** What a snippet prints: its first `OUTPUT` characters. */
+/** What a snippet prints: all of it, or its two ends, where errors and totals
+ * are. A character outside the Basic Multilingual Plane counts as two. */
 class Printed {
-  kept = "";
-  dropped = 0;
+  start = "";
+  rest = "";
+  length = 0;
   add(text) {
-    const room = OUTPUT - this.kept.length;
-    this.kept += text.slice(0, room);
-    this.dropped += Math.max(text.length - room, 0);
+    this.length += text.length;
+    const room = OUTPUT / 2 - this.start.length;
+    this.start += text.slice(0, room);
+    this.rest += text.slice(room);
+    // Not at each line: it copies what it keeps.
+    if (this.rest.length > 4 * OUTPUT) this.rest = this.rest.slice(-OUTPUT / 2);
+  }
+  /** Puts `text` before what was printed so far. */
+  addFirst(text) {
+    const { start, rest, length } = this;
+    this.take();
+    this.add(text + start + rest);
+    this.length = text.length + length;
   }
   take() {
-    const more = this.dropped ? `\n[${this.dropped} more characters dropped]` : "";
-    const text = this.kept + more;
-    this.kept = "";
-    this.dropped = 0;
+    let text = this.start + this.rest;
+    if (this.length > OUTPUT) {
+      // Without the half of a character that a cut leaves.
+      const start = this.start.replace(/[\uD800-\uDBFF]$/, "");
+      const end = this.rest.slice(-OUTPUT / 2).replace(/^[\uDC00-\uDFFF]/, "");
+      const out = this.length - start.length - end.length;
+      text = `${start}\n[${out} characters left out: this is not the whole output]\n${end}`;
+    }
+    this.start = this.rest = "";
+    this.length = 0;
     return text;
   }
 }
@@ -119,9 +137,8 @@ function runSnippets() {
         printed.add(`[stopped after ${seconds} seconds; variables and files are kept]`);
       } else {
         // First, as whoever reads the answer tells by it that it failed.
-        const before = printed.take();
-        printed.add(`error: ${inspect(e).replace(OURS, "")}\n`);
-        if (before) printed.add(`Printed before that:\n${before}`);
+        const before = printed.length ? "Printed before that:\n" : "";
+        printed.addFirst(`error: ${inspect(e).replace(OURS, "")}\n${before}`);
       }
     }
     return printed.take() || "(no output)";
@@ -242,8 +259,9 @@ export async function answer(message) {
 }
 
 /** The newest channel of the host's, once there is one after `last`. */
-async function channelAfter(last) {
-  for (;;) {
+export async function channelAfter(last) {
+  let looks = 0;
+  for (let seen; ; ) {
     let names = [];
     try {
       names = fs.readdirSync(`${RHIZO}/chan`);
@@ -255,7 +273,11 @@ async function channelAfter(last) {
       for (const n of numbers) if (n && n < newest) fs.unlinkSync(`${RHIZO}/chan/tools-${n}`);
       return newest;
     }
-    await Bun.sleep(20);
+    // Often just after a copy, whose channel is on its way; then seldom.
+    const now = generation();
+    looks = now === seen ? looks + 1 : 0;
+    seen = now;
+    await Bun.sleep(looks < 50 ? 1 : 20);
   }
 }
 

@@ -785,3 +785,29 @@ fn an_edge_goes_to_one() {
     assert_ne!(woken(&mut m), Woken::default(), "it looks again");
     assert_eq!(second.borrow_mut().call(EPOLL_WAIT, wait).1, 1);
 }
+
+/// So does a socket's, of two processes on one network: one that is only
+/// connected is reported once, and again when its peer sends.
+#[test]
+fn a_sockets_edge_goes_to_one() {
+    const IN: u32 = 1;
+    const OUT: u32 = 4;
+    const EDGE: u32 = 1 << 31;
+    const SOCKET: u64 = 8;
+    let wait = [LIST, BUFFER, 8, 0, 0, 0];
+    let (mut m, mut other) = two(false);
+    assert_eq!(m.call(SOCKETPAIR, [1, 1, 0, DATA, 0, 0]).1, 0);
+    list(&mut m, SOCKET, IN | OUT | EDGE, 7);
+    assert_eq!(m.call(EPOLL_WAIT, wait).1, 1);
+    assert_eq!(m.get(4), OUT.to_le_bytes());
+    assert_eq!(m.call(EPOLL_WAIT, wait).1, 0, "nothing happens");
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(other.call(EPOLL_WAIT, wait).1, 0, "the other had it");
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(m.call(WRITE, [SOCKET + 1, BUFFER, 5, 0, 0, 0]).1, 5);
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(other.call(EPOLL_WAIT, wait).1, 1, "a new edge");
+    assert_eq!(other.get(4), (IN | OUT).to_le_bytes());
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(m.call(EPOLL_WAIT, wait).1, 0);
+}
