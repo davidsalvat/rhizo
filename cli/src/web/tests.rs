@@ -807,6 +807,13 @@ fn a_hostile_cell_only_shows_text() {
             "```figure\n{\"type\":\"options\",\"title\":\"a\",\"items\":[{\"name\":\"[a](b)\",\"good\":\"c\",\"best\":true}]}\n```",
             "<script>alert(20)</script>".into(),
         ),
+        (
+            format!(
+                "```mermaid\nflowchart TD\nA[<img src={evil}/n>] -->|<script>alert(21)</script>| B\nclick A \"javascript:alert(22)\"\nstyle A fill:url({evil}/o)\n```"
+            ),
+            "```mermaid\nflowchart TD\nA[a] -->|b| B\n```",
+            "<script>alert(21)</script>".into(),
+        ),
     ];
     let board = Arc::new(Board::default());
     let now = Instant::now();

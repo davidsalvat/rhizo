@@ -1299,7 +1299,7 @@ fn a_model_gets_the_instructions_for_its_name() {
     let (_, seen) = talk_on_page("one\n", vec![vec![say(r#""x""#)]]);
     let (_, plain) = talk_raw("one\n", TOOLS, vec![vec![say(r#""x""#)]]);
     let more = seen[0][0].len() - plain[0][0].len();
-    assert!(more <= 7 << 8, "a page adds {more} bytes");
+    assert!(more <= 8 << 8, "a page adds {more} bytes");
 }
 
 /// The model is told what each skill is for, and gets the instructions when
@@ -1846,7 +1846,12 @@ fn a_page_asks_for_more_than_a_terminal() {
     let (out, seen) = talk_on_page(input, script());
     assert!(out.contains("It is 5.\n\x1eexplain How\n\x1ereply Now 6\n"));
     let last = String::from_utf8_lossy(&seen[0][2]);
-    assert!(last.contains("```chart") && last.contains("```figure") && last.contains("[reply]"));
+    assert!(
+        last.contains("```chart")
+            && last.contains("```figure")
+            && last.contains("```mermaid")
+            && last.contains("[reply]")
+    );
     assert!(last.contains(r#""It is 5.""#), "{last}");
     assert!(!last.contains("Now 6"));
     // Of a quick message, and of no other.

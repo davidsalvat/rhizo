@@ -1,5 +1,6 @@
 import { memo, type ReactNode } from "react";
 import { Charted, Drawing } from "./chart.tsx";
+import { Diagrammed } from "./diagram.tsx";
 import { Figured } from "./figure.tsx";
 import { Drawn, Formula } from "./formula.tsx";
 import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
@@ -32,6 +33,9 @@ function show(parts: Inline[]): ReactNode[] {
     );
   });
 }
+
+/** The blocks that are drawn. */
+const DRAWN = ["chart", "figure", "mermaid"];
 
 const say = (text: string) => show(inline(text));
 
@@ -69,13 +73,11 @@ function Part({ block, deep, going }: Shown) {
       );
     case "code": {
       const code = <pre className={CODE}>{block.text}</pre>;
-      if (block.of !== "chart" && block.of !== "figure") return code;
+      if (!DRAWN.includes(block.of)) return code;
       if (block.open && going) return <Drawing />;
-      return block.of === "chart" ? (
-        <Charted text={block.text} otherwise={code} />
-      ) : (
-        <Figured text={block.text} otherwise={code} say={say} />
-      );
+      if (block.of === "chart") return <Charted text={block.text} otherwise={code} />;
+      if (block.of === "figure") return <Figured text={block.text} otherwise={code} say={say} />;
+      return <Diagrammed text={block.text} otherwise={code} />;
     }
     case "math":
       return <Formula tex={block.tex} display source={block.source} />;

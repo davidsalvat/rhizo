@@ -479,6 +479,40 @@ test("figures are drawn, one for each thing to explain", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a diagram is drawn, and turns where it has no room", async () => {
+  await using at = await open("conversation", { viewport: { width: 1000, height: 800 } });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const mermaid = (n: number, text: string) =>
+    pretend.tell({ said: { task: 1, n, kind: "text", text: `\n\`\`\`mermaid\n${text}\n\`\`\`` } });
+  mermaid(
+    1001,
+    "flowchart LR\nA[<b>One</b>] -->|then| B[A second step] --> C[The third] --> D[Last]",
+  );
+  const drawn = log(page).getByRole("img", {
+    name: "Diagram. <b>One</b> to A second step: then. A second step to The third. The third to Last",
+  });
+  const across = (await drawn.boundingBox())!;
+  expect(across.width).toBeGreaterThan(across.height);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect
+    .poll(async () => {
+      const { width, height } = (await drawn.boundingBox())!;
+      return width < height;
+    })
+    .toBe(true);
+  mermaid(1002, "sequenceDiagram\nYou->>Page: A message\nPage-->>You: Its answer");
+  await log(page)
+    .getByRole("img", { name: "Sequence. You to Page: A message. Page to You: Its answer" })
+    .waitFor();
+  // What is not read is its code.
+  mermaid(1003, "gantt\ntitle A plan");
+  await log(page).getByText("title A plan").waitFor();
+  expect(await log(page).locator("b").count()).toBe(0);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;

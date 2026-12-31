@@ -56,6 +56,13 @@ messages, notes). Models know this language by heart, and a form of our own
 would be written worse by small ones. The page reads that part, lays it out in
 layers and draws it. Bounds: 60 nodes, 120 arrows, 16 KiB. `click`, `style`, `%%{init}`
 and links are read past and do nothing. What is outside the part is shown as code.
+
+A group is laid out by itself and then takes its place as one box, so nothing
+of another is within it. An arrow that leaves a group has a way of its own out of
+it: drawn behind a box it would seem to come from there. An arrow to its own node
+is a line of that node's text. From left to right is turned from the top down
+where it would be too wide; `RL` and `BT` are drawn as `LR` and `TB`, with the
+arrows as they are.
 Of what Mermaid's own code does nothing is copied.
 
 ## D5. Figures
