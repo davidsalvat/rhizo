@@ -68,8 +68,9 @@ holds the last line until it ends; now it also gives what came of it, once its
 start says what it is: at its first character, unless that is a space or the
 mark. No character is given in parts.
 
-To the browsers, a line that goes on is `{"task", "n", "at", "add"}`: the text
-that follows the first `at` of line `n`, counted as the browser does (UTF-16).
+To the browsers, a line that goes on is
+`{"more": {"task", "n", "at", "text"}}`: the text that follows the first `at` of
+line `n`, counted as the browser does (UTF-16).
 One that has more already, because it asked for the task meanwhile, takes only
 what it lacks. Sending the line again each time would grow with its square.
 
@@ -121,7 +122,7 @@ Nothing new opens; each stretch has its bound, and three change:
 | Gate to the agent | the same 1 MiB, counted by the agent too |
 | Cell to the host | as today: 1 MiB kept, 2 MiB waiting in the kernel, and the cell pays the time |
 | A line in `rhizo web` | as today: 64 KiB, and it goes on as another |
-| A task in `rhizo web` | as today: 1 MiB and in the page 256 KiB, a piece counting 64 bytes more than its text. **Thinking of answers that ended is dropped first**, so it never pushes out what was said |
+| A task in `rhizo web` | as today: 1 MiB and in the page 256 KiB, a line counting 64 bytes more than its text. **Thinking is dropped first, the oldest before**, so it never pushes out what was said |
 | Changes for slow browsers | as today: 4 MiB |
 
 A piece is a change, as a line is. What the kernel sends of a cell at once makes
@@ -157,9 +158,17 @@ beside other work, so times are longer than on a user's machine.
 | Words 5 ms apart | one by one, 5.1 ms apart; 8.1 ms |
 
 A model that writes 50 words a second leaves 20 ms between two. So the cell adds
-nothing that is seen, and nothing needs to be gathered on the way. What it costs
-from the model's server to the page, gate and agent included, is measured by
-task 1.3 and said here.
+nothing that is seen, and nothing needs to be gathered on the way.
+
+From the model's server to the reader, the agent included and the gate not yet,
+on the same machine (task 1.3): 1000 words, each seen by itself.
+
+| How late a word is | Middle | 99th in a hundred | Longest |
+|---|---|---|---|
+| Words 20 ms apart, `rhizo chat` | 0.7 ms | 3.0 ms | 5.9 ms |
+| Words 20 ms apart, events of `rhizo web` | 0.9 ms | 2.5 ms | 4.8 ms |
+| Words 5 ms apart, `rhizo chat` | 0.5 ms | 1.4 ms | 3.8 ms |
+| Words 5 ms apart, events of `rhizo web` | 0.6 ms | 1.0 ms | 4.5 ms |
 
 ## Considered
 

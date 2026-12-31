@@ -4,7 +4,9 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "idle" | "ended";
+  state: "working" | "idle" | "unstarted" | "ended";
+  /** Why its agent did not start, while none has. */
+  why?: string;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -13,13 +15,48 @@ export type Task = {
   cut: boolean;
   /** Its agent is known to have no tools. */
   bare: boolean;
+  /** It is a cell made from a sheet: it prints, and nothing is written to it. */
+  made?: boolean;
+};
+
+/** What a cell is made from, as its form has it: empty is left out. */
+export type Sheet = {
+  name: string;
+  purpose: string;
+  program: string;
+  image: string;
+  args: string[];
+  memory: string;
+  cpus: string;
+  "cpu-time": string;
+  ends: string;
+  network: string;
+  files: { from: string; at: string }[];
+  skills: string[];
+};
+
+/** What the server read in a sheet: all that its cell gets. */
+export type Card = {
+  name: string;
+  /** What an approval names. */
+  code: string;
+  rows: [string, string][];
+  outside: { what: string; asks: string; allowed: string }[];
+  asked: boolean;
+};
+
+export type Choices = {
+  images: string[];
+  skills: { name: string; description: string; asks: string }[];
+  groups: string[];
 };
 
 /** Something said in a task. Numbers go up in the order things were said. */
 export type Said = {
   task: number;
   n: number;
-  kind: "waiting" | "you" | "unsent" | "text" | "tool" | "args" | "result" | "turn" | "end";
+  kind:
+    "waiting" | "you" | "unsent" | "thought" | "text" | "tool" | "args" | "result" | "turn" | "end";
   text: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
@@ -29,10 +66,21 @@ export type Said = {
   total_ns?: number;
   model_ns?: number;
   agent_ns?: number;
+  /** How long after its message a thought came that begins the thinking, or
+   * what ends it. */
+  at_ms?: number;
 };
 
+/** What goes on line `n` of a task, after the first `at` of its text. */
+export type More = { task: number; n: number; at: number; text: string };
+
 /** A line of `GET /events`: how all stands, first, then each change. */
-export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said: Said };
+export type Event =
+  | { tasks: Task[]; fresh: boolean }
+  | { task: Task }
+  | { gone: number }
+  | { said: Said }
+  | { more: More };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
@@ -83,6 +131,31 @@ export class Server {
   /** Sends a message to a task: the message's number. */
   async say(task: number, text: string): Promise<number> {
     return (await this.do<{ n: number }>({ do: "say", task, text })).n;
+  }
+
+  /** What the form of a cell offers. */
+  choices(): Promise<Choices> {
+    return this.do({ do: "choices" });
+  }
+
+  /** The card of `sheet`: nothing is made. */
+  card(sheet: Sheet, group: string): Promise<Card> {
+    return this.do({ do: "sheet", sheet, group });
+  }
+
+  /** Makes the cell whose card has `code`: the number of its task. */
+  async make(sheet: Sheet, group: string, code: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
+  }
+
+  /** Tries again to start the agent of a task. */
+  async startAgain(task: number): Promise<void> {
+    await this.do({ do: "start", task });
+  }
+
+  /** Ends the agent of a task, and forgets all that was said in it. */
+  async delete(task: number): Promise<void> {
+    await this.do({ do: "delete", task });
   }
 
   /** What was said in a task. */

@@ -42,4 +42,4 @@ reason the proposal gives; the pull request shows both results.
 
 ## 5. After this change
 
-- [ ] 5.1 A change of its own, with its own design: a suspended cell's snapshot keeps the file blocks themselves, encoded only when it is exported. Since `resume-files-once` a resume is refused when memory lacks the room to hold file data encoded and decoded at once, although the cell's limit covers that data once: the limit promised room that is not there when the cell comes back
+- [x] 5.1 A change of its own, with its own design (proposed as `keep-file-blocks-in-snapshots`, whose tasks do the work): a suspended cell's snapshot keeps the file blocks themselves, encoded only when it is exported. Since `resume-files-once` a resume is refused when memory lacks the room to hold file data encoded and decoded at once, although the cell's limit covers that data once: the limit promised room that is not there when the cell comes back

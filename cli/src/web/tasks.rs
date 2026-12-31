@@ -3,8 +3,8 @@
 //! It is told what the kernel says and what is asked, and says which message
 //! to give to which cell: it speaks to nobody itself.
 
-use crate::chat::session::{Event, Heard};
-use crate::{describe, shown_lines};
+use crate::chat::session::{Event, Heard, MAX_LINE};
+use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -21,6 +21,8 @@ const MAX_SAID: usize = 64 << 20;
 const MAX_CHANGES: usize = 4 << 20;
 /// What a line kept takes besides its text.
 const LINE: usize = 64;
+/// The kind of a line of what a model thought before its answer.
+const THOUGHT: &str = "thought";
 
 /// A message for a task's cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,19 @@ pub struct Give {
     /// The message's number, as the browsers know it.
     pub n: u64,
     pub text: String,
+}
+
+/// What gives memory for one more agent, for who has the page.
+pub const DELETE: &str = "Delete a task you no longer need";
+
+/// What a message that was written leads to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Then {
+    /// It waits.
+    Wait,
+    Give(Give),
+    /// An agent is to be started for its task.
+    Start,
 }
 
 /// What the agent's lines are part of. It prints a tool's call as `  [tool]
@@ -72,6 +87,36 @@ impl Part {
     }
 }
 
+/// A line of what was said.
+struct Line {
+    n: u64,
+    kind: &'static str,
+    text: String,
+    /// What the browsers get besides.
+    more: Value,
+}
+
+impl Line {
+    /// The line as the browsers get it.
+    fn told(&self, task: u32) -> Value {
+        let mut line = message(task, self.n, self.kind, &self.text);
+        if let (Value::Object(line), Value::Object(more)) = (&mut line, &self.more) {
+            line.extend(more.clone());
+        }
+        line
+    }
+}
+
+/// The line that a cell is printing.
+#[derive(Clone, Copy)]
+struct Going {
+    n: u64,
+    kind: &'static str,
+    len: usize,
+    /// Its length as browsers count it, in UTF-16.
+    units: usize,
+}
+
 struct Task {
     id: u32,
     name: String,
@@ -79,16 +124,24 @@ struct Task {
     cell: Option<u32>,
     /// Its agent is known to have no tools.
     bare: bool,
+    /// It was made from a sheet: it only prints, and nobody writes to it.
+    made: bool,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
     busy: Option<Instant>,
+    /// Why its agent did not start: its messages wait until one does.
+    unstarted: Option<String>,
     ended: bool,
     heard: Heard,
     part: Part,
-    /// What was said, each line as the browsers get it, by number.
-    said: VecDeque<(u64, String)>,
-    /// What `said` takes.
+    going: Option<Going>,
+    /// The last line was a thought.
+    thinking: bool,
+    /// What was said, and apart from it what was thought, by number.
+    said: VecDeque<Line>,
+    thoughts: VecDeque<Line>,
+    /// What both take.
     size: usize,
     /// The first of `said` was dropped.
     cut: bool,
@@ -102,11 +155,12 @@ impl Task {
     fn summary(&self, now: Instant) -> Value {
         let state = match (self.ended, self.busy) {
             (true, _) => "ended",
+            _ if self.unstarted.is_some() => "unstarted",
             (_, Some(_)) => "working",
             _ => "idle",
         };
         let busy = self.busy.map(|since| now.duration_since(since));
-        json!({
+        let mut summary = json!({
             "id": self.id,
             "name": self.name,
             "state": state,
@@ -114,7 +168,14 @@ impl Task {
             "answer": self.answer,
             "cut": self.cut,
             "bare": self.bare,
-        })
+        });
+        if self.made {
+            summary["made"] = json!(true);
+        }
+        if let Some(why) = &self.unstarted {
+            summary["why"] = why.as_str().into();
+        }
+        summary
     }
 }
 
@@ -128,6 +189,8 @@ pub struct Tasks {
     /// Whether the page may start agents.
     pub fresh: bool,
     tasks: Vec<Task>,
+    /// The number of the last task: none has that of one that was deleted.
+    last_task: u32,
     /// The number of the last line said, or message that waits.
     last: u64,
     /// What all of `said` takes.
@@ -154,22 +217,47 @@ impl Tasks {
         self.open(&format!("Cell {cell}"), Some(cell), now)
     }
 
+    /// A task on a cell being made from the sheet `name`.
+    pub fn make(&mut self, name: &str, now: Instant) -> Result<u32, String> {
+        let id = self.open(name, None, now)?;
+        self.at(id).made = true;
+        self.tell(id, now);
+        Ok(id)
+    }
+
+    /// The cell of task `id` was made: it is `cell`, and prints when it does.
+    /// Whether there is still such a task.
+    pub fn is_made(&mut self, id: u32, cell: u32, now: Instant) -> bool {
+        let Some(task) = self.find(id) else {
+            return false;
+        };
+        (task.cell, task.starting, task.busy) = (Some(cell), false, None);
+        self.tell(id, now);
+        true
+    }
+
     fn open(&mut self, name: &str, cell: Option<u32>, now: Instant) -> Result<u32, String> {
         if self.tasks.len() == MAX_TASKS {
-            return Err(format!("there are {MAX_TASKS} tasks already"));
+            return Err(format!("there are {MAX_TASKS} tasks already: delete one"));
         }
-        let id = self.tasks.len() as u32 + 1;
+        self.last_task += 1;
+        let id = self.last_task;
         self.tasks.push(Task {
             id,
             name: shown_lines(name.as_bytes()),
             cell,
             bare: false,
+            made: false,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
+            unstarted: None,
             ended: false,
             heard: Heard::default(),
             part: Part::default(),
+            going: None,
+            thinking: false,
             said: VecDeque::new(),
+            thoughts: VecDeque::new(),
             size: 0,
             cut: false,
             answer: 0,
@@ -179,38 +267,74 @@ impl Tasks {
         Ok(id)
     }
 
-    /// The agent of task `id` runs in `cell`, and has no tools if `bare`.
-    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) {
-        let task = self.at(id);
+    /// The agent of task `id` runs in `cell`, and has no tools if `bare`;
+    /// whether there is still such a task.
+    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) -> bool {
+        let Some(task) = self.find(id) else {
+            return false;
+        };
         task.cell = Some(cell);
         task.bare = bare;
         if bare {
             self.tell(id, now);
         }
+        true
     }
 
-    /// Somebody writes `text` in task `id`: the message's number, and the
-    /// message to give now unless it waits.
-    pub fn say(
-        &mut self,
-        id: u32,
-        text: &str,
-        now: Instant,
-    ) -> Result<(u64, Option<Give>), String> {
+    /// Somebody wants the agent of task `id` tried again; whether it is to be
+    /// started now.
+    pub fn start(&mut self, id: u32, now: Instant) -> bool {
+        let Some(task) = self.find(id) else {
+            return false;
+        };
+        let again = task.unstarted.take().is_some();
+        if again {
+            task.starting = true;
+            task.busy = Some(now);
+            self.tell(id, now);
+        }
+        again
+    }
+
+    /// The cell of task `id`, which [`delete`](Self::delete) is told of once
+    /// it ended.
+    pub fn cell(&mut self, id: u32) -> Option<u32> {
+        self.find(id)?.cell
+    }
+
+    /// Forgets task `id`, and all that was said in it.
+    pub fn delete(&mut self, id: u32) {
+        let Some(at) = self.tasks.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.size -= self.tasks.remove(at).size;
+        self.change(&json!({ "gone": id }));
+    }
+
+    /// Somebody writes `text` in task `id`: the message's number, and what is
+    /// to be done now.
+    pub fn say(&mut self, id: u32, text: &str, now: Instant) -> Result<(u64, Then), String> {
         let text = checked(text)?;
-        let task = self.at(id);
+        let Some(task) = self.find(id) else {
+            return Err("it was deleted".into());
+        };
         if task.ended {
             return Err("its agent has ended".into());
+        }
+        if task.made {
+            return Err("it is no agent: nothing reads what is written to it".into());
         }
         if task.waiting.len() == MAX_WAITING {
             return Err(format!("{MAX_WAITING} messages wait already"));
         }
         let idle = task.busy.is_none();
         let n = self.wait(id, text);
-        Ok(match idle {
-            true => (n, self.next(id, now)),
-            false => (n, None),
-        })
+        let then = match idle {
+            _ if self.start(id, now) => Then::Start,
+            true => self.next(id, now).map_or(Then::Wait, Then::Give),
+            false => Then::Wait,
+        };
+        Ok((n, then))
     }
 
     /// Adds `text` to what waits on task `id`.
@@ -249,7 +373,7 @@ impl Tasks {
     /// The kernel did not take `give`: it comes back to who wrote it, and the
     /// next message is to be given.
     pub fn refused(&mut self, give: &Give, why: &str, now: Instant) -> Option<Give> {
-        self.at(give.task).heard.asked.remove(&give.cell);
+        self.find(give.task)?.heard.asked.remove(&give.cell);
         self.unsent(give.task, give.n, &give.text, why, now);
         match self.at(give.task).ended {
             true => None,
@@ -265,17 +389,15 @@ impl Tasks {
     /// Takes what the kernel says of the cell of task `id`: the message to
     /// give it next, if its turn ended and one waits.
     pub fn hear(&mut self, id: u32, message: Message, now: Instant) -> Option<Give> {
-        if let Err(why) = self.at(id).heard.hear(message, now) {
+        if let Err(why) = self.find(id)?.heard.hear(message, now) {
             self.ended(id, &why, now);
         }
         let mut free = false;
         while let Some(event) = self.at(id).heard.events.pop_front() {
             match event {
-                Event::Line { text, .. } => {
-                    if let Some((kind, text)) = self.at(id).part.of(&text) {
-                        self.add(id, kind, text, json!({}), now);
-                    }
-                }
+                Event::Said {
+                    thought, text, end, ..
+                } => self.printed(id, thought, &text, end, now),
                 // Any cell can print this line again: it says nothing then.
                 Event::Ready { .. } => {
                     free |= std::mem::take(&mut self.at(id).starting);
@@ -299,9 +421,86 @@ impl Tasks {
         }
     }
 
-    /// The agent of task `id` is no more: what waited comes back.
-    pub fn ended(&mut self, id: u32, why: &str, now: Instant) {
+    /// The cell of task `id` printed `text`, which goes on its line if that
+    /// did not end.
+    fn printed(&mut self, id: u32, thought: bool, text: &str, end: bool, now: Instant) {
         let task = self.at(id);
+        let (kind, text) = match (&task.going, thought) {
+            (Some(going), _) => (going.kind, text),
+            (None, true) => {
+                task.part = Part::Text;
+                (THOUGHT, text)
+            }
+            (None, false) => match task.part.of(text) {
+                Some(is) => is,
+                None => return,
+            },
+        };
+        let text = shown(text.as_bytes());
+        let mut rest = &text[..];
+        loop {
+            let going = self.at(id).going;
+            let room = MAX_LINE - going.map_or(0, |g| g.len);
+            let (fits, later) = rest.split_at(rest.floor_char_boundary(room));
+            match going {
+                Some(going) => self.grow(id, going, fits, now),
+                None => {
+                    let n = self.add(id, kind, fits, json!({}), now);
+                    self.at(id).going = Some(Going {
+                        n,
+                        kind,
+                        len: fits.len(),
+                        units: fits.encode_utf16().count(),
+                    });
+                }
+            }
+            if end || !later.is_empty() {
+                self.at(id).going = None;
+            }
+            if later.is_empty() {
+                return;
+            }
+            rest = later;
+        }
+    }
+
+    /// `text` goes on line `going` of task `id`.
+    fn grow(&mut self, id: u32, going: Going, text: &str, now: Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let Going { n, kind, .. } = going;
+        self.change(&json!({ "more": { "task": id, "n": n, "at": going.units, "text": text } }));
+        let task = self.at(id);
+        task.going = Some(Going {
+            len: going.len + text.len(),
+            units: going.units + text.encode_utf16().count(),
+            ..going
+        });
+        let lines = match kind {
+            THOUGHT => &mut task.thoughts,
+            _ => &mut task.said,
+        };
+        // It may have been dropped already.
+        let Some(line) = lines.iter_mut().rfind(|l| l.n == n) else {
+            return;
+        };
+        line.text += text;
+        task.size += text.len();
+        self.size += text.len();
+        self.fit(id, now);
+    }
+
+    /// The agent of task `id` is no more: what waited comes back. If it never
+    /// was, that goes on waiting for one; a cell that was not made is over.
+    pub fn ended(&mut self, id: u32, why: &str, now: Instant) {
+        let Some(task) = self.find(id) else { return };
+        if task.cell.is_none() && !task.made {
+            task.starting = false;
+            task.busy = None;
+            task.unstarted = Some(shown_lines(why.as_bytes()));
+            return self.tell(id, now);
+        }
         if std::mem::replace(&mut task.ended, true) {
             return;
         }
@@ -315,48 +514,80 @@ impl Tasks {
 
     /// Whether there is a task `id`.
     pub fn has(&self, id: u32) -> bool {
-        (1..=self.tasks.len() as u32).contains(&id)
+        self.tasks.iter().any(|t| t.id == id)
     }
 
-    /// Task `id`, which [`has`](Self::has) found or this made.
+    fn find(&mut self, id: u32) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Task `id`, which was found or made before.
     fn at(&mut self, id: u32) -> &mut Task {
-        &mut self.tasks[id as usize - 1]
+        self.find(id).expect("tasks are not deleted halfway")
     }
 
     /// Adds a line to what was said in task `id`, dropping the oldest where
     /// there is no room; its number.
-    fn add(&mut self, id: u32, kind: &str, text: &str, more: Value, now: Instant) -> u64 {
+    fn add(
+        &mut self,
+        id: u32,
+        kind: &'static str,
+        text: &str,
+        mut more: Value,
+        now: Instant,
+    ) -> u64 {
         self.last += 1;
         let n = self.last;
-        let mut line = message(id, n, kind, text);
-        if let (Value::Object(line), Value::Object(more)) = (&mut line, more) {
-            line.extend(more);
-        }
-        let text = line.to_string();
-        self.change(&json!({ "said": line }));
-        let size = text.len() + LINE;
-        self.size += size;
         let task = self.at(id);
+        // When its thinking began, and when it was over.
+        let thinking = std::mem::replace(&mut task.thinking, kind == THOUGHT);
+        if let (true, Some(since)) = (thinking != task.thinking, task.busy) {
+            more["at_ms"] = (now.duration_since(since).as_millis() as u64).into();
+        }
+        let text = shown_lines(text.as_bytes());
+        let size = text.len() + LINE;
+        let line = Line {
+            n,
+            kind,
+            text,
+            more,
+        };
+        let told = line.told(id);
         task.size += size;
-        task.said.push_back((n, text));
+        match kind {
+            THOUGHT => task.thoughts.push_back(line),
+            _ => task.said.push_back(line),
+        }
+        self.size += size;
+        self.change(&json!({ "said": told }));
+        self.fit(id, now);
+        n
+    }
+
+    /// Drops the oldest until task `id`, and all of them, have their room.
+    fn fit(&mut self, id: u32, now: Instant) {
         while self.at(id).size > MAX_TASK {
             self.drop_first(id, now);
         }
         while self.size > MAX_SAID {
-            let first = |t: &&Task| t.said.front().map_or(u64::MAX, |(n, _)| *n);
+            let front = |lines: &VecDeque<Line>| lines.front().map_or(u64::MAX, |l| l.n);
+            let first = |t: &&Task| front(&t.said).min(front(&t.thoughts));
             let Some(oldest) = self.tasks.iter().min_by_key(first).map(|t| t.id) else {
                 break;
             };
             self.drop_first(oldest, now);
         }
-        n
     }
 
+    /// Drops the oldest thought of task `id`, or without one the first thing
+    /// said.
     fn drop_first(&mut self, id: u32, now: Instant) {
         let task = self.at(id);
-        let size = task.said.pop_front().map_or(0, |(_, t)| t.len() + LINE);
+        let thought = task.thoughts.pop_front();
+        let first = thought.is_none() && !std::mem::replace(&mut task.cut, true);
+        let line = thought.or_else(|| task.said.pop_front());
+        let size = line.map_or(0, |l| l.text.len() + LINE);
         task.size -= size;
-        let first = !std::mem::replace(&mut task.cut, true);
         self.size -= size;
         if first {
             self.tell(id, now);
@@ -383,12 +614,14 @@ impl Tasks {
     }
 
     /// The conversation of task `id`, for a browser that opens it.
-    pub fn conversation(&self, id: u32) -> String {
-        let task = &self.tasks[id as usize - 1];
+    pub fn conversation(&self, id: u32) -> Option<String> {
+        let task = self.tasks.iter().find(|t| t.id == id)?;
         let waiting = |(n, text): &(u64, String)| message(id, *n, "waiting", text).to_string();
-        let said = task.said.iter().map(|(_, line)| line.clone());
+        let mut said: Vec<&Line> = task.said.iter().chain(&task.thoughts).collect();
+        said.sort_by_key(|line| line.n);
+        let said = said.into_iter().map(|line| line.told(id).to_string());
         let all: Vec<String> = said.chain(task.waiting.iter().map(waiting)).collect();
-        format!("{{\"said\":[{}]}}", all.join(","))
+        Some(format!("{{\"said\":[{}]}}", all.join(",")))
     }
 
     /// All the tasks, and how many changes there were up to them.
@@ -427,6 +660,7 @@ fn checked(text: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::session::Unstarted;
     use rhizo_control::State;
     use std::time::Duration;
 
@@ -440,7 +674,7 @@ mod tests {
 
     /// The kind and the text of all that a browser shows of task `id`.
     fn shown(tasks: &Tasks, id: u32) -> Vec<(String, String)> {
-        let whole: Value = serde_json::from_str(&tasks.conversation(id)).unwrap();
+        let whole: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
         let text = |v: &Value| v.as_str().unwrap().to_string();
         let said = whole["said"].as_array().unwrap().iter();
         said.map(|s| (text(&s["kind"]), text(&s["text"]))).collect()
@@ -452,6 +686,13 @@ mod tests {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    fn given(then: Then) -> Give {
+        match then {
+            Then::Give(give) => give,
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A task that is idle, on cell 7.
@@ -467,14 +708,14 @@ mod tests {
     fn messages_wait_for_their_turn() {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
-        assert_eq!(tasks.say(id, "second", now).unwrap().1, None);
+        assert_eq!(tasks.say(id, "second", now).unwrap().1, Then::Wait);
         tasks.started(id, 7, false, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
         // The agent's words for the start and for a turn are not lines.
         assert_eq!(tasks.hear(id, output(7, READY), now), None);
-        assert_eq!(tasks.say(id, "third", now).unwrap().1, None);
+        assert_eq!(tasks.say(id, "third", now).unwrap().1, Then::Wait);
         let give = tasks.hear(id, output(7, &format!("one\n{TURN}")), now);
         assert_eq!(give.unwrap().text, "second");
         let give = tasks.hear(id, output(7, TURN), now);
@@ -490,15 +731,15 @@ mod tests {
             kinds,
             ["text", "you", "text", "turn", "you", "turn", "you", "turn"]
         );
-        assert!(tasks.say(id, "fourth", now).unwrap().1.is_some());
+        given(tasks.say(id, "fourth", now).unwrap().1);
     }
 
     #[test]
     fn waiting_messages_are_bounded() {
         let (mut tasks, id, now) = joined();
-        assert!(tasks.say(id, "works", now).unwrap().1.is_some());
+        given(tasks.say(id, "works", now).unwrap().1);
         for _ in 0..MAX_WAITING {
-            assert!(tasks.say(id, "waits", now).unwrap().1.is_none());
+            assert_eq!(tasks.say(id, "waits", now).unwrap().1, Then::Wait);
         }
         assert!(tasks.say(id, "too many", now).is_err());
         assert!(tasks.say(id, " \n ", now).is_err(), "empty");
@@ -557,7 +798,7 @@ mod tests {
     #[test]
     fn a_refused_message_comes_back() {
         let (mut tasks, id, now) = joined();
-        let give = tasks.say(id, "first", now).unwrap().1.unwrap();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
         tasks.say(id, "second", now).unwrap();
         let next = tasks.refused(&give, "no such cell", now).unwrap();
         assert_eq!(next.text, "second");
@@ -574,7 +815,7 @@ mod tests {
     #[test]
     fn what_waits_comes_back_when_the_agent_ends() {
         let (mut tasks, id, now) = joined();
-        let give = tasks.say(id, "first", now).unwrap().1.unwrap();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
         tasks.say(id, "second", now).unwrap();
         let state_ = State::Exited(1);
         let ended = Message::Ended {
@@ -593,18 +834,82 @@ mod tests {
         assert!(tasks.say(id, "more", now).is_err());
     }
 
+    /// An agent that did not start is said so, with all that waits for it kept
+    /// in order: it is given once one starts, whoever asks for it.
+    #[test]
+    fn what_waits_is_kept_for_an_agent_that_did_not_start() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.new_task("first", now).unwrap();
+        tasks.say(id, "second", now).unwrap();
+        assert!(!tasks.start(id, now), "one is being started");
+        tasks.ended(id, "no room", now);
+        assert_eq!(state(&tasks, id), "unstarted");
+        let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+        assert_eq!(whole["tasks"][0]["why"], "no room");
+        assert_eq!(tasks.say(id, "third", now).unwrap().1, Then::Start);
+        assert_eq!(state(&tasks, id), "working");
+        tasks.ended(id, "no room", now);
+        assert!(tasks.start(id, now));
+        assert!(!tasks.start(id, now), "one is being started");
+        assert!(tasks.started(id, 7, false, now));
+        for (text, line) in [("first", READY), ("second", TURN), ("third", TURN)] {
+            let give = tasks.hear(id, output(7, line), now).unwrap();
+            assert_eq!((give.cell, &*give.text), (7, text));
+        }
+        let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+        assert_eq!(whole["tasks"][0]["why"], Value::Null);
+    }
+
+    /// A deleted task leaves nothing, whatever comes for it later, and its
+    /// number is nobody else's.
+    #[test]
+    fn a_deleted_task_is_gone() {
+        let (mut tasks, id, now) = joined();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
+        let before = tasks.count();
+        assert_eq!(tasks.cell(id), Some(7));
+        tasks.delete(id);
+        assert_eq!(tasks.changes(before).unwrap(), "{\"gone\":1}");
+        assert_eq!(tasks.size, 0);
+        assert_eq!(tasks.conversation(id), None);
+        assert!(!tasks.has(id) && !tasks.start(id, now));
+        assert_eq!(tasks.hear(id, output(7, TURN), now), None);
+        assert_eq!(tasks.refused(&give, "no such cell", now), None);
+        tasks.ended(id, "killed", now);
+        assert!(tasks.say(id, "more", now).is_err());
+        assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
+        tasks.delete(id + 1);
+        assert!(!tasks.started(id + 1, 8, false, now), "its cell is to end");
+        tasks.delete(id);
+    }
+
+    /// As many tasks as there may be, deleted, leave room for as many more.
+    #[test]
+    fn deleted_tasks_leave_room() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        for round in 0..2 {
+            let ids: Vec<_> = (0..MAX_TASKS)
+                .map(|_| tasks.new_task("a", now).unwrap())
+                .collect();
+            assert!(tasks.new_task("one more", now).is_err(), "round {round}");
+            for id in ids {
+                tasks.delete(id);
+            }
+        }
+    }
+
     /// An agent joined in the middle of an answer: its end counts for the
     /// first message, no message is lost, and after a pause all is in step.
     #[test]
     fn a_task_joined_in_an_answer_gets_in_step() {
         let (mut tasks, id, now) = joined();
-        assert!(tasks.say(id, "first", now).unwrap().1.is_some());
+        given(tasks.say(id, "first", now).unwrap().1);
         let rest = output(7, &format!("rest\n{TURN}"));
         assert_eq!(tasks.hear(id, rest, now), None);
         assert_eq!(state(&tasks, id), "idle");
         let own = output(7, &format!("to first\n{TURN}"));
         assert_eq!(tasks.hear(id, own, now), None);
-        assert!(tasks.say(id, "second", now).unwrap().1.is_some());
+        given(tasks.say(id, "second", now).unwrap().1);
         let own = output(7, &format!("to second\n{TURN}"));
         assert_eq!(tasks.hear(id, own, now), None);
         assert_eq!(state(&tasks, id), "idle");
@@ -616,6 +921,133 @@ mod tests {
             kinds,
             ["you", "text", "turn", "text", "you", "text", "turn"]
         );
+    }
+
+    /// Makes `lines` go on with the changes after `seen`, as a browser does.
+    fn follow(tasks: &Tasks, seen: u64, lines: &mut Vec<Value>) {
+        for change in tasks.changes(seen).unwrap().lines() {
+            let change: Value = serde_json::from_str(change).unwrap();
+            if change["said"].is_object() {
+                lines.push(change["said"].clone());
+            }
+            let more = &change["more"];
+            if more.is_object() {
+                let line = lines.iter_mut().find(|l| l["n"] == more["n"]).unwrap();
+                let text = line["text"].as_str().unwrap();
+                assert_eq!(more["at"], text.encode_utf16().count());
+                line["text"] = (text.to_string() + more["text"].as_str().unwrap()).into();
+            }
+        }
+    }
+
+    const THINKS: &str = "\x1ethink The \u{1f331} grows.\n\x1ethink \n\x1ethink  So.\n";
+
+    /// Spec `streamed-answers`, "Any cut": what a cell prints makes the same
+    /// conversation in pieces of any size, in the one a browser follows and in
+    /// the one it asks for.
+    #[test]
+    fn an_answer_in_pieces_is_the_same() {
+        let long = "ñ\x1b".repeat(9 << 10);
+        let printed = format!(
+            "{THINKS}Some \u{1f331}\x1b[2J text\r\n\n  indented\n{WRITES}{long}\n\
+             \x1ethink {long}\nlast\n{TURN}"
+        );
+        let said = |size: usize| {
+            let (mut tasks, id, now) = joined();
+            given(tasks.say(id, "hello", now).unwrap().1);
+            let mut followed = Vec::new();
+            for data in printed.as_bytes().chunks(size) {
+                let (seen, data) = (tasks.count(), data.to_vec());
+                tasks.hear(id, Message::Output { cell: 7, data }, now);
+                follow(&tasks, seen, &mut followed);
+            }
+            let whole: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
+            let whole = whole["said"].as_array().unwrap()[1..].to_vec();
+            assert_eq!(followed, whole, "in pieces of {size}");
+            whole
+        };
+        let whole = said(printed.len());
+        let first = |i: usize| (whole[i]["kind"].clone(), whole[i]["text"].clone());
+        assert_eq!(first(0), ("thought".into(), "The \u{1f331} grows.".into()));
+        assert_eq!(first(1), ("thought".into(), "".into()));
+        assert_eq!(
+            first(3),
+            ("text".into(), "Some \u{1f331}\\u{1b}[2J text".into())
+        );
+        for size in [1, 2, 3, 7, 1000] {
+            assert_eq!(said(size), whole);
+        }
+    }
+
+    /// The first words are told before the line ends, with when the thinking
+    /// began and ended.
+    #[test]
+    fn words_are_told_as_they_come() {
+        let (mut tasks, id, start) = joined();
+        given(tasks.say(id, "hello", start).unwrap().1);
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, printed, told) in [
+            (
+                1000,
+                "\x1ethink Let",
+                json!({"said": {"task": 1, "n": 3, "kind": "thought",
+                "text": "Let", "at_ms": 1000}}),
+            ),
+            (
+                2000,
+                " me",
+                json!({"more": {"task": 1, "n": 3, "at": 3, "text": " me"}}),
+            ),
+            (
+                2500,
+                "\n\x1ethink see",
+                json!({"said": {"task": 1, "n": 4, "kind": "thought",
+                "text": "see"}}),
+            ),
+            (
+                3000,
+                "\nTwo",
+                json!({"said": {"task": 1, "n": 5, "kind": "text", "text": "Two",
+                "at_ms": 3000}}),
+            ),
+            (
+                3100,
+                " words",
+                json!({"more": {"task": 1, "n": 5, "at": 3, "text": " words"}}),
+            ),
+        ] {
+            let seen = tasks.count();
+            tasks.hear(id, output(7, printed), at(ms));
+            let change: Value = serde_json::from_str(&tasks.changes(seen).unwrap()).unwrap();
+            assert_eq!(change, told);
+        }
+    }
+
+    /// Spec `streamed-answers`, "Much thinking": it pushes out what was
+    /// thought before, and nothing that was said.
+    #[test]
+    fn thinking_pushes_out_nothing_that_was_said() {
+        let (mut tasks, id, now) = joined();
+        tasks.hear(id, output(7, "said\n"), now);
+        for _ in 0..40 {
+            // Without an end, as well.
+            tasks.hear(
+                id,
+                output(7, &format!("\x1ethink {}", "x".repeat(50_000))),
+                now,
+            );
+            tasks.hear(id, output(7, &"y".repeat(50_000)), now);
+            tasks.hear(id, output(7, "\n"), now);
+            assert!(tasks.at(id).size <= MAX_TASK);
+        }
+        let shown = shown(&tasks, id);
+        assert_eq!(shown[0], ("text".into(), "said".into()));
+        assert!(shown.len() > 10 && !tasks.at(id).cut);
+        let held = |l: &VecDeque<Line>| l.iter().map(|l| l.text.len() + LINE).sum::<usize>();
+        let all = tasks.size;
+        let task = tasks.at(id);
+        assert_eq!(task.size, held(&task.said) + held(&task.thoughts));
+        assert_eq!(all, task.size);
     }
 
     /// The oldest lines go first, of the task and of all, and the page is
@@ -746,7 +1178,7 @@ mod tests {
                           queue.add(order)\n  [tool] ->\n      wrote 61 bytes\n";
 
     /// Spec `web-chat`: a slow answer with a tool's call, a message that
-    /// waits, one refused, an agent that ends and one that fails to start.
+    /// waits, one refused, and an agent with no room to start.
     #[test]
     fn the_recorded_conversation_is_what_the_server_sends() {
         let now = Instant::now();
@@ -757,7 +1189,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| t.started(1, 7, false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, false, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -767,13 +1199,21 @@ mod tests {
                       after one try.\nI put the order in a queue instead.\n";
         r.prints(1500, 1, 7, answer);
         r.prints(0, 1, 7, TURN);
-        r.prints(2000, 1, 7, &format!("Ten of ten pass.\n{TURN}"));
+        r.prints(2000, 1, 7, "Ten");
+        r.prints(20, 1, 7, " of ten");
+        r.prints(20, 1, 7, &format!(" pass.\n{TURN}"));
         r.does(500, |t, now| {
             let give = t.say(1, "Write it down for the team.", now).unwrap().1;
-            t.refused(&give.unwrap(), "not running: the cell is suspended", now);
+            t.refused(&given(give), "not running: the cell is suspended", now);
         });
         r.does(500, |t, now| _ = t.new_task("Look for a race", now));
-        r.does(300, |t, now| t.ended(2, "out of memory", now));
+        let full = Unstarted::Full {
+            needs: 64 << 20,
+            free: 10 << 20,
+            vm: 1024,
+        };
+        let why = full.words(DELETE);
+        r.does(300, |t, now| t.ended(2, &why, now));
         r.is("conversation");
     }
 

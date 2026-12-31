@@ -107,6 +107,50 @@ impl Drop for Chat<'_> {
     }
 }
 
+/// Spec `streamed-answers`, "A slow model": `rhizo chat` writes the first words
+/// while the model's server still holds the last one, and of the thinking only
+/// that there is some.
+pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let mut child = Command::new(rhizo)
+        .arg("--state")
+        .arg(state)
+        .args(["chat", "--llm", llm, "--model", "fake", "--tools", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run `rhizo chat`: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("stdin is piped")?;
+    let mut stdout = child.stdout.take().ok_or("stdout is piped")?;
+    let (tx, pieces) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            let _ = tx.send(buf[..n].to_vec());
+        }
+    });
+    let until = |end: &str| -> Result<String> {
+        let mut seen = String::new();
+        while !seen.contains(end) {
+            let piece = pieces.recv_timeout(CHAT_STEP);
+            let piece = piece.map_err(|_| format!("`rhizo chat` wrote no `{end}`: {seen}"))?;
+            seen += &String::from_utf8_lossy(&piece);
+        }
+        Ok(seen)
+    };
+    until("[rhizo] ready")?;
+    writeln!(stdin, "{}", crate::hostnet::SLOWLY).map_err(|e| e.to_string())?;
+    let first = until("[thinking]\nOne two")?;
+    crate::hostnet::go_on();
+    let rest = until("[rhizo] model ")?;
+    drop(stdin);
+    until(" exited 0")?;
+    let _ = child.wait();
+    match !first.contains("three") && !first.contains("I think") && rest.contains("three.\n") {
+        true => Ok(()),
+        false => Err(format!("wrote {first}, then {rest}")),
+    }
+}
+
 /// `rhizo chat --tools none`, which needs no CPython in the kernel: the
 /// conversation goes on over a fork, the agent may add nothing, and no
 /// module is loaded for it. With no CPython, a chat with no `--tools` is
