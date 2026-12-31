@@ -440,6 +440,44 @@ test("a press on a chart tells more, and it is saved", async () => {
   await Bun.write(process.env.SHOTS ? `${process.env.SHOTS}/saved.png` : "/dev/null", png);
 });
 
+test("mixed and stacked charts and a heat map say their values", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const say = (n: number, of: object) => {
+    const text = `\n\`\`\`chart\n${JSON.stringify({ x: ["Mon", "Tue", "Wed"], ...of })}\n\`\`\``;
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+  };
+  const two = [
+    { name: "This week", y: [10, 20, 30] },
+    { name: "The last", y: [1, 2, 3] },
+  ];
+  say(1001, { type: "bar", title: "Both", series: [two[0], { ...two[1], type: "line" }] });
+  const both = log(page).getByRole("img", { name: "Both" });
+  await both.waitFor();
+  // Three bars, and one line over them.
+  expect(await both.locator("path.fill-none").count()).toBe(1);
+  expect(await both.locator("path:not(.fill-none)").count()).toBe(3);
+
+  say(1002, { type: "line", stack: true, title: "Parts", series: two });
+  const parts = log(page).getByRole("img", { name: "Parts" });
+  await parts.press("ArrowLeft");
+  await log(page).getByText("33 in all").waitFor();
+  await parts.press("Escape");
+
+  say(1003, { type: "heat", title: "When", unit: "people", series: two });
+  const map = log(page).getByRole("img", { name: "When" });
+  await map.waitFor();
+  expect(await map.locator("rect").count()).toBe(6);
+  for (const key of ["ArrowRight", "ArrowRight", "ArrowDown"]) await map.press(key);
+  await log(page).getByText("The last · Tue").waitFor();
+  await log(page).getByText("2 people").waitFor();
+  const { width } = (await map.boundingBox())!;
+  await map.hover({ position: { x: width - 5, y: 5 } });
+  await log(page).getByText("This week · Wed").waitFor();
+});
+
 test("a chart is drawn, and its values are read in three ways", async () => {
   await using at = await open("conversation", {
     viewport: { width: 390, height: 800 },

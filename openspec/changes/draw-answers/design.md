@@ -21,9 +21,12 @@ A fenced block `chart` with JSON:
  "series": [{"name": "Rhizo", "y": [147, 728]}, {"name": "Other", "y": [7254, 38669]}]}
 ```
 
-- `type`: `bar`, `line` or `point`. `x`: names, or numbers for `line` and
+- `type`: `bar`, `line`, `point` or `heat`, whose series are the rows of a map,
+  darker the more there is. A series of bars may be a line over them
+  (`"type": "line"`), and `stack` puts bars or areas on each other as parts of a
+  whole, whose sum the page says. `x`: names, or numbers for `line` and
   `point`. `unit` is optional. One vertical axis, never two.
-- Bounds: 6 series, or 3 of points, as any two of those can come together and
+- Bounds: 6 series, 31 rows of a map, or 3 of points, as any two of those can come together and
   no more colours can be told apart by everybody; 200 values each, 16 KiB. Bars
   start at 0. `null` is a missing value. Another that is no finite number, lists of different lengths, or an unknown type make it no chart:
   it is shown as code. A key the page does not know is ignored.
@@ -42,7 +45,10 @@ A fenced block `chart` with JSON:
 - The text after a chart is not pushed far: up to twelve bars of one series lie
   down, a line of text each with its value at its end and no axis, unless their
   names are of a time, which goes from left to right. What the values are stands
-  beside the title, and not again if the title says it. Others are 180 px high.
+  beside the title, and not again if the title says it. Others are 160 px high.
+- What is not the data steps back: about three marks on an axis, none where each
+  bar says its value, lines named where they end if there they are apart, or
+  else beside the title, and beside the place of `look` the rest in grey.
 - One line alone is filled to its axis, bars grow from their 0 once, and of many
   values only the highest or the one of `look` is written.
 - The table, and saving the picture (PNG) or the values (CSV), show when one is
@@ -287,9 +293,12 @@ the parts for bars, lines, pie and points, made small, beside the page of now
   go through them, and a screen reader finds nothing, unless all that is written
   again beside it. Vega-Lite also makes code from text, which the policy of the
   page refuses unless its slower interpreter is used.
-- **A kind of chart that is asked for and not here** (heat map, Sankey, map of
+- **A kind of chart that is asked for and not here** (Sankey, map of
   parts within parts) is where ECharts would come in, with its SVG and as a file
   that is only fetched when an answer needs it. Not before one is missed.
+  Tried under the page's policy: its SVG draws, and its own box of values does
+  not, as it is written as HTML. So lines over bars, stacked areas and maps of
+  heat, which the owner asked for on 31 December 2026, are the page's own too.
 - **What has three dimensions** is drawn with three.js, also fetched only then: a
   surface, simple solids and their places, points and what joins them. A model
   writes a closed list of shapes with their names, never code. It turns with a
