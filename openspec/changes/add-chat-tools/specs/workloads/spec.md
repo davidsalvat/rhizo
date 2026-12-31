@@ -14,7 +14,12 @@ all the same SHALL be answered with an error.
 ### Requirement: The last request of a message
 The static chat agent SHALL send the model 8 requests at most for a message.
 The last one SHALL offer no tools and tell the model to answer with what it
-has.
+has. When the model's server cannot read a call that the model wrote, the
+agent SHALL tell the model so and ask again, within those 8.
+
+#### Scenario: A call that its server cannot read
+- **WHEN** the server answers "error parsing tool call", with a status or in the middle of an answer
+- **THEN** the model is asked again with what was done so far, and the user reads its answer
 
 #### Scenario: A model that goes on calling
 - **WHEN** the model answers seven requests in a row with tool calls
