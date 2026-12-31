@@ -17,4 +17,5 @@
 - [x] 3.8 The lines of the instructions for slides (D11). Verify: as 1.3.
 - [ ] 3.9 A press on a part offers a question about it, and the way of reading follows the level (D11), once the page has the box that is filled in and the levels. Verify: browser tests of both, with touch.
 - [ ] 3.10 What has three dimensions (D12): its requirement first, then the block and its bounds, three.js as a file fetched when needed, and its words. Verify: unit tests, with a property test that any JSON is a scene within the bounds or none; browser tests of turning by finger and by key, and without WebGL; a hostile block; pictures in light, dark and on a phone.
+- [x] 3.11 Lines over bars, stacked bars and areas, and maps of heat, with less around the data (D2, D12). Verify: unit tests; a browser test of what each says; pictures in light, dark and on a phone.
 - [ ] 4.1 The count of D7, and the owner's look at each form, on the owner's machine. Its table goes in this design.
