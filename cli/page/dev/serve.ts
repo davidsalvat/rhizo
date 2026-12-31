@@ -17,6 +17,8 @@ export async function recording(name: string): Promise<Step[]> {
     .map((line) => JSON.parse(line) as Step);
 }
 
+type Asked = { do: string; task?: number; text: string };
+
 export class Pretend {
   readonly token = "pretend";
   private secret = "pretend";
@@ -24,10 +26,14 @@ export class Pretend {
   private said: Said[] = [];
   private listeners = new Set<(event: Event) => void>();
   private n = 0;
+  /** The last turn of each task: a message waits for the one before. */
+  private turns = new Map<number, Promise<void>>();
   /** How long an agent takes for each part of its answer, in milliseconds. */
   slow = 700;
   /** Whether requests for a conversation get no answer yet. */
   held?: Promise<void>;
+  /** What a new task waits for, and fails with. */
+  begins?: Promise<void>;
   /** Whether every request fails. */
   down = false;
 
@@ -71,14 +77,18 @@ export class Pretend {
     this.stands(task, { state: "idle", busy_ms: null, answer });
   }
 
-  private command(asked: { do: string; task?: number; text: string }): Response {
+  private command(asked: Asked): Response {
     let id = asked.task ?? 0;
     if (asked.do === "new") {
       id = this.tasks.size + 1;
       this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
     }
     const n = this.says(id, "waiting", asked.text);
-    void this.answer(id, asked.text, n);
+    const before = this.turns.get(id) ?? Promise.resolve();
+    this.turns.set(
+      id,
+      before.then(() => this.answer(id, asked.text, n)),
+    );
     return Response.json(asked.do === "new" ? { task: id } : { n });
   }
 
@@ -137,7 +147,15 @@ export class Pretend {
           }),
         "/do": {
           POST: (request) =>
-            mine(request, async () => this.command((await request.json()) as never)),
+            mine(request, async () => {
+              const asked = (await request.json()) as Asked;
+              try {
+                if (asked.do === "new") await this.begins;
+              } catch {
+                return new Response(null, { status: 500 });
+              }
+              return this.command(asked);
+            }),
         },
       },
     });

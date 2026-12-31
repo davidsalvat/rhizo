@@ -166,7 +166,7 @@ export function App({ store }: { store: Store }) {
                 {store.fresh ? "What should we do?" : "There is no task."}
               </h1>
             )}
-            {(task || store.fresh) && <Box key={store.current} store={store} task={task} />}
+            {(task || store.fresh) && <Box store={store} task={task} />}
           </main>
         </div>
       )}

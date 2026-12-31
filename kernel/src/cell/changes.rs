@@ -135,7 +135,8 @@ fn change_adding<R>(
         };
         let (before, gave) = (holds(live), kept(live));
         if copies.is_some() {
-            live.fs.grant();
+            let counted = live.fs.grant();
+            live.frames.credit(counted);
             live.fs.lend(lent);
         }
         let done = match more {

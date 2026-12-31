@@ -55,6 +55,7 @@ pub use leaving::{Leaving, Next, Templates};
 pub use links::TARGET_MAX;
 pub use locks::{Held, Holder, LAST, LOCKS_MAX, Range, VOLUME_LOCKS_MAX};
 pub use rhizo::{Kept, Place};
+pub use room::Sums;
 use store::commit::Stored;
 use view::Route;
 pub use view::{Lock, Parked, Subtree, Tree, Volume};
@@ -710,6 +711,13 @@ struct Own {
     crew: u32,
     /// Whether the crew has other processes now.
     others: bool,
+    /// Bytes an operation may copy of what other cells share: any amount
+    /// until [`Fs::own`], then only what [`grant`](Tables::grant) gives.
+    room: u64,
+    /// What the last operation that failed with [`Error::NoMemory`] needs.
+    copies: Copies,
+    /// The parts of it other cells hold, and the bytes of each.
+    sharing: Vec<(copies::Held, u64)>,
 }
 
 /// The tables of a file system: inodes, open descriptions, descriptors,
@@ -792,13 +800,6 @@ pub struct Tables {
     /// Bytes of these tables the cell counted against its memory when it
     /// [made them its own](Fs::own).
     own_bytes: u64,
-    /// Bytes an operation may copy of what other cells share: any amount
-    /// until [`Fs::own`], then only what [`grant`](Self::grant) gives.
-    room: u64,
-    /// What the last operation that failed with [`Error::NoMemory`] needs.
-    copies: Copies,
-    /// The parts of it other cells hold, and the bytes of each.
-    sharing: Vec<(copies::Held, u64)>,
     /// What of these the cell got from a template and did not change.
     inherited: Option<Box<copies::Inherited>>,
 }
@@ -828,6 +829,9 @@ impl Tables {
                 program: None,
                 crew: 0,
                 others: false,
+                room: u64::MAX,
+                copies: Copies::NONE,
+                sharing: Vec::new(),
             },
             inodes: vec![Some(Arc::new(root))],
             full: 0,
@@ -861,9 +865,6 @@ impl Tables {
             changes: 0,
             owed: 0,
             own_bytes: 0,
-            room: u64::MAX,
-            copies: Copies::default(),
-            sharing: Vec::new(),
             inherited: None,
         }
     }

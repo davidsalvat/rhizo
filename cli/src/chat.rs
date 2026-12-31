@@ -1,6 +1,6 @@
 //! `rhizo chat`: talk to an agent in a cell (design D5 of
 //! `add-interactive-chat`). Each line typed goes to the cell's standard
-//! input; the agent (`cells/c/chat.c`, the static agent of design D6 of
+//! input; the agent (`cells/chat`, the static agent of design D6 of
 //! `add-cell-modules`, or `cells/python/agent_chat.py` with `--agent
 //! python`) answers on its output and
 //! ends each answer with a line giving its times, which this splits into
@@ -193,9 +193,9 @@ struct Chat<'a> {
 pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     let mut session = Session::new(client);
     match chat {
-        args::Chat::New { llm, model, python } => {
+        args::Chat::New { llm, model, agent } => {
             let t0 = Instant::now();
-            let current = session.start(llm, model, *python, say)?;
+            let current = session.start(llm, model, *agent, say)?;
             let mut chat = Chat { session, current };
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
                 return Err(format!(
@@ -203,7 +203,8 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
                 ));
             }
             say(&format!(
-                "ready {} after the request; type a message, /help for commands",
+                "ready {} after the request; type a message, /help for commands; Ctrl-C leaves \
+                 the cell running (`rhizo kill {current}` ends it)",
                 duration(t0.elapsed().as_nanos() as u64)
             ));
             chat.talk()
