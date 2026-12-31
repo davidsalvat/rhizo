@@ -81,6 +81,15 @@ room.
 - **WHEN** a cell started with 8 MiB of files, which it did not write, asks for such a child with 1 MiB
 - **THEN** the child runs
 
+### Requirement: A cell can read the reply to its request
+What sharing its files makes a cell count SHALL be counted before a child it
+asks for shares them. The limit of the cell SHALL NOT refuse it the reply,
+whichever it is and however far the child is made when it looks for it.
+
+#### Scenario: No room for the reply
+- **WHEN** a cell whose limit leaves little or nothing besides what a child takes asks for a copy of itself, and looks for the reply on another CPU while the copy is made
+- **THEN** it reads the reply and goes on, whether the child was made or refused
+
 ## MODIFIED Requirements
 
 ### Requirement: Pages still in the snapshot count

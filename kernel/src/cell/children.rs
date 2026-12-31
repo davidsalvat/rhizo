@@ -20,6 +20,11 @@ use rhizo_fs::{Kept, Place};
 
 const ENOEXEC: u16 = 8;
 
+/// In-kernel tests: how long a child in its place in the tree still shares its
+/// parent's files, for the parent to run meanwhile on another CPU.
+#[cfg(feature = "ktest")]
+pub(crate) static PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+
 /// What a `spawn` asks of the tree: `EINVAL` for an empty label, which
 /// would name no control handle.
 fn spec_of(s: &Spawn) -> Result<Spec, u16> {
@@ -97,8 +102,8 @@ impl Host {
             },
             None => None,
         };
-        let entry = path(Place::Cell(spec.label.as_bytes()));
-        match self.with_live(by, |l| l.fs.look(|t| t.rhizo_entry(None, &entry)).is_ok()) {
+        let entry = Place::Cell(spec.label.as_bytes());
+        match self.with_live(by, |l| l.fs.look(|t| t.rhizo_has(entry))) {
             Some(false) => {}
             Some(true) => return Err(EEXIST),
             None => return Err(ENOENT),
@@ -124,6 +129,13 @@ impl Host {
             Self::discard(&child);
             self.take_back(&child, by);
             return Err(cap_errno(e));
+        }
+        #[cfg(feature = "ktest")]
+        {
+            let until = now_ns() + PAUSE_NS.load(Ordering::Relaxed);
+            while now_ns() < until {
+                core::hint::spin_loop();
+            }
         }
         if let Err(e) = self.bare_child(&mut child, by, template) {
             self.abandon(&child);
@@ -265,6 +277,10 @@ impl Host {
         let own = parent.frames.limit();
         let limited = own < Quota::NONE.frames();
         if limited {
+            if !count_tables(&mut parent) {
+                self.requeue(parent, wake);
+                return Err(ENOMEM);
+            }
             let blocks = parent.fs.sole().blocks();
             if blocks > parent.frames.left().min(limit / FRAME_SIZE) {
                 self.requeue(parent, wake);

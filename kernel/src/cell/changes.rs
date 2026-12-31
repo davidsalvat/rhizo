@@ -222,6 +222,18 @@ pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>)
     memory::beside(|| change_with(live, image::set_aside, |_| Adds::Unasked, op))
 }
 
+/// Has `live`, taken out of the scheduler, count what a child sharing its
+/// files makes it count: it may read the reply to its request while the child
+/// does. `false`, counting nothing, if its memory limit has no room.
+pub(super) fn count_tables(live: &mut Live) -> bool {
+    if live.fs.is_shared() && change(live, |_| Ok(())).is_err() {
+        return false;
+    }
+    let Live { fs, frames, .. } = live;
+    let count = |bytes| bytes == 0 || frames.charge(bytes);
+    fs.one().is_none_or(|fs| fs.count_own(count))
+}
+
 /// Puts `kept` at `place` of the `/run/rhizo` of `child`, which no other CPU
 /// knows yet, as [`Host::put_entry`] does.
 pub(super) fn put_entry(child: &mut Live, place: Place<'_>, kept: Kept) -> Result<()> {
