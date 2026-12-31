@@ -20,6 +20,12 @@ pub(crate) struct Reported {
     entries: Vec<Entry>,
 }
 
+impl Reported {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 impl Tables {
     /// Whether `e` asks for edges of something of this cell alone, which
     /// [`changes`](Self::changes) counts. Sockets stay level-triggered.
@@ -33,9 +39,10 @@ impl Fs {
     /// Whether entry `e` of `epfd` is edge-triggered and was reported since
     /// anything changed.
     pub fn edge_is_old(&self, epfd: Fd, e: &Interest) -> bool {
-        let (Some(r), Ok(epoll)) = (&self.reported, self.epoll_of(epfd)) else {
+        let (Some(lent), Ok(epoll)) = (&self.lent, self.epoll_of(epfd)) else {
             return false;
         };
+        let r = &lent.reported;
         r.changes == self.changes()
             && (r.entries)
                 .binary_search(&(epoll, e.fd(), e.desc.into()))
@@ -52,9 +59,9 @@ impl Fs {
         if !self.asks_for_edges(e) {
             return;
         }
-        let r = self.reported.get_or_insert_default();
+        let r = &mut self.lent.get_or_insert_default().reported;
         if r.changes != changes {
-            **r = Reported {
+            *r = Reported {
                 changes,
                 entries: Vec::new(),
             };

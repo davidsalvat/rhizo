@@ -34,6 +34,10 @@ The tables of a cell count every change of its pipes, event counters and `epoll`
 | Two threads wait on one instance | the first to look takes the edge, the other waits on |
 | More are ready than fit | those left out were not noted: the next call gives them |
 
+The second row cannot happen in a call of a cell of one process: the call has the cell's files to itself until it ends. The order keeps it right wherever that is not so, as in D4, and a host test makes the change between the two steps.
+
+**Two equal counts are the same state.** The count is of 64 bits and only grows, so it does not come round. It would start low again only in tables read from a snapshot, and those come in a new `Fs`, without notes. A fork's count goes its own way from its source's, and so does its list, which starts empty.
+
 **One more than Linux.** The count is of all the pipes and counters of the cell, so a change of one is taken as an edge of every ready one. A program must bear that: Linux too may report an edge twice. A count in each object would be exact, and would cost an instruction or two in each pipe call.
 
 **Sockets stay level-triggered.** The count of their changes is the kernel's, for all cells. An entry reported again because another cell used the network would tell this one of it. Bun lists no socket this way. A program that lists a socket which stays ready still loops: that needs a count for each socket, and is left out.
@@ -46,6 +50,7 @@ Beside the tables, in what each copy of a cell has for itself (`Fs`), and in no 
 
 - **One list**, of the entries reported at one count. When the count moves the list is void as a whole, so none is ever stale, whatever is closed, changed or numbered again.
 - **Bounded**: in order, and at most as long as a cell may have descriptors (1,024), so that no call takes long. What does not fit is reported again. An entry of an `epoll` list counts its room there against the cell's memory.
+- **No byte more in a cell's record.** A field of its own made `Fs` 8 bytes longer. That moved what every cell has in its first five cache lines, which a build check refuses. So the list is in the box `Fs` already has for what is counted for others, there only once needed.
 - **Not in a snapshot.** A resumed cell and a new copy start without a list, so what is ready is reported once more.
 
 ## D3. Cost
