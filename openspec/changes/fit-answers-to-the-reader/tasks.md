@@ -18,7 +18,7 @@
 
 ## 3b. What comes next
 
-- [ ] 3b.1 The agent: lines `[explain]` and `[reply]` at the end of an answer taken, bounded, printed as their own kinds and left out of the conversation (D8, D9). Verify: the agent's tests: in any pieces, in the middle of an answer where they stay text, too many, too long, with control characters, and that the next request has none of them.
+- [x] 3b.1 The agent: lines `[explain]` and `[reply]` at the end of an answer taken, bounded, printed as their own kinds and left out of the conversation (D8, D9). Verify: the agent's tests: in any pieces, in the middle of an answer where they stay text, too many, too long, with control characters, and that the next request has none of them.
 - [ ] 3b.2 The suggestion in the box (D9). Verify: browser tests of Tab, Enter, Escape and Shift+Tab with an empty and a full box, of a task with a card that waits, with hostile text, and on a phone.
 - [ ] 3b.3 The options, and the explanation in a copy (D8). Verify: browser tests of the row and the block; the `control` step: an explanation comes while the task goes on, its copy ends, and without room the page says so.
 - [ ] 3b.4 Pinning (D8). Verify: host tests of what goes with the next message, pinned, unpinned and cut; that nothing goes otherwise.

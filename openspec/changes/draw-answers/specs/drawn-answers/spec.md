@@ -5,7 +5,8 @@
 ### Requirement: Charts
 The page SHALL draw a `chart` block of an answer as bars, lines or points with
 elements of its own, SHALL offer the same values as a table, and SHALL show a
-block that is no chart within its bounds as code.
+block that is no chart within its bounds as code. A chart of fewer than four
+values SHALL be shown as that table.
 
 #### Scenario: Two series
 - **WHEN** an answer has a chart block with two series
@@ -14,6 +15,23 @@ block that is no chart within its bounds as code.
 #### Scenario: Not a chart
 - **WHEN** the block has an unknown type, too many values or no JSON
 - **THEN** it is shown as code
+
+### Requirement: Figures
+The page SHALL draw a `figure` block as steps, options, a change, a time line or
+parts, as its type says, and SHALL show a block that is none of them within the
+bounds as code.
+
+#### Scenario: Which to choose
+- **WHEN** an answer has a figure of three options with one marked best
+- **THEN** the page shows the three side by side with that one marked
+
+### Requirement: Drawings that earn their place
+The agent SHALL be told to draw only what is understood sooner seen than read, to
+choose the form after what it explains, and not to repeat a drawing in words.
+
+#### Scenario: A sentence is enough
+- **WHEN** a question is answered by one sentence
+- **THEN** the instructions ask for no drawing
 
 ### Requirement: Pictures of the task
 The page SHALL show a picture that an answer names if it is a PNG, JPEG, GIF or

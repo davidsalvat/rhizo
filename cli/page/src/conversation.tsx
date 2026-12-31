@@ -491,7 +491,13 @@ function Agent({
           if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
-          return <Formatted key={i} text={part.text.join("\n").trim()} />;
+          return (
+            <Formatted
+              key={i}
+              text={part.text.join("\n").trim()}
+              going={busy !== undefined && part === last}
+            />
+          );
         })}
         {busy && !(last && "work" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />

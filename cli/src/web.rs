@@ -596,7 +596,7 @@ impl Work {
             let started = work.in_room(needs, || match &there {
                 Some(there) => (session.giver((llm, model), Role::Design, there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
-                None => session.start(llm, model, (*agent, work.steps), screen::say),
+                None => session.start(llm, model, (*agent, work.steps, true), screen::say),
             });
             drop(one);
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;

@@ -793,6 +793,20 @@ fn a_hostile_cell_only_shows_text() {
             r"$\text{a}$",
             "<img\u{a0}src=x\u{a0}onerror=alert(16)>".into(),
         ),
+        (
+            format!(
+                "```chart\n{{\"type\":\"bar\",\"title\":\"<img src={evil}/k>\",\"x\":[\"<script>alert(17)</script>\",\"b\",\"c\",\"d\"],\"series\":[{{\"name\":\"</svg><b onclick=alert(18)>\",\"y\":[1,2,3,4],\"onload\":\"alert(19)\"}}],\"__proto__\":{{\"a\":1}}}}\n```"
+            ),
+            "```chart\n{\"type\":\"bar\",\"title\":\"a\",\"x\":[\"a\",\"b\",\"c\",\"d\"],\"series\":[{\"name\":\"e\",\"y\":[1,2,3,4]}]}\n```",
+            format!("<img src={evil}/k>"),
+        ),
+        (
+            format!(
+                "```figure\n{{\"type\":\"options\",\"title\":\"<iframe src={evil}/l>\",\"items\":[{{\"name\":\"[a]({evil}/m)\",\"good\":\"<script>alert(20)</script>\",\"best\":true}}]}}\n```"
+            ),
+            "```figure\n{\"type\":\"options\",\"title\":\"a\",\"items\":[{\"name\":\"[a](b)\",\"good\":\"c\",\"best\":true}]}\n```",
+            "<script>alert(20)</script>".into(),
+        ),
     ];
     let board = Arc::new(Board::default());
     let now = Instant::now();
