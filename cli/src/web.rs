@@ -6,6 +6,7 @@
 mod door;
 pub(crate) mod http;
 mod maker;
+mod models;
 mod tasks;
 
 use crate::chat::session::Session;
@@ -17,6 +18,7 @@ use crate::state::Dir;
 use crate::{args, screen};
 use door::{Door, Visit};
 use http::{Head, Reply, body};
+use models::Models;
 use rhizo_control::{Error, Request};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -75,6 +77,8 @@ enum Asked {
     Files(String),
     /// One of the page's commands.
     Do(Value),
+    /// One that administers, from this computer.
+    Administer(Value),
 }
 
 struct Server<F> {
@@ -263,6 +267,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         let Some(visit) = self.door.visit(host, &self.cookie, cookies, token, now) else {
             return Some(Reply::status(403));
         };
+        let here = visit.here;
         if !place.enter(visit) {
             return Some(Reply::status(503));
         }
@@ -274,7 +279,15 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
                 Ok(command) => Asked::Do(command),
                 Err(status) => return Some(Reply::status(status)),
             },
-            (_, "/events" | "/task" | "/files" | "/do") => return Some(Reply::status(405)),
+            // Refused before what it asks is read.
+            ("POST", "/administer") if !here => return Some(Reply::status(403)),
+            ("POST", "/administer") => match body(&head, from).ok()? {
+                Ok(command) => Asked::Administer(command),
+                Err(status) => return Some(Reply::status(status)),
+            },
+            (_, "/events" | "/task" | "/files" | "/do" | "/administer") => {
+                return Some(Reply::status(405));
+            }
             _ => return Some(Reply::status(404)),
         };
         Some((self.inside)(asked))
@@ -282,7 +295,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 
     /// Lets in, by the name `host`, who has the link's `secret`.
     fn enter(&self, host: &str, secret: &str) -> Reply {
-        match self.door.enter(host, secret, Instant::now()) {
+        match self.door.enter(host, secret, true, Instant::now()) {
             Ok(Some(keys)) => {
                 let token = json!({ "token": keys.token }).to_string();
                 let cookie = format!(
@@ -341,8 +354,8 @@ impl Board {
 struct Work {
     dir: Dir,
     board: Arc<Board>,
-    /// The model and the agent of a new task, if the page can start one.
-    agent: Option<(String, String, args::Agent)>,
+    /// The models and the agent of a new task, if the page can start one.
+    agent: Option<(Models, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
     /// Whether the VM has Python, once a designer was told.
@@ -389,6 +402,10 @@ impl Work {
                     _ => return Reply::status(400),
                 }
             }
+            Asked::Administer(command) => match command["do"].as_str() {
+                Some("models") => self.has_model().map(|(models, _)| models.list()),
+                _ => return Reply::status(400),
+            },
         };
         match done {
             Ok(done) => json_reply(200, done.to_string()),
@@ -396,11 +413,10 @@ impl Work {
         }
     }
 
-    fn has_model(&self) -> Result<(), String> {
-        match self.agent {
-            Some(_) => Ok(()),
-            None => Err("started with no model: `rhizo web --llm URL --model NAME`".into()),
-        }
+    /// The models and the agent of a new task.
+    fn has_model(&self) -> Result<&(Models, args::Agent), String> {
+        let none = "started with no model: `rhizo web --llm URL --model NAME`";
+        self.agent.as_ref().ok_or(none.into())
     }
 
     fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
@@ -412,10 +428,9 @@ impl Work {
 
     /// Starts an agent for task `id`, which waits for one.
     fn start(self: &Arc<Self>, id: u32) {
-        let Some((llm, model, agent)) = self.agent.clone() else {
-            return;
-        };
         self.listen(id, move |work, client| {
+            let (models, agent) = work.has_model()?;
+            let (llm, model) = (&models.llm, &models.given);
             let one = lock(&work.starting);
             let (designs, group) = work.board.with(|t| (t.designs(id), t.group(id)));
             let there = designs.then(|| {
@@ -424,9 +439,9 @@ impl Work {
             });
             let mut session = Session::new(client);
             let started = match there {
-                Some(there) => (session.design(&llm, &model, &there, screen::say))
+                Some(there) => (session.design(llm, model, &there, screen::say))
                     .map(|cell| (cell, args::Agent::Bare)),
-                None => session.start(&llm, &model, agent, screen::say),
+                None => session.start(llm, model, *agent, screen::say),
             };
             drop(one);
             let (cell, agent) = started.map_err(|e| e.words(tasks::DELETE))?;
@@ -563,7 +578,8 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     let mut joined = None;
     match web.chat {
         args::Chat::New { llm, model, agent } => {
-            work.agent = Some((llm, model, agent));
+            let server = crate::gate::server(&client, &llm)?;
+            work.agent = Some((Models::new(server, llm, model), agent));
             board.with(|t| t.fresh = true);
         }
         args::Chat::Cell(cell) => {
