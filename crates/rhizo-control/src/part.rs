@@ -76,6 +76,26 @@ impl Row for UsageInfo {
     }
 }
 
+/// Room for a reply that is one run of bytes or of names: the most there is
+/// memory for, at most `most` and at least `least`, halving. Ten bytes are
+/// looked for for each: a name takes eight with its row and its frame, given
+/// that each counts for [`NAME_COST`] more than its length.
+pub fn room(most: usize, least: usize) -> Option<usize> {
+    let mut wanted = most.max(least);
+    loop {
+        let mut room: Vec<u8> = Vec::new();
+        if room.try_reserve_exact(SLACK + 10 * wanted).is_ok() {
+            return Some(wanted);
+        }
+        if wanted == least {
+            return None;
+        }
+        wanted = (wanted / 2).max(least);
+    }
+}
+/// What a name counts for in [`room`] beside its bytes.
+pub const NAME_COST: usize = 64;
+
 /// A listing being made: one part of it, or all of it.
 #[derive(Debug)]
 pub struct Part<T> {

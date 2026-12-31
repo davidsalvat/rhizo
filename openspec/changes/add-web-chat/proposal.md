@@ -50,7 +50,7 @@ same local network. Nothing of it may be reached from the internet.
 
 ### Modified Capabilities
 
-- `control-plane`: the files of a cell, read by the host. Protocol version 21
+- `control-plane`: the files of a cell, read by the host. Protocol version 20
   (reserved).
 
 ## Impact
