@@ -122,6 +122,25 @@ nothing while one types.
 - **WHEN** a first message is sent, and another task is opened before its task has begun
 - **THEN** the page stays at the one opened, and the new one gets its messages and its draft
 
+### Requirement: One line for what an agent did
+Thoughts and steps with no answer between them SHALL be one folded line. While
+the agent works it SHALL say what it does now, and afterwards how long that
+took, how many steps it had and how many failed. Opened, it SHALL show each in
+its order, a step's result apart from what it was given. What the agent says of
+an answer that is not whole SHALL be shown apart from the answer.
+
+#### Scenario: Eight rounds
+- **WHEN** an agent thinks and uses a tool eight times, one of which fails, and then answers
+- **THEN** the page shows one line with the time, 8 steps and 1 failed, and the answer; opened, it has the eight thoughts and steps in order, and tells which failed
+
+#### Scenario: An answer that is cut
+- **WHEN** an answer reaches the model's limit
+- **THEN** a notice after what came of it says so
+
+#### Scenario: The model's server fails
+- **WHEN** the model's server answers a message with an error
+- **THEN** a notice says in words what the server said, has the raw answer folded, and offers to send the message again
+
 ### Requirement: A page for any screen
 All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
 a contrast of at least 4.5, in light and in dark.
