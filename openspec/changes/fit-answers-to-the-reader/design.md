@@ -67,6 +67,8 @@ is found by the browser's search (in Chromium; others not tried), and is copied 
 An answer has two actions. **More detail** unfolds it if it is folded, which
 asks nobody. Otherwise both send a message of the page's own ("the same in two
 sentences", "the same with its detail") at that level. The first answer stays.
+An answer asked for with its detail begins unfolded, for a reader at Quick too.
+The two are on the last answer only, as "the same" is what was said last.
 No text is made shorter by anything but the model: a cut sentence can say the
 opposite.
 

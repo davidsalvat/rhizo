@@ -15,8 +15,7 @@ mod models;
 mod tasks;
 mod wire;
 
-use crate::chat::session::Level;
-use crate::chat::session::{Role, Session, Unstarted};
+use crate::chat::session::{Level, Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;

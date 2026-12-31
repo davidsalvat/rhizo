@@ -1636,10 +1636,11 @@ test("a correction is over its answer, on the one before and in the list", async
 
 test("each has a level of their own", async () => {
   await using at = await open("conversation");
-  const other = await browser.newContext();
+  const other = await browser.newContext({ storageState: await at.context.storageState() });
   try {
     const page = await other.newPage();
-    await page.goto(`${at.url}#pretend`);
+    page.setDefaultTimeout(4000);
+    await page.goto(at.url);
     const level = (page: Page) => page.getByLabel("Length of answers");
     await level(at.page).selectOption("quick");
     await level(page).selectOption("detailed");
@@ -1649,4 +1650,48 @@ test("each has a level of their own", async () => {
   } finally {
     await other.close();
   }
+});
+
+test("only a detail after a short beginning is folded", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await page.getByLabel("Length of answers").selectOption("quick");
+  const tell = (n: number, kind: Said["kind"], text: string, more = {}) =>
+    pretend.tell({ said: { task: 1, n, kind, text, ...more } });
+  const folded = log(page).locator("details[data-rest]");
+
+  // A rest that ends short opens: that only adds below.
+  pretend.tell({ task: { ...pretend.task(1), state: "working", busy_ms: 0 } });
+  tell(900, "you", "One?");
+  for (const [i, text] of ["It is one.", "", "Counted twice."].entries())
+    tell(901 + i, "text", text);
+  await log(page).getByText("The rest is being written").waitFor();
+  tell(904, "turn", "");
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null, answer: 904 } });
+  await log(page).getByText("Counted twice.").waitFor();
+  expect(await folded.count()).toBe(0);
+
+  // One without a short beginning is whole.
+  answers(pretend, 910, [
+    ["you", "Two?"],
+    ["text", `Whole. ${"It goes on. ".repeat(60)}`],
+  ]);
+  await log(page).getByText("Whole.").waitFor();
+  expect(await folded.count()).toBe(0);
+
+  // A card that waits is seen beside what is folded.
+  answers(pretend, 920, [
+    ["you", "Three?"],
+    ["text", "It is three."],
+    ["text", ""],
+    ["text", `The needle is here. ${"More of it. ".repeat(30)}`],
+    ["text", "The end of it."],
+  ]);
+  const sheet = { name: "counter", program: "", args: [], memory: "lots" };
+  tell(930, "sheet", "counter", { sheet, why: "`memory` is a size such as 256M" });
+  await log(page).getByText("is a size such as").waitFor();
+  expect(await folded.count()).toBe(1);
+  const needle = log(page).getByText("The needle is here.");
+  expect(await needle.isVisible()).toBe(false);
 });
