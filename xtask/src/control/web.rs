@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
@@ -119,7 +120,9 @@ impl Page {
     /// The next thing that happens.
     fn event(&mut self) -> Result<Value> {
         let events = self.events.as_mut().expect("opened with them");
-        loop {
+        let asked = Instant::now();
+        // A quiet stream has empty lines, so the socket's own limit is no end.
+        while asked.elapsed() < CHAT_STEP {
             let mut line = String::new();
             match events.read_line(&mut line) {
                 Ok(n) if n > 0 => {}
@@ -130,6 +133,7 @@ impl Page {
                 return Ok(event);
             }
         }
+        Err(format!("nothing happened in {CHAT_STEP:?}"))
     }
 
     /// What is said in the task until `turns` answers ended, as the events
