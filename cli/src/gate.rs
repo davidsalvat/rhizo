@@ -13,8 +13,9 @@ mod child;
 mod model;
 mod pieces;
 
-pub use ask::{Way, endpoint, open};
+pub use ask::{Way, endpoint, open, server};
 pub use child::main as serve;
+pub use model::Server;
 
 use crate::state::Dir;
 use std::io;
