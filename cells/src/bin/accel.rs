@@ -162,13 +162,13 @@ fn print_tokens(what: &[u8], tokens: &[u32]) {
     print(b"\n");
 }
 
-fn laps(label: &[u8]) {
+fn laps(label: &[u8], max: u32) {
     let fd = open(label);
     check(fd >= 0, "open a session");
     let mut out = [0u32; 1024];
     print(b"open\n");
     loop {
-        let _ = turn(fd as usize, 1, &[5], &mut out);
+        let _ = turn(fd as usize, max, &[5], &mut out);
     }
 }
 
@@ -609,7 +609,8 @@ fn main() -> i32 {
     let label = arg(2).unwrap_or(b"chat");
     match arg(1) {
         Some(b"chat") => chat(label),
-        Some(b"laps") => laps(label),
+        Some(b"laps") => laps(label, 1),
+        Some(b"paced") => laps(label, 16),
         Some(b"fork") => fork(label),
         Some(b"resume") => context(label, 1, Wait::Line, Before::Nothing),
         Some(b"queue") => context(label, 1, Wait::Line, Before::Sent),

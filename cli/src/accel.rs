@@ -178,6 +178,9 @@ impl Engine for Fake {
         Ok(tokens.len() as u64)
     }
     fn generate(&mut self, session: u32, tokens: &[u32], params: Params) -> Result<Turn, Failure> {
+        if params.max == 16 {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
         let out = self.0.turn(session, tokens, params.max).map_err(failure)?;
         let time_us = tokens.len() as u64 + u64::from(params.max);
         Ok(Turn::Done(out, time_us))
