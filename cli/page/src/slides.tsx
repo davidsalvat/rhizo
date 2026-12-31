@@ -1,5 +1,6 @@
 import { memo, useId, useLayoutEffect, useRef, useState } from "react";
 import { Formatted } from "./formatted.tsx";
+import { Album } from "./picture.tsx";
 import { headed, type Slides, slidesOf, undrawn } from "./slides.ts";
 
 /** How one reads an answer in slides: one at a time, one under another, or
@@ -17,10 +18,14 @@ const kept = (): Way => {
  * is `going`. */
 export const Slided = memo(function Slided({ text, going }: { text: string; going: boolean }) {
   const slides = slidesOf(text, going);
-  return slides ? (
-    <Shown of={slides} going={going} />
-  ) : (
-    <Formatted text={headed(text)} going={going} />
+  return (
+    <Album>
+      {slides ? (
+        <Shown of={slides} going={going} />
+      ) : (
+        <Formatted text={headed(text)} going={going} />
+      )}
+    </Album>
   );
 });
 

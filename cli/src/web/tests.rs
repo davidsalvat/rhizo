@@ -466,7 +466,7 @@ fn every_reply_has_the_policy() {
     for reply in [page, site.ask("GET /events", "", "")] {
         for header in [
             "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
-             font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+             font-src 'self'; img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
              require-trusted-types-for 'script'; trusted-types 'none'",
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
@@ -937,6 +937,16 @@ fn a_hostile_cell_only_shows_text() {
             "```figure\n{\"type\":\"play\",\"title\":\"a\",\"items\":[{\"text\":\"b\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}},{\"text\":\"c\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}}]}\n```",
             format!("<img src={evil}/r>"),
         ),
+        // Pictures, of this task and of another place.
+        (
+            format!("![<img src={evil}/u onerror=alert(30)>](/a.png) ![b]({evil}/v)"),
+            format!(
+                "![{}](/a.png) ![b]({}/v)",
+                "a".repeat(evil.len() + 32),
+                "c".repeat(evil.len())
+            ),
+            format!("<img src={evil}/u onerror=alert(30)>"),
+        ),
         // Slides, whose names are tabs, and a word tied to a drawing.
         (
             format!(
@@ -1011,6 +1021,8 @@ fn a_hostile_cell_only_shows_text() {
             let id = query.strip_prefix("id=").unwrap().parse().unwrap();
             json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
+        // The harmless one names no picture that it has either.
+        Asked::Picture(_) => json_reply(409, json!({ "why": "there is none" }).to_string()),
         Asked::Files(query) => {
             let (id, path) = match query.split_once("&at=") {
                 Some((id, at)) => (id, files::path(at)),

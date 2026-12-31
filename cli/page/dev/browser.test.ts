@@ -663,6 +663,45 @@ test("an answer in slides is read as its reader wants", async () => {
   expect(await log(page).getByRole("tab").count()).toBe(0);
 });
 
+test("a picture that the task made is seen, and no other is asked for", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const asked: string[] = [];
+  page.on("request", (r) => asked.push(r.url()));
+  const dot =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const hex = (path: string) => Buffer.from(path).toString("hex");
+  const has = (path: string) =>
+    (pretend.pictures[hex(path)] = new Uint8Array(Buffer.from(dot, "base64")));
+  has("/out/año.png");
+  pretend.pictures[hex("/bad.png")] = new Uint8Array([1, 2, 3]);
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const tell = (n: number, text: string) =>
+    pretend.tell({ said: { task: 1, n, kind: "text", text: `\n${text}` } });
+  tell(
+    1001,
+    "![The curve](out/año.png) ![b](/none.png) ![c](/bad.png) ![d](https://x.example/d.png)",
+  );
+  const seen = log(page).getByRole("img", { name: "The curve" });
+  await expect.poll(() => seen.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(1);
+  await log(page).getByText("(/none.png: not shown, there is none)").waitFor();
+  await log(page).getByText("(/bad.png: not shown, its bytes make no picture)").waitFor();
+  await log(page).getByText("(https://x.example/d.png)").waitFor();
+  expect(asked.filter((url) => url.includes("x.example"))).toEqual([]);
+});
+
+test("an answer shows eight pictures at most", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = Array.from({ length: 9 }, (_, i) => `![p${i}](/${i}.png)`).join("\n\n");
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text: `\n${text}` } });
+  await log(page).getByText("(/8.png: not shown, an answer shows 8 at most)").waitFor();
+  await log(page).getByText("(/7.png: not shown, there is none)").waitFor();
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;

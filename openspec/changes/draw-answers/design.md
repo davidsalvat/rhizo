@@ -46,7 +46,12 @@ can hold script and addresses. An address on the network is never fetched and
 shows as a link: a picture's address can carry what the model read to somebody
 else.
 
-`img-src 'self'` is the one line that the policy gets.
+What a snippet writes is in the tools' cell: that one is asked first, then the
+agent's.
+
+The page asks for the bytes with its token, as for all else, and shows them from
+its own memory: `img-src blob:` is the one line that the policy gets, and with it
+no picture can be asked for by its address, not even of this server.
 
 ## D4. Diagrams
 

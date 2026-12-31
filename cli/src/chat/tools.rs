@@ -469,6 +469,11 @@ pub fn are_apart(kernel: &mut impl Kernel, agent: u32) -> Result<bool, String> {
     Ok(cells(kernel)?.iter().any(|c| c.id == agent && has(c)))
 }
 
+/// The tools' cell of `agent`, if it has one.
+pub fn own(kernel: &mut impl Kernel, agent: u32) -> Result<Option<u32>, String> {
+    Ok(look(kernel, agent)?.and_then(|found| found.own()))
+}
+
 /// What there is of `agent` and its tools, if they [are apart](are_apart).
 fn look(kernel: &mut impl Kernel, agent: u32) -> Result<Option<Found>, String> {
     let cells = cells(kernel)?;
