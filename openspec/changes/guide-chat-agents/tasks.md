@@ -1,8 +1,8 @@
 # Tasks
 
 ## 1. Instructions from OpenCode
-- [ ] 1.1 `cargo xtask opencode` and `--check`, `words/opencode/` with `SOURCE` and `LICENSE`. Verify: host tests with a local git as the source: nothing new, a changed file, a new file beside ours, a file that is gone.
-- [ ] 1.2 `rules.toml`, `gpt.txt` and `base.txt`, chosen by the model's name. Verify: a host test makes them again and compares, a missing section fails, each is under 3 KiB; the agent's tests see which one is sent.
+- [x] 1.1 `cargo xtask opencode` and `--check`, `words/opencode/` with `SOURCE` and `LICENSE`. Verify: host tests with a local git as the source: nothing new, a changed file, a new file beside ours, a file that is gone.
+- [x] 1.2 `gpt.txt` and `base.txt`, made by the rules of D2 and chosen by the model's name. Verify: a host test makes them again and compares, a missing section fails, each is under 3 KiB; the agent's tests see which one is sent.
 - [ ] 1.3 The weekly job opens one issue, and no second while it is open. Verify: a run by hand with an old commit in `SOURCE`.
 
 ## 2. Repeated calls
