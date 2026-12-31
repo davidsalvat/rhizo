@@ -352,7 +352,8 @@ fn copied_of_a_volume(other: fn(&mut Host, u32)) -> (u64, [i64; 2]) {
     // Its copies go on from a wait that starts anew, not half way through.
     super::cells::step_until(&mut host, "the template to wait", |h| h.asleep(template));
     assert!(host.write_file(template, b"/work/data", &alloc::vec![7; MIB as usize]));
-    host.share_view(template, b"/work", 2 * MIB).expect("shared");
+    host.share_view(template, b"/work", 2 * MIB)
+        .expect("shared");
     let g = host.held(template).into_iter().next().expect("its own").0;
     host.revoke(Actor::Host, g).expect("its own alone now");
     assert!(host.freeze(template));
@@ -390,7 +391,8 @@ fn a_view_goes_before_its_copies() {
     let template = spawn(&mut host, "idle", &[]);
     until_printed(&mut host, template, "idle\n");
     assert!(host.write_file(template, b"/work/data", &alloc::vec![7; MIB as usize]));
-    host.share_view(template, b"/work", 2 * MIB).expect("shared");
+    host.share_view(template, b"/work", 2 * MIB)
+        .expect("shared");
     assert!(host.freeze(template));
     assert_eq!(host.publish(template, false), Ok(()));
     let copies = [(); 2].map(|()| {
@@ -423,7 +425,10 @@ fn what_copies_share_of_a_templates_volume_stays() {
     assert_eq!(after, before, "gone with its last copy");
     for (taken, counted) in seen {
         assert!(taken >= MIB, "blocks of its own: {seen:?}");
-        assert!(counted[0] >= 2 * MIB as i64, "its pages and the file's blocks");
+        assert!(
+            counted[0] >= 2 * MIB as i64,
+            "its pages and the file's blocks"
+        );
         assert_eq!(counted, seen[0].1, "the same for each");
     }
 }
