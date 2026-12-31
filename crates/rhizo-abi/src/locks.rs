@@ -15,9 +15,9 @@ fn with_room<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
     (fd, flock): (u32, bool),
     op: impl FnOnce(&mut rhizo_fs::Tables, bool) -> R,
 ) -> R {
-    let (before, most) = (cx.held(), cx.fs.lock_room(fd, flock));
+    let (before, most) = (cx.held(), cx.fs.look(|t| t.lock_room(fd, flock)));
     let room = cx.store(most);
-    let done = op(cx.fs, room);
+    let done = cx.fs.on(|t| op(t, room));
     cx.settle(if room { most } else { 0 }, before);
     done
 }
@@ -51,7 +51,7 @@ pub(crate) fn flock<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
 
 /// `struct flock`: what a request asks for, as a range of the whole file.
 fn requested<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
-    cx: &Context<'_, F, M, T, A, S>,
+    cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     from: &[u8; 32],
 ) -> Result<(u16, Range), i64> {
@@ -59,8 +59,12 @@ fn requested<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     let word = |at: usize| i64::from_le_bytes(from[at..at + 8].try_into().unwrap_or_default());
     let base = match half(2) {
         0 => 0,
-        1 => cx.fs.offset(fd).map_err(files::err)?,
-        2 => cx.fs.fstat(fd).map_err(files::err)?.map_or(0, |s| s.size),
+        1 => cx.fs.look(|t| t.offset(fd)).map_err(files::err)?,
+        2 => cx
+            .fs
+            .look(|t| t.fstat(fd))
+            .map_err(files::err)?
+            .map_or(0, |s| s.size),
         _ => return Err(-EINVAL),
     };
     let at = base as i128 + word(8) as i128;
@@ -100,7 +104,7 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
 ) -> i64 {
     let mut lock = [0u8; 32];
     // No lock through an `O_PATH` descriptor, whatever is at `arg`.
-    match cx.fs.status_flags(fd) {
+    match cx.fs.look(|t| t.status_flags(fd)) {
         Ok(flags) if flags & rhizo_fs::O_PATH_FLAG == 0 => {}
         Ok(_) => return files::err(Error::BadFd),
         Err(e) => return files::err(e),
@@ -123,7 +127,7 @@ pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
         if kind == F_UNLCK {
             return -EINVAL;
         }
-        match cx.fs.lock_on(fd, holder, range, cell) {
+        match cx.fs.look(|t| t.lock_on(fd, holder, range, cell)) {
             Err(e) => return files::err(e),
             Ok(None) => lock[..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
             Ok(Some(Held {

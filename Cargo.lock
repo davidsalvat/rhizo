@@ -697,6 +697,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizo-chat"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rhizo-control",
+]
+
+[[package]]
 name = "rhizo-cli"
 version = "0.1.0"
 dependencies = [

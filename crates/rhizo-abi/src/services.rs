@@ -72,7 +72,7 @@ pub trait Services: Console {
     }
     /// The calling thread waits for the disk of a volume: what the volumes
     /// mounted in `fs` ask for is to be sent.
-    fn disk_wanted(&mut self, _fs: &rhizo_fs::Fs) {}
+    fn disk_wanted(&mut self, _files: &rhizo_fs::Tables) {}
     /// Cell `cell`'s call was refused `proto` to `ip`:`port` by its egress
     /// policy or the host's deny floor (`EACCES`): the kernel audits it
     /// (design D7 and D18 of `add-cell-hierarchy`).
@@ -162,17 +162,20 @@ pub trait Kernel<F: EntryFormat, M: PhysicalMemory, A> {
     type Sockets: Sockets;
     type Pager: Pager<F, M>;
     type Pages: FilePages<M, A>;
+    type Files: Files;
 }
 
-impl<F: EntryFormat, M: PhysicalMemory, A, S, N, P, G> Kernel<F, M, A> for (S, N, P, G)
+impl<F: EntryFormat, M: PhysicalMemory, A, S, N, P, G, T> Kernel<F, M, A> for (S, N, P, G, T)
 where
     S: Services,
     N: Sockets,
     P: Pager<F, M>,
     G: FilePages<M, A>,
+    T: Files,
 {
     type Services = S;
     type Sockets = N;
     type Pager = P;
     type Pages = G;
+    type Files = T;
 }
