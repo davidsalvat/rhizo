@@ -529,6 +529,57 @@ test("a diagram is drawn, and turns where it has no room", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("what moves plays once by itself, and then a step at a time", async () => {
+  await using at = await open("conversation", { viewport: { width: 800, height: 800 } });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const items = [
+    { text: "First", rows: { Queue: ["Ann", "Bob"], Desk: [] } },
+    { text: "Ann goes", rows: { Queue: ["Bob"], Desk: ["Ann"] }, on: "Ann" },
+  ];
+  const block = JSON.stringify({ type: "play", title: "Who is next", items });
+  const text = `\n\`\`\`figure\n${block}\n\`\`\``;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  const button = (name: string) => figure.getByRole("button", { name, exact: true });
+  await button("Pause").waitFor();
+  await button("Play again").waitFor();
+  const ann = figure.getByText("Ann", { exact: true });
+  const top = async () => (await ann.boundingBox())!.y;
+  const [bob] = [await figure.getByText("Bob", { exact: true }).boundingBox()];
+  expect(await top()).toBeGreaterThan(bob!.y);
+  await button("Step back").click();
+  expect(await top()).toBe(bob!.y);
+  expect(await button("Step back").isDisabled()).toBe(true);
+  await button("Step on").click();
+  await expect.poll(top).toBeGreaterThan(bob!.y + 60);
+  expect(await button("Step on").isDisabled()).toBe(true);
+  // Who does not see it has it as a list.
+  expect(await figure.getByRole("listitem").allTextContents()).toEqual([
+    "First Queue: Ann, Bob. Desk: ",
+    "Ann goes Queue: Bob. Desk: Ann",
+  ]);
+});
+
+test("nothing moves by itself for who asked for less motion", async () => {
+  await using at = await open("conversation", { reducedMotion: "reduce" });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = "\n```mermaid\nflowchart LR\nA[One] --> B[Two] --> C[Three]\n```";
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  await figure.waitFor();
+  await page.waitForTimeout(300);
+  expect(await figure.locator("circle").count()).toBe(0);
+  expect(await figure.locator(".stroke-accent").count()).toBe(0);
+  await figure.getByRole("button", { name: "Step on" }).click();
+  // It is there at once.
+  expect(await figure.locator(".stroke-accent rect").count()).toBe(1);
+  expect(await figure.locator("circle").count()).toBe(0);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;

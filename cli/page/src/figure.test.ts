@@ -141,6 +141,10 @@ test("any JSON is a figure within the bounds or none", () => {
     if (!of) continue;
     some += 1;
     expect(of.items.length).toBeGreaterThan(0);
+    if (of.type === "play") {
+      for (const { rows } of of.items) expect(rows.length).toBe(of.items[0]!.rows.length);
+      continue;
+    }
     for (const one of of.items) expect(one.name.length).toBeWithin(1, 61);
     if (of.type === "time")
       for (const { at, long } of spans(of.items)) {
