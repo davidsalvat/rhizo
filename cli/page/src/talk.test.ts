@@ -141,6 +141,20 @@ test("only what the agent itself says is a notice", () => {
   expect(shown(lines.map((text, n) => line(n, text)))).toEqual([
     "answer: 1 | notice the model failed: cut | 2",
   ]);
+  const failure =
+    'HTTP/1.1 502 Bad Gateway: {"error":{"message":"no \\"tokens\\" left","type":"x"}}';
+  for (const [raw, words] of [
+    [failure, 'no "tokens" left'],
+    // The agent shows so much of it and no more.
+    [failure.slice(0, 60), 'no "tokens"'],
+    ['HTTP/1.1 404 Not Found: {"error":"no such model"}', "no such model"],
+    ["HTTP/1.1 500 Internal Server Error: <html>", "Internal Server Error (500)"],
+    ["HTTP/1.1 503 Service Unavailable", "Service Unavailable (503)"],
+  ] as const) {
+    const [only] = blocks([line(1, `[agent] the model failed: ${raw}`)]);
+    const notice = `the model's server failed: ${words}`;
+    expect(only).toMatchObject({ answer: { parts: [{ notice, raw, failed: true }] } });
+  }
 });
 
 test("a step that ended in an error has failed", () => {
