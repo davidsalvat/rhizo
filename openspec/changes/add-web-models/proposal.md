@@ -5,7 +5,8 @@
 `rhizo web` takes one model when it starts, and every task uses it. The owner
 wants to choose from the page: see what the model server has and what is loaded,
 use another model, or two at once when the graphics card has room. And to use
-hosted models too: a provider's by key, or a ChatGPT plan.
+Claude and GitHub Copilot with the plans they have, which is a change of its own
+(design D11): it needs their programs in a cell.
 
 This is the first thing the page *administers*. So the change also says who may
 administer, how the server checks it, and what is written down.
@@ -23,8 +24,8 @@ administer, how the server checks it, and what is written down.
 - **Hosted models by key**, from any provider with an OpenAI-compatible API. The
   key stays on the host. The page says before the first message that the
   conversation leaves the computer and may cost money, and each task has a limit
-  of tokens.
-- **A ChatGPT plan**, by OpenAI's sign-in for open-source projects.
+  of tokens. Nobody has asked for this one: it is designed, as the rest leaves
+  room for it, and is not begun until somebody does.
 - **Administration**: only from this computer, checked at the server, confirmed
   twice where it takes something away, and recorded in the audit log.
 
@@ -36,10 +37,8 @@ administer, how the server checks it, and what is written down.
 - Administration from the local network. Design D2 says what opening it takes.
 - Approving modules and ending cells from the page: a later change, on the
   rights, the confirmation and the records of this one.
-- A Claude subscription: Anthropic does not let other programs offer its sign-in
-  or use a plan's credentials. A key works. Claude Code itself in a cell is
-  another change.
-- GitHub Copilot (design D11 says why).
+- A Claude or a Copilot plan: another change (design D11 says why).
+- A ChatGPT plan: the owner uses Claude and Copilot.
 - Limits in money, and answers shown word by word.
 - Choosing models from `rhizo chat`, whose commands do not change.
 
@@ -56,8 +55,7 @@ administer, how the server checks it, and what is written down.
   (the models, the rights), and the page. `chat/session.rs` and `agent.rs` ask
   the gate for the address they give an agent. The agents do not change.
 - No change to the kernel, the control protocol or the snapshot format.
-- Dependencies: none for sections 1 and 2. Section 3 names `ring` directly
-  (Apache-2.0 AND ISC), which is already built beneath `rustls`.
+- Dependencies: none.
 - Hotspot: `docs/security.md`.
 - No benchmarked path changes. What the gate adds to a request is measured and
   said in its pull request.
