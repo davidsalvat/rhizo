@@ -284,7 +284,16 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
 
 ## D5. Getting in, from the local network
 
-`--lan ADDRESS` serves on that address **instead**: one listener, one way in.
+`--lan ADDRESS` serves on that address **besides** 127.0.0.1, and on no other.
+Each has its own way in: 127.0.0.1 the link, as without `--lan`, and the
+network's address TLS and the password.
+
+**Where a session came in is what it is.** One that entered at 127.0.0.1 is
+**here**, and one that entered at the network's address is a **guest**. The
+listener says which, never the visitor's address, `Host` or anything else in a
+request: who opens the network's address on this very computer is a guest too.
+Each listener answers only to its own name, in `Host` and in `Origin`, and what
+opens one, link, password, cookie or token, opens nothing on the other.
 
 - **The address** must be the host's and private: 10/8, 172.16/12, 192.168/16.
   Never "all". Without one, or with another, the message lists those it can be.
@@ -306,9 +315,8 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
 - **Tries**: 5 a minute from an address and 30 in all, then refused unread. A
   neighbour can use up the 30; those inside notice nothing.
 
-With `--lan` there is no link: `rhizo web` makes none, and `/enter` takes the
-password alone. A link of an earlier start, or no password at all, is a wrong
-password and counts as one.
+On the network's side `/enter` takes the password alone. A link there, of this
+start too, or no password at all, is a wrong password and counts as one.
 
 **What is written of it.** The audit log and the terminal have each entry (the
 address and the name), each wrong password (the address, never what was typed)
@@ -340,25 +348,22 @@ its conversation, its cards and its files. It is what sharing a conversation is
 for, and hiding some would promise a wall between people that is not there: any
 of them can have an agent say what it knows.
 
-**A session from the network administers nothing.** It talks: it begins tasks
+**A guest administers nothing.** It talks: it begins tasks
 with the model of the arguments, writes in all, stops, tries ideas, goes on
 with one, has a suspended cell go on, and deletes tasks. What makes, grants,
 keeps, answers a card or takes away what is not a task is only for a session
-that began on this computer: `make`, `keep`, `forget`, `answer`, `start-group`,
+that is here: `make`, `keep`, `forget`, `answer`, `start-group`,
 `stop-group`, the models, and what only serves those (`choices`, `sheet`,
 `groups`, `rules`, `summary`). One table has every command and who may ask it.
 `/do` takes those for all and `/administer` the others, which it refuses to the
 network before it reads what they are. A command without a row is none, for
-anybody, and a test goes over the table with a session from the network.
+anybody, and a test goes over the table with a guest's session.
 
-With `--lan` nobody is on this computer for the page, its owner included: who
-wants to make cells or choose models starts `rhizo web` without it.
-
-The page lists the
-sessions (name, address, since when) and any can be ended. A session ends by
-itself after 12 hours without a request open, which an open page always has,
-and all end with `rhizo web`. The
-terminal prints each entry, refusal and end.
+The page lists the sessions (name, address, since when). One that is here ends
+any, and a guest ends any guest's, but not one that is here: that would take
+the administration away from the owner. A session ends by itself after 12 hours
+without a request open, which an open page always has, and all end with
+`rhizo web`. The terminal prints each entry, refusal and end.
 
 What this **does not** protect from, said in the guide and `docs/security.md`:
 

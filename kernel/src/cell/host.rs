@@ -718,7 +718,7 @@ impl Host {
             random: None,
             demand: OnDemand::default(),
             frames,
-            fs,
+            fs: CellFiles::One(fs),
             deadlines: Vec::new(),
             io_woken: false,
             host_wake: false,
@@ -791,7 +791,7 @@ impl Host {
             random,
         )?;
         let mut live = self.new_live(cell, capture, echo, files, used.used());
-        live.fs.count_what_it_writes();
+        live.fs.sole_mut().count_what_it_writes();
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory);
@@ -853,7 +853,7 @@ impl Host {
     ) -> Result<u32, ExecError> {
         let id = cell.id;
         let mut live = self.new_live(cell, capture, echo, files, used);
-        live.fs.count_what_it_writes();
+        live.fs.sole_mut().count_what_it_writes();
         if !self.enter_root(&mut live.cell) {
             Self::discard(&live);
             return Err(ElfError::OutOfMemory.into());

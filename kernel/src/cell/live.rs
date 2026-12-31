@@ -20,7 +20,7 @@ pub(super) struct Live {
     /// write-or-execute ranges.
     pub(super) demand: OnDemand,
     /// Its files and open descriptors (spec `files`).
-    pub(super) fs: Fs,
+    pub(super) fs: CellFiles,
     /// Frames counted against its memory quota.
     pub(super) frames: Meter,
     /// Since when it can run, for the workloads' latencies ([`prof`]).

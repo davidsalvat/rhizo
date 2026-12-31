@@ -217,7 +217,7 @@ impl Host {
         self.with_live(id, |live| Limits {
             memory: live.frames.counted() * FRAME_SIZE,
             cpu_ns: live.cell.cpu_ns,
-            sockets: live.fs.sockets_held(),
+            sockets: live.fs.look(|t| t.sockets_held()),
             cells: 0,
         })
         .unwrap_or_else(|| {

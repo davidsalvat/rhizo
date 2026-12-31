@@ -254,7 +254,7 @@ struct Changing {
 }
 
 /// `block` to change, a copy of it if others hold it.
-#[inline]
+#[inline(always)]
 fn to_change<'a>(block: &'a mut Shared, changing: &mut Changing) -> &'a mut Block {
     if held_elsewhere(block) {
         let copy = match changing.spare.take() {
