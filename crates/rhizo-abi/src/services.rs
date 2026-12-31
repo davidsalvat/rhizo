@@ -69,6 +69,21 @@ pub trait Services: Console {
     fn makes_processes(&mut self) -> bool {
         false
     }
+    /// The cell that holds the grants and the network of the calling cell,
+    /// `cell`: its lead if it is a process (design D6 of
+    /// `add-cell-processes`), else itself.
+    #[inline(always)]
+    fn party(&mut self, cell: u32) -> u32 {
+        cell
+    }
+
+    /// The number of the parent of the calling cell, `cell`, if it is a
+    /// process; else 0.
+    fn parent(&mut self, cell: u32) -> u32 {
+        let _ = cell;
+        0
+    }
+
     /// Thread `tid` of the calling cell, `cell`, asks for a process, and
     /// waits until the host answers ([`Abi::replied`]); `false` without
     /// memory to ask with. Only where [cells make

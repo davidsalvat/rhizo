@@ -181,6 +181,8 @@ impl Host {
 }
 
 impl Files for CellFiles {
+    const CREW: bool = true;
+
     fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R {
         whichever!(self, fs => fs.look(piece))
     }

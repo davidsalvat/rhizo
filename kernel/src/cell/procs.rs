@@ -8,22 +8,67 @@ use super::*;
 use alloc::sync::Arc;
 use rhizo_abi::Fork;
 pub(super) use rhizo_cell::procs::LEAD;
-use rhizo_cell::procs::{self, Refused};
+use rhizo_cell::procs::{self, How, Refused};
+use rhizo_cell::signals::{SIGKILL, SIGSEGV};
 
-/// What the cells of a crew share of its records. Their lock comes after
-/// [`SHARING`] and before the sockets'.
+/// What the cells of a crew share beside its account and files. Nothing else
+/// is locked while either is, but the heap.
 #[derive(Debug)]
-pub(super) struct Crew(Global<procs::Crew>);
+pub(super) struct Crew {
+    records: Global<procs::Crew>,
+    /// What any of its processes printed, in the order it did, once the lead
+    /// made one, if the lead's output is captured. It is the lead's.
+    output: Global<Option<Captured>>,
+}
 
 impl Crew {
     /// The records of cell `cell`, which may have processes and has none.
     pub(super) fn new(cell: u32) -> Option<Arc<Self>> {
         let crew = procs::Crew::new(cell).ok()?;
-        Some(Arc::new(Self(Global::new(crew))))
+        Some(Arc::new(Self {
+            records: Global::new(crew),
+            output: Global::new(None),
+        }))
+    }
+
+    /// The cell of its lead.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn lead(&self) -> u32 {
+        self.with(|c| c.get(LEAD).map_or(0, |p| p.cell))
+    }
+
+    /// The number of the parent of the process that is cell `cell`; the
+    /// lead's is 0.
+    pub(super) fn parent_of(&self, cell: u32) -> u32 {
+        self.with(|c| c.of_cell(cell).map_or(0, |p| p.parent))
+    }
+
+    /// The process that is cell `cell` ended.
+    pub(super) fn ended(&self, cell: u32, ending: Ending, cpu_ns: u64) {
+        let how = match ending {
+            Ending::Exit(status) => How::Exited(status),
+            Ending::Signal(signal) => How::Signaled(signal as u8),
+            Ending::Fault => How::Signaled(SIGSEGV),
+            Ending::Killed | Ending::OutOfCpu => How::Signaled(SIGKILL),
+            Ending::Suspended => return, // it is there still
+        };
+        self.with(|c| {
+            let id = c.of_cell(cell).map(|p| p.id);
+            if let Some(id) = id.filter(|&id| id != LEAD) {
+                // Nobody waits for it yet (task 6.2).
+                let _ = c.end(id, procs::End { how, cpu_ns }, |_| false);
+            }
+        });
     }
 
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut procs::Crew) -> R) -> R {
-        self.0.with(f)
+        self.records.with(f)
+    }
+
+    /// `f` on the captured output of its processes, if it is with them.
+    pub(super) fn on_output<R>(&self, f: impl FnOnce(&mut Captured) -> R) -> Option<R> {
+        self.output.with(|out| out.as_mut().map(f))
     }
 }
 
@@ -109,6 +154,13 @@ fn next_asked() -> Option<Asked> {
     })
 }
 
+/// [`wake_others`] after a change of the files of `live` by the host.
+pub(super) fn wake_crew(live: &mut Live) {
+    if let CellFiles::Crew(files) = &mut live.fs {
+        wake_others(files, live.rare.crew.as_ref());
+    }
+}
+
 /// After a call that had `files`, of `crew`: the processes that wait for what
 /// it changed there make their calls again.
 pub(super) fn wake_others(files: &mut CrewFiles, crew: Option<&Arc<Crew>>) {
@@ -157,9 +209,7 @@ pub(super) fn leave_crew(live: &mut Live) {
     if !released.is_empty() {
         with_net_noted(|net| released.into_iter().for_each(|h| net.release(h)));
     }
-    if let CellFiles::Crew(files) = &mut live.fs {
-        wake_others(files, live.rare.crew.as_ref());
-    }
+    wake_crew(live);
     let files = core::mem::replace(&mut live.fs, CellFiles::One(no_files()));
     if let CellFiles::Crew(files) = files
         && let Some(last) = files.leave()
@@ -168,11 +218,36 @@ pub(super) fn leave_crew(live: &mut Live) {
     }
 }
 
+impl Live {
+    /// `f` on what the cell printed that nobody took yet, if it is captured:
+    /// a lead's with what its processes printed.
+    pub(super) fn on_output<R>(&mut self, f: impl FnOnce(&mut Captured) -> R) -> Option<R> {
+        match &mut self.output {
+            Some(output) => Some(f(output)),
+            None => self.crew_output(f),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn crew_output<R>(&self, f: impl FnOnce(&mut Captured) -> R) -> Option<R> {
+        let crew = self.rare.crew.as_ref();
+        crew.filter(|_| self.cell.pid == LEAD)?.on_output(f)
+    }
+}
+
 impl Host {
     /// Makes the process asked for next, if one is; returns the cell that
-    /// asked, once it is answered.
-    pub(super) fn serve_fork(&mut self) -> Option<u32> {
+    /// asked and when it was answered, if it was. That is the asker's CPU
+    /// time, as any request's is (design D1 of `count-answers`).
+    pub(super) fn serve_fork(&mut self) -> Option<(u32, u64)> {
         let asked = next_asked()?;
+        let (answered, now) = self.costing(asked.cell, |h| h.answer_fork(&asked));
+        answered.map(|()| (asked.cell, now))
+    }
+
+    /// Answers `asked`, unless its thread does not wait for that any more.
+    fn answer_fork(&mut self, asked: &Asked) -> Option<()> {
         // One that ended or was suspended meanwhile asks again if it is back.
         let (mut parent, wake) = self.take_cell(asked.cell)?;
         let waits = |t: &rhizo_cell::threads::Thread| t.tid == asked.tid && t.wait == Wait::Reply;
@@ -180,7 +255,7 @@ impl Host {
             self.requeue(parent, wake);
             return None;
         }
-        let made = self.process_of(&mut parent, &asked);
+        let made = self.process_of(&mut parent, asked);
         let result = match &made {
             Ok((_, number)) => i64::from(*number),
             Err(e) => -i64::from(*e),
@@ -193,7 +268,7 @@ impl Host {
         if let Ok((child, _)) = made {
             self.admit(|s| file(s, None, child));
         }
-        Some(asked.cell)
+        Some(())
     }
 
     /// The process that `parent`, out of the scheduler, asked for, in the
@@ -215,6 +290,9 @@ impl Host {
         }
         sync_fp(parent, false);
         start_crew(parent)?;
+        if let Some(output) = parent.output.take() {
+            crew.output.with(|o| *o = Some(output));
+        }
         let made = self.taking_id(by, |h| {
             let id = new_id().ok_or(EAGAIN)?;
             h.enter_process(id, by, &crew)?;
@@ -302,9 +380,9 @@ impl Host {
         let mut cell = parent.cell.clone();
         (cell.id, cell.root, cell.cpu_ns) = (id, root, 0);
         cell.generation += 1;
-        let (output, files) = (parent.output.is_some(), Box::new(files));
+        let files = Box::new(files);
         let files = || CellFiles::Crew(files);
-        let mut child = self.live_of(cell, output, parent.echo, files, || meter);
+        let mut child = self.live_of(cell, false, parent.echo, files, || meter);
         child.shares = true;
         child.demand.wx = parent.demand.wx.clone();
         let started = parent.abi.starts_as(&mut child.cell, tid, number, fork);

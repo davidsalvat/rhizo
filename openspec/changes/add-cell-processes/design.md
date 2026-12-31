@@ -141,6 +141,21 @@ because it needs the tree and the scheduler:
 So `host.rs`, `sched.rs` and `snapshot.rs` do not change, and `copies` gets no
 new argument.
 
+**One process is one step of the CPU that answers**, and the time of the cell that
+asked, a refusal too: past its cap it waits as after any other answer. The step does
+not grow with the cell's memory, whose page tables the copy shares. In the in-kernel
+tests' build, not optimized, one CPU, counted in instructions:
+
+| Cell's memory | The host's `fork` | A process | The first after a resume, at once and lazy |
+|---|---|---|---|
+| 1 MiB | 35,000 to 37,000 | 81,000 to 619,000 | 592,000 and 1,229,000 |
+| 16 MiB | 41,000 to 57,000 | 231,000 to 476,000 | 457,000 and 521,000 |
+| 64 MiB | 41,000 | 485,000 to 550,000 | 466,000 and 584,000 |
+
+So it is 2 to 17 times the host's `fork`, and 34 times at the most, after a lazy
+resume. The time it took counts in the look as any request's does: past 5 ms the look
+ends with it.
+
 **The wait is of its own kind**, `Wait::Reply`: ended by the reply or by a
 signal that ends the cell, by nothing else. `Wait::Sleep` will not do: a
 handled signal ends it with `EINTR`, and a `fork` that did make a child would
@@ -728,8 +743,18 @@ looks first:
 - **The budget for modules** stays in the lead's meter. It is set aside beside the
   limit, no process takes from it, and it goes back with the lead.
 
-The setters that would write past the account have a debug assertion. That is for
-tests: 6.1 makes the first crew only once none is left that relies on it.
+The setters that would write past the account have a debug assertion, which is for
+tests; in a release build no crew's meter comes to them either:
+
+- `set_used` as a limit is given or taken away (`tree.rs`): a lead has one from
+  its start and the tree refuses to take it away.
+- `set_used` as a page is copied for a write (`CopyFrames`): of cells of no family,
+  and a crew is one.
+- `expect` and what goes with it, `adopt` and `unadopt`: of a cell whose pages are
+  being restored, or that is parked. `start_crew` refuses such a meter, and neither
+  comes to a crew's.
+- `set_pages`: as a family starts or a cell is suspended, before the account and
+  after it.
 
 At the limit, a call gets `ENOMEM` or `ENOSPC`, and a process that writes to a
 shared page ends as a cell at its limit does today; `wait4` reports `SIGKILL`.
@@ -774,6 +799,13 @@ another.
 
 A message on a channel that two processes read goes to one of them, as with a
 socket shared on Linux.
+
+**The console is the lead's.** Descriptors 0 to 2 are inherited like any other.
+What a process prints goes to the lead's captured output, in the order written,
+within the one bound of a cell's; the host reads it, and gets it with the lead's
+end, as any cell's. Input written to the lead goes to whichever process reads
+first. A lead has its output itself until it makes its first process, and beside
+the crew's records from then on: a cell that is no crew looks for neither.
 
 ## D7. Parents, ends and `wait4`
 

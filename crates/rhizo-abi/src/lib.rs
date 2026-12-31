@@ -194,6 +194,15 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>> Context<'_, F,
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), memory::Fault> {
         memory::write(&self.pt, self.mem, self.pager, addr, data)
     }
+
+    /// [`Services::party`]; a cell of one process asks nothing.
+    #[inline(always)]
+    fn party(&mut self, cell: u32) -> u32 {
+        match S::Files::CREW {
+            true => self.services.party(cell),
+            false => cell,
+        }
+    }
 }
 
 /// The system-call handler.
@@ -547,7 +556,7 @@ impl Abi {
             Some(Sys::Accept) => sockets::accept(cx, a[0], a[1], a[2], 0),
             Some(Sys::Accept4) => sockets::accept(cx, a[0], a[1], a[2], a[3]),
             Some(Sys::Connect) => {
-                let id = cell.id;
+                let id = cx.party(cell.id);
                 self.with_ports(cell, cx, |cx, _| sockets::connect(cx, id, a[0], a[1], a[2]))
             }
             Some(Sys::Getsockname) => sockets::name(cx, a[0], a[1], a[2], false),
@@ -560,7 +569,7 @@ impl Abi {
             }
             Some(Sys::Recvfrom) => sockets::recvfrom(cx, a),
             Some(Sys::Sendmsg) => {
-                let id = cell.id;
+                let id = cx.party(cell.id);
                 match self.with_ports(cell, cx, |cx, done| {
                     sockets::sendmsg(cx, id, a[0], a[1], a[2], done)
                 }) {
@@ -568,7 +577,10 @@ impl Abi {
                     r => r,
                 }
             }
-            Some(Sys::Recvmsg) => sockets::recvmsg(cx, cell.id, a[0], a[1], a[2]),
+            Some(Sys::Recvmsg) => {
+                let id = cx.party(cell.id);
+                sockets::recvmsg(cx, id, a[0], a[1], a[2])
+            }
             Some(Sys::Shutdown) => sockets::shutdown(cx, a[0], a[1]),
             Some(Sys::Setsockopt) => sockets::setsockopt(cx, a),
             Some(Sys::Getsockopt) => sockets::getsockopt(cx, a),
@@ -596,6 +608,7 @@ impl Abi {
             }
             Some(Sys::Munmap) => return memory_call(cell, cx, self.arch, a, munmap),
             Some(Sys::Getpid) => cell.pid as i64,
+            Some(Sys::Getppid) => i64::from(cx.services.parent(cell.id)),
             Some(Sys::Gettid) => cell.threads.current().tid as i64,
             Some(Sys::SetTidAddress) => {
                 let thread = cell.threads.current_mut();
@@ -665,7 +678,7 @@ impl Abi {
             Some(Sys::Symlink) => links::symlinkat(cx, a[0], AT_FDCWD, a[1]),
             Some(Sys::Symlinkat) => links::symlinkat(cx, a[0], a[1], a[2]),
             // Cells run as root of their own world: uid, gid 0; no parent.
-            Some(Sys::Ids | Sys::Getppid) => 0,
+            Some(Sys::Ids) => 0,
             // Files keep fixed modes (0644, directories 0755): the mask
             // they show, which a cell reads and cannot change.
             Some(Sys::Umask) => 0o022,
@@ -1125,7 +1138,7 @@ impl Abi {
             next: self.next_port,
             reserved,
             domain: cell.domain,
-            ..Ports::new(cell.id)
+            ..Ports::new(cx.party(cell.id))
         };
         cx.net.net().enter(ports);
         let result = call(cx, &mut cell.threads.current_mut().done);

@@ -215,7 +215,7 @@ impl Host {
         let (out, limited) = self
             .with_live(by, |l| {
                 let limited = l.cell.quota.memory != u64::MAX;
-                ((l.output.is_some(), l.echo), limited)
+                ((l.on_output(|_| ()).is_some(), l.echo), limited)
             })
             .ok_or(ENOENT)?;
         let aside = hold_for_copies(&fs, false, 1, limited).ok_or(ENOMEM)?;
@@ -302,7 +302,7 @@ impl Host {
                 files.set_program(path);
                 fork_files(files, id)
             });
-            let (output, echo) = (parent.output.is_some(), parent.echo);
+            let (output, echo) = (parent.on_output(|_| ()).is_some(), parent.echo);
             (cell, files, output, echo)
         });
         if limited && !matches!(made, Ok((_, Some(_), ..))) {

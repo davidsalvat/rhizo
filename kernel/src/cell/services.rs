@@ -150,6 +150,25 @@ pub(super) struct KernelServices<'a> {
     pub(super) waited: bool,
 }
 
+/// Keeps what there is room for of `bytes` in `captured`, and counts the rest.
+/// It waits for memory once, unless it `waited` already.
+#[inline(always)]
+fn print(captured: &mut Captured, bytes: &[u8], waited: &mut bool) {
+    let Captured {
+        bytes: capture,
+        lost,
+    } = captured;
+    let mut n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
+    if n <= capture.capacity() - capture.len()
+        || grow(capture, n, !core::mem::replace(waited, true))
+    {
+        capture.extend_from_slice(&bytes[..n]);
+    } else {
+        n = 0;
+    }
+    *lost += (bytes.len() - n) as u64;
+}
+
 impl Console for KernelServices<'_> {
     fn write_bytes(&mut self, bytes: &[u8]) {
         if self.echo {
@@ -158,20 +177,10 @@ impl Console for KernelServices<'_> {
         // Captured output is kernel heap no meter counts: bounded per cell,
         // grown only while the kernel has memory to spare, and never by an
         // allocation that could fail (and panic); the rest is counted.
-        if let Some(Captured {
-            bytes: capture,
-            lost,
-        }) = self.capture.as_deref_mut()
-        {
-            let mut n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
-            if n <= capture.capacity() - capture.len()
-                || grow(capture, n, !core::mem::replace(&mut self.waited, true))
-            {
-                capture.extend_from_slice(&bytes[..n]);
-            } else {
-                n = 0;
-            }
-            *lost += (bytes.len() - n) as u64;
+        if let Some(capture) = self.capture.as_deref_mut() {
+            print(capture, bytes, &mut self.waited);
+        } else if let Some(crew) = &self.rare.crew {
+            crew.on_output(|out| print(out, bytes, &mut true));
         }
     }
 }
@@ -260,6 +269,19 @@ impl Services for KernelServices<'_> {
 
     fn makes_processes(&mut self) -> bool {
         self.rare.crew.is_some()
+    }
+
+    #[inline(always)]
+    fn party(&mut self, cell: u32) -> u32 {
+        match &self.rare.crew {
+            None => cell,
+            Some(crew) => crew.lead(),
+        }
+    }
+
+    fn parent(&mut self, cell: u32) -> u32 {
+        let crew = self.rare.crew.as_ref();
+        crew.map_or(0, |crew| crew.parent_of(cell))
     }
 
     fn fork(&mut self, cell: u32, tid: u32, fork: rhizo_abi::Fork) -> bool {

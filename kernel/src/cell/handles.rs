@@ -204,12 +204,12 @@ impl rhizo_abi::Sockets for CallNet {
 /// are dropped.
 #[cold]
 #[inline(never)]
-pub(super) fn after_handles(cell: &mut Cell, frames: &Meter, state: &mut CallState) {
+pub(super) fn after_handles(cell: &mut Cell, party: u32, frames: &Meter, state: &mut CallState) {
     let net = &mut state.0;
     if net.take_received() {
         cell.exposed = true;
     }
-    let ended = net.take_refunds(cell.id);
+    let ended = net.take_refunds(party);
     if ended != 0 {
         frames.credit_queue(u64::from(ended) * rhizo_cap::ROOM);
     }
@@ -296,6 +296,7 @@ pub(super) fn take_input(live: &mut Live) {
             net.take_input(live.cell.id, &mut Stdin(live));
         }
     });
+    wake_crew(live);
 }
 
 /// Gives every cell of the scheduler that input waits for that input (task
@@ -320,6 +321,7 @@ fn deliver_all(s: &mut Shared, net: &mut Net) {
             && let Some(live) = s.find_mut(lent_tree(), id)
         {
             net.take_input(id, &mut Stdin(live));
+            wake_crew(live);
         }
     }
 }

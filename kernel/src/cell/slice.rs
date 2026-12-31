@@ -73,8 +73,12 @@ pub(super) fn syscall(
             }
             // Handles: what the call received, gave back or left for
             // another cell (design D9, D10 and D22 of `add-cell-hierarchy`).
-            if net.take_after(live.cell.id) {
-                after_handles(&mut live.cell, &live.frames, state);
+            if net.has_after() {
+                let crew = services.rare.crew.as_ref();
+                let party = crew.map_or(live.cell.id, |crew| crew.lead());
+                if net.take_after(party) {
+                    after_handles(&mut live.cell, party, &live.frames, state);
+                }
             }
         }
         if prof::on() && core::mem::take(&mut live.io_woken) && waits(&live.cell) {

@@ -858,8 +858,14 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
                 false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
             });
         }
+        if live.output.is_none() {
+            live.output = live.crew_output(core::mem::take);
+        }
         if let CellFiles::Crew(_) = live.fs {
             leave_crew(&mut live);
+        }
+        if let Some(crew) = &live.rare.crew {
+            crew.ended(live.cell.id, ending, live.cell.cpu_ns);
         }
         let fs = live.fs.into_sole();
         release_sockets(&fs, live.cell.id, ending != Ending::Suspended);

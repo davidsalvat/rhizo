@@ -190,7 +190,10 @@ impl Host {
     /// It counts nothing of its own.
     pub(super) fn enter_process(&mut self, id: u32, by: u32, crew: &Crew) -> Result<(), u16> {
         let lead = self.tree.get().party(by);
-        let ended = crew.with(|c| c.iter().filter(|p| p.end.is_some()).count());
+        // Those whose node went already: one that ends has it a moment more.
+        let tree = self.tree.get();
+        let ended = |p: &&rhizo_cell::procs::Process| p.end.is_some() && tree.get(p.cell).is_none();
+        let ended = crew.with(|c| c.iter().filter(ended).count());
         let used = Limits {
             cells: ended as u32,
             ..Limits::ZERO
@@ -199,8 +202,10 @@ impl Host {
             TreeError::NoMemory => asks::ENOMEM,
             _ => asks::EAGAIN,
         };
+        let capped = tree.cap_below(lead, u32::MAX) != u32::MAX;
         let ready = self.ready(1, false, move |h| Joins {
             to: h.joining(lead, 1),
+            capped: usize::from(capped),
             plain: false,
             own: h.left(lead, used),
             within: true,

@@ -1024,6 +1024,12 @@ impl Net {
         self.room_after(cell)
     }
 
+    /// Whether [`take_after`](Self::take_after) has anything to look for.
+    #[inline]
+    pub fn has_after(&self) -> bool {
+        self.after != 0
+    }
+
     /// [`take_after`](Self::take_after) once something was left to do.
     #[cold]
     #[inline(never)]
