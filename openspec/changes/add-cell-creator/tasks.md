@@ -34,11 +34,13 @@ there is works.
 - [x] 5.1 The checks, run and compared by `rhizo` (D9): how a cell ends and what it prints. Verify: host tests of a wrong code, a wrong text and made-up data; the `control` step has a program that says that it works and a check that fails, one that does not end, and the result is a failure.
 - [ ] 5.1b A file that a check expects, once the host can read a cell's files (a protocol version of the coordinator's). Verify: a host test of a wrong file; the `control` step has one right and one wrong.
 - [x] 5.2a The two agents, `rhizo write SHEET CHECKS`: one writes the checks and another the program, which is kept once it passes them. Verify: the `control` step goes from a sheet to a tested program with the fake model, by way of one that fails, and keeps none that never passes; a known word in the name and the data of the owner's file is in no request to the model.
-- [ ] 5.2b On the page: a cell that its designer proposed and that needs a program gets one so, and a group's summary has the checks passed and failed. Verify: the `control` step goes from a message to a tested cell.
+- [x] 5.2b On the page: a cell that its designer proposed and that needs a program gets one so, and a group's summary has the checks passed and failed. Verify: the `control` step goes from a message to a tested cell, with and without a group, and to one whose program never passes; host tests of what is refused before anything is tried, and that a file of the owner's is never taken for one of these programs.
 
 ## 6. Keeping one
 
-- [ ] 6.1 Keeping a cell that works as a skill (D11), and `docs/security.md` with the whole of it. Verify: a known word of the conversation and of the data is not in what is kept.
+- [x] 6.1 Keeping a cell that works (D11), from the page. Verify: a host test that a known word of the conversation and of the data is not in what is kept, and that a program agents wrote outlives `rhizo down`; a browser test; the `control` step keeps one, uses it and forgets it.
+- [x] 6.2 `docs/security.md` with the whole of it. Verify: read by the coordinator against the code.
+- [ ] 6.3 One kept as a skill of the owner, once an agent from a sheet has tools. Verify: an agent runs its program.
 
 ## 7. Skills of third parties
 

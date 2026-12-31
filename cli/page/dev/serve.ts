@@ -41,6 +41,7 @@ type Asked = {
   n?: number;
   answer?: string;
   rules?: Rules;
+  name?: string;
 };
 
 /** What Ollama may tell of a model, but for what `more` says. */
@@ -59,6 +60,7 @@ export class Pretend {
   private said: Said[] = [];
   private listeners = new Set<(event: Event) => void>();
   private n = 0;
+  private kept: Sheet[] = [];
   private groups: Group[] = [
     { name: "team", code: "c0de", rows: [["all", "256 MiB"]], cells: null, most: 4 },
   ];
@@ -236,12 +238,25 @@ export class Pretend {
     return Response.json({});
   }
 
+  /** The program of the last task passes its checks. */
+  writes() {
+    const id = Math.max(...this.tasks.keys());
+    this.says(id, "writing", "try 2:");
+    this.says(id, "writing", "ok check 1");
+    this.says(id, "program", "console.log([2, 3, 5].join('\\n'));");
+    this.stands(id, { writing: false });
+    const files = [{ from: "/state/programs/ab12", at: "/main.js" }];
+    const sheet = { ...BLANK, name: "primes", image: "oven/bun:1.5.0-distroless", files };
+    this.says(id, "sheet", "primes", { sheet, why: null });
+  }
+
   private command(asked: Asked): Response {
     if (asked.do === "choices")
       return Response.json({
         images: ["oven/bun:1.5.0-distroless"],
         skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
         groups: this.groups.map((g) => g.name),
+        kept: this.kept,
         models: (this.models?.models ?? []).map(({ name }) => ({ name, server: SERVER })),
       });
     if (asked.do === "sheet") {
@@ -250,6 +265,11 @@ export class Pretend {
       return Response.json(this.card(asked));
     }
     if (asked.do === "make") return this.make(asked);
+    if (asked.do === "keep" || asked.do === "forget") {
+      if (asked.do === "keep") this.kept.push(asked.sheet);
+      else this.kept = this.kept.filter((k) => k.name !== asked.name);
+      return Response.json({});
+    }
     if (asked.do === "answer") return this.answered(asked);
     if (asked.do === "wake") {
       this.stands(asked.task!, { state: "idle" });
@@ -289,6 +309,19 @@ export class Pretend {
       const purpose = "Prints the first hundred primes";
       const sheet = { ...BLANK, name: "primes", purpose, image: "oven/bun:1.5.0-distroless" };
       this.says(id, "you", asked.text);
+      if (asked.text.includes("program")) {
+        this.stands(id, { writing: true });
+        this.says(id, "writing", "an agent writes its checks");
+        this.says(id, "checks", 'rhizo-checks = 1\n\n[[check]]\nprints = "2\\n3\\n5\\n"');
+        this.says(id, "writing", "another writes the program");
+        this.says(id, "writing", "try 1:");
+        this.says(
+          id,
+          "writing",
+          'FAILED check 1: it printed something else\nexpected  "2\\n3\\n5"',
+        );
+        return Response.json({ task: id });
+      }
       if (group) {
         const outside = [{ what: "memory", asks: "128 MiB", allowed: "64 MiB" }];
         this.says(id, "sheet", "within", { sheet, made: 1 });

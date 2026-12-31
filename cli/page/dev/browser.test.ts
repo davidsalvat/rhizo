@@ -684,6 +684,43 @@ test("an agent fills in the form, and its owner goes on from there", async () =>
   await log(page).getByText("This is what a pretend cell prints.").waitFor();
 });
 
+test("a program that others write shows how it goes, and then its checks and itself", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Say what you need/).fill("Primes, with a program");
+  await page.getByRole("button", { name: "Fill it in for me" }).click();
+  await page.getByText("Its program is being written and tested").waitFor();
+  // The last that is known, in one line.
+  const fold = log(page).getByText(/^Its program: /);
+  expect(await fold.textContent()).toBe("Its program: FAILED check 1: it printed something else");
+  pretend.writes();
+  await log(page).getByText("Its program: every check passed").waitFor();
+  await page.getByText("Its program is being written and tested").waitFor({ state: "detached" });
+  await fold.click();
+  await log(page).getByText("rhizo-checks = 1").waitFor();
+  await log(page).getByText("console.log([2, 3, 5]").waitFor();
+  await log(page).getByText("A cell to look at: primes").waitFor();
+});
+
+test("a cell that is kept fills the form in again, until it is forgotten", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Name/).fill("primes");
+  await page.getByLabel(/^Or image/).fill("oven/bun:1.5.0-distroless");
+  await page.getByRole("button", { name: "Keep it" }).click();
+  await page.getByRole("button", { name: "Kept" }).waitFor();
+  await page.getByLabel(/^Or image/).fill("");
+  const kept = page.getByRole("region", { name: "Kept cells" });
+  await kept.getByRole("button", { name: "Use primes" }).click();
+  expect(await page.getByLabel(/^Or image/).inputValue()).toBe("oven/bun:1.5.0-distroless");
+  // Asked twice, as it is gone for good.
+  await kept.getByRole("button", { name: "Forget primes" }).click();
+  await kept.getByRole("button", { name: "Yes, forget primes" }).click();
+  await kept.waitFor({ state: "detached" });
+});
+
 test("a cell that is suspended says so, and goes on when asked", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;

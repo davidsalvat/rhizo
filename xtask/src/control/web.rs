@@ -158,9 +158,19 @@ impl Page {
             if event["task"]["stop"] == true {
                 task = event["task"]["id"].clone();
             }
+            if let Some(why) = event["task"]["no_stop"].as_str() {
+                return Err(format!("it cannot be stopped: {why}"));
+            }
         }
         let back = self.does(&json!({ "do": "stop", "task": task }))?;
         Ok(back["text"].as_str().unwrap_or_default().into())
+    }
+
+    /// Deletes `task`: its cell and the copy of it have ended after that, so
+    /// the next test has their room.
+    fn deletes(&self, task: &Value) -> Result {
+        self.does(&json!({ "do": "delete", "task": task }))
+            .map(drop)
     }
 
     /// What is said in the agent's task until `turns` answers ended, as the
@@ -279,11 +289,12 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         .take(2 - usize::from(python))
     {
         let mut page = Page::open(rhizo, state, words)?;
-        page.does(&json!({ "do": "new", "text": "One" }))?;
+        let task = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
         let got = printed(&page.said(1)?);
         if !got.contains("No tools: message 1.") || !page.bare {
             return Err(format!("not said to have no tools: {got}"));
         }
+        page.deletes(&task)?;
     }
     Ok(())
 }
@@ -373,8 +384,100 @@ pub(super) fn a_page_has_a_cell_designed(
     if !its.contains("run chat, a root") || its.matches("Rule").count() != 2 {
         return Err(format!("the last cell made is not the designer's: {its}"));
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
+}
+
+/// Spec `cell-creator`, "Checks are compared, not judged": the sheet for which
+/// `text` has the designer of `task` ask for a program, once others wrote it or
+/// did not, and all that was said until then. `task` is new if it is none.
+fn programmed(page: &mut Page, text: &str, task: Option<&Value>) -> Result<(Value, Vec<Value>)> {
+    let asked = match task {
+        Some(task) => json!({ "do": "say", "task": task, "text": text }),
+        None => json!({ "do": "design", "text": text }),
+    };
+    let reply = page.does(&asked)?;
+    let task = task.unwrap_or(&reply["task"]).clone();
+    // Its turn ends while others write.
+    page.said(1)?;
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, said) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+        let said = body(&said)?["said"].as_array().cloned().unwrap_or_default();
+        let since = said.iter().rposition(|s| s["kind"] == "you").unwrap_or(0);
+        if let Some(line) = said[since..].iter().find(|s| s["kind"] == "sheet") {
+            return Ok((line.clone(), said[since..].to_vec()));
+        }
+        if Instant::now() > end {
+            return Err(format!("no sheet came: {said:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// From a message to a cell whose program others wrote and `rhizo` tested, and
+/// one whose program never passes: its sheet says why, and none was kept.
+pub(super) fn a_page_has_a_program_written(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let text = format!("Greet {}", hostnet::PROGRAMMED);
+    let (line, said) = programmed(&mut page, &text, None)?;
+    let of = |kind: &str| said.iter().find(|s| s["kind"] == kind).map(|s| &s["text"]);
+    let holds = |kind: &str, what: &str| {
+        let text = of(kind).and_then(Value::as_str);
+        text.is_some_and(|t| t.contains(what))
+    };
+    let from = line["sheet"]["files"][0]["from"]
+        .as_str()
+        .unwrap_or_default();
+    if !holds("checks", "hello from a cell")
+        || !holds("program", "it fails")
+        || !line["why"].is_null()
+        || !Path::new(from).starts_with(state.join("programs"))
+    {
+        return Err(format!("not a tested program: {line}, {said:?}"));
+    }
+    let mut asked = json!({ "do": "sheet", "sheet": line["sheet"] });
+    let card = page.does(&asked)?;
+    if !card
+        .to_string()
+        .contains("written by agents, and its checks passed")
+    {
+        return Err(format!("the card does not say whose program it is: {card}"));
+    }
+    // Kept, and used again as it was: the same card.
+    (asked["do"], asked["code"]) = ("keep".into(), card["code"].clone());
+    page.does(&asked)?;
+    let kept = page.does(&json!({ "do": "choices" }))?["kept"].clone();
+    asked = json!({ "do": "sheet", "sheet": kept[0] });
+    let again = page.does(&asked)?;
+    let program = |card: &Value| {
+        card.to_string()
+            .contains("written by agents, and its checks passed")
+    };
+    if kept[0]["name"] != line["sheet"]["name"] || !program(&again) {
+        return Err(format!("not kept as it was: {kept}, {again}"));
+    }
+    (asked["do"], asked["code"]) = ("make".into(), again["code"].clone());
+    let made = page.does(&asked)?["task"].clone();
+
+    let text = format!("Greet {} {}", hostnet::PROGRAMMED, hostnet::HOPELESS);
+    let (never, said) = programmed(&mut page, &text, Some(&line["task"]))?;
+    let why = never["why"].as_str().unwrap_or_default();
+    if !why.contains("none was kept")
+        || never["sheet"]["files"] != json!([])
+        || said.iter().any(|s| s["kind"] == "program")
+    {
+        return Err(format!("not said that none passes: {never}, {said:?}"));
+    }
+    page.does(&json!({ "do": "forget", "name": kept[0]["name"] }))?;
+    let kept = page.does(&json!({ "do": "choices" }))?["kept"].clone();
+    if kept != json!([]) {
+        return Err(format!("still kept: {kept}"));
+    }
+    for task in [&line["task"], &made] {
+        page.does(&json!({ "do": "delete", "task": task }))?;
+    }
+    Ok(())
 }
 
 /// Spec `cell-creator`, "Rules once, then exceptions": within the rules of its
@@ -412,6 +515,12 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     let line = sheet(&page.said(1)?)?;
     if !made(&line) {
         return Err(format!("asked for one within the rules: {line}"));
+    }
+    // With a program that is written and tested first, within the group.
+    let text = format!("Greet {}", hostnet::PROGRAMMED);
+    let (line, _) = programmed(&mut page, &text, Some(&task))?;
+    if !made(&line) || line["sheet"]["files"] == json!([]) {
+        return Err(format!("not made with its program: {line}"));
     }
     let line = ask(&mut page, "24M")?;
     let outside = &line["outside"];
@@ -451,7 +560,14 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     if !made(&line) {
         return Err(format!("asked again after an always: {line}"));
     }
-    summary_is(&mut page, "paged", "3", "0 once, 1 always, 1 no")?;
+    summary_is(&mut page, "paged", "5", "0 once, 1 always, 1 no")?;
+    let did = page.does(&json!({ "do": "summary", "group": "paged" }))?;
+    if !did
+        .to_string()
+        .contains(r#"["checks","1 passed, 0 failed"]"#)
+    {
+        return Err(format!("not the checks of the group: {did}"));
+    }
     page.does(&json!({ "do": "delete", "task": task }))?;
 
     drop(page);
@@ -617,7 +733,7 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
         ["turn", ""],
     ];
     match lines == wanted && !told.contains("three") {
-        true => Ok(()),
+        true => page.deletes(&new["task"]),
         false => Err(format!("told {told}, then {lines:?}")),
     }
 }
@@ -651,7 +767,7 @@ pub(super) fn two_models_at_once(
 
     let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
     let new = json!({ "do": "new", "text": which, "model": "other" });
-    administer(&page, new)?;
+    let (_, other) = administer(&page, new)?;
     let got = printed(&page.said(1)?);
     let change = json!({ "do": "model", "task": slow, "model": "other" });
     let (early, why) = administer(&page, change.clone())?;
@@ -691,6 +807,8 @@ pub(super) fn two_models_at_once(
     if !got.contains("other: message 3.") {
         return Err(format!("not the new model after a stop: {got}"));
     }
+    page.deletes(&slow)?;
+    page.deletes(&body(&other)?["task"])?;
     let records = tail()?;
     match records.contains("task-model") && records.contains("\"before\":\"fake\"") {
         true => Ok(()),
@@ -731,8 +849,7 @@ pub(super) fn a_page_stops_an_answer(
     if cells(ps, there + 1)? == origin {
         return Err("the stopped cell goes on".into());
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
 }
 
 /// The same of an agent with tools: a file is as it was before the message
@@ -755,8 +872,7 @@ fn a_stop_brings_the_files_back(page: &mut Page) -> Result {
     if !got.contains("printed before.") || got.contains("error") {
         return Err(format!("not the files from before: {got}"));
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
 }
 
 const FILE: &str = "/one three";
@@ -943,6 +1059,8 @@ pub(super) fn a_page_talks_to_an_agent(
     let mut page = Page::open(rhizo, state, &[cell])?;
     page.does(&json!({ "do": "say", "task": 1, "text": messages[0] }))?;
     page.said(1)?;
+    // Killed before the turn's copy ended, it would leave it (design D2).
+    agents(1)?;
     drop(page);
     let words = ["--llm", llm, "--model", "fake", "--agent", "python"];
     let mut page = Page::open(rhizo, state, &words)?;

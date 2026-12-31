@@ -17,6 +17,7 @@ const said = events.flatMap((e) =>
 function part(p: Part): string {
   if ("steps" in p)
     return p.steps.map((s) => `${s.tool}(${s.args.length}) ${s.result.join()}`).join();
+  if ("written" in p) return `written ${p.written.length}`;
   if ("proposed" in p) return `proposed ${p.proposed.text}`;
   return "text" in p ? `${p.text.length}` : `thought ${p.thought.length}`;
 }
