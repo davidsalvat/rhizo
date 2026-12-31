@@ -1022,7 +1022,15 @@ fn a_designer_proposes_and_is_answered() {
     let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
     let input = &b"a cell\nerror: no\nshown\n"[..];
-    agent::design(model, b"m", b"Programs: python", input, &mut out).expect("written");
+    agent::give(
+        model,
+        b"m",
+        agent::Role::Design,
+        b"Programs: python",
+        input,
+        &mut out,
+    )
+    .expect("written");
     let out = String::from_utf8(out).expect("text");
     let lines: Vec<_> = out.lines().filter(|l| !l.contains("model_ns")).collect();
     assert_eq!(
@@ -1064,4 +1072,38 @@ fn a_call_has_one_bound() {
     let took = started.elapsed();
     assert!(took < Duration::from_millis(1700), "{took:?}");
     assert_eq!(far.take_lost(), Some(2));
+}
+
+/// Who writes checks or a program has its one tool, and gives what it is
+/// called with in the line of a proposal.
+#[test]
+fn checks_and_a_program_are_given_the_same_way() {
+    for (name, tool) in [("check", "checks"), ("write", "write")] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let answers = [
+            call(r#""propose""#, r#""{}""#),
+            call(&format!(r#""{tool}""#), r#""{\"text\": \"a\"}""#),
+            say(r#""done""#),
+        ];
+        let server = thread::spawn(move || {
+            let mut from = BufReader::new(listener.accept().expect("a connection").0);
+            answers.map(|answer| {
+                let seen = request(&mut from).expect("a request");
+                from.get_mut().write_all(&answer).expect("sent");
+                String::from_utf8(seen).expect("text")
+            })
+        });
+        let mut out = Vec::new();
+        let model = Model::at(&url).expect("a model");
+        let role = agent::Role::of(name.as_bytes()).expect("a role");
+        let input = &b"Begin.\nerror: no\n"[..];
+        agent::give(model, b"m", role, b"It adds.", input, &mut out).expect("written");
+        let out = String::from_utf8(out).expect("text");
+        assert_eq!(out.matches("\x1epropose {\"text\": \"a\"}\n").count(), 1);
+        assert_eq!(out.matches("\x1epropose").count(), 1, "{out}");
+        let seen = server.join().expect("the server ends");
+        assert!(seen[0].contains("It adds.") && !seen[0].contains("propose"));
+        assert!(seen[1].contains("no tool named") && seen[2].contains("error: no"));
+    }
 }

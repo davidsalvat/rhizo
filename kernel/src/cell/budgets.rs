@@ -97,6 +97,19 @@ impl Host {
         });
     }
 
+    /// `ns` of the host's work were for cell `id`, among others: its CPU time,
+    /// and of no one whose work it was done in.
+    pub(super) fn charge_part(&mut self, id: u32, ns: u64) {
+        #[cfg(feature = "ktest")]
+        let from = now_ns();
+        #[cfg(feature = "ktest")]
+        drag(id);
+        #[cfg(feature = "ktest")]
+        let ns = ns + now_ns() - from;
+        self.charge_at(id, ns, now_ns());
+        self.paid += ns;
+    }
+
     /// Runs `op`, the host's work for `by`, who asked for it and pays with its
     /// CPU time, whatever comes of it; nobody does if the host did (design D6
     /// of `count-inherited-memory`). Work for another inside it is that one's

@@ -13,7 +13,7 @@
 - [x] 2.3 The agent's tools over a channel (D2, D5, D6), with `write_file` in parts; verify `cargo test -p rhizo-chat`, with a hostile server
 - [x] 2.4 `--tools bun`: the image, memory asked before the download, a line for each slow step (D3); verify `cargo test -p rhizo-cli`, and by hand from a terminal
 - [x] 2.5 Fork, suspend, a lost cell and settling (D4, D5); verify a test for each step refused and for `rhizo` killed after each, and `cargo xtask test --only control`: variables, files and a snippet after `/fork` and after a resume, and random numbers that differ between copies and branches
-- [ ] 2.6 Times on machines with KVM: the first chat in a VM, the next, the first snippet, `/fork`; verify they are in this design before 2.4 and 2.5 land
+- [x] 2.6 Times on machines with KVM: the first chat in a VM, the next, the first snippet, `/fork`; verify they are in this design before 2.4 and 2.5 land
 - [x] 2.7 `docs/demo.md`; verify its commands
 
 ## 3. The same for Python

@@ -568,6 +568,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
         sheets::check(&files, &ok, &rhizo_run)
             .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
+        sheets::tested(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a sheet's checks are compared"))?;
         sheets::groups(&files, &ok, &rhizo_run)
             .map_err(|e| fail(&e, "a group within its totals and its rules"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
@@ -2051,10 +2053,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         web::a_page_makes_a_cell(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell made on the page"))?;
+        sheets::written(&files, &llm, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a program written and checked by agents"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
         web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
             .map_err(|e| fail(&e, "a group on the page"))?;
+        web::a_page_makes_an_agent(rhizo, &state, &llm, &rhizo_run)
+            .map_err(|e| fail(&e, "an agent made on the page"))?;
         web::a_page_suspends_what_nobody_uses(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell that nobody uses"))?;
         web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)

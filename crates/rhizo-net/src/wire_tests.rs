@@ -885,6 +885,44 @@ fn without_an_address_the_outside_is_unreachable() {
     );
 }
 
+/// The frames of the peer named are told from the others, both ways, and
+/// none is counted before one is named.
+#[test]
+fn frames_of_one_peer_are_counted_apart() {
+    let mut w = World::new();
+    let s = w.connect(80);
+    let u = w.net.socket(Family::Inet, Type::Dgram).unwrap();
+    let dns = Addr::Inet { ip: PEER, port: 53 };
+    let seen = |w: &mut World, tcp: bool, udp: bool| {
+        if tcp {
+            assert_eq!(w.net.send(s, b"turn", None), Ok(4));
+        }
+        if udp {
+            assert_eq!(w.net.send(u, b"query", Some(&dns)), Ok(5));
+        }
+        w.now += MS;
+        w.net.poll_wire(&mut w.link, w.now);
+        let out = w.net.frames();
+        w.peer.link.inbox.extend(w.link.sent.drain(..));
+        w.peer.step(w.now);
+        w.now += MS;
+        w.peer.step(w.now); // its echo
+        w.link.inbox.extend(w.peer.link.sent.drain(..));
+        w.net.poll_wire(&mut w.link, w.now);
+        let back = w.net.frames();
+        w.run(20);
+        (out, back[1] - back[0], back[0] > 0)
+    };
+    assert_eq!(seen(&mut w, true, true), ([0, 0], 0, false));
+    w.net.count_frames((PEER, 80));
+    assert_eq!(seen(&mut w, true, false), ([1, 1], 0, true));
+    assert_eq!(seen(&mut w, false, true), ([0, 1], 1, false));
+    assert_eq!(seen(&mut w, true, true), ([1, 2], 1, true));
+    // Another port of it is another peer.
+    w.net.count_frames((PEER, 81));
+    assert_eq!(seen(&mut w, true, false).0, [0, 1]);
+}
+
 #[test]
 fn udp_to_a_host_outside() {
     let mut w = World::new();
