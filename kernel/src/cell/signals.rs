@@ -155,6 +155,12 @@ impl Host {
     /// would, without the host posting it yet (tests).
     #[cfg(feature = "ktest")]
     pub fn file_signal(target: u32, sig: u8) -> bool {
+        Self::file_signal_from(0, target, sig)
+    }
+
+    /// [`file_signal`](Self::file_signal), sent by cell `from`.
+    #[cfg(feature = "ktest")]
+    pub fn file_signal_from(from: u32, target: u32, sig: u8) -> bool {
         let info = rhizo_cell::signals::Info {
             code: 0,
             pid: 0,
@@ -168,7 +174,7 @@ impl Host {
                 domain: target,
                 info,
             },
-            0,
+            from,
         )
     }
 
