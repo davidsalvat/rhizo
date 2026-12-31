@@ -1,7 +1,9 @@
 //! The tools the model may call: files of the cell here, and Python in
-//! module `python`, added at the first snippet.
+//! module `python`, added at the first snippet; or all but
+//! `read_skill` in another cell ([`crate::far`]).
 
 use crate::errors;
+use crate::far::Far;
 use crate::json::{self, Json};
 use crate::skills::Skills;
 use rhizo_control::Limits;
@@ -15,7 +17,7 @@ use std::path::Path;
 /// Most bytes of a file `read_file` returns.
 const READ: usize = 16_000;
 /// Most bytes of a message on a channel.
-const MESSAGE: usize = 64 << 10;
+pub(crate) const MESSAGE: usize = 64 << 10;
 
 /// A tool: its name, its parameters in order and what the model is told.
 #[derive(Debug, Clone, Copy)]
@@ -25,7 +27,33 @@ pub struct Tool {
     pub(crate) told: &'static str,
 }
 
-/// All of them, as `agent_chat.py` tells the model of them.
+/// Those of `--tools bun`, all in the tools' cell.
+pub const BUN: &[Tool] = &[
+    Tool {
+        name: "run_js",
+        params: &["code"],
+        told: r#"{"type": "function", "function": {"name": "run_js", "description": "Run a short JavaScript or TypeScript snippet in Bun and return what it prints and the value of its last expression (4000 characters at most, 10 seconds at most). Variables and files stay for the next one. `await` and `import` work. There is no network.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "The code."}}, "required": ["code"]}}}"#,
+    },
+    Tool {
+        name: "read_file",
+        params: &["path"],
+        told: r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file (16000 bytes at most).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
+    },
+    Tool {
+        name: "write_file",
+        params: &["path", "content", APPEND],
+        told: r#"{"type": "function", "function": {"name": "write_file", "description": "Create or replace a text file, or add to its end.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}, "content": {"type": "string", "description": "Its text."}, "append": {"type": "boolean", "description": "Add to the end of the file instead of replacing it."}}, "required": ["path", "content"]}}}"#,
+    },
+    Tool {
+        name: "list_dir",
+        params: &["path"],
+        told: r#"{"type": "function", "function": {"name": "list_dir", "description": "List a directory (`/` for the root).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
+    },
+];
+/// The one parameter that may be left out, and is no text.
+const APPEND: &str = "append";
+
+/// All of the agent's own, as `agent_chat.py` tells the model of them.
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "run_python",
@@ -82,6 +110,8 @@ type Outcome = Result<Vec<u8>, Vec<u8>>;
 #[derive(Debug, Default)]
 pub struct Tools {
     skills: Skills,
+    /// Where the others run, if not here.
+    far: Option<Far>,
     python: Option<File>,
     /// Requests sent to modules `python`, and modules added: each takes a
     /// label of its own, so that a copy of this cell adds one beside its
@@ -91,21 +121,29 @@ pub struct Tools {
 }
 
 impl Tools {
-    pub fn with(skills: Skills) -> Self {
+    /// They run in `far`, if there is one, or else in this cell.
+    pub fn with(skills: Skills, far: Option<Far>) -> Self {
         Self {
             skills,
+            far,
             ..Self::default()
         }
+    }
+
+    /// The channel whose tools' cell is of no use, said once.
+    pub fn take_lost(&mut self) -> Option<u64> {
+        self.far.as_mut().and_then(Far::take_lost)
     }
 
     /// Runs `tool` with the members `args`, as Python calls a function
     /// with keyword arguments.
     pub fn run(&mut self, tool: &Tool, args: &[(Vec<u8>, Json)]) -> Vec<u8> {
-        let outcome = arguments(tool, args).and_then(|a| match tool.name {
-            "run_python" => self.run_python(&a[0]),
-            "read_file" => read_file(&a[0]),
-            "write_file" => write_file(&a[0], &a[1]),
-            "read_skill" => self.skills.read(&a[0]),
+        let outcome = arguments(tool, args).and_then(|a| match (tool.name, &mut self.far) {
+            ("read_skill", _) => self.skills.read(&a[0]),
+            (_, Some(far)) => run_far(far, tool, a),
+            ("run_python", _) => self.run_python(&a[0]),
+            ("read_file", _) => read_file(&a[0]),
+            ("write_file", _) => write_file(&a[0], &a[1]),
             _ => list_dir(&a[0]),
         });
         outcome.unwrap_or_else(|why| [b"error: ", &why[..]].concat())
@@ -212,6 +250,39 @@ fn add(module: &str, label: &str) -> Result<(), i32> {
     }
 }
 
+/// `tool` in the tools' cell: its result cut again, and without a byte that
+/// a terminal would obey.
+fn run_far(far: &mut Far, tool: &Tool, args: Vec<Vec<u8>>) -> Outcome {
+    // Room for what the server says of what it cut.
+    let most = if tool.name == "run_js" { 4_100 } else { 16_100 };
+    let args = tool
+        .params
+        .iter()
+        .zip(args)
+        .map(|(name, text)| match *name {
+            APPEND => (APPEND, Json::Bool(text.eq_ignore_ascii_case(b"true"))),
+            name => (name, Json::Text(text)),
+        });
+    let clean = |text: Vec<u8>| {
+        let (mut out, mut at, mut chars) = (Vec::new(), 0, 0);
+        while at < text.len() && chars < most {
+            let from = at;
+            match json::next_char(&text, &mut at) {
+                c if c == '\n' as u32 || c == '\t' as u32 => out.extend(&text[from..at]),
+                c @ (0..=0x1f | 0x7f..=0x9f) => out.extend(format!("\\x{c:02x}").bytes()),
+                _ => out.extend(&text[from..at]),
+            }
+            chars += 1;
+        }
+        if at < text.len() {
+            out.extend(b"\n[truncated]");
+        }
+        out
+    };
+    let args: Vec<_> = args.collect();
+    far.call(tool.name, &args).map(clean).map_err(clean)
+}
+
 /// The texts for the parameters of `tool`, in order; an argument it has
 /// not, or else one missing, is an error.
 fn arguments(tool: &Tool, args: &[(Vec<u8>, Json)]) -> Result<Vec<Vec<u8>>, Vec<u8>> {
@@ -224,11 +295,11 @@ fn arguments(tool: &Tool, args: &[(Vec<u8>, Json)]) -> Result<Vec<Vec<u8>>, Vec<
         given[p] = Some(as_text(value));
     }
     let missing: Vec<String> = (tool.params.iter().zip(&given))
-        .filter(|(_, g)| g.is_none())
+        .filter(|(p, g)| g.is_none() && **p != APPEND)
         .map(|(p, _)| format!("'{p}'"))
         .collect();
     if missing.is_empty() {
-        return Ok(given.into_iter().flatten().collect());
+        return Ok(given.into_iter().map(Option::unwrap_or_default).collect());
     }
     let why = format!(
         "{}() missing {} required positional argument{}: {}",
