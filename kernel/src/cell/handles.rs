@@ -191,8 +191,8 @@ impl rhizo_abi::Sockets for CallNet {
         OBSERVED.store(true, Ordering::Relaxed);
     }
 
-    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        signals::notify(notice)
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice, from: u32) -> bool {
+        signals::notify(notice, from)
     }
 }
 
