@@ -77,6 +77,7 @@ impl Host {
     /// Moving bytes, or pages, for live cell `id` took this CPU `ns`: its CPU
     /// time, as a slice's is, against its limit from its next slice on.
     /// Between runs. Only a cell with a limit is looked for among those ready.
+    #[cfg(any(feature = "ktest", feature = "control"))]
     pub fn charge_moved(&mut self, id: u32, ns: u64) {
         self.charge_at(id, ns, now_ns());
     }
@@ -122,24 +123,13 @@ impl Host {
 
     /// [`at_cost_of`](Self::at_cost_of) cell `by`, and when `op` was done.
     pub(super) fn costing<T>(&mut self, by: u32, op: impl FnOnce(&mut Self) -> T) -> (T, u64) {
-        self.costing_beside(by, 0, op)
-    }
-
-    /// [`costing`](Self::costing), and `more` ns done for `by` before.
-    #[inline(always)]
-    pub(super) fn costing_beside<T>(
-        &mut self,
-        by: u32,
-        more: u64,
-        op: impl FnOnce(&mut Self) -> T,
-    ) -> (T, u64) {
         let (from, before) = (now_ns(), core::mem::take(&mut self.paid));
         let done = op(self);
         #[cfg(feature = "ktest")]
         drag(by);
         let now = now_ns();
         let took = now - from;
-        self.charge_at(by, took.saturating_sub(self.paid) + more, now);
+        self.charge_at(by, took.saturating_sub(self.paid), now);
         self.paid = before + took;
         (done, now)
     }

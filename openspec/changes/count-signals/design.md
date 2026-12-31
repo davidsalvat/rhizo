@@ -7,8 +7,7 @@ it answers a request (`count-answers`, D1 and D2): no slice, to its domain, the
 caps above it and its CPU-time limit.
 
 - **What is in it.** Taking the target out of the scheduler, giving it its tables
-  if it was parked, the record, and filing it again; for a `SIGKILL`, its end if
-  it is a root (that of a child is its parent's: `count-ends`, D2).
+  if it was parked, the record, and filing it again; for a `SIGKILL`, its end.
   What its handler does is the target's own time.
 - **Notices that coalesce** are one work: the last sender pays it, whose number
   the handler sees too.

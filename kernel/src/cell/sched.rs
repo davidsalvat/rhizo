@@ -20,7 +20,7 @@ pub(super) struct Shared {
     /// ([`Host::reshare`]).
     pub(super) sched: Sched,
     /// Cells that ended since the host last looked ([`Host::collect`]).
-    pub(super) ended: Vec<(Finished, u64)>,
+    pub(super) ended: Vec<Finished>,
     /// Cells taken out of `sched`, running on a CPU.
     pub(super) running: usize,
     /// CPUs waiting for work in the current run (bit `n` for CPU `n`).
@@ -600,10 +600,6 @@ pub(super) fn wait(wake: Option<u64>) {
     cost::after_idle();
 }
 
-/// How long the cell that ends on each CPU took to free, until the CPU hands it
-/// in: here, so that putting back any other cell carries nothing of it.
-static FREED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-
 /// Puts `live`, back from a slice on `cpu`, where `how` says, and wakes an
 /// idle CPU that has something to do because of it: another runnable cell
 /// to take, or the boot CPU to see a cell end or the last one stop.
@@ -613,24 +609,18 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
     // The cell back, and whether it is filed (else requeued).
     let (ended, back) = match how {
         Back::End(ending) => {
-            let id = live.cell.id;
-            let limited = live.cell.quota.cpu_ns != u64::MAX;
-            let (others, timed) = shared.with(|s| {
-                s.nudged.remove(&id);
+            let others = shared.with(|s| {
+                s.nudged.remove(&live.cell.id);
                 // Its last slice, without its teardown (design D3 of
                 // `charge-gangs`).
-                charge_if_shared(s, cpu, id);
-                s.sched.uncount(id);
-                (s.idle & !(1 << cpu), limited || s.sched.takes_slices())
+                charge_if_shared(s, cpu, live.cell.id);
+                s.sched.uncount(live.cell.id);
+                s.idle & !(1 << cpu)
             });
             if others != 0 {
                 pass_on_woken(shared, cpu);
             }
-            let from = timed.then(now_ns);
-            let finished = end(live, ending);
-            let freed = from.map_or(0, |from| now_ns() - from);
-            FREED[cpu].store(freed, Ordering::Relaxed);
-            (Some(finished), None)
+            (Some(end(live, ending)), None)
         }
         Back::Requeue => {
             // Else as `take` left it: the default.
@@ -666,7 +656,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         s.running -= 1;
         s.on_cpu[cpu] = 0;
         if let Some(finished) = ended {
-            s.ended.push((finished, FREED[cpu].load(Ordering::Relaxed)));
+            s.ended.push(finished);
         }
         let others = s.idle & !(1 << cpu);
         if others != 0 && s.sched.sets().is_some() {

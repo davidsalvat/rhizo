@@ -204,12 +204,11 @@ impl Host {
     /// tree once the host is between operations ([`settle`]).
     ///
     /// [`settle`]: Self::settle
-    pub(in crate::cell) fn ended(&mut self, f: &Finished, freed: u64) {
+    pub(in crate::cell) fn ended(&mut self, f: &Finished) {
         self.cell_left(f.id, f.ending);
         if f.ending != Ending::Suspended {
             self.ends.push(End {
                 id: f.id,
-                freed,
                 cpu_ns: f.cpu_ns,
                 aside: f.aside.into(),
             });
@@ -242,12 +241,7 @@ impl Host {
         self.forget_signals(id);
         forget_network(id);
         self.cell_left(id, Ending::Killed);
-        self.ends.push(End {
-            id,
-            freed: 0,
-            cpu_ns,
-            aside,
-        });
+        self.ends.push(End { id, cpu_ns, aside });
     }
 
     /// Makes root `id`, which has no children, a child of `parent` with
