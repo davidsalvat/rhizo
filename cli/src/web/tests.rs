@@ -937,6 +937,14 @@ fn a_hostile_cell_only_shows_text() {
             "```figure\n{\"type\":\"play\",\"title\":\"a\",\"items\":[{\"text\":\"b\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}},{\"text\":\"c\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}}]}\n```",
             format!("<img src={evil}/r>"),
         ),
+        // Slides, whose names are tabs, and a word tied to a drawing.
+        (
+            format!(
+                "[slide] <img src={evil}/s>\n```mermaid\nflowchart TD\nA[onclick] --> B\n```\nonclick <script>alert(28)</script>\n[slide] <b onclick=alert(29)>\n[a]({evil}/t)"
+            ),
+            "[slide] a\n```mermaid\nflowchart TD\nA[Agent] --> B\n```\nAgent b\n[slide] c\n[a](b)",
+            "<script>alert(28)</script>".into(),
+        ),
     ];
     let board = Arc::new(Board::default());
     let now = Instant::now();

@@ -621,6 +621,48 @@ test("a word and the part of the drawing that it names point at each other", asy
   expect(await on()).toEqual([]);
 });
 
+test("an answer in slides is read as its reader wants", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const flow = (a: string, b: string) => `\`\`\`mermaid\nflowchart LR\n${a} --> ${b}\n\`\`\`\n`;
+  let text = `It stays here.\n\n[slide] Comes in\n${flow("Letter", "Agent")}The Agent reads it.\n[slide] Dec`;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const grow = (add: string) => {
+    pretend.tell({ more: { task: 1, n: 1001, at: text.length, text: add } });
+    text += add;
+  };
+  const tab = (name: string) => log(page).getByRole("tab", { name });
+  const panel = log(page).getByRole("tabpanel");
+  await expect.poll(() => panel.getByRole("img").count()).toBe(1);
+  // More of it comes: the names are there, and the reader stays.
+  grow(`ides\n${flow("Agent", "Python")}It asks Python.\n[slide] Answers\nDone.`);
+  await tab("3 Answers").waitFor();
+  expect(await panel.textContent()).toContain("reads it.");
+  // Any of them is a press away, by keys too, and what was not seen is drawn.
+  await tab("2 Decides").click();
+  await expect.poll(() => panel.getByRole("img").count()).toBe(1);
+  expect(await panel.textContent()).toContain("It asks Python.");
+  await page.keyboard.press("End");
+  expect(await tab("3 Answers").getAttribute("aria-selected")).toBe("true");
+  expect(await panel.textContent()).toBe("Done.");
+  await log(page).getByRole("button", { name: "‹ Decides" }).click();
+  expect(await tab("2 Decides").getAttribute("aria-selected")).toBe("true");
+  // All of them, their text alone, and what was chosen is for the next too.
+  const way = (name: string) => log(page).getByRole("button", { name, exact: true });
+  await way("All").click();
+  await expect.poll(() => log(page).getByRole("figure").getByRole("img").count()).toBe(2);
+  await way("Text").click();
+  expect(await log(page).getByRole("figure").count()).toBe(0);
+  for (const said of ["The Agent reads it.", "It asks Python.", "Done."])
+    expect(await log(page).getByText(said).count()).toBe(1);
+  const other = "[slide] One more\na\n[slide] And another\nb";
+  pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: `x\n${other}` } });
+  await log(page).getByRole("heading", { name: "And another" }).waitFor();
+  expect(await log(page).getByRole("tab").count()).toBe(0);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;

@@ -1,5 +1,5 @@
 import { createContext, type ReactNode, useContext, useMemo, useRef } from "react";
-import { type Block, blocks } from "./marks.ts";
+import type { Block } from "./marks.ts";
 import { DRAWN, tied, tieOf, tiesOf } from "./tied.ts";
 
 /** What finds the names of what an answer draws in its words. */
@@ -38,17 +38,17 @@ export const Drawn = ({ children }: { children: ReactNode }) => (
  * pointer or has the keyboard, and what was pressed until something else is.
  * The marks are put on the elements themselves, so nothing is drawn again. */
 export function Tied({
-  text,
+  blocks,
   className,
   children,
 }: {
-  text: string;
+  blocks: Block[];
   className: string;
   children: ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const kept = useRef<string>(undefined);
-  const source = blocks(text)
+  const source = blocks
     .filter((b): b is Extract<Block, { kind: "code" }> => b.kind === "code" && !b.open)
     .filter((b) => DRAWN.includes(b.of));
   const same = JSON.stringify(source.map(({ of, text }) => ({ of, text })));

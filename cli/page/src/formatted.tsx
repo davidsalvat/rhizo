@@ -161,13 +161,14 @@ export const Formatted = memo(function Formatted({
   going?: boolean;
 }) {
   if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
-  const parts = blocks(text).map((block, i, all) => (
+  const all = blocks(text);
+  const parts = all.map((block, i) => (
     <Same key={i} block={block} deep={deep} going={going && i === all.length - 1} />
   ));
   if (deep) return <div className="space-y-1 wrap-anywhere">{parts}</div>;
   return (
     <Drawn value={fewFormulas(text)}>
-      <ties.Tied text={text} className="space-y-3 wrap-anywhere compact:space-y-2">
+      <ties.Tied blocks={all} className="space-y-3 wrap-anywhere compact:space-y-2">
         {parts}
       </ties.Tied>
     </Drawn>

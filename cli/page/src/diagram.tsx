@@ -49,7 +49,8 @@ function Whole({ of }: { of: Diagram }) {
     let last = 0;
     const draw = () => {
       const room = box.current!.clientWidth;
-      if (room === last) return;
+      // One in a slide that is not seen has no room.
+      if (!room || room === last) return;
       last = room;
       const measure = measured(box.current!);
       if (of.type === "sequence") {
