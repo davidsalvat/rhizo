@@ -12,6 +12,10 @@ const MOST: u64 = (PAGES - 1) * FRAME_SIZE;
 /// The file both have open, and its descriptor in both.
 const NAME: &[u8] = b"/r";
 const LOG: u64 = 4;
+/// Without `O_APPEND`, the ends of a pipe and an `epoll` instance of both.
+const READS: u64 = 5;
+const WRITES: u64 = 6;
+const LIST: u64 = 7;
 /// x86_64 call numbers.
 const READ: u64 = 0;
 const WRITE: u64 = 1;
@@ -21,6 +25,14 @@ const READV: u64 = 19;
 const WRITEV: u64 = 20;
 const FTRUNCATE: u64 = 77;
 const OPEN: u64 = 2;
+const CLOSE: u64 = 3;
+const POLL: u64 = 7;
+const SELECT: u64 = 23;
+const SOCKETPAIR: u64 = 53;
+const EPOLL_WAIT: u64 = 232;
+const EPOLL_CTL: u64 = 233;
+/// The most of 32 processes to wake.
+type Woken = [u32; 32];
 
 type Process = Machine<X86_64>;
 
@@ -133,7 +145,12 @@ fn two(append: bool) -> (Process, Process) {
     };
     first.becomes_a_crew();
     if !append {
-        open(first.process.as_mut().unwrap());
+        let process = first.process.as_mut().unwrap();
+        open(process);
+        let ends = process.on(|t| t.pipe(false, false)).unwrap();
+        assert_eq!(ends, (READS as u32, WRITES as u32));
+        let list = process.on(|t| t.epoll_create(false));
+        assert_eq!(list, Ok(LIST as u32));
     }
     let fork = first.process.as_mut().unwrap().fork(2).unwrap();
     let mut second = Process::new(Arch::X86_64, true);
@@ -375,6 +392,86 @@ fn a_turn_ends_with_its_call() {
     }
 }
 
+/// Two processes have a turn each, in two files, and another thread of each puts
+/// the other's description in place of its own (`dup2`). While a call at its
+/// offset is out of the CPU between two pieces that thread waits for its end; a
+/// call at a place of its own, or one that waits for a disk, ends short. Neither
+/// ever asks for the other's turn.
+#[test]
+fn a_descriptor_replaced_in_a_turn_ends_it() {
+    const DUP2: u64 = 33;
+    const PWRITE: u64 = 18;
+    const OTHER: u64 = 20;
+    for (nr, waits) in [
+        (WRITE, false),
+        (WRITE, true),
+        (PWRITE, false),
+        (PWRITE, true),
+    ] {
+        let (mut m, mut other) = two(false);
+        let how = rhizo_fs::OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            ..Default::default()
+        };
+        // Both have both files: `LOG` is the first in one, the second in the
+        // other, and `OTHER` the other way round.
+        for m in [&mut m, &mut other] {
+            let process = m.process.as_mut().unwrap();
+            let second = process.on(|t| t.open(None, b"/second", how, 2)).unwrap();
+            let done = m.call(DUP2, [second.into(), OTHER, 0, 0, 0, 0]).1;
+            assert_eq!(done, OTHER as i64);
+        }
+        let mut swap = |from, to| assert_eq!(other.call(DUP2, [from, to, 0, 0, 0, 0]).1, to as i64);
+        swap(LOG, OTHER + 1);
+        swap(OTHER, LOG);
+        swap(OTHER + 1, OTHER);
+        let mut both = [m, other];
+        let calls = both.each_mut().map(|m| {
+            let mut regs = *m.cell.regs();
+            regs.pc = 0x1000;
+            m.cell.threads.spawn(regs, 0).unwrap();
+            (nr, m.record(1, MOST, false).1)
+        });
+        for (m, call) in both.iter_mut().zip(calls) {
+            assert_eq!(m.step(call), None);
+            assert_ne!(m.cell.threads.current().done, 0);
+            if waits {
+                m.cell.threads.open = 0;
+                m.cell.threads.current_mut().wait = Wait::Volume;
+            }
+        }
+        let held = nr == WRITE && !waits;
+        for m in &mut both {
+            let first = m.cell.threads.current().tid;
+            let other = m.cell.threads.iter().nth(1).unwrap().tid;
+            assert!(m.cell.threads.make_current(other));
+            let done = m.call(DUP2, [OTHER, LOG, 0, 0, 0, 0]);
+            if held {
+                assert_eq!(done.0, Outcome::Block, "it waits for the call");
+            } else {
+                assert_eq!(done, (Outcome::Resume, LOG as i64));
+            }
+            assert!(m.cell.threads.make_current(first));
+        }
+        for (m, call) in both.iter_mut().zip(calls) {
+            let moved = i64::from(m.cell.threads.current().done);
+            let ends = (0..100).find_map(|_| m.step(call));
+            assert_eq!(
+                ends,
+                Some(if held { MOST as i64 } else { moved }),
+                "{nr} {waits}"
+            );
+        }
+        // No turn is left in either file.
+        for m in &mut both {
+            assert_eq!(m.call(LSEEK, [LOG, 0, 0, 0, 0, 0]), (Outcome::Resume, 0));
+            assert_eq!(m.call(LSEEK, [OTHER, 0, 0, 0, 0, 0]), (Outcome::Resume, 0));
+        }
+    }
+}
+
 /// Another process changes the file each time this one has looked at it: a
 /// write or a truncation starts over until its slice ends, gives up the CPU,
 /// and is made once the other lets it.
@@ -428,4 +525,243 @@ fn a_call_that_starts_over_gives_up_the_cpu() {
             if truncates { 10 } else { 100 }
         );
     }
+}
+
+/// The processes a call of `m` woke.
+fn woken(m: &mut Process) -> Woken {
+    m.process.as_mut().unwrap().take_woken()
+}
+
+/// Lists `fd` in [`LIST`] for `events`, with `data`.
+fn list(m: &mut Process, fd: u64, events: u32, data: u32) {
+    let words = [events, data, 0].map(u32::to_le_bytes).concat();
+    m.put(DATA, &words);
+    let added = m.call(EPOLL_CTL, [LIST, 1, fd, DATA, 0, 0]);
+    assert_eq!(added, (Outcome::Resume, 0));
+}
+
+/// A process that waits for a pipe holds nobody: another reads and writes a
+/// file, waits for the same pipe, and writes to it, which wakes both.
+#[test]
+fn a_read_that_waits_holds_nobody() {
+    let (mut m, mut other) = two(false);
+    let read = [READS, BUFFER, 100, 0, 0, 0];
+    assert_eq!(m.call(READ, read).0, Outcome::Block);
+    let write = other.record(1, MOST, false);
+    while other.step(write).is_none() {}
+    assert_eq!(other.call(LSEEK, [LOG, 0, 0, 0, 0, 0]).1, 0);
+    assert_eq!(other.call(READ, [LOG, BUFFER, 9, 0, 0, 0]).1, 9);
+    // The end of a turn woke all that wait: it looks again, and waits.
+    woken(&mut other);
+    assert_eq!(m.call(READ, read).0, Outcome::Block);
+    assert_eq!(other.call(READ, read).0, Outcome::Block);
+    assert_eq!(other.call(WRITE, [WRITES, BUFFER, 5, 0, 0, 0]).1, 5);
+    let woken = woken(&mut other);
+    assert!(woken.contains(&1) && woken.contains(&2));
+    // Its page is brought in before the pipe gives a byte.
+    m.take_out(1, false);
+    assert_eq!(m.call(READ, read).1, 5);
+    assert_eq!(m.get(5), [1; 5]);
+    assert_eq!(other.call(READ, read).0, Outcome::Block);
+    // With no page to be had, what fits before it is read.
+    assert_eq!(m.call(WRITE, [WRITES, BUFFER, 200, 0, 0, 0]).1, 200);
+    m.take_out(2, true);
+    let end = BUFFER + FRAME_SIZE;
+    assert_eq!(m.call(READ, [READS, end, 100, 0, 0, 0]).1, -EFAULT);
+    assert_eq!(m.call(READ, [READS, end - 50, 100, 0, 0, 0]).1, 50);
+    assert_eq!(m.call(READ, read).1, 100);
+    assert_eq!(m.call(READ, read).1, 50);
+}
+
+/// Another process writes to a pipe between any two pieces of a call that
+/// waits for it, alone or beside a socket, or as the call asks the sockets:
+/// it does not wait, or it is woken.
+#[test]
+fn what_gets_ready_in_between_is_seen() {
+    const SOCKET: u64 = 8;
+    const FDS: u64 = DATA + 0x100;
+    let polled: Vec<u8> = [READS as u32, 1, SOCKET as u32, 1]
+        .map(u32::to_le_bytes)
+        .concat();
+    let calls = [
+        (READ, [READS, BUFFER, 100, 0, 0, 0]),
+        (POLL, [FDS, 2, u64::MAX, 0, 0, 0]),
+        (SELECT, [9, FDS, 0, 0, 0, 0]),
+        (EPOLL_WAIT, [LIST, BUFFER, 8, u64::MAX, 0, 0]),
+    ];
+    // At a piece, or as the sockets are asked.
+    for (call, at) in calls.iter().flat_map(|c| (0..8i32).map(move |at| (*c, at))) {
+        let (mut m, other) = two(false);
+        assert_eq!(m.call(SOCKETPAIR, [1, 1, 0, DATA, 0, 0]).1, 0);
+        list(&mut m, READS, 1, 1);
+        list(&mut m, SOCKET, 1, 2);
+        match call.0 {
+            SELECT => m.put(FDS, &(1u64 << READS | 1 << SOCKET).to_le_bytes()),
+            _ => m.put(FDS, &polled),
+        }
+        let other = Rc::new(RefCell::new(other));
+        let written = Rc::new(std::cell::Cell::new(false));
+        let (second, there) = (other.clone(), written.clone());
+        let change = move || {
+            if !there.replace(true) {
+                let write = [WRITES, BUFFER, 5, 0, 0, 0];
+                assert_eq!(second.borrow_mut().call(WRITE, write).1, 5);
+            }
+        };
+        if at == 7 {
+            m.net.first = Some(Box::new(change));
+        } else {
+            let mut left = at;
+            BETWEEN.set(Some(Box::new(move || {
+                if left == 0 {
+                    change();
+                }
+                left -= 1;
+            })));
+        }
+        let (mut outcome, mut n) = m.call(call.0, call.1);
+        BETWEEN.set(None);
+        m.net.first = None;
+        let mut other = other.borrow_mut();
+        if !written.get() {
+            assert_eq!(outcome, Outcome::Block);
+            assert_eq!(other.call(WRITE, [WRITES, BUFFER, 5, 0, 0, 0]).1, 5);
+        }
+        if outcome == Outcome::Block {
+            let told = woken(&mut m).contains(&1) || woken(&mut other).contains(&1);
+            assert!(told, "{call:?} sleeps, written to at {at}");
+            (outcome, n) = m.call(call.0, call.1);
+        }
+        assert_eq!(outcome, Outcome::Resume, "{call:?} at {at}");
+        assert_eq!(n, if call.0 == READ { 5 } else { 1 });
+    }
+}
+
+/// Two processes wait with one `epoll` instance: the event of a one-shot
+/// entry goes to one of them. What is listed may be closed between two
+/// pieces.
+#[test]
+fn a_one_shot_event_goes_to_one() {
+    const ONE_SHOT: u32 = 1 << 30;
+    let wait = [LIST, BUFFER, 8, 0, 0, 0];
+    for at in 0..6i32 {
+        let (mut m, other) = two(false);
+        list(&mut m, READS, 1 | ONE_SHOT, 7);
+        assert_eq!(m.call(WRITE, [WRITES, BUFFER, 5, 0, 0, 0]).1, 5);
+        let other = Rc::new(RefCell::new(other));
+        let got = Rc::new(std::cell::Cell::new(0));
+        let (second, sum, mut left) = (other.clone(), got.clone(), at);
+        BETWEEN.set(Some(Box::new(move || {
+            if left == 0 {
+                sum.set(second.borrow_mut().call(EPOLL_WAIT, wait).1);
+            }
+            left -= 1;
+        })));
+        let (_, first) = m.call(EPOLL_WAIT, wait);
+        BETWEEN.set(None);
+        let mut other = other.borrow_mut();
+        let last = other.call(EPOLL_WAIT, wait).1;
+        assert_eq!(first + got.get() + last, 1, "{at}");
+        // An answer that cannot be given leaves it as it was.
+        let words = [1 | ONE_SHOT, 7, 0].map(u32::to_le_bytes).concat();
+        m.put(DATA, &words);
+        assert_eq!(m.call(EPOLL_CTL, [LIST, 3, READS, DATA, 0, 0]).1, 0);
+        let nowhere = [LIST, 0x1000, 8, 0, 0, 0];
+        assert_eq!(m.call(EPOLL_WAIT, nowhere).1, -EFAULT);
+        assert_eq!(m.call(EPOLL_WAIT, wait).1, 1);
+    }
+    for at in 0..6i32 {
+        let (mut m, other) = two(false);
+        list(&mut m, READS, 1, 7);
+        let (mut other, mut left) = (other, at);
+        assert_eq!(m.call(CLOSE, [READS, 0, 0, 0, 0, 0]).1, 0);
+        BETWEEN.set(Some(Box::new(move || {
+            if left == 0 {
+                assert_eq!(other.call(CLOSE, [READS, 0, 0, 0, 0, 0]).1, 0);
+            }
+            left -= 1;
+        })));
+        assert_eq!(m.call(EPOLL_WAIT, wait), (Outcome::Resume, 0), "{at}");
+        BETWEEN.set(None);
+    }
+}
+
+/// Two processes wait with one `epoll` instance: an edge goes to one of them,
+/// and to the other if the first cannot be given it, also if the other waits
+/// by then. A change is a new edge.
+#[test]
+fn an_edge_goes_to_one() {
+    const EDGE: u32 = 1 << 31;
+    let wait = [LIST, BUFFER, 8, 0, 0, 0];
+    let write = [WRITES, BUFFER, 5, 0, 0, 0];
+    for at in 0..6i32 {
+        let (mut m, other) = two(false);
+        list(&mut m, READS, 1 | EDGE, 7);
+        assert_eq!(m.call(WRITE, write).1, 5);
+        let other = Rc::new(RefCell::new(other));
+        let got = Rc::new(std::cell::Cell::new(0));
+        let (second, sum, mut left) = (other.clone(), got.clone(), at);
+        BETWEEN.set(Some(Box::new(move || {
+            if left == 0 {
+                sum.set(second.borrow_mut().call(EPOLL_WAIT, wait).1);
+            }
+            left -= 1;
+        })));
+        let (_, first) = m.call(EPOLL_WAIT, wait);
+        BETWEEN.set(None);
+        let mut other = other.borrow_mut();
+        let last = other.call(EPOLL_WAIT, wait).1;
+        assert_eq!(first + got.get() + last, 1, "{at}");
+        assert_eq!(m.call(WRITE, write).1, 5);
+        assert_eq!(other.call(EPOLL_WAIT, wait).1, 1, "a new edge");
+        assert_eq!(m.call(EPOLL_WAIT, wait).1, 0);
+    }
+    let (mut m, mut other) = two(false);
+    list(&mut m, READS, 1 | EDGE, 7);
+    assert_eq!(m.call(WRITE, write).1, 5);
+    assert_eq!(m.call(EPOLL_WAIT, [LIST, 0x1000, 8, 0, 0, 0]).1, -EFAULT);
+    assert_eq!(other.call(EPOLL_WAIT, wait).1, 1, "nobody had it");
+    // It waits when the first one takes the edge, and is woken as that fails.
+    assert_eq!(m.call(WRITE, write).1, 5);
+    let waits = [LIST, BUFFER, 8, u64::MAX, 0, 0];
+    let second = Rc::new(RefCell::new(other));
+    let (o, mut left) = (second.clone(), 1);
+    BETWEEN.set(Some(Box::new(move || {
+        if left == 0 {
+            let (outcome, _) = o.borrow_mut().call(EPOLL_WAIT, waits);
+            assert_ne!(outcome, Outcome::Resume, "the first has it");
+        }
+        left -= 1;
+    })));
+    woken(&mut m);
+    assert_eq!(m.call(EPOLL_WAIT, [LIST, 0x1000, 8, 0, 0, 0]).1, -EFAULT);
+    BETWEEN.set(None);
+    assert_ne!(woken(&mut m), Woken::default(), "it looks again");
+    assert_eq!(second.borrow_mut().call(EPOLL_WAIT, wait).1, 1);
+}
+
+/// So does a socket's, of two processes on one network: one that is only
+/// connected is reported once, and again when its peer sends.
+#[test]
+fn a_sockets_edge_goes_to_one() {
+    const IN: u32 = 1;
+    const OUT: u32 = 4;
+    const EDGE: u32 = 1 << 31;
+    const SOCKET: u64 = 8;
+    let wait = [LIST, BUFFER, 8, 0, 0, 0];
+    let (mut m, mut other) = two(false);
+    assert_eq!(m.call(SOCKETPAIR, [1, 1, 0, DATA, 0, 0]).1, 0);
+    list(&mut m, SOCKET, IN | OUT | EDGE, 7);
+    assert_eq!(m.call(EPOLL_WAIT, wait).1, 1);
+    assert_eq!(m.get(4), OUT.to_le_bytes());
+    assert_eq!(m.call(EPOLL_WAIT, wait).1, 0, "nothing happens");
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(other.call(EPOLL_WAIT, wait).1, 0, "the other had it");
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(m.call(WRITE, [SOCKET + 1, BUFFER, 5, 0, 0, 0]).1, 5);
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(other.call(EPOLL_WAIT, wait).1, 1, "a new edge");
+    assert_eq!(other.get(4), (IN | OUT).to_le_bytes());
+    std::mem::swap(&mut m.net, &mut other.net);
+    assert_eq!(m.call(EPOLL_WAIT, wait).1, 0);
 }

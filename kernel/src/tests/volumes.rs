@@ -46,6 +46,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_stays_recorded_in_a_save_with_views),
     ktest_case!(volume_copies_only_read),
     ktest_case!(volume_in_a_template),
+    ktest_case!(volume_goes_with_the_last_copy_of_a_template),
     ktest_case!(volume_is_not_passed_to_a_child),
     ktest_case!(volume_bound_at_load),
     ktest_case!(volume_refused_at_load),
@@ -1612,6 +1613,36 @@ fn volume_copies_only_read() {
         assert_eq!(ended(&host, copy), (Ending::Exit(0), "only reads\n".into()));
     }
     detached(&mut host, before);
+}
+
+/// Spec `isolation`, "A volume on disk of a template that ended": a published
+/// template that reads one ends before its copies, which changed nothing. The
+/// volume is detached once the last of them ended, or lost its view of it.
+fn volume_goes_with_the_last_copy_of_a_template() {
+    have(b"small", SMALL);
+    let mut host = Host::new();
+    let before = memory::RESERVE.frames();
+    for revoked in [false, true] {
+        let template = spawn(&mut host, "idle", &[]);
+        grant(&mut host, b"small", template, false).expect("granted");
+        assert!(host.freeze(template));
+        host.publish(template, true).expect("published");
+        let copies = [(); 2].map(|()| {
+            let copy = host.spawn_from_template(template, true, false);
+            copy.expect("a copy")
+        });
+        assert!(host.drop_template(template));
+        for copy in copies {
+            assert!(memory::RESERVE.frames() > before, "still attached");
+            if revoked {
+                let g = host.held(copy).into_iter().next().expect("its view").0;
+                host.revoke(Actor::Host, g).expect("revoked");
+            } else {
+                assert!(host.kill(copy));
+            }
+        }
+        assert_eq!(memory::RESERVE.frames(), before, "revoked: {revoked}");
+    }
 }
 
 /// Spec `fork`, "Copies read their source's volumes", for templates: a copy

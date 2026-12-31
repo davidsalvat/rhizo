@@ -29,6 +29,7 @@ const THINK: &[u8] = b"\x1ethink ";
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
 /// The same with the tools' cell.
 const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help, then answer briefly.";
+const PYTHON: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
@@ -36,14 +37,14 @@ const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo c
 const SKILLED: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Answer from what you know and what was said, briefly.";
 
 /// The designer's (design D8 of `add-cell-creator`), before what there is.
-const DESIGNER: &[u8] = b"You run inside an isolated Rhizo cell and prepare another one for the user. A cell is a small closed computer that runs one program. When the user says what they need, call propose with it: they see what the cell gets and decide, and you make nothing yourself. Leave out what they did not ask for: it is then closed or low (no network, 128M of memory, 1 CPU, 10m of CPU time, ends after 24h). Propose network only if they ask for it. You cannot give it their files: say which one they are to add. Ask a question only if you cannot tell what the cell is for. Answer briefly.\n\nWhat there is:\n";
+const DESIGNER: &[u8] = b"You run inside an isolated Rhizo cell and prepare another one for the user. A cell is a small closed computer that runs one program. When the user says what they need, call propose with it: they see what the cell gets and decide, and you make nothing yourself. Leave out what they did not ask for: it is then closed or low (no network, 128M of memory, 1 CPU, 10m of CPU time, ends after 24h). Propose network only if they ask for it. If it needs a program longer than a line or two, do not write it: give in write the path of its file, such as /main.py, and the same path in args, and others write and test it. You cannot give it their files: say which one they are to add. Ask a question only if you cannot tell what the cell is for. Answer briefly.\n\nWhat there is:\n";
 
 /// The one tool of the designer: a line for `rhizo`, which answers with one.
 /// What it proposes grants nothing.
 const PROPOSE: Tool = Tool {
     name: "propose",
     params: &[],
-    told: r#"{"type": "function", "function": {"name": "propose", "description": "Propose the cell to the user. Give a program or an image, not both, and only from the list you were given.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "One word for it."}, "purpose": {"type": "string", "description": "What it is for, in one sentence."}, "program": {"type": "string", "description": "A program of the list, such as python."}, "image": {"type": "string", "description": "An image of the list."}, "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments of the program, for python such as -c and then the code."}, "memory": {"type": "string", "description": "Such as 256M."}, "cpus": {"type": "string", "description": "Such as 0.5 or 2."}, "cpu-time": {"type": "string", "description": "Such as 10m."}, "network": {"type": "string", "description": "none, full, or an address such as tcp:1.2.3.4:443."}, "ends": {"type": "string", "description": "After how long it is ended, such as 24h."}}, "required": ["name", "purpose"]}}}"#,
+    told: r#"{"type": "function", "function": {"name": "propose", "description": "Propose the cell to the user. Give a program or an image, not both, and only from the list you were given.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "One word for it."}, "purpose": {"type": "string", "description": "What it is for, in one sentence."}, "program": {"type": "string", "description": "A program of the list, such as python."}, "image": {"type": "string", "description": "An image of the list."}, "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments of the program, for python such as -c and then the code."}, "memory": {"type": "string", "description": "Such as 256M."}, "cpus": {"type": "string", "description": "Such as 0.5 or 2."}, "cpu-time": {"type": "string", "description": "Such as 10m."}, "network": {"type": "string", "description": "none, full, or an address such as tcp:1.2.3.4:443."}, "write": {"type": "string", "description": "The path in the cell of a program that is still to be written, such as /main.py."}, "ends": {"type": "string", "description": "After how long it is ended, such as 24h."}}, "required": ["name", "purpose"]}}}"#,
 };
 /// Who writes a program's checks (design D9), before what is known of it.
 const CHECKER: &[u8] = b"You run inside an isolated Rhizo cell. Somebody else will write a program from the text below; you write its checks before that. Call checks once, with two to five of them. Each gives the program a short input and says exactly all it must print, which you work out yourself, step by step: so keep them small. Make one of them an unusual input, such as an empty one, if the text says what happens then. For each file that the program reads, make up short data: all the checks use the same. If you are told that something is wrong, correct it and call checks again.\n\n";
@@ -112,7 +113,10 @@ pub fn run(
     let mut system = match (offered, skills.is_empty()) {
         ([], true) => BARE,
         ([], false) => SKILLED,
-        _ if far.is_some() => BUN,
+        ([first, ..], _) if far.is_some() => match first.name {
+            "run_python" => PYTHON,
+            _ => BUN,
+        },
         _ => SYSTEM,
     }
     .to_vec();

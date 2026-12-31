@@ -92,6 +92,8 @@ mod transfer;
 pub use saves::Saved;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod outside;
 mod tree;
 #[cfg(any(feature = "ktest", feature = "control"))]
 mod usage;
@@ -168,6 +170,7 @@ pub use publish::*;
 use sched::*;
 #[cfg(feature = "control")]
 pub use services::Captured;
+pub use services::set_time;
 use services::*;
 #[cfg(feature = "ktest")]
 pub use services::{CALL_TURN_NS, PROMISES, captured, print_said};

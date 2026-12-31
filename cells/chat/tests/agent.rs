@@ -4,7 +4,7 @@ use rhizo_chat::far::Far;
 use rhizo_chat::http::BODY;
 use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
 use rhizo_chat::skills::Skills;
-use rhizo_chat::tools::{BUN, TOOLS, Tool};
+use rhizo_chat::tools::{BUN, PYTHON, TOOLS, Tool};
 use rhizo_chat::{agent, model::Model};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -817,6 +817,9 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
     let mut theirs = (1..).zip(theirs);
     let mut next = move || theirs.next().map(|cell| give.send(cell));
     next();
+    // A call past the last that a cell answers finds them all ended.
+    let mut answered: usize = cells.iter().map(Vec::len).sum();
+    let (end, ended) = mpsc::channel::<()>();
     let host = thread::spawn(move || {
         let (mut got, mut call) = (Vec::new(), vec![0; 64 << 10]);
         for (cell, ours) in cells.into_iter().zip(&ours) {
@@ -834,10 +837,18 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
                 }
             }
         }
+        drop(ours);
+        drop(end);
         got
     });
     let far = Far::on(
-        Box::new(move |last| given.try_recv().ok().filter(|(k, _)| *k > last)),
+        Box::new(move |last| {
+            match answered.checked_sub(1) {
+                Some(left) => answered = left,
+                None => _ = ended.recv(),
+            }
+            given.try_recv().ok().filter(|(k, _)| *k > last)
+        }),
         Duration::from_millis(300),
         Duration::from_millis(50),
     );
@@ -846,6 +857,43 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
     let (out, _) = talk_with("go\n", BUN, Some(far), Skills::default(), vec![answers]);
     let took = started.elapsed();
     (out, host.join().expect("the cells end"), took)
+}
+
+#[test]
+fn python_in_a_tools_cell_is_told_and_cut_as_javascript_is() {
+    let (ours, theirs) = UnixDatagram::pair().expect("a pair");
+    let mut theirs = Some((1, theirs));
+    let far = Far::on(
+        Box::new(move |_| theirs.take()),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let cell = thread::spawn(move || {
+        let mut call = vec![0; 64 << 10];
+        let n = ours.recv(&mut call).expect("a call");
+        let answer = format!(r#"{{"id": 1, "output": "{}"}}"#, "x".repeat(5_000));
+        ours.send(answer.as_bytes()).expect("an answer");
+        String::from_utf8_lossy(&call[..n]).into_owned()
+    });
+    let answers = vec![
+        call(r#""run_python""#, r#""{\"code\": \"6 * 7\"}""#),
+        say(r#""done""#),
+    ];
+    let (out, seen) = talk_with("go\n", PYTHON, Some(far), Skills::default(), vec![answers]);
+    assert_eq!(
+        cell.join().expect("the cell ends"),
+        r#"{"id": 1, "tool": "run_python", "code": "6 * 7"}"#
+    );
+    let (system, offered) = told(&seen[0][0]);
+    assert_eq!(
+        offered,
+        ["run_python", "read_file", "write_file", "list_dir"]
+    );
+    assert!(system.contains("beside it: Python snippets"), "{system}");
+    assert_eq!(
+        results(&out),
+        [format!("{}\n[truncated]", "x".repeat(4_100))]
+    );
 }
 
 /// The results of the calls in what the agent printed.
@@ -1037,6 +1085,30 @@ fn a_designer_proposes_and_is_answered() {
     let last = |n: usize| &seen[n][seen[n].rfind(r#""role": "tool""#).expect("a result")..];
     assert!(last(1).contains("error: no") && last(2).contains("shown"));
     assert!(last(3).contains("too long") && last(4).contains("no tool named"));
+}
+
+/// Every wait of a call counts together: here two cells that read nothing.
+#[test]
+fn a_call_has_one_bound() {
+    let full = |_| {
+        let (ours, theirs) = UnixDatagram::pair().expect("a pair");
+        ours.set_nonblocking(true).expect("no wait");
+        while ours.send(b"x").is_ok() {}
+        ours.set_nonblocking(false).expect("a wait");
+        (ours, theirs)
+    };
+    let (ours, _theirs): (Vec<_>, Vec<_>) = (0..2).map(full).unzip();
+    let mut ours = (1..).zip(ours);
+    let mut far = Far::on(
+        Box::new(move |_| ours.next()),
+        Duration::from_millis(1000),
+        Duration::from_millis(100),
+    );
+    let started = Instant::now();
+    assert!(far.call("run_js", &[]).is_err());
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1700), "{took:?}");
+    assert_eq!(far.take_lost(), Some(2));
 }
 
 /// Who writes checks or a program has its one tool, and gives what it is

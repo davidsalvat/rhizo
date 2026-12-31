@@ -45,11 +45,18 @@ impl Tables {
             _ => None,
         }
     }
+
+    /// What was noted as reported reached no process of a crew: all is reported
+    /// again, and who waits looks again.
+    pub fn tell_edges_again(&mut self) {
+        self.changes += 1;
+    }
 }
 
 impl Fs {
-    /// Whether entry `e` of `epfd`, edge-triggered, was reported at `stamp`
-    /// since anything changed.
+    /// Whether entry `e` of `epfd`, edge-triggered, was reported at `stamp` or
+    /// a later one since anything changed: another process of a crew may have
+    /// asked the socket after this one did, and taken the edge.
     pub fn edge_is_old(&self, epfd: Fd, e: &Interest, stamp: u64) -> bool {
         let (Some(lent), Ok(epoll)) = (&self.lent, self.epoll_of(epfd)) else {
             return false;
@@ -57,8 +64,8 @@ impl Fs {
         let r = &lent.reported;
         r.changes == self.changes()
             && (r.entries)
-                .binary_search(&((epoll, e.fd(), e.desc.into()), stamp))
-                .is_ok()
+                .binary_search_by_key(&(epoll, e.fd(), e.desc.into()), |(e, _)| *e)
+                .is_ok_and(|at| r.entries[at].1 >= stamp)
     }
 
     /// Notes that entry `e` of `epfd`, edge-triggered, was reported as it was

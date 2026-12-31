@@ -41,6 +41,7 @@ type Asked = {
   n?: number;
   answer?: string;
   rules?: Rules;
+  name?: string;
 };
 
 /** What Ollama may tell of a model, but for what `more` says. */
@@ -59,6 +60,7 @@ export class Pretend {
   private said: Said[] = [];
   private listeners = new Set<(event: Event) => void>();
   private n = 0;
+  private kept: Sheet[] = [];
   private groups: Group[] = [
     { name: "team", code: "c0de", rows: [["all", "256 MiB"]], cells: null, most: 4 },
   ];
@@ -79,6 +81,10 @@ export class Pretend {
     cut: false,
     models: [model("gpt-oss:20b"), model("qwen3:8b", { size: 5.2e9, parameters: "8.2B" })],
   };
+  /** Why no answer can be stopped, if so. */
+  noStop?: string;
+  /** How many answers of each task were stopped. */
+  private stops = new Map<number, number>();
   /** Whether every request fails. */
   down = false;
 
@@ -129,21 +135,38 @@ export class Pretend {
   }
 
   private async answer(task: number, text: string, was: number) {
+    const stops = this.stops.get(task);
+    const stopped = () => this.stops.get(task) !== stops;
     this.says(task, "you", text, { was });
-    this.stands(task, { state: "working", busy_ms: 0 });
+    const { noStop } = this;
+    this.stands(task, { state: "working", busy_ms: 0, stop: !noStop, no_stop: noStop });
     await Bun.sleep(this.slow);
+    if (stopped()) return;
     const [first, ...words] = "This is a pretend answer: there is no agent.".split(/(?= )/);
     let at = first!.length;
     const n = this.says(task, "text", first!);
     for (const word of words) {
       await Bun.sleep(this.slow / 20);
+      if (stopped()) return;
       this.tell({ more: { task, n, at, text: word } });
       at += word.length;
     }
     await Bun.sleep(this.slow);
+    if (stopped()) return;
     const [agent_ns, model_ns] = [2.02e9, 2e9];
     const answer = this.says(task, "turn", "", { total_ns: 2.05e9, model_ns, agent_ns });
-    this.stands(task, { state: "idle", busy_ms: null, answer });
+    this.stands(task, { state: "idle", busy_ms: null, answer, stop: false, no_stop: undefined });
+  }
+
+  private stop(task: number): Response {
+    if (!this.tasks.get(task)?.stop)
+      return Response.json({ why: "it is not answering" }, { status: 409 });
+    this.stops.set(task, (this.stops.get(task) ?? 0) + 1);
+    this.turns.delete(task);
+    const { text } = this.said.findLast((s) => s.task === task && s.kind === "you")!;
+    this.says(task, "stopped", "");
+    this.stands(task, { state: "idle", busy_ms: null, stop: false });
+    return Response.json({ text });
   }
 
   /** Its card: what the real server reads in a sheet is not here. */
@@ -215,12 +238,25 @@ export class Pretend {
     return Response.json({});
   }
 
+  /** The program of the last task passes its checks. */
+  writes() {
+    const id = Math.max(...this.tasks.keys());
+    this.says(id, "writing", "try 2:");
+    this.says(id, "writing", "ok check 1");
+    this.says(id, "program", "console.log([2, 3, 5].join('\\n'));");
+    this.stands(id, { writing: false });
+    const files = [{ from: "/state/programs/ab12", at: "/main.js" }];
+    const sheet = { ...BLANK, name: "primes", image: "oven/bun:1.5.0-distroless", files };
+    this.says(id, "sheet", "primes", { sheet, why: null });
+  }
+
   private command(asked: Asked): Response {
     if (asked.do === "choices")
       return Response.json({
         images: ["oven/bun:1.5.0-distroless"],
         skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
         groups: this.groups.map((g) => g.name),
+        kept: this.kept,
         models: (this.models?.models ?? []).map(({ name }) => ({ name, server: SERVER })),
       });
     if (asked.do === "sheet") {
@@ -229,11 +265,17 @@ export class Pretend {
       return Response.json(this.card(asked));
     }
     if (asked.do === "make") return this.make(asked);
+    if (asked.do === "keep" || asked.do === "forget") {
+      if (asked.do === "keep") this.kept.push(asked.sheet);
+      else this.kept = this.kept.filter((k) => k.name !== asked.name);
+      return Response.json({});
+    }
     if (asked.do === "answer") return this.answered(asked);
     if (asked.do === "wake") {
       this.stands(asked.task!, { state: "idle" });
       return Response.json({});
     }
+    if (asked.do === "stop") return this.stop(asked.task!);
     if (asked.do === "summary")
       return Response.json({
         rows: [
@@ -267,6 +309,19 @@ export class Pretend {
       const purpose = "Prints the first hundred primes";
       const sheet = { ...BLANK, name: "primes", purpose, image: "oven/bun:1.5.0-distroless" };
       this.says(id, "you", asked.text);
+      if (asked.text.includes("program")) {
+        this.stands(id, { writing: true });
+        this.says(id, "writing", "an agent writes its checks");
+        this.says(id, "checks", 'rhizo-checks = 1\n\n[[check]]\nprints = "2\\n3\\n5\\n"');
+        this.says(id, "writing", "another writes the program");
+        this.says(id, "writing", "try 1:");
+        this.says(
+          id,
+          "writing",
+          'FAILED check 1: it printed something else\nexpected  "2\\n3\\n5"',
+        );
+        return Response.json({ task: id });
+      }
       if (group) {
         const outside = [{ what: "memory", asks: "128 MiB", allowed: "64 MiB" }];
         this.says(id, "sheet", "within", { sheet, made: 1 });

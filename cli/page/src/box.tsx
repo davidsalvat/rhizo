@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type Mine, NEW, type Store } from "./store.ts";
 import { Choose } from "./models.tsx";
 import type { Task } from "./server.ts";
@@ -31,6 +31,38 @@ export function Unsent({ why, again }: { why?: string; again?: () => void }) {
         </button>
       )}
     </p>
+  );
+}
+
+/** Stops the answer of a task. */
+function Stop({ store, task }: { store: Store; task: Task }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string>();
+  return (
+    <>
+      {failed && (
+        <span className="self-center text-sm text-danger" role="alert">
+          Not stopped: {failed}.
+        </span>
+      )}
+      <button
+        type="button"
+        className="grid size-9 cursor-pointer place-items-center rounded-lg hover:bg-hover compact:size-7.5 compact:rounded-md"
+        aria-label="Stop"
+        title="Stop this answer"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          setFailed(await store.stop(task.id));
+          setBusy(false);
+          focusBox();
+        }}
+      >
+        <svg className="size-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <rect x="3" y="3" width="10" height="10" rx="2" />
+        </svg>
+      </button>
+    </>
   );
 }
 
@@ -69,6 +101,7 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
             store.send();
           }}
         />
+        {task?.stop && <Stop key={task.id} store={store} task={task} />}
         <button
           className="grid size-9 cursor-pointer place-items-center rounded-lg bg-accent text-on-accent compact:size-7.5 compact:rounded-md"
           aria-label="Send"

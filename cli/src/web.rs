@@ -6,11 +6,12 @@
 mod confirm;
 mod door;
 pub(crate) mod http;
+mod kept;
 mod maker;
 mod models;
 mod tasks;
 
-use crate::chat::session::{Role, Session};
+use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
@@ -21,7 +22,7 @@ use crate::{args, screen};
 use door::{Door, Visit};
 use http::{Head, Reply, body};
 use models::Models;
-use rhizo_control::{Error, Request};
+use rhizo_control::{Body, Error, Message, Request};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -360,6 +361,8 @@ struct Work {
     agent: Option<(Models, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
+    /// Held while cells that are over end: who needs their room waits for it.
+    sweeping: Mutex<()>,
     confirm: confirm::Confirm,
     /// Whether the VM has Python, once a designer was told.
     python: OnceLock<bool>,
@@ -390,13 +393,16 @@ impl Work {
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
                     (Some("wake"), Some(id)) => self.wake(id),
+                    (Some("stop"), Some(id)) => self.stop(id),
                     (Some("answer"), Some(id)) => self.answer_card(id, command),
-                    (Some("say" | "start" | "delete" | "answer" | "wake"), None) => {
+                    (Some("say" | "start" | "delete" | "answer" | "wake" | "stop"), None) => {
                         return Reply::status(404);
                     }
                     (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
+                    (Some("keep"), _) => kept::keep(&self.dir, command),
+                    (Some("forget"), _) => kept::forget(&self.dir, command),
                     (Some("groups"), _) => maker::groups(&self.dir),
                     (Some("rules"), _) => maker::rules_card(&self.dir, command),
                     (Some("start-group"), _) => maker::start_group(&self.dir, command),
@@ -521,11 +527,15 @@ impl Work {
                 maker::there(&work.dir, python, group.as_deref())
             });
             let mut session = Session::new(client);
-            let started = match there {
-                Some(there) => (session.giver((llm, model), Role::Design, &there, screen::say))
+            let mut start = || match &there {
+                Some(there) => (session.giver((llm, model), Role::Design, there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
                 None => session.start(llm, model, *agent, screen::say),
             };
+            let mut started = start();
+            if matches!(started, Err(Unstarted::Full { .. })) && work.make_room() {
+                started = start();
+            }
             drop(one);
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
             let bare = agent == args::Agent::Bare;
@@ -549,7 +559,15 @@ impl Work {
     fn wake(&self, id: u32) -> Result<Value, String> {
         let cell = self.board.with(|t| t.cell(id));
         let cell = cell.ok_or("it has no cell")?;
-        Session::new(&mut Client::connect(&self.dir)?).wake(cell)?;
+        let mut client = Client::connect(&self.dir)?;
+        let mut session = Session::new(&mut client);
+        let woken = session.wake(cell);
+        let full = |why: &String| why.starts_with(Error::NoMemory.as_str());
+        if woken.as_ref().is_err_and(full) && self.make_room() {
+            session.wake(cell)?;
+        } else {
+            woken?;
+        }
         self.board
             .with(|t| t.suspended(cell, false, Instant::now()));
         Ok(json!({}))
@@ -563,7 +581,56 @@ impl Work {
         let left = self.board.with(|t| t.delete(id));
         let left = left.filter(|_| ended.is_none());
         left.map_or(Ok(()), |cell| self.kill(cell))?;
+        self.sweep();
         Ok(json!({}))
+    }
+
+    /// Ends the cell of task `id` in the middle of its turn. The task goes on
+    /// in the copy from before it, which its thread hears once that ended.
+    fn stop(&self, id: u32) -> Result<Value, String> {
+        let text = self.board.with(|t| t.stop(id, Instant::now()))?;
+        self.sweep();
+        Ok(json!({ "text": text }))
+    }
+
+    /// Ends the copies kept for Stop: a task that starts or goes on needs the
+    /// memory more. Whether there was any.
+    fn make_room(&self) -> bool {
+        let any = self.board.with(|t| t.stay_all(Instant::now()));
+        self.sweep();
+        any
+    }
+
+    /// Ends the cells that are of no task any more.
+    fn sweep(&self) {
+        let _held = lock(&self.sweeping);
+        let over = std::mem::take(&mut lock(&self.board.tasks).over);
+        for cell in over {
+            match self.kill(cell) {
+                // Again, so that `rhizo ps` does not list one for each
+                // message. Without that it is only listed.
+                Ok(()) => _ = self.kill(cell),
+                Err(_) => lock(&self.board.tasks).over.push(cell),
+            }
+        }
+    }
+
+    /// Copies `cell`, for Stop.
+    fn copy(&self, cell: u32) -> Result<u32, String> {
+        let mut client = Client::connect(&self.dir)?;
+        if tools::are_apart(&mut client, cell)? {
+            return Err("its tools run in a cell of their own".into());
+        }
+        match client.call(&Request::fork(cell, 1)) {
+            Ok(reply) => match reply.body {
+                Body::Cells(copies) if copies.len() == 1 => Ok(copies[0]),
+                other => Err(format!("unexpected reply {other:?}")),
+            },
+            Err(why) if why.starts_with(Error::NoMemory.as_str()) => {
+                Err("the VM has no memory for the copy that takes".into())
+            }
+            Err(why) => Err(why),
+        }
     }
 
     fn kill(&self, cell: u32) -> Result<(), String> {
@@ -587,12 +654,17 @@ impl Work {
         Ok(json!({ "n": n }))
     }
 
-    /// Gives `give` to its cell, or while it is refused the next that waits.
+    /// Gives `give` to its cell, which is copied first, or while it is refused
+    /// the next that waits.
     /// On a connection of its own: no cell's output comes there, which could
     /// be too much to wait for the reply.
     fn give(&self, give: Give) {
         let mut next = Some(give);
         while let Some(give) = next {
+            // The room of the last copy may be that of this one.
+            self.sweep();
+            let copy = self.copy(give.cell);
+            (self.board).with(|t| t.copied(&give, copy, Instant::now()));
             let input = Request::Input {
                 cell: give.cell,
                 // The agent reads a message up to its first newline.
@@ -604,6 +676,7 @@ impl Work {
                 Err(why) => (self.board).with(|t| t.refused(&give, &why, Instant::now())),
             };
         }
+        self.sweep();
     }
 
     /// Hears the cell of task `id` until it ends, on a connection and a
@@ -614,16 +687,35 @@ impl Work {
         begin: impl FnOnce(&Self, &mut Client) -> Result<(), String> + Send + 'static,
     ) {
         let work = Arc::clone(self);
+        let cpus = match &work.agent {
+            Some((_, args::Agent::Bun { size, .. })) => size.cpus,
+            _ => tools::SIZE.cpus,
+        };
         let hear = move || {
             let mut client = Client::connect(&work.dir)?;
             begin(&work, &mut client)?;
             loop {
                 let (_, message) = client.next()?;
-                let ended = matches!(message, rhizo_control::Message::Ended { .. });
-                let give = (work.board).with(|t| t.hear(id, message, Instant::now()));
+                let ended = match message {
+                    Message::Ended { cell, .. } => Some(cell),
+                    _ => None,
+                };
+                let mut give = (work.board).with(|t| t.hear(id, message, Instant::now()));
                 work.look(id);
-                if ended {
-                    return Ok(());
+                if let Some((cell, channel)) = work.board.with(|t| t.take_lost(id))
+                    && let Err(why) = tools::replace(&mut client, cell, cpus, channel)
+                {
+                    work.board.with(|t| t.note(id, &why, Instant::now()));
+                }
+                work.sweep();
+                if let Some(ended) = ended {
+                    let now = work.board.with(|t| t.cell(id));
+                    let Some(copy) = now.filter(|&cell| cell != ended) else {
+                        return Ok(());
+                    };
+                    unused::goes_on(&work.dir, ended, copy)?;
+                    Session::new(&mut client).join(copy)?;
+                    give = (work.board).with(|t| t.heard(id, Instant::now()));
                 }
                 if let Some(give) = give {
                     work.give(give);
@@ -635,6 +727,7 @@ impl Work {
             let ended: Result<(), String> = hear();
             if let Err(why) = ended {
                 work.board.with(|t| t.ended(id, &why, Instant::now()));
+                work.sweep();
             }
         });
     }
@@ -659,6 +752,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
+        sweeping: Mutex::default(),
         confirm: confirm::Confirm::default(),
         python: OnceLock::new(),
     };

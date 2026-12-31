@@ -82,6 +82,10 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 `rhizo chat --cell` and `rhizo web`, before they use an agent, **settle** it: its limits set as a new chat's, each tools' cell under it that shares no channel with it ended, and one made if none is left. The first conversation goes on with its own. A branch left without a channel starts with new tools, and its model is told.
 
+**One at a time.** Who settles an agent, forks it or replaces its tools' cell holds a lock, a file in the state directory (`tools/lock`), so none ends what another is making. Making the warm Bun has a lock of its own: a chat that waits for it then finds it.
+
+**Channels.** A cell's entry for a channel stays after the channel's end, counts as one of its sockets, and is copied with it. Both programs remove the entries of older channels when they take a newer one. The newest stays, so that its label is not given again; a label already taken makes the host try the next. The host does not see the channels of a copy that plain `rhizo fork` made and counts from 1 again there, so an agent takes any number but the last it used for a new channel. A new tools' cell gets one CPU whatever the first one had: the kernel's list does not say how many that was.
+
 **`/suspend`** and resume act on the agent's subtree. Both cells came back and answered, with variables and files kept.
 
 ## D5. A snippet that does not end (B)
@@ -94,7 +98,7 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 Tried in a cell: the first stops `while (true) {}`, and the second an endless `await` loop. `Bun.sleepSync` is the one call found that only the third stops, so snippets do not have it.
 
-**The clocks.** The first two are the server's, inside the tools' cell, and hold for code that does not attack it. The third is the agent's, in its own cell: it stops waiting, tells the model, and tells `rhizo`, which ends the cell. With no `rhizo` attached the cell stays, within its limit of CPU, until one settles the agent (D4). The model is told each time which of the three happened.
+**The clocks.** The first two are the server's, inside the tools' cell, and hold for code that does not attack it. The third is the agent's, in its own cell: it stops waiting, tells the model, and tells `rhizo`, which ends the cell. With no `rhizo` attached the cell stays, within its limit of CPU, until one settles the agent (D4). The line that tells `rhizo` comes from a cell, which can print it without end: `rhizo chat` and `rhizo web` make at most 4 new cells for one message, then say so and make no other before the next. The model is told each time which of the three happened.
 
 ## D6. The tools' cell is hostile (B)
 
@@ -105,7 +109,7 @@ Tried in a cell: the first stops `while (true) {}`, and the second an endless `a
 - a result is cut as today: 4,000 characters of output, 16,000 of a file;
 - control characters are written out before a terminal sees them.
 
-The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it.
+The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it. A call takes 30 s in all at most, with the 10 s it may wait for a new channel.
 
 A snippet can still answer its own call, or one to come, with a lie. It was the model's own code.
 
@@ -149,3 +153,66 @@ The chat of 533 ms is one of 90, the second of the fifth VM of an EPYC 9V74. Its
 | every dependency | 1.7 s | 1.7 s |
 
 So `Cargo.toml` optimizes both in `dev`: SHA-256 took about 4.8 s of the 8.4 and gzip about 1.9. A clean `cargo build -p rhizo-cli` takes as long as before, 32 to 36 s against 33 to 39 s, the unoptimized one first each time. With every dependency optimized it takes 64 to 66 s for no more speed.
+
+## D10. The same with Python (C)
+
+`--tools python` gives the agent the cells, the channel, the fork and the limits of D2 to D6, with a Python image in place of Bun's. The server is one Python file, `cells/python/tools.py`, and the agent offers `run_python` where it offered `run_js`. The other three tools have the same words and bounds.
+
+**The image** is `gcr.io/distroless/python3-debian13`, by its digest. Measured with a trial server on x86_64, QEMU `microvm` emulated, one run each. Memory holds elsewhere, times do not:
+
+| Image | Python | Download | Loaded | Free memory gone once per VM |
+|---|---|---|---|---|
+| `python:3.13-alpine` | 3.13, musl | 16.2 MiB | 49.5 MiB | 88 MiB |
+| `distroless/python3-debian13` | 3.13.5, glibc | 21.5 MiB | 62.2 MiB | 108 MiB |
+| `python:3.13-slim` | 3.13, glibc | 41.1 MiB | 124.2 MiB | 170 MiB |
+
+A copy takes under 0.1 MiB idle, and 6 to 13 MiB after a few snippets with imports. Distroless has no shell and no `pip`, neither of which works in a cell with one program and no network. Alpine saves 20 MiB once, with another C library than the CPython our tests run: it is the second choice if Distroless takes its digest away.
+
+**A cell gets 128 MiB**, as with Bun, and `--tools-memory` sets it. The 32 MiB of the module of the kernel's CPython is too near what a snippet with imports takes.
+
+**What stays.** With no `--tools`, a kernel with CPython gives its module as today. This one needs neither `RHIZO_CPYTHON_SRC` nor a compiler.
+
+## D11. What the server does before it is frozen (C)
+
+1. **It imports** the modules that snippets use most and every extension module of the image. These images carry no compiled `.pyc`: importing `sqlite3` and `urllib.request` in a snippet took 8 s emulated, and nothing when the server had done it. It costs 25 MiB once per VM: 133 in place of 108.
+2. **It removes files** from its view that are not read again: Python's program and the shared libraries, which are mapped, and documentation. The standard library, the time zones and `/etc` stay. A snapshot holds a cell's files, so a suspend and resume left a cell with 68 MiB more, and with this about 20 MiB.
+3. It runs `1 + 1`, prints `warm`, and reads the channel.
+
+So a snippet cannot start another Python with `subprocess`; it would have found no shell either. The description of the tool says that there are no other programs.
+
+**Snippets run in one namespace**, so variables stay. The value of a last expression is shown, as today. `print`, `sys.stdout` and `sys.stderr` give the output, cut at 4,000 characters. `input()` finds the end of the file.
+
+## D12. A snippet that does not end, in Python (C)
+
+| After | What is done | What is left |
+|---|---|---|
+| 10 s | a timer's signal raises an exception in the snippet | all of it |
+| 20 s | the cell is ended and a new one made | nothing |
+
+The exception is no `Exception`, so `except Exception` does not catch it, and the timer goes on every 0.25 s, for a snippet that catches it once and goes on. Tried on Linux, with a limit of 1 s:
+
+| Snippet | Stopped by the timer |
+|---|---|
+| `while True: pass`, the same in a `try` with `except Exception`, `time.sleep(30)` | yes |
+| `10 ** 10 ** 9`, a regular expression that backtracks without end | yes |
+| `except BaseException` around a loop, once | yes, at the second signal |
+| the same inside another loop | only if a signal falls between two rounds |
+| one that turns the timer off | no |
+| `sum(itertools.repeat(1))`: one call into C that looks at no signal | no |
+
+Those that go on reach 20 s and lose variables and files. There is no middle step as with Bun: Python cannot end a thread. Rejected: snippets in a second process, ended by the first. That keeps files, but it costs each chat a second Python and the server a way to pass state, for a case that today loses the module's state too.
+
+## D13. What a copy repeats, in Python (C)
+
+- **`random`** is seeded once, so copies would draw the same. When `/run/rhizo/generation` changes the server seeds it again. A `random.Random` that a snippet made itself goes on in both branches of a fork, as its other variables do.
+- **`secrets`, `uuid.uuid4`, `os.urandom` and `tempfile`** ask the kernel each time and differed between two copies.
+- **`ssl.RAND_bytes`** differed between two copies of a server that had not used it. Two branches after a snippet that used it have not been tried: the test does, and the server mixes new bytes in if they repeat.
+- **`hash("a")` is the same in all copies**, as Python draws its key once at the start. The key guards a server against chosen keys in its dictionaries; here all input is the model's own.
+
+## D14. Two languages in one VM (C)
+
+- **Each has its own template**, made when first asked for. Its name holds a sum of the server and the image, so they do not mix. A chat has one language.
+- **`rhizo` must know an agent's language** to give it new tools when it settles an agent whose cell is gone. The label of the agent's cell says it, `chat-bun` or `chat-python`, and no label is Bun's, as agents of today have none.
+- **In the code**, what is Bun's in `cli/src/chat/tools.rs` becomes one record per language: image, size of the download, server, program, environment, what it takes once, the label and the words shown. The functions of D3 to D5 take it. `Agent::Bun` becomes `Agent::Apart` with a language, and the agent program takes `python` beside `bun`.
+
+**Not measured yet:** times on machines with KVM, and memory while two branches run. They come as in 2.6, before C lands.

@@ -14,6 +14,7 @@
 
 mod busy;
 mod chat;
+mod files;
 mod images;
 mod link;
 mod loaded;
@@ -1345,6 +1346,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
         usage::copies_use(&ok)
             .map_err(|e| fail(&e, "a limited copy counts the pages it writes"))?;
+        files::are_read(&state, &ok).map_err(|e| fail(&e, "the host reads a cell's files"))?;
         long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
@@ -2046,6 +2048,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["audit", "tail"])
         })
         .map_err(|e| fail(&e, "a model for each task, and another in its place"))?;
+        web::a_page_stops_an_answer(rhizo, &state, &llm, &|| ok(&["ps"]))
+            .map_err(|e| fail(&e, "an answer that is stopped"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;
@@ -2057,6 +2061,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a program written and checked by agents"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
+        web::a_page_has_a_program_written(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a program written for a cell of the page"))?;
         web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
             .map_err(|e| fail(&e, "a group on the page"))?;
         web::a_page_makes_an_agent(rhizo, &state, &llm, &rhizo_run)
@@ -2073,7 +2079,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "run",
                 "python",
                 "--file",
-                "/app/answer.py=import os; print(6 * 7, os.environ['WHO'])",
+                "/app/answer.py=import os, time; print(6 * 7, os.environ['WHO'], int(time.time()))",
                 "--env",
                 "WHO=cell",
                 "--",
@@ -2083,6 +2089,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 out.contains("42 cell") && out.contains(" exited 0"),
                 "`rhizo run python` runs a file it was given, with its environment",
                 "`42 cell` and `exited 0`",
+            )?;
+            let told = (out.split("42 cell ").nth(1))
+                .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            must(
+                told.is_some_and(|t| now.abs_diff(t) < 60),
+                "a cell knows the time (change `tell-the-time`)",
+                &format!("within a minute of {now}"),
             )?;
             // A builder (design D5 of `add-cell-modules`) installs the
             // wheel its lockfile pins from the package proxy, prints the
@@ -2971,8 +2987,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
     // and so do the answers to `run --image` (design D5 of `add-images`),
-    // the rules of groups, which start a group again (design D5 of
-    // `add-cell-creator`), the lockfiles `module request` took (design D5), and the
+    // the rules of groups, which start a group again, and the cells kept on the
+    // page (designs D5 and D11 of `add-cell-creator`), the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built. So does what the model gate gave to agents,
     // for those saved and loaded later (design D1 of `add-web-models`).
@@ -2984,6 +3000,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "gate.port",
         "groups",
         "images",
+        "kept",
         "proxy",
         "requests",
     ];
@@ -2991,8 +3008,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the groups' rules, the answers, the lockfiles taken, \
-             the proxy's cache and what the model gate keeps, not {left:?}"
+            "`rhizo down` leaves only the logs, the groups' rules, the answers, the cells kept, the \
+             lockfiles taken, the proxy's cache and what the model gate keeps, not {left:?}"
         ),
         &format!("{kept:?}"),
     )?;
