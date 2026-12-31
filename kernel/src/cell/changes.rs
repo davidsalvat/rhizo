@@ -247,11 +247,14 @@ pub(super) fn has_room(live: &Live, bytes: u64) -> bool {
 #[cold]
 #[inline(never)]
 pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize, within: bool) -> Option<Aside> {
+    // Most cells have none of these: what the copies take is not worked out.
+    if !(handles || fs.has_sockets() || fs.locks_volumes()) {
+        return Some(Aside::NONE);
+    }
     let bytes = n as u64 * (fs.rhizo_cost() + size_of::<Live>() as u64);
-    match handles || fs.has_sockets() || fs.locks_volumes() {
-        false => Some(Aside::NONE),
-        true if within => hold_past_limit(bytes),
-        true => hold(bytes),
+    match within {
+        true => hold_past_limit(bytes),
+        false => hold(bytes),
     }
 }
 

@@ -77,8 +77,8 @@ jobs:
           open=$(gh api "repos/$REPO/issues?state=open&per_page=100" --paginate \
             --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number")
           if [ -n "$open" ]; then echo "already in issue $open"; exit; fi
-          { echo 'Read the difference before it goes in: `cargo xtask opencode`, then `git diff`.'
-            echo '```'; cat said.txt; echo '```'; } > body.md
+          { echo "Read the difference before it goes in: run cargo xtask opencode, then git diff."
+            echo "~~~"; cat said.txt; echo "~~~"; } > body.md
           gh api "repos/$REPO/issues" -f title="$title" -F body=@body.md --jq .html_url
 
   soak:

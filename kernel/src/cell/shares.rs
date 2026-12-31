@@ -213,6 +213,17 @@ fn unweighed(s: &mut Shared) {
 /// The scheduler places a cell however deep the tree lets it be.
 const _: () = assert!(DEPTH == rhizo_cap::limits::DEPTH_MAX as usize);
 
+/// Room in the table of sets for `more` cells.
+#[cold]
+#[inline(never)]
+fn sets_room(shared: &mut Global<Shared>, room: &mut Room, more: usize) {
+    shared.with(|s| {
+        if let Some(sets) = s.sched.sets_mut() {
+            sets.room(room, more);
+        }
+    });
+}
+
 impl Host {
     /// Takes the memory that `joins` will need of the scheduler, before the
     /// tree changes: room in the queues for the cells that enter, and, if
@@ -291,11 +302,32 @@ impl Host {
         })
     }
 
-    /// Whether the scheduler learns the whole tree after a change, however
-    /// small: it was not told of an earlier one, or a root has an exclusive
-    /// CPU set.
-    fn learns_all(&self) -> bool {
-        !self.by_weight || self.with_sets || self.late.is_some() || self.walks.unshared
+    /// Whether the scheduler was not told of an earlier change: it learns
+    /// the whole tree after the next, however small.
+    fn is_behind(&self) -> bool {
+        self.late.is_some() || self.walks.unshared
+    }
+
+    /// Whether the top of `joins` had an exclusive CPU set, and how many cells
+    /// come with it to a domain that has one.
+    #[cold]
+    #[inline(never)]
+    fn enclosed(&self, joins: &Joins) -> (bool, usize) {
+        let had = self
+            .tree
+            .get()
+            .get(joins.top)
+            .is_some_and(|n| n.cpus() != 0);
+        match joins.to {
+            To::Domain(d, n) if self.set_of(d).is_some() => (had, n),
+            _ => (had, 0),
+        }
+    }
+
+    /// The exclusive CPU set of domain `domain`.
+    fn set_of(&self, domain: u32) -> Option<u64> {
+        let set = self.sets.iter().find(|s| s.0 == domain);
+        set.map(|s| s.2)
     }
 
     /// Runs `f` on the tree and the scheduler, then wakes an idle CPU for
@@ -313,8 +345,15 @@ impl Host {
     #[inline(never)]
     fn ready_shares(&mut self, joins: Joins) -> Result<Box<Ready>, TreeError> {
         let since = now_ns();
-        let whole = joins.set || self.learns_all();
         let tree = self.tree.get();
+        // Whether it had a set, and those that come to a domain with one.
+        let (had, enclosed) = match self.sets.is_empty() {
+            true => (false, 0),
+            false => self.enclosed(&joins),
+        };
+        let begins = !self.shares && !joins.plain;
+        let whole = joins.set || had || begins || self.is_behind();
+        let weighs = whole || self.shares;
         let (mut caps, mut sets) = (joins.capped, 0);
         if whole {
             let n = tree.len() + joins.enter;
@@ -345,6 +384,9 @@ impl Host {
         let (shared, others) = (&mut self.shared, self.others);
         let (mut fair, mut lists) = (None, Vec::new());
         take_room((joins.own, joins.within), true, |room| {
+            if enclosed > 0 && !whole {
+                sets_room(shared, room, enclosed);
+            }
             let mut take = |f: &mut Fair| {
                 let (caps, new) = match whole {
                     true => {
@@ -392,7 +434,7 @@ impl Host {
                 true => shared.with(|s| known(s, &mut take)),
                 false => known(shared.get_mut(), &mut take),
             };
-            if !known {
+            if !known && weighs {
                 take(fair.get_or_insert_with(|| Fair::new(crate::smp::count())));
             }
         })?;
@@ -421,7 +463,10 @@ impl Host {
         (root, lender): (u32, u32),
         ended: &rhizo_cap::Ended,
     ) {
-        if self.learns_all() {
+        if !self.sets.is_empty() {
+            self.left_sets(id, &ended.gone);
+        }
+        if !self.shares || self.is_behind() {
             return;
         }
         let tree = self.tree.get();
@@ -480,7 +525,7 @@ impl Host {
     /// that waits for the walk's end.
     #[inline(always)]
     pub(super) fn reshare_ended(&mut self) {
-        if self.by_weight && self.learns_all() {
+        if self.shares && self.is_behind() {
             match self.walks.in_part {
                 true => self.walks.unshared = true,
                 false => self.reshare_without(),
@@ -532,8 +577,8 @@ impl Host {
     fn reshare_due(&mut self) {
         if self.even_at.is_some_and(|at| at <= now_ns()) {
             debug_assert!(self.tree.get().iter().all(even), "nothing needs weights");
-            if self.with_sets {
-                self.even_at = None;
+            if !self.sets.is_empty() {
+                (self.shares, self.late, self.even_at) = (false, None, None);
                 return self.admit(unweighed);
             }
             return self.share_evenly();
@@ -545,7 +590,8 @@ impl Host {
 
     /// Round robin over every CPU: takes no memory.
     fn share_evenly(&mut self) {
-        (self.by_weight, self.with_sets) = (false, false);
+        (self.by_weight, self.shares) = (false, false);
+        self.sets.clear();
         (self.late, self.even_at) = (None, None);
         self.admit(|s| {
             if s.sched.sets().is_some() {
@@ -559,8 +605,14 @@ impl Host {
     /// scheduler, with its cap and what that owes (design D3 of
     /// `owe-cap-overrun`). [`reshare`](Self::reshare) follows.
     pub(super) fn rekey_shares(&mut self, old: u32, new: u32) {
+        for s in self.sets.iter_mut().filter(|s| s.1 == old) {
+            s.1 = new;
+        }
         if self.by_weight {
             self.tell(|tree, s| {
+                if let Some(sets) = s.sched.sets_mut() {
+                    sets.rekey(old, new);
+                }
                 if let Some(f) = s.sched.shares() {
                     f.rekey(&Cells(tree), old, new);
                 }
@@ -622,6 +674,14 @@ impl Host {
     #[inline(never)]
     fn reshare_told(&mut self, ready: Box<Ready>, told: impl Iterator<Item = Told> + Clone) {
         let (now, mut lists) = (now_ns(), ready.lists);
+        if !self.sets.is_empty() {
+            self.tell_sets(told.clone());
+        }
+        if !self.shares {
+            #[cfg(feature = "ktest")]
+            self.check_shares();
+            return;
+        }
         self.tell(|tree, s| {
             if let Some(f) = s.sched.shares() {
                 f.tell(&Cells(tree), told, &mut lists, now);
@@ -629,6 +689,69 @@ impl Host {
             s.sched.unhold();
         });
         self.shared_as_told();
+    }
+
+    /// The cells `told` says came or moved are in the sets of their domains
+    /// from now on, in the memory [`ready`](Self::ready) took.
+    #[cold]
+    #[inline(never)]
+    fn tell_sets(&mut self, told: impl Iterator<Item = Told> + Clone) {
+        let tree = self.tree.get();
+        // One that is new waits nowhere yet.
+        let moved = told.clone().any(|t| !matches!(t, Told::Placed(_)));
+        let come = told.filter_map(|t| match t {
+            Told::Placed(top) => Some((top, tree.domain(top).and_then(|d| self.set_of(d)))),
+            _ => None,
+        });
+        self.shared.with(|s| {
+            let Some(sets) = s.sched.sets_mut() else {
+                return;
+            };
+            for (top, set) in come {
+                sets.give(Cells(tree).below(top).map(|n| n.key), set);
+            }
+            if moved {
+                s.sched.refit();
+            }
+        });
+        if moved {
+            self.admit(|_| {});
+        }
+    }
+
+    /// Cell `id` and those `gone` with it are in no exclusive CPU set any
+    /// more. The set of a root that ended goes with it, whoever is left of
+    /// its domain.
+    #[cold]
+    #[inline(never)]
+    fn left_sets(&mut self, id: u32, gone: &[u32]) {
+        let tree = self.tree.get();
+        let mut freed = None;
+        self.sets.retain(|&(_, root, set)| {
+            let kept = tree.get(root).is_some();
+            if !kept {
+                freed = Some(set);
+            }
+            kept
+        });
+        let left = !self.sets.is_empty();
+        self.shared.with(|s| {
+            let Some(sets) = s.sched.sets_mut() else {
+                return;
+            };
+            sets.give(gone.iter().copied().chain([id]), None);
+            if let Some(set) = freed {
+                sets.free(set);
+                match left {
+                    true => s.sched.refit(),
+                    false => s.sched.set_sets(None),
+                }
+            }
+        });
+        if freed.is_some() {
+            self.by_weight = left || self.shares;
+            self.admit(|_| {});
+        }
     }
 
     /// The scheduler was told: round robin after a while, if it goes on
@@ -654,6 +777,10 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn reshare_all(&mut self, ready: Box<Ready>) {
+        #[cfg(feature = "ktest")]
+        {
+            self.learnt_whole += 1;
+        }
         let new = ready.fair.is_some();
         if new && self.tree.get().iter().all(plain) {
             return self.share_evenly();
@@ -665,15 +792,22 @@ impl Host {
             since,
             ..
         } = *ready;
+        let tree = self.tree.get();
+        let domain = |n: &Node| tree.standing(n).domain;
+        let roots = tree.iter().filter(|n| n.is_root() && n.cpus() != 0);
+        self.sets = roots.map(|n| (domain(n), n.id(), n.cpus())).collect();
         let sets = self.sets(sets);
-        (self.by_weight, self.with_sets, self.late) = (true, sets.is_some(), None);
+        (self.by_weight, self.late) = (true, None);
         self.locked(|s| {
             if sets.is_some() || s.sched.sets().is_some() {
                 s.sched.set_sets(sets);
             }
         });
         let even = self.tree.get().iter().all(even);
-        if even && new {
+        self.shares = !(even && new);
+        if !self.shares {
+            #[cfg(feature = "ktest")]
+            self.check_shares();
             return; // only the sets
         }
         let now = now_ns();
@@ -709,6 +843,9 @@ impl Host {
     fn check_shares(&mut self) {
         let tree = self.tree.get();
         if tree.len() <= 100 && !tree.is_walked() {
+            let anew = self.sets(Vec::new());
+            let same = self.shared.with(|s| s.sched.sets() == anew.as_ref());
+            assert!(same, "the set of a cell");
             let told = self.shared.with(|s| {
                 let f = s.sched.shares().as_ref();
                 f.map_or(Ok(()), |f| f.check(&Cells(tree).all()))
@@ -722,18 +859,11 @@ impl Host {
     /// one. The host gives only sets that fit ([`set_fits`]). `keys` has
     /// the room.
     fn sets(&self, mut keys: Vec<(u32, u64)>) -> Option<Sets> {
-        let tree = self.tree.get();
-        let domain = |n: &Node| tree.standing(n).domain;
-        let roots = tree.iter().filter(|n| n.is_root() && n.cpus() != 0);
-        let mut sets: Vec<(u32, u64)> = roots.map(|n| (domain(n), n.cpus())).collect();
-        if sets.is_empty() {
+        if self.sets.is_empty() {
             return None;
         }
-        sets.sort_unstable();
-        let set = |n: &Node| {
-            let at = sets.binary_search_by_key(&domain(n), |s| s.0).ok()?;
-            Some((n.id(), sets[at].1))
-        };
+        let tree = self.tree.get();
+        let set = |n: &Node| Some((n.id(), self.set_of(tree.standing(n).domain)?));
         keys.extend(tree.iter().filter_map(set));
         Sets::new(crate::smp::count(), keys)
     }
@@ -765,6 +895,12 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn shares_learnt(&self) -> (u32, u64) {
         (self.learnt, self.learnt_in)
+    }
+
+    /// How often the scheduler learnt the whole tree, for any reason.
+    #[cfg(feature = "ktest")]
+    pub fn learnt_whole(&self) -> u32 {
+        self.learnt_whole
     }
 
     /// Brings the return to round robin `ns` nearer, as if that time had

@@ -74,6 +74,18 @@ conversation of its origin up to the copy.
 - **WHEN** 16 ideas are set aside and one more is
 - **THEN** the one set aside first is ended, and no task shown is
 
+#### Scenario: An idea makes room
+- **WHEN** a task is started in a VM whose memory is that of ideas set aside
+- **THEN** the one set aside first is ended, and the task starts
+
+#### Scenario: Too many for the memory
+- **WHEN** more ideas are tried than the VM has memory for
+- **THEN** none is, the page says so, what was written stays, and nothing set aside is ended for them
+
+#### Scenario: One model for all copies
+- **WHEN** the model of a task with copies is to be changed
+- **THEN** the page names the copies, whose model changes too, and refuses while one answers
+
 ### Requirement: Stop
 The page SHALL offer to stop a turn. The task SHALL then go on with the files
 and the conversation it had before the turn's message, which SHALL come back
@@ -136,6 +148,10 @@ an answer that is not whole SHALL be shown apart from the answer.
 #### Scenario: An answer that is cut
 - **WHEN** an answer reaches the model's limit
 - **THEN** a notice after what came of it says so
+
+#### Scenario: The model's server fails
+- **WHEN** the model's server answers a message with an error
+- **THEN** a notice says in words what the server said, has the raw answer folded, and offers to send the message again
 
 ### Requirement: A page for any screen
 All of the page SHALL fit a width of 320 pixels, and all its text SHALL have

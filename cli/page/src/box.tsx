@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Branches, canTry, Ideas } from "./ideas.tsx";
 import { type Mine, NEW, type Store } from "./store.ts";
 import { Choose } from "./models.tsx";
 import type { Task } from "./server.ts";
@@ -72,9 +73,16 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
   useEffect(() => {
     if (store.current === NEW) text.current?.focus();
   }, [store]);
-  if (task?.state === "ended") return null;
+  if (task?.state === "ended" || task?.aside) return null;
+  const at = "mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-[52rem]";
+  if (task && open.ideas)
+    return (
+      <div className={at}>
+        <Ideas key={task.id} store={store} task={task} />
+      </div>
+    );
   return (
-    <div className="mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-[52rem]">
+    <div className={at}>
       {!task && open.mine.map((mine) => <Lost key={mine.key} store={store} mine={mine} />)}
       {!task && <Choose store={store} />}
       <form
@@ -101,6 +109,17 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
             store.send();
           }}
         />
+        {canTry(store, task) && (
+          <button
+            type="button"
+            className="grid size-9 cursor-pointer place-items-center rounded-lg text-muted hover:bg-hover hover:text-text compact:size-7.5 compact:rounded-md"
+            aria-label="Try several ideas"
+            title="Try several ideas at once"
+            onClick={() => store.setIdeas(task.id, [open.draft, ""])}
+          >
+            <Branches />
+          </button>
+        )}
         {task?.stop && <Stop key={task.id} store={store} task={task} />}
         <button
           className="grid size-9 cursor-pointer place-items-center rounded-lg bg-accent text-on-accent compact:size-7.5 compact:rounded-md"
