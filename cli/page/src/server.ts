@@ -4,7 +4,7 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "idle" | "unstarted" | "ended";
+  state: "working" | "idle" | "unstarted" | "suspended" | "ended";
   /** Why its agent did not start, while none has. */
   why?: string;
   /** How long it has worked on what it does, while it does. */
@@ -62,6 +62,7 @@ export type Sheet = {
   cpus: string;
   "cpu-time": string;
   ends: string;
+  unused: string;
   network: string;
   files: { from: string; at: string }[];
   skills: string[];
@@ -226,6 +227,11 @@ export class Server {
     return (await this.do<{ task: number }>({ do: "design", text, group })).task;
   }
 
+  /** Has the suspended cell of a task go on. */
+  async wake(task: number): Promise<void> {
+    await this.do({ do: "wake", task });
+  }
+
   /** Answers the sheet in line `n` of a task. */
   async answer(task: number, n: number, answer: "once" | "no"): Promise<void> {
     await this.do({ do: "answer", task, n, answer });
@@ -264,6 +270,11 @@ export class Server {
    * has `code`. */
   async startGroup(of: { rules: Rules } | { group: string }, code: string): Promise<void> {
     await this.do({ do: "start-group", ...of, code });
+  }
+
+  /** What a group did since it started, in rows. */
+  async summary(group: string): Promise<Card["rows"]> {
+    return (await this.do<{ rows: Card["rows"] }>({ do: "summary", group })).rows;
   }
 
   /** Ends a group and all its cells. */

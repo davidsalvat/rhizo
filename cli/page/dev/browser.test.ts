@@ -627,6 +627,19 @@ test("an agent fills in the form, and its owner goes on from there", async () =>
   await log(page).getByText("This is what a pretend cell prints.").waitFor();
 });
 
+test("a cell that is suspended says so, and goes on when asked", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page
+    .getByRole("button", { name: /checkout/ })
+    .first()
+    .click();
+  pretend.suspend(1);
+  await page.getByText("Its cell is suspended").waitFor();
+  await page.getByRole("button", { name: "Have it go on" }).click();
+  await page.getByText("Its cell is suspended").waitFor({ state: "detached" });
+});
+
 test("a group is seen before it starts, and is asked for before it stops", async () => {
   await using at = await open("conversation");
   const { page } = at;
@@ -635,6 +648,8 @@ test("a group is seen before it starts, and is asked for before it stops", async
   const start = page.getByRole("button", { name: "Start it" });
   const card = page.getByRole("region", { name: "Card" });
   await all.getByText("Stopped").waitFor();
+  await all.getByRole("button", { name: "What it did" }).first().click();
+  await all.getByText("1 once, 0 always, 1 no").waitFor();
   expect(await start.isDisabled()).toBe(true);
   await page.getByLabel("Name", { exact: true }).fill("numbers");
   await page.getByLabel("Memory, all together").fill("lots");

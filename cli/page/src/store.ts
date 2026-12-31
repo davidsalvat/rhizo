@@ -48,6 +48,7 @@ export const BLANK: Sheet = {
   cpus: "",
   "cpu-time": "",
   ends: "",
+  unused: "",
   network: "",
   files: [],
   skills: [],
