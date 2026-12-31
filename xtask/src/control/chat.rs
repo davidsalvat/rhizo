@@ -165,7 +165,13 @@ pub(super) fn as_many_steps_as_told(
     let started = talk.until("[rhizo] ready")?;
     let cell = between(&started, "[rhizo] chat cell ", ":")?;
     let said = talk.send(crate::hostnet::CALLING, "[rhizo] model ")?;
+    // Spec `fitted-answers`: a level typed goes with the next message.
+    let wrong = format!("/level quick\n{}", crate::hostnet::WRONG);
+    let right = talk.send(&wrong, "[rhizo] model ")?;
     drop(talk);
+    if !right.contains("Correction: 4 -> 5\nIt is 5.\n") {
+        return Err(format!("no correction at the quick level: {right}"));
+    }
     ok(&["kill", &cell])?;
     let told = [
         ("[tool] run_python\n", 6),

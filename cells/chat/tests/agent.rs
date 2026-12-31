@@ -93,7 +93,15 @@ fn talk_into(
     scripts: Vec<Script>,
     out: impl Write,
 ) -> Vec<Vec<Vec<u8>>> {
-    talk_of(("m", STEPS, false), input, tools, far, skills, scripts, out)
+    talk_of(
+        ("m", STEPS, false, false),
+        input,
+        tools,
+        far,
+        skills,
+        scripts,
+        out,
+    )
 }
 
 /// Whether the agent asks for a review of its way.
@@ -101,11 +109,20 @@ fn is_review(request: &[u8]) -> bool {
     String::from_utf8_lossy(request).contains("as a senior colleague")
 }
 
-/// As [`talk_into`], with the model `name`. A review the agent asks for is
+/// As [`talk_raw`], on a page.
+fn talk_on_page(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
+    let mut out = Vec::new();
+    let how = ("m", STEPS, false, true);
+    let skills = Skills::default();
+    let seen = talk_of(how, input, TOOLS, None, skills, scripts, &mut out);
+    (String::from_utf8(out).expect("text"), seen)
+}
+
+/// As [`talk_into`], with the model `name`, on a `page` or not. A review the agent asks for is
 /// in its script if `reviews`; else it gets none, and is not among what was
 /// seen.
 fn talk_of(
-    (name, steps, reviews): (&str, u32, bool),
+    (name, steps, reviews, page): (&str, u32, bool, bool),
     input: &str,
     tools: &[Tool],
     far: Option<Far>,
@@ -137,7 +154,7 @@ fn talk_of(
     let model = Model::at(&url).expect("a model");
     agent::run(
         model,
-        (name.as_bytes(), steps),
+        (name.as_bytes(), steps, page),
         tools,
         far,
         skills,
@@ -156,7 +173,7 @@ fn after(answer: Vec<u8>) -> String {
     let (out, seen) = talk("one\ntwo\n", vec![first, vec![say(r#""fine""#)]]);
     let next = String::from_utf8(seen[1][0].clone()).expect("text");
     assert!(
-        next.contains("two") && !next.contains("one"),
+        next.contains(r#""two"#) && !next.contains(r#""one"#),
         "the failed turn is forgotten"
     );
     let shown = out
@@ -303,7 +320,7 @@ fn words_are_shown_as_they_come() {
         let model = Model::at(&url).expect("a model");
         agent::run(
             model,
-            (b"m", STEPS),
+            (b"m", STEPS, false),
             TOOLS,
             None,
             Skills::default(),
@@ -567,7 +584,7 @@ fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
     assert_eq!(lines[4], "fine");
     let last = &seen[0][2];
     assert!(last.len() < WRITTEN + 4096 && parse(last).is_ok());
-    assert!(!last.windows(3).any(|w| w == b"two"));
+    assert!(!last.windows(4).any(|w| w == b"\"two"));
 }
 
 /// Calls that do not fit are left out, and an answer comes of what was there.
@@ -815,7 +832,7 @@ fn it_makes_as_many_requests_as_it_is_told() {
     let skills = Skills::default();
     let scripts = vec![vec![again.clone(), again.clone(), again, say(r#""done""#)]];
     let seen = talk_of(
-        ("m", 4, false),
+        ("m", 4, false, false),
         "go\n",
         TOOLS,
         None,
@@ -1030,7 +1047,7 @@ fn reviewed_talk(script: Script) -> (String, Vec<Vec<Vec<u8>>>) {
     let mut out = Vec::new();
     let none = Skills::default();
     let seen = talk_of(
-        ("m", STEPS, true),
+        ("m", STEPS, true, false),
         "task\n",
         TOOLS,
         None,
@@ -1261,7 +1278,7 @@ fn a_model_gets_the_instructions_for_its_name() {
         let far = Far::on(Box::new(|_| None), Duration::ZERO, Duration::ZERO);
         let script = vec![vec![say(r#""x""#)]];
         let seen = talk_of(
-            (name, STEPS, false),
+            (name, STEPS, false, false),
             "one\n",
             BUN,
             Some(far),
@@ -1279,6 +1296,10 @@ fn a_model_gets_the_instructions_for_its_name() {
         assert!(told.contains("JavaScript snippets"), "{told}");
         assert!(told.len() <= 3 << 10, "{} bytes", told.len());
     }
+    let (_, seen) = talk_on_page("one\n", vec![vec![say(r#""x""#)]]);
+    let (_, plain) = talk_raw("one\n", TOOLS, vec![vec![say(r#""x""#)]]);
+    let more = seen[0][0].len() - plain[0][0].len();
+    assert!(more <= 8 << 8, "a page adds {more} bytes");
 }
 
 /// The model is told what each skill is for, and gets the instructions when
@@ -1694,4 +1715,147 @@ fn checks_and_a_program_are_given_the_same_way() {
         assert!(seen[0].contains("It adds.") && !seen[0].contains("propose"));
         assert!(seen[1].contains("no tool named") && seen[2].contains("error: no"));
     }
+}
+
+/// Spec `fitted-answers`: a message at a level is read with what that asks
+/// for, and what was said before stays the same to the byte.
+#[test]
+fn a_level_goes_with_its_message() {
+    let input = "one\n\x1equick two\n\x1edetailed three\n\x1eloud four\n\x1equick \nfive\n";
+    let script = (0..4).map(|_| say(r#""x""#)).collect();
+    let (out, seen) = talk_raw(input, &[], vec![script]);
+    let last = |n: usize| {
+        let text = String::from_utf8_lossy(&seen[0][n]).into_owned();
+        text[text.rfind(r#"{"role": "user""#).expect("a message")..].to_string()
+    };
+    assert_eq!(
+        seen[0].len(),
+        4,
+        "a level that is none and no words ask nothing"
+    );
+    let first = String::from_utf8_lossy(&seen[0][0]);
+    assert!(first.contains("Begin an answer with its outcome"));
+    assert!(last(0).contains(r#""one"}"#), "{}", last(0));
+    assert!(last(1).contains(r#""two\n\n[not from the user: they are in a hurry."#));
+    assert!(last(2).contains(r#""three\n\n[not from the user: they want the detail."#));
+    assert!(last(3).contains(r#""five"}"#), "{}", last(3));
+    let end = seen[0][0]
+        .windows(2)
+        .rposition(|w| w == b"}]")
+        .expect("its end");
+    assert_eq!(seen[0][0][..end], seen[0][1][..end]);
+    assert_eq!(out.matches("no such level").count(), 1, "{out}");
+    assert_eq!(
+        out.matches("\x1eturn ").count(),
+        6,
+        "each ends its turn: {out}"
+    );
+}
+
+/// The first line of an answer that corrects an earlier one is given apart,
+/// however it comes; another line, and one too long, is text.
+#[test]
+fn a_correction_is_a_line_of_its_own() {
+    let long = "x".repeat(400);
+    for (answer, shown) in [
+        (
+            "[correction] 4 -> 5\nIt is 5.",
+            "\x1ecorrection 4 -> 5\nIt is 5.\n",
+        ),
+        (
+            "\n[correction]  4 -> 5 \n\n It is 5.",
+            "\x1ecorrection 4 -> 5\nIt is 5.\n",
+        ),
+        ("[correction] 4 -> 5", "\x1ecorrection 4 -> 5\n"),
+        ("[correction] a\u{1e}b\nc", "\x1ecorrection ab\nc\n"),
+        ("[correction] ", "[correction]\n"),
+        ("[corrected] 4", "[corrected] 4\n"),
+        (
+            "It is 5.\n[correction] 4 -> 5",
+            "It is 5.\n[correction] 4 -> 5\n",
+        ),
+        (
+            &format!("[correction] {long}\nc"),
+            &format!("[correction] {long}\nc\n"),
+        ),
+    ] {
+        for size in [1, 5, 1000] {
+            let answer = stream(&pieces("content", answer, size), "stop");
+            let (out, _) = talk_raw("one\n", TOOLS, vec![vec![answer]]);
+            assert!(
+                out.contains(&format!("\x1eready\n{shown}\x1eturn ")),
+                "{size}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Spec `fitted-answers`, "What to explain" and "What to say next": the lines
+/// that end an answer are given apart, however they come, and those that are
+/// not at its end, too long or too many are not.
+#[test]
+fn what_may_come_next_ends_an_answer() {
+    let long = "x".repeat(61);
+    for (answer, shown) in [
+        (
+            "It is 5.\n\n[explain] C\u{f3}mo sale\n[explain]  Another way \n\n[reply] Now 6",
+            "It is 5.\n\x1eexplain C\u{f3}mo sale\n\x1eexplain Another way\n\x1ereply Now 6\n",
+        ),
+        (
+            "a\n[reply] b\n[explain] c\n",
+            "a\n\x1eexplain c\n\x1ereply b\n",
+        ),
+        ("a\n\n[explain] b\nc", "a\n\n[explain] b\nc\n"),
+        ("a [reply] b", "a [reply] b\n"),
+        ("a\n[repl", "a\n[repl\n"),
+        ("a\n[reply]", "a\n[reply]\n"),
+        ("[reply] b", "[reply] b\n"),
+        (
+            "a\n[explain] 1\n[explain] 2\n[explain] 3\n[explain] 4\n[reply] 1\n[reply] 2",
+            "a\n\x1eexplain 1\n\x1eexplain 2\n\x1eexplain 3\n\x1ereply 1\n",
+        ),
+        (&format!("a\n[explain] {long}\n[explain] b\t\u{7}c"), "a\n"),
+        (
+            "[correction] 4 -> 5\nIt is 5.\n[reply] b",
+            "\x1ecorrection 4 -> 5\nIt is 5.\n\x1ereply b\n",
+        ),
+    ] {
+        for size in [1, 5, 1000] {
+            let answer = stream(&pieces("content", answer, size), "stop");
+            let (out, _) = talk_raw("one\n", TOOLS, vec![vec![answer]]);
+            assert!(
+                out.contains(&format!("\x1eready\n{shown}\x1eturn ")),
+                "{size}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Only on a page does the model read of them, and of charts, and never what
+/// it wrote of them itself.
+#[test]
+fn a_page_asks_for_more_than_a_terminal() {
+    let input = "one\n\x1equick two\n\x1edetailed three\n";
+    let script = || {
+        let first = say(r#""It is 5.\n\n[explain] How\n[reply] Now 6""#);
+        vec![vec![first, say(r#""x""#), say(r#""x""#)]]
+    };
+    let (_, seen) = talk_raw(input, TOOLS, script());
+    let last = String::from_utf8_lossy(&seen[0][2]);
+    assert!(!last.contains("[explain]") && !last.contains("chart"));
+    let (out, seen) = talk_on_page(input, script());
+    assert!(out.contains("It is 5.\n\x1eexplain How\n\x1ereply Now 6\n"));
+    let last = String::from_utf8_lossy(&seen[0][2]);
+    assert!(
+        last.contains("```chart")
+            && last.contains("```figure")
+            && last.contains("```mermaid")
+            && last.contains("[reply]")
+    );
+    assert!(last.contains(r#""It is 5.""#), "{last}");
+    assert!(!last.contains("Now 6"));
+    // Of a quick message, and of no other.
+    assert_eq!(last.matches("[explain]").count(), 1);
+    let two = &last[last.find(r#""two"#).expect("it")..last.find(r#""three"#).expect("it")];
+    assert!(two.contains("[explain]"));
 }
