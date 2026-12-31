@@ -55,7 +55,8 @@ export type Choices = {
 export type Said = {
   task: number;
   n: number;
-  kind: "waiting" | "you" | "unsent" | "text" | "tool" | "args" | "result" | "turn" | "end";
+  kind:
+    "waiting" | "you" | "unsent" | "thought" | "text" | "tool" | "args" | "result" | "turn" | "end";
   text: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
@@ -65,11 +66,21 @@ export type Said = {
   total_ns?: number;
   model_ns?: number;
   agent_ns?: number;
+  /** How long after its message a thought came that begins the thinking, or
+   * what ends it. */
+  at_ms?: number;
 };
+
+/** What goes on line `n` of a task, after the first `at` of its text. */
+export type More = { task: number; n: number; at: number; text: string };
 
 /** A line of `GET /events`: how all stands, first, then each change. */
 export type Event =
-  { tasks: Task[]; fresh: boolean } | { task: Task } | { gone: number } | { said: Said };
+  | { tasks: Task[]; fresh: boolean }
+  | { task: Task }
+  | { gone: number }
+  | { said: Said }
+  | { more: More };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
