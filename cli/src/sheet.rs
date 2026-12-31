@@ -12,11 +12,12 @@ use crate::approvals::{bytes, count, foreign, row, time};
 use crate::args::{FileValue, Run};
 use crate::state::Dir;
 use crate::{audit, image, module, tree};
-use rhizo_control::{Egress, OnDeadline};
+use rhizo_control::{Egress, OnDeadline, Proto, Rule};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
+pub mod group;
 mod skill;
 
 use skill::Skill;
@@ -183,6 +184,30 @@ fn whole(folder: &Path, path: &str) -> Result<String, String> {
 fn is_label(s: &str) -> bool {
     let label = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
     !s.is_empty() && s.len() <= 64 && s.bytes().all(label)
+}
+
+/// Whether the network `wide` has all of `asked`. In doubt, no: a rule that
+/// only several of `wide` cover together is not within it.
+fn reaches(wide: &Egress, asked: &Egress) -> bool {
+    let within = |wide: &Rule, r: &Rule| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(wide.prefix.min(32)));
+        let net = |addr| u32::from_be_bytes(addr) & mask.unwrap_or(0);
+        (wide.proto == Proto::Any || wide.proto == r.proto)
+            && wide.prefix <= r.prefix
+            && net(wide.addr) == net(r.addr)
+            && wide.lo <= r.lo
+            && r.hi <= wide.hi
+            && (wide.opens || !r.opens)
+    };
+    match (wide, asked) {
+        (_, Egress::None) => true,
+        (Egress::Full, Egress::Rules(asked)) => asked.iter().all(|r| !r.opens),
+        (Egress::Rules(wide), Egress::Rules(asked)) => {
+            asked.iter().all(|r| wide.iter().any(|w| within(w, r)))
+        }
+        (wide, Egress::Full) => *wide == Egress::Full,
+        (Egress::None, _) => false,
+    }
 }
 
 /// A place in a cell's files that a sheet may put one at.
@@ -569,6 +594,13 @@ impl Resolved {
         out
     }
 
+    /// Its skills, each as `NAME@DIGEST`.
+    pub fn skill_names(&self) -> Vec<String> {
+        (self.skills.iter())
+            .map(|s| format!("{}@{}", s.name, s.digest()))
+            .collect()
+    }
+
     /// What an approval names: half of the digest of [`text`](Self::text).
     pub fn code(&self) -> String {
         module::sha256(self.text().as_bytes())[..32].into()
@@ -686,10 +718,12 @@ impl Resolved {
 
 /// `rhizo create FILE [CODE]`: the `run` of its cell, once the owner has seen
 /// the sheet and said yes, or given the code of what they saw; `None` with
-/// `check`, which only shows it. The approval is in the audit log first.
+/// `check`, which only shows it. Of a sheet for a `group`, only what is
+/// outside its rules is asked. The approval is in the audit log first.
 pub fn approved(
     dir: &Dir,
     file: &Path,
+    group: Option<&str>,
     given: Option<&str>,
     check: bool,
 ) -> Result<Option<Run>, String> {
@@ -701,40 +735,75 @@ pub fn approved(
     let folder = file.parent().unwrap_or(Path::new(""));
     let sheet = (Sheet::parse(&source).and_then(|s| s.resolve(folder, dir))).map_err(at)?;
     let code = sheet.code();
+    let group = group.map(|name| group::running(dir, name)).transpose()?;
+    let outside = group.as_ref().map(|(rules, _)| rules.outside(&sheet));
     if check {
         print!("{}", sheet.card());
+        if let Some(outside) = &outside {
+            print!("{}", group::said(outside));
+        }
         return Ok(None);
     }
+    let card = match &outside {
+        None => sheet.card(),
+        Some(outside) => format!(
+            "cell {}\n{}{}",
+            sheet.sheet.name,
+            row("code", &code),
+            group::said(outside)
+        ),
+    };
+    let asked = outside.is_none_or(|o| !o.is_empty());
+    if asked {
+        let command = match &group {
+            Some((rules, _)) => format!("create --group {}", rules.name),
+            None => "create".into(),
+        };
+        decide(&card, "Make it?", (given, &code), &command).map_err(at)?;
+    }
+    let mut record = json!({ "kind": "sheet-approved", "code": code, "sheet": sheet.text() });
+    let mut run = sheet.run();
+    if let Some((rules, cell)) = group {
+        record["group"] = json!(rules.name);
+        record["by"] = json!(if asked {
+            "the owner"
+        } else {
+            "the group's rules"
+        });
+        run.place.parent = Some(cell);
+    }
+    audit::append_host(&audit::dir(&dir.0), &record)?;
+    Ok(Some(run))
+}
+
+/// The owner's yes to `card`: the `code` it shows, `given` with the command,
+/// or an answer at the terminal.
+fn decide(
+    card: &str,
+    question: &str,
+    (given, code): (Option<&str>, &str),
+    command: &str,
+) -> Result<(), String> {
     match given {
-        Some(given) if given == code => {}
-        Some(_) => {
-            return Err(at(
-                "that is not the code of what it says now: `rhizo create FILE --check` shows it"
-                    .into(),
-            ));
-        }
+        Some(given) if given == code => Ok(()),
+        Some(_) => Err(format!(
+            "that is not the code of what it says now: `rhizo {command} FILE --check` shows it"
+        )),
         None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
-            print!("{}Make it? [y/N] ", sheet.card());
+            print!("{card}{question} [y/N] ");
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             (std::io::stdin().read_line(&mut line)).map_err(|e| format!("cannot read: {e}"))?;
-            if !matches!(line.trim(), "y" | "Y" | "yes") {
-                return Err("not approved: nothing was made".into());
+            match line.trim() {
+                "y" | "Y" | "yes" => Ok(()),
+                _ => Err("not approved: nothing was made".into()),
             }
         }
-        None => {
-            return Err(at(
-                "making it needs the code that `rhizo create FILE --check` prints with what it \
-                 gets: `rhizo create FILE CODE`"
-                    .into(),
-            ));
-        }
+        None => Err(format!(
+            "it needs the code that `rhizo {command} FILE --check` prints with what it gets: \
+             `rhizo {command} FILE CODE`"
+        )),
     }
-    audit::append_host(
-        &audit::dir(&dir.0),
-        &json!({ "kind": "sheet-approved", "code": code, "sheet": sheet.text() }),
-    )?;
-    Ok(Some(sheet.run()))
 }
 
 #[cfg(test)]
