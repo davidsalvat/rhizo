@@ -705,3 +705,24 @@ fn inherited_names_count_against_the_limit_once() {
         assert!(w.frames.kernel <= w.fs.charged() + tables, "round {i}");
     }
 }
+
+/// A copy counts the block whose end a truncation clears, as one it writes:
+/// without the room it is refused, and the file is as before.
+#[test]
+fn a_truncation_counts_the_block_it_changes() {
+    let mut w = world(Arch::X86_64);
+    let _source = w.fs.clone();
+    w.fs = w.fs.clone();
+    let tables = w.fs.own_cost().1;
+    let was = encoded(&w.fs);
+    let truncate = |w: &mut World| w.call(77, &[FILE, 10_000]).0;
+    w.frames.kernel_limit = tables + 1000;
+    assert_eq!(truncate(&mut w), -28, "ENOSPC");
+    assert_eq!(encoded(&w.fs), was);
+    let before = w.frames.kernel;
+    w.frames.kernel_limit = u64::MAX;
+    assert_eq!(truncate(&mut w), 0);
+    assert_eq!(w.frames.kernel, before + rhizo_fs::BLOCK_COST);
+    assert_eq!(truncate(&mut w), 0);
+    assert_eq!(w.frames.kernel, before + rhizo_fs::BLOCK_COST, "once");
+}
