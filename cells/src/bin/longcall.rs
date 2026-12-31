@@ -292,7 +292,7 @@ fn pending(len: usize) {
     for i in (0..len).step_by(2 * STEP) {
         map(at + i, 2 * STEP - PAGE, READ_WRITE, FIXED);
     }
-    for i in (0..len).step_by(PAGE) {
+    for i in (0..len / PAGE).map(|n| n * 4099 % (len / PAGE) * PAGE) {
         if (i + PAGE) % (2 * STEP) == 0 {
             continue;
         }
