@@ -141,7 +141,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> io::Result<()> {
         let body = match next {
             Ok(Next::Model(body)) => body,
             Ok(Next::Ours(message)) => {
-                own(&mut to, message)?;
+                own(&mut to, &message)?;
                 continue;
             }
             Err(why) => {
@@ -358,7 +358,7 @@ fn chunk(to: &mut TcpStream, part: &[u8]) -> io::Result<()> {
 }
 
 /// Answers with `message` in one piece.
-fn own(to: &mut TcpStream, message: Value) -> io::Result<()> {
+fn own(to: &mut TcpStream, message: &Value) -> io::Result<()> {
     let choice = json!({"choices": [{"index": 0, "delta": message, "finish_reason": "stop"}]});
     let body = format!("data: {choice}\n\ndata: [DONE]\n\n");
     write!(
