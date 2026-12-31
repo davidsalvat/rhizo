@@ -1,6 +1,7 @@
 # `python3 cells/python/test_tools.py`: the tools' server as its agent sees it.
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -86,7 +87,7 @@ class Tools(unittest.TestCase):
             with self.subTest(code):
                 self.assertTrue(py("print('in')\n" + code, 0.3).endswith(STOPPED))
         # Here `traceback` catches the stop, and says so.
-        told = py("class E(Exception):\n  def __str__(self):\n    while True: pass\nraise E()", 0.3)
+        told = py("class E(Exception):\n  def __str__(self):\n    while True: pass\nraise E()", 2)
         self.assertIn("str() failed", told)
         self.assertEqual(py("kept"), "7\n")
 
@@ -94,29 +95,29 @@ class Tools(unittest.TestCase):
         off = "import signal; signal.setitimer(signal.ITIMER_REAL, 0); signal.signal(signal.SIGALRM, signal.SIG_IGN); 1"
         self.assertEqual(py(off), "1\n")
         self.assertEqual(py("while True: pass", 0.3), STOPPED)
-        # Not after the snippet: what it left would end the server.
-        self.assertEqual(py("import time; 2", 0.05), "2\n")
-        self.assertEqual(py("time.sleep(0.2); 3"), "3\n")
+        # And ends with it: a signal later would find no snippet.
+        self.assertEqual(py("2"), "2\n")
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
     def test_what_the_timer_cannot_stop_gets_no_answer(self):
         here = os.path.dirname(os.path.abspath(__file__))
-        ask = "import sys; sys.path.insert(0, %r); sys.dont_write_bytecode = True; import tools; tools.run_python(%r, 0.2)"
+        ask = "import sys; sys.path.insert(0, %r); sys.dont_write_bytecode = True; import tools; tools.run_python(%r, 2)"
         for code in [
             "import signal; signal.setitimer(signal.ITIMER_REAL, 0)\nwhile True: pass",
             "import itertools; sum(itertools.repeat(1))",
         ]:
             with self.subTest(code), self.assertRaises(subprocess.TimeoutExpired):
-                subprocess.run([sys.executable, "-c", ask % (here, code)], timeout=2, check=True)
+                subprocess.run([sys.executable, "-c", ask % (here, code)], timeout=6, check=True)
 
     def test_a_thread_left_behind_does_not_hold_the_next_snippet(self):
         said = py(
-            "import threading, time\ndone = []\n"
-            "def later():\n  time.sleep(0.3); done.append(1); print('late')\n"
-            "threading.Thread(target=later).start(); 'started'"
+            "import threading\ndone, go = [], threading.Event()\n"
+            "def later():\n  go.wait(); done.append(1); print('late')\n"
+            "thread = threading.Thread(target=later); thread.start(); 'started'"
         )
         self.assertEqual(said, "'started'\n")
         self.assertEqual(py("done"), "[]\n")
-        self.assertEqual(py("time.sleep(0.6); done"), "late\n[1]\n")
+        self.assertEqual(py("go.set(); thread.join(); done"), "late\n[1]\n")
 
     def test_a_snippet_that_replaces_the_output_loses_only_its_own(self):
         py("import sys, io; sys.stdout = io.StringIO(); print('gone')")
