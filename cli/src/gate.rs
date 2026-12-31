@@ -13,7 +13,7 @@ mod child;
 mod model;
 mod pieces;
 
-pub use ask::{Way, endpoint, open, server};
+pub use ask::{Way, change, endpoint, open, server};
 pub use child::main as serve;
 pub use model::Server;
 

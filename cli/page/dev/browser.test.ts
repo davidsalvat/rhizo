@@ -828,7 +828,7 @@ test("a new task has the model chosen for it", async () => {
   expect(await chooser(page).innerText()).toContain("qwen3:8b");
   await send(page, "Look at the docs");
   await log(page).getByText("This is a pretend answer").waitFor();
-  const head = page.getByRole("main").getByRole("banner").or(page.locator("main header"));
+  const head = page.locator("main header");
   await head.getByText("qwen3:8b").waitFor();
 
   // It is remembered, until the server has it no more.
@@ -864,4 +864,34 @@ test("who may not choose sees no list, and starts tasks", async () => {
   await send(page, "Look at the docs");
   await log(page).getByText("This is a pretend answer").waitFor();
   expect(await chooser(page).count()).toBe(0);
+});
+
+test("another model goes on with a conversation", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const loaded = { size: 5e9, card: 5e9, context: 2048, until: "" };
+  pretend.models!.models.push(model("short", { loaded }));
+  await send(page, `Look at the docs\n${"word ".repeat(2000)}`);
+  await log(page).getByText("This is a pretend answer").waitFor();
+  await chooser(page).click();
+  const long = models(page).getByText("this conversation may be longer than that");
+  await long.waitFor();
+  expect(await long.count()).toBe(1);
+  await models(page).getByText("It reads the whole conversation again").waitFor();
+  await models(page).getByRole("button", { name: "qwen3:8b" }).click();
+  await log(page).getByText("From here on, qwen3:8b answers.").waitFor();
+  expect(await chooser(page).innerText()).toContain("qwen3:8b");
+  // A new task has its own.
+  await page.getByRole("button", { name: "New task" }).click();
+  expect(await chooser(page).innerText()).toContain("gpt-oss:20b");
+
+  // Not while it answers.
+  await row(page, "Look at the docs").click();
+  pretend.slow = 3000;
+  await send(page, "And the tests");
+  await log(page).getByText("Thinking").waitFor();
+  await chooser(page).click();
+  await models(page).getByRole("button", { name: "gpt-oss:20b" }).click();
+  await page.getByText("Not changed: it is answering: wait until it ends.").waitFor();
+  expect(await chooser(page).innerText()).toContain("qwen3:8b");
 });

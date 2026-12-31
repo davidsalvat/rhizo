@@ -408,6 +408,13 @@ impl Work {
                     (Some(text), Some(model)) => self.new_with(text, model),
                     _ => return Reply::status(400),
                 },
+                Some("model") => {
+                    let id = command["task"].as_u64().and_then(|id| id.try_into().ok());
+                    match (id, command["model"].as_str()) {
+                        (Some(id), Some(model)) => self.change(id, model),
+                        _ => return Reply::status(400),
+                    }
+                }
                 _ => return Reply::status(400),
             },
         };
@@ -436,13 +443,38 @@ impl Work {
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
         self.board.with(|t| t.model(id, &model, Instant::now()));
         let record = json!({ "kind": "task-model", "task": id, "model": model });
-        let dir = crate::audit::dir(&self.dir.0);
-        if let Err(why) = crate::audit::append_host(&dir, &record) {
+        if let Err(why) = self.record(&record) {
             self.board.with(|t| t.delete(id));
             return Err(why);
         }
         self.start(id);
         Ok(json!({ "task": id }))
+    }
+
+    /// Gives task `id` the model that the page has as `model`, from its next
+    /// question on. Its cell and what was said stay.
+    fn change(&self, id: u32, model: &str) -> Result<Value, String> {
+        let models = &self.has_model()?.0;
+        let model = models.choose(model)?;
+        let (path, before) = self.board.with(|t| t.path(id))?;
+        if model == before {
+            return Ok(json!({}));
+        }
+        let record = json!({
+            "kind": "task-model", "task": id, "model": model, "before": before,
+        });
+        self.record(&record)?;
+        if let Err(why) = crate::gate::change(&self.dir, &path, &models.server, &model) {
+            let not = json!({ "kind": "task-model-kept", "task": id, "model": before });
+            return Err(self.record(&not).err().unwrap_or(why));
+        }
+        self.board.with(|t| t.changed(id, &model, Instant::now()));
+        Ok(json!({}))
+    }
+
+    /// Writes `what` in the host's audit log, before it is done.
+    fn record(&self, what: &Value) -> Result<(), String> {
+        crate::audit::append_host(&crate::audit::dir(&self.dir.0), what)
     }
 
     /// Starts an agent for task `id`, which waits for one.
@@ -460,13 +492,13 @@ impl Work {
             let mut session = Session::new(client);
             let started = match there {
                 Some(there) => (session.design(llm, model, &there, screen::say))
-                    .map(|cell| (cell, args::Agent::Bare)),
+                    .map(|(cell, way)| (cell, args::Agent::Bare, way)),
                 None => session.start(llm, model, *agent, screen::say),
             };
             drop(one);
-            let (cell, agent) = started.map_err(|e| e.words(tasks::DELETE))?;
+            let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
             let bare = agent == args::Agent::Bare;
-            let there = (work.board).with(|t| t.started(id, cell, bare, Instant::now()));
+            let there = (work.board).with(|t| t.started(id, cell, &way.path, bare, Instant::now()));
             match there {
                 true => Ok(()),
                 // It was deleted meanwhile.
