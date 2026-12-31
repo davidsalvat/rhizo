@@ -96,6 +96,10 @@ outside those bounds as an answer with headings.
 - **WHEN** the reader chooses to have all in a row and another answer in slides comes
 - **THEN** that answer is shown in a row too
 
+#### Scenario: Names that hardly fit
+- **WHEN** the names of the slides are a little wider than the answer
+- **THEN** the names of those not shown are cut short, whole on hover, and no bar to scroll is there
+
 #### Scenario: While it is written
 - **WHEN** the reader is at the first slide and the third is being written
 - **THEN** the page stays at the first, and shows the names of the others

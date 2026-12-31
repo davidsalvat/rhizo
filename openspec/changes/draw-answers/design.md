@@ -21,9 +21,12 @@ A fenced block `chart` with JSON:
  "series": [{"name": "Rhizo", "y": [147, 728]}, {"name": "Other", "y": [7254, 38669]}]}
 ```
 
-- `type`: `bar`, `line` or `point`. `x`: names, or numbers for `line` and
+- `type`: `bar`, `line`, `point` or `heat`, whose series are the rows of a map,
+  darker the more there is. A series of bars may be a line over them
+  (`"type": "line"`), and `stack` puts bars or areas on each other as parts of a
+  whole, whose sum the page says. `x`: names, or numbers for `line` and
   `point`. `unit` is optional. One vertical axis, never two.
-- Bounds: 6 series, or 3 of points, as any two of those can come together and
+- Bounds: 6 series, 31 rows of a map, or 3 of points, as any two of those can come together and
   no more colours can be told apart by everybody; 200 values each, 16 KiB. Bars
   start at 0. `null` is a missing value. Another that is no finite number, lists of different lengths, or an unknown type make it no chart:
   it is shown as code. A key the page does not know is ignored.
@@ -32,6 +35,25 @@ A fenced block `chart` with JSON:
   and keyboard; bars lie down when their names have no room below them; a button that shows the same as a table. The table is what a
   screen reader gets.
 - Fewer than four values are shown as that table at once: they are read sooner.
+- What helps only at times is the model's to add, and the page's to leave out
+  when it is wrong: `axes` names what the title and the unit leave unsaid,
+  `look` is the one place that the answer is about, and stands out, and `notes`
+  say why a place is as it is, with a point at each.
+- A press on a place, or Enter, opens what there is to know of it under the
+  chart: its values, where each stands among the others, for a line how much it
+  changed, and its note. The page counts these: a model does not write them.
+- The text after a chart is not pushed far: up to twelve bars of one series lie
+  down, a line of text each with its value at its end and no axis, unless their
+  names are of a time, which goes from left to right. What the values are stands
+  beside the title, and not again if the title says it. Others are 160 px high.
+- What is not the data steps back: about three marks on an axis, none where each
+  bar says its value, lines named where they end if there they are apart, or
+  else beside the title, and beside the place of `look` the rest in grey.
+- One line alone is filled to its axis, bars grow from their 0 once, and of many
+  values only the highest or the one of `look` is written.
+- The table, and saving the picture (PNG) or the values (CSV), show when one is
+  at the chart, and always on a touch screen. Text that a spreadsheet would take
+  for a formula is made text.
 - While the answer comes, the block shows "Drawing" and the size it will have,
   so that the text below does not jump.
 
@@ -46,7 +68,16 @@ can hold script and addresses. An address on the network is never fetched and
 shows as a link: a picture's address can carry what the model read to somebody
 else.
 
-`img-src 'self'` is the one line that the policy gets.
+What a snippet writes is in the tools' cell: that one is asked first, then the
+agent's.
+
+The page asks for the bytes with its token, as for all else, and shows them from
+its own memory: `img-src blob:` is the one line that the policy gets, and with it
+no picture can be asked for by its address, not even of this server.
+
+A picture says its path, and offers to save it, only when one is at it, so an
+answer does not say where it was saved unless a file was asked for. What are
+figures is a chart (D2), whose values can be read, and no picture.
 
 ## D4. Diagrams
 
@@ -65,6 +96,8 @@ and so those that come to one; two others are kept apart (in 4 of 1,200 drawings
 is a line of that node's text. From left to right is turned from the top down
 where it would be too wide; `RL` and `BT` are drawn as `LR` and `TB`, with the
 arrows as they are.
+A chain, one box after another and nothing else, is in one row if it has room,
+and else in longer lines with shorter arrows, so the text under it stays near.
 Of what Mermaid's own code does nothing is copied.
 
 ## D5. Figures
@@ -104,9 +137,12 @@ How things connect is a diagram's (D4).
 
 A drawing must save the reader time. So the instructions say, in this order:
 
-1. If a sentence or a short table says it, do not draw.
-2. Decide what has to become clear, and then the form for that. Charts are for
-   figures only.
+1. Most answers need no drawing.
+2. Decide what has to become clear, and then the form for that: before and
+   after, or a table by version, for what is new; a list for loose features; a chart for
+   figures only; a figure or a diagram for the rest. The first instructions asked for a drawing
+   in each slide, and the owner's model gave everything as boxes one after another,
+   with the same list below.
 3. The outcome is said in words. What the drawing shows is not said again: it
    stands in place of that text, not beside it.
 4. One drawing an answer, unless the user asks for more.
@@ -240,6 +276,39 @@ only there: it shows where, not what.
 **A press on a part** puts a question about it in the box, for the reader to send or
 change. Nothing is sent by itself. Once an explanation can be had in a copy
 (`fit-answers-to-the-reader`, D8) it goes there, beside the thread.
+
+## D12. Libraries of charts, and what has three dimensions
+
+The owner asked whether a library would draw better. Measured with Bun 1.5.0,
+the parts for bars, lines, pie and points, made small, beside the page of now
+(672 KB, 215 KB compressed, all in it):
+
+| | Licence | KB | compressed | Draws in |
+|---|---|---|---|---|
+| Chart.js 4.6.4 | MIT | 225 | 76 | a canvas |
+| uPlot 1.6.32 | MIT | 53 | 23 | a canvas |
+| Observable Plot 0.6.19 | ISC | 391 | 131 | SVG |
+| ECharts 6.1.0 | Apache-2.0 | 596 | 202 | SVG or a canvas |
+| Vega-Lite 6.6.0 | BSD-3-Clause | 862 | 294 | either |
+| three.js 0.188.0, a small scene | MIT | 551 | 136 | WebGL |
+
+- **Bars, lines, points and parts stay as they are.** A model writes the same few
+  lines of data whoever draws, so a library saves no tokens. On a canvas the
+  marks are no elements: words cannot be tied to them (D11), a keyboard cannot
+  go through them, and a screen reader finds nothing, unless all that is written
+  again beside it. Vega-Lite also makes code from text, which the policy of the
+  page refuses unless its slower interpreter is used.
+- **A kind of chart that is asked for and not here** (Sankey, map of
+  parts within parts) is where ECharts would come in, with its SVG and as a file
+  that is only fetched when an answer needs it. Not before one is missed.
+  Tried under the page's policy: its SVG draws, and its own box of values does
+  not, as it is written as HTML. So lines over bars, stacked areas and maps of
+  heat, which the owner asked for on 31 December 2026, are the page's own too.
+- **What has three dimensions** is drawn with three.js, also fetched only then: a
+  surface, simple solids and their places, points and what joins them. A model
+  writes a closed list of shapes with their names, never code. It turns with a
+  finger, the pointer or the arrows, does not turn by itself, and has its parts
+  in words below. Without WebGL the words are what shows.
 
 ## Risks
 
