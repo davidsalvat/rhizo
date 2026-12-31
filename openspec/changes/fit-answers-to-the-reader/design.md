@@ -134,12 +134,15 @@ things they may want to know, offered below it, without getting in the way.
   copy of the task's cell, as an idea is made, and asks the copy. Its answer
   comes in a block under the answer it explains, which folds. The copy ends with
   its answer. The task's agent knows nothing of it and can be written to
-  meanwhile.
+  meanwhile: what is written while the copy is made, some milliseconds, waits
+  for that. The copy can be made only between two answers, and has no Stop:
+  removing the explanation ends it, and the option comes back.
 - **Pinned**, it counts: the block stays open, is marked as part of the thread,
   and its question and answer go with the user's next message, marked as an
   explanation they read, 4 KiB at most, the end cut and said. Unpinned before
   that message, nothing goes. After it, it is in what the model read and the
-  mark stays.
+  mark stays. If that message is stopped or does not arrive, the pin is as it
+  was before it. The message is shown as its writer wrote it.
 - Without room in the VM for a copy, the page says so and offers to ask it in
   the thread. It never does that by itself.
 

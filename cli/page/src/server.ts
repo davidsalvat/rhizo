@@ -13,6 +13,9 @@ export type Task = {
   /** The task it is an idea of, and whether another was gone on with. */
   of?: number;
   aside?: boolean;
+  /** What line of what task it explains, whether that goes with the next
+   * message there, and whether it went. */
+  explains?: { task: number; n: number; pinned: boolean; given: boolean };
   /** The first of the tasks that are copies of each other, if not itself: one
    * model is that of all. */
   family?: number;
@@ -421,6 +424,16 @@ export class Server {
   /** Tries each of `texts` in a copy of a task: their tasks. */
   async ideas(task: number, texts: string[], level: Level): Promise<number[]> {
     return (await this.do<{ tasks: number[] }>({ do: "ideas", task, texts, level })).tasks;
+  }
+
+  /** Explains what line `n` of a task offers in a copy of it: its task. */
+  async explain(task: number, n: number): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "explain", task, n })).task;
+  }
+
+  /** Has what a task explains go with the next message, or not. */
+  async pin(task: number, on: boolean): Promise<void> {
+    await this.do({ do: "pin", task, on });
   }
 
   /** Goes on with an idea in the place of the task it is of. */
