@@ -182,7 +182,7 @@ function Head({ store, task }: { store: Store; task: Task }) {
         </h1>
         {task.id > NEW && (
           <button
-            className="button shrink-0 text-muted hover:text-text aria-pressed:text-text"
+            className="button shrink-0 text-muted hover:text-text aria-pressed:text-accent"
             aria-pressed={files}
             onClick={() => store.setFiles(task.id, !files)}
           >

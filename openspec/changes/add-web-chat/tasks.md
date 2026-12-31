@@ -39,7 +39,7 @@ top of the one before.
 
 - [x] 6.1 The two requests (D8), protocol version 20. Verify: decoding tests; in-kernel tests with links, a pipe, a device, a file that shrinks between parts, 16,384 names, names made and removed between parts, and memory short for a part; a scope without `--save` is refused, and one with it reads nothing through a view of a cell outside it, a volume or `/run/rhizo`; the audit log has them.
 - [x] 6.2 The files on the page, and what changed since the fork (D8). Verify: the `control` step writes a file, forks, changes it in the copy and sees it changed there and not in the origin; a copy answers while the origin's files are read, and the origin's next message waits for them; the time that takes, for a usual conversation and at the bounds, in the pull request; host tests of the bounds; the browser test with hostile names and contents.
-- [ ] 6.3 Notes on lines, sent as one message (D8). Verify: a Playwright test with notes in two files; the message the agent gets has each path, line and note.
+- [x] 6.3 Notes on lines, sent as one message (D8). Verify: a Playwright test with notes in two files; the message the agent gets has each path, line and note.
 
 ## 7. The guide
 
