@@ -173,6 +173,12 @@ fn not_kept(image: &Start) -> String {
     }
 }
 
+/// Where the yes to image `digest` for `arch` is kept.
+pub fn answer(dir: &Dir, digest: &str, arch: &str) -> PathBuf {
+    let name = format!("{arch}-{}", digest.replace(':', "-"));
+    dir.0.join("images").join(name)
+}
+
 /// Lets image `digest` for `arch` start, or says why not: by the answer
 /// kept in `dir`, or else to `question`, by `--yes` (`yes`) or by what `ask`
 /// says, `None` where nobody can answer. The audit log has which, before it starts.
@@ -184,8 +190,7 @@ pub fn agreed(
     image: &Image,
     ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
 ) -> Result<(), String> {
-    let kept = Dir(dir.0.join("images"));
-    let at: PathBuf = (kept.0).join(format!("{arch}-{}", digest.replace(':', "-")));
+    let at = answer(dir, digest, arch);
     let mut shown = String::new();
     let by = if at.is_file() {
         "kept"

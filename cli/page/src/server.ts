@@ -21,6 +21,41 @@ export type Task = {
   designer?: boolean;
   /** The group it proposes them for. */
   group?: string | null;
+  /** Its model, if it began here. */
+  model?: string;
+};
+
+/** A model of the model server. All its text is a stranger's. */
+export type Model = {
+  name: string;
+  /** Its bytes on disk. */
+  size: number | null;
+  parameters: string;
+  quantization: string;
+  /** It does not run on the server's computer. */
+  hosted: boolean;
+  /** Whether it calls tools, if that is known. */
+  tools: boolean | null;
+  /** Whether it would fit in the graphics cards: an estimate. */
+  fits: "yes" | "beside" | "larger" | "unknown";
+  loaded: { size: number; card: number; context: number | null; until: string } | null;
+};
+
+/** What unloading a model takes from: the tasks, and whether each is known to
+ * use it. `confirm` works once, for a minute. */
+export type Affected = {
+  confirm: string;
+  tasks: { task: number; name: string; known: boolean }[];
+};
+
+export type Models = {
+  /** What the server tells: all, names alone, or nothing. */
+  kind: "ollama" | "names" | "none";
+  /** The model of a task for which none is chosen. */
+  given: string;
+  models: Model[];
+  /** It has more than these. */
+  cut: boolean;
 };
 
 /** What a cell is made from, as its form has it: empty is left out. */
@@ -96,6 +131,7 @@ export type Said = {
     | "args"
     | "result"
     | "sheet"
+    | "model"
     | "turn"
     | "end";
   text: string;
@@ -167,14 +203,32 @@ export class Server {
     return reply;
   }
 
-  private async do<Answer>(command: object): Promise<Answer> {
-    const reply = await this.ask("/do", { method: "POST", body: JSON.stringify(command) });
+  private async do<Answer>(command: object, path = "/do"): Promise<Answer> {
+    const reply = await this.ask(path, { method: "POST", body: JSON.stringify(command) });
     return (await reply.json()) as Answer;
   }
 
-  /** Starts a task with its first message: its number. */
-  async start(text: string): Promise<number> {
-    return (await this.do<{ task: number }>({ do: "new", text })).task;
+  /** Starts a task with its first message, and with `model` if one was
+   * chosen: its number. */
+  async start(text: string, model?: string): Promise<number> {
+    const path = model === undefined ? "/do" : "/administer";
+    return (await this.do<{ task: number }>({ do: "new", text, model }, path)).task;
+  }
+
+  /** Has `model` answer in a task from its next question on. */
+  async change(task: number, model: string): Promise<void> {
+    await this.do({ do: "model", task, model }, "/administer");
+  }
+
+  /** Has the model server unload `model`. If tasks may use it, only with the
+   * number that the first request got, which names them. */
+  unload(model: string, confirm?: string): Promise<Partial<Affected>> {
+    return this.do({ do: "unload", model, confirm }, "/administer");
+  }
+
+  /** What there is to choose from, for who may. */
+  models(): Promise<Models> {
+    return this.do({ do: "models" }, "/administer");
   }
 
   /** Sends a message to a task: the message's number. */

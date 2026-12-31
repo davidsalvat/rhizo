@@ -4,7 +4,18 @@
 // `rhizo`.
 
 import page from "../index.html";
-import type { Card, Event, Group, Rules, RulesCard, Said, Sheet, Task } from "../src/server.ts";
+import type {
+  Card,
+  Event,
+  Group,
+  Model,
+  Models,
+  Rules,
+  RulesCard,
+  Said,
+  Sheet,
+  Task,
+} from "../src/server.ts";
 import { BLANK } from "../src/store.ts";
 
 /** A line of a recording: an event, and how long after the one before. */
@@ -22,6 +33,8 @@ type Asked = {
   do: string;
   task?: number;
   text: string;
+  model?: string;
+  confirm?: string;
   sheet: Sheet;
   group: string;
   code: string;
@@ -29,6 +42,13 @@ type Asked = {
   answer?: string;
   rules?: Rules;
 };
+
+/** What Ollama may tell of a model, but for what `more` says. */
+export function model(name: string, more?: Partial<Model>): Model {
+  const [parameters, quantization] = ["20.9B", "MXFP4"];
+  const known = { size: 13.8e9, parameters, quantization, tools: true, fits: "yes" } as const;
+  return { name, hosted: false, loaded: null, ...known, ...more };
+}
 
 export class Pretend {
   readonly token = "pretend";
@@ -50,6 +70,13 @@ export class Pretend {
   begins?: Promise<void>;
   /** Whether there is no room for an agent that did not start. */
   full = false;
+  /** What models there are; `undefined` for a browser that may not ask. */
+  models?: Models = {
+    kind: "ollama",
+    given: "gpt-oss:20b",
+    cut: false,
+    models: [model("gpt-oss:20b"), model("qwen3:8b", { size: 5.2e9, parameters: "8.2B" })],
+  };
   /** Whether every request fails. */
   down = false;
 
@@ -246,7 +273,12 @@ export class Pretend {
     }
     if (asked.do === "new") {
       id = Math.max(0, ...this.tasks.keys()) + 1;
-      this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
+      this.stands(id, {
+        name: asked.text.split("\n")[0]!,
+        state: "working",
+        busy_ms: 0,
+        model: asked.model ?? this.models?.given,
+      });
     }
     const n = this.says(id, "waiting", asked.text);
     if (this.tasks.get(id)?.state === "unstarted") return Response.json({ n });
@@ -256,6 +288,34 @@ export class Pretend {
       before.then(() => this.answer(id, asked.text, n)),
     );
     return Response.json(asked.do === "new" ? { task: id } : { n });
+  }
+
+  private administer(asked: Asked): Response {
+    const { models } = this;
+    if (!models) return new Response(null, { status: 403 });
+    if (asked.do === "models") return Response.json(models);
+    const refuse = (why: string) => Response.json({ why }, { status: 409 });
+    if (asked.do === "unload") {
+      const all = [...this.tasks.values()].filter((t) => t.model === asked.model);
+      const answers = all.find((t) => t.state === "working");
+      if (answers) return refuse(`it is answering in “${answers.name}”: wait until it ends`);
+      const tasks = all.map((t) => ({ task: t.id, name: t.name, known: true }));
+      if (tasks.length && asked.confirm !== "a number")
+        return Response.json({ confirm: "a number", tasks });
+      models.models = models.models.map((m) =>
+        m.name === asked.model ? { ...m, loaded: null } : m,
+      );
+      return Response.json({});
+    }
+    if (!models.models.some((m) => m.name === asked.model && !m.hosted))
+      return refuse("the model server does not have that model now");
+    if (asked.do === "new") return this.command(asked);
+    const id = asked.task!;
+    if (this.tasks.get(id)?.state === "working")
+      return refuse("it is answering: wait until it ends");
+    this.says(id, "model", asked.model!);
+    this.stands(id, { model: asked.model });
+    return Response.json({});
   }
 
   private events(over: AbortSignal): Response {
@@ -311,6 +371,10 @@ export class Pretend {
             const id = Number(new URL(request.url).searchParams.get("id"));
             return Response.json({ said: this.said.filter((s) => s.task === id) });
           }),
+        "/administer": {
+          POST: (request) =>
+            mine(request, async () => this.administer((await request.json()) as Asked)),
+        },
         "/do": {
           POST: (request) =>
             mine(request, async () => {
