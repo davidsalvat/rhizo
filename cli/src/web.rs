@@ -368,14 +368,21 @@ impl Work {
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
-                    (Some("design"), _) => self.design(text),
+                    (Some("design"), _) => self.design(command),
                     (Some("say"), Some(id)) => self.say(id, text),
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
-                    (Some("say" | "start" | "delete"), None) => return Reply::status(404),
+                    (Some("answer"), Some(id)) => self.answer_card(id, command),
+                    (Some("say" | "start" | "delete" | "answer"), None) => {
+                        return Reply::status(404);
+                    }
                     (Some("choices"), _) => Ok(maker::choices(&self.dir)),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
+                    (Some("groups"), _) => maker::groups(&self.dir),
+                    (Some("rules"), _) => maker::rules_card(&self.dir, command),
+                    (Some("start-group"), _) => maker::start_group(&self.dir, command),
+                    (Some("stop-group"), _) => maker::stop_group(&self.dir, command),
                     _ => return Reply::status(400),
                 }
             }
@@ -407,10 +414,10 @@ impl Work {
         };
         self.listen(id, move |work, client| {
             let one = lock(&work.starting);
-            let designs = work.board.with(|t| t.designs(id));
+            let (designs, group) = work.board.with(|t| (t.designs(id), t.group(id)));
             let there = designs.then(|| {
                 let python = *work.python.get_or_init(|| maker::has_python(client));
-                maker::there(&work.dir, python)
+                maker::there(&work.dir, python, group.as_deref())
             });
             let mut session = Session::new(client);
             let started = match there {

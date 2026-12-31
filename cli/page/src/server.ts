@@ -19,6 +19,8 @@ export type Task = {
   made?: boolean;
   /** Its agent only proposes cells. */
   designer?: boolean;
+  /** The group it proposes them for. */
+  group?: string | null;
 };
 
 /** What a cell is made from, as its form has it: empty is left out. */
@@ -37,13 +39,16 @@ export type Sheet = {
   skills: string[];
 };
 
+/** What of a sheet the rules of its group do not allow. */
+export type Beyond = { what: string; asks: string; allowed: string };
+
 /** What the server read in a sheet: all that its cell gets. */
 export type Card = {
   name: string;
   /** What an approval names. */
   code: string;
   rows: [string, string][];
-  outside: { what: string; asks: string; allowed: string }[];
+  outside: Beyond[];
   asked: boolean;
 };
 
@@ -52,6 +57,29 @@ export type Choices = {
   skills: { name: string; description: string; asks: string }[];
   groups: string[];
 };
+
+/** What a group's cells may have without asking, as its form has it. */
+export type Rules = {
+  name: string;
+  memory: string;
+  cpus: string;
+  "cpu-time": string;
+  cells: string;
+  network: string;
+  "each-memory": string;
+  "each-cpus": string;
+  programs: string[];
+  images: string[];
+  skills: string[];
+};
+
+export type Widening = { code: string; rows: [string, string, string][] };
+
+export type RulesCard = Pick<Card, "name" | "code" | "rows">;
+
+/** A group whose rules are kept: how many cells it has while it runs, and the
+ * most it may have. */
+export type Group = RulesCard & { cells: number | null; most: number };
 
 /** Something said in a task. Numbers go up in the order things were said. */
 export type Said = {
@@ -76,6 +104,12 @@ export type Said = {
   why?: string | null;
   /** What the form has of a cell that the agent proposes. */
   sheet?: Sheet;
+  /** Of a sheet within the rules of its group: the task of its cell. */
+  made?: number;
+  /** Of a sheet that waits for its owner: what the rules do not allow. */
+  outside?: Beyond[];
+  /** What its owner said: the task of its cell, or no; or nobody in a day. */
+  answer?: number | "no" | "late";
   /** Of a turn: all its time, the model's, and the agent's with the model's. */
   total_ns?: number;
   model_ns?: number;
@@ -153,8 +187,23 @@ export class Server {
   }
 
   /** Starts a task whose agent proposes the cell for `text`: its number. */
-  async design(text: string): Promise<number> {
-    return (await this.do<{ task: number }>({ do: "design", text })).task;
+  async design(text: string, group: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "design", text, group })).task;
+  }
+
+  /** Answers the sheet in line `n` of a task. */
+  async answer(task: number, n: number, answer: "once" | "no"): Promise<void> {
+    await this.do({ do: "answer", task, n, answer });
+  }
+
+  /** What "always" would change of the rules, before and after. */
+  widening(task: number, n: number): Promise<Widening> {
+    return this.do({ do: "answer", task, n, answer: "always" });
+  }
+
+  /** Allows it always: the change seen, which has `code`. */
+  async widen(task: number, n: number, code: string): Promise<void> {
+    await this.do({ do: "answer", task, n, answer: "always", code });
   }
 
   /** The card of `sheet`: nothing is made. */
@@ -165,6 +214,26 @@ export class Server {
   /** Makes the cell whose card has `code`: the number of its task. */
   async make(sheet: Sheet, group: string, code: string): Promise<number> {
     return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
+  }
+
+  async groups(): Promise<Group[]> {
+    return (await this.do<{ groups: Group[] }>({ do: "groups" })).groups;
+  }
+
+  /** The card of `rules`: nothing is started. */
+  rules(rules: Rules): Promise<RulesCard> {
+    return this.do({ do: "rules", rules });
+  }
+
+  /** Starts the group of these rules, or of those kept by its name, whose card
+   * has `code`. */
+  async startGroup(of: { rules: Rules } | { group: string }, code: string): Promise<void> {
+    await this.do({ do: "start-group", ...of, code });
+  }
+
+  /** Ends a group and all its cells. */
+  async stopGroup(group: string): Promise<void> {
+    await this.do({ do: "stop-group", group });
   }
 
   /** Tries again to start the agent of a task. */

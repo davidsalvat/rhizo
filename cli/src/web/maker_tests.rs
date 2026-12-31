@@ -159,8 +159,8 @@ fn a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host() {
     let none = proposal(&dir, false, r#"{"program": "python"}"#).1;
     assert!(none.unwrap().contains("no python"));
     assert!(
-        super::there(&dir, true).contains("python")
-            && !super::there(&dir, false).contains("python")
+        super::there(&dir, true, None).contains("python")
+            && !super::there(&dir, false, None).contains("python")
     );
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
@@ -178,4 +178,37 @@ proptest! {
             prop_assert_eq!(sheet, plain);
         }
     }
+}
+
+/// Spec `cell-creator`, "Rules once, then exceptions": the form's rules are
+/// those the owner saw, and nothing starts with others.
+#[test]
+fn the_card_of_a_group_is_of_its_rules() {
+    let dir = folder("rules");
+    let mut asked = json!({"rules": {
+        "name": "team", "memory": "256M", "cells": "3", "cpus": "", "network": "none",
+        "programs": ["python", " "], "skills": ["csv"],
+    }});
+    let card = rules_card(&dir, &asked).unwrap();
+    let rows = card["rows"].to_string();
+    assert_eq!(card["name"], "team");
+    for has in ["256 MiB", "3 at once", "python", "csv@"] {
+        assert!(rows.contains(has), "{has}: {rows}");
+    }
+    asked["code"] = card["code"].clone();
+    asked["rules"]["memory"] = "1G".into();
+    assert_eq!(start_group(&dir, &asked), Err(CHANGED.into()));
+    for (key, value, why) in [
+        ("cells", json!("many"), "`cells` is 1 to 64"),
+        ("memory", json!("lots"), "`memory`"),
+        ("name", json!("a b"), "`name"),
+        ("skills", json!(["gone"]), "no skill `gone`"),
+    ] {
+        let mut wrong = asked.clone();
+        wrong["rules"][key] = value;
+        let said = rules_card(&dir, &wrong).unwrap_err();
+        assert!(said.contains(why) && !said.contains("line "), "{said}");
+    }
+    assert!(rules_card(&dir, &json!({"group": "../x"})).is_err());
+    std::fs::remove_dir_all(&dir.0).unwrap();
 }

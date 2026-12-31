@@ -719,6 +719,8 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
 /// none, which it corrects once it is told, or never.
 pub const CORRECTED: &str = "A cell to correct";
 pub const NEVER_RIGHT: &str = "A cell that is never right";
+/// Before the memory the user wants, as the last words.
+pub const SIZED: &str = "A cell with ";
 
 /// The designer of cells: it proposes a cell for each message of the user, and
 /// says a sentence once it is told to propose no more.
@@ -730,7 +732,7 @@ fn design_answer(text: &str, last: &str) -> String {
     let again = last.starts_with(r#"tool""#);
     let memory = match user.contains(NEVER_RIGHT) || user.contains(CORRECTED) && !again {
         true => "lots",
-        false => "16M",
+        false => (user.split_once(SIZED)).map_or("16M", |(_, size)| json_string(size)),
     };
     format!(
         r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
