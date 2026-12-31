@@ -1,8 +1,8 @@
 //! The small local state that lets later commands find the VM `rhizo up`
 //! started: a directory with the state file, the control socket and logs.
 //! Once the VM is down only the console log stays, the last VM's, until the
-//! next `rhizo up` replaces it, and the audit log (`audit/`), which stays
-//! for good.
+//! next `rhizo up` replaces it, and, for good, the audit log (`audit/`) and
+//! what the model gate gave to agents (`gate/`, `gate.port`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,20 @@ impl Dir {
     pub fn ports(&self) -> PathBuf {
         self.0.join("ports")
     }
+    /// The model gate's own files (`crate::gate`).
+    pub fn gate(&self) -> PathBuf {
+        self.0.join("gate")
+    }
+    /// The port the model gate listens on, the same for every VM: agents
+    /// saved with one find it in the next.
+    pub fn gate_port(&self) -> PathBuf {
+        self.0.join("gate.port")
+    }
+    /// The model gate's socket, for the commands that start agents: beside
+    /// that of control, as a VM nobody asks for a model leaves no `gate/`.
+    pub fn gate_socket(&self) -> PathBuf {
+        self.socket().with_extension("gate")
+    }
     /// The kernel image the VM booted (a copy: later builds replace the
     /// original).
     pub fn kernel(&self) -> PathBuf {
@@ -75,6 +89,7 @@ impl Dir {
             self.0.join("ports.new"),
             self.ports(),
             self.socket(),
+            self.gate_socket(),
             self.kernel(),
             self.log(),
             self.broker_key(),

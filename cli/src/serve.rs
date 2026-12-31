@@ -121,6 +121,9 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     // It may be outside the state directory (a long path), where others can
     // reach it.
     let listener = crate::scope::listen(&dir.socket())?;
+    // Without it no agent gets a model; the VM is as good for the rest.
+    let gate = crate::gate::Gate::start(dir, vmm)
+        .inspect_err(|e| eprintln!("rhizo: the model gate did not start: {e}"));
     Info {
         pid: std::process::id(),
         vmm_pid: vm.pid(),
@@ -199,8 +202,9 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         audit.sync_due();
     }
     audit.sync();
-    // `rhizo down` returns once the state is gone: the store is free by then.
-    drop((vm, store));
+    // `rhizo down` returns once the state is gone: the store and the gate's port
+    // are free by then.
+    drop((vm, store, gate));
     dir.clean();
     Ok(())
 }
