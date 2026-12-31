@@ -110,10 +110,13 @@ pub enum Kind {
     /// A volume of the VM's store made or removed (version 16, design D9 of
     /// `add-volumes`).
     Volume = 36,
+    /// The host read files of a cell, or their names (version 20, design D8
+    /// of `add-web-chat`). These fold: one file can take many requests.
+    Read = 37,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 27] = [
+    pub const ALL: [Kind; 28] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -141,6 +144,7 @@ impl Kind {
         Kind::Signaled,
         Kind::Saved,
         Kind::Volume,
+        Kind::Read,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -149,10 +153,10 @@ impl Kind {
     }
 
     /// Whether repeats of it by one cell in one second fold: denials, and
-    /// the host's signals, which a script of the host's could send by the
-    /// thousand.
+    /// what a script of the host's does by the thousand: signals, and reads
+    /// of files.
     fn folds(self) -> bool {
-        self.is_denial() || self == Kind::Signaled
+        self.is_denial() || matches!(self, Kind::Signaled | Kind::Read)
     }
 
     pub fn from_code(code: u8) -> Option<Self> {
@@ -189,6 +193,7 @@ impl Kind {
             Kind::Signaled => "signaled",
             Kind::Saved => "saved",
             Kind::Volume => "volume",
+            Kind::Read => "files-read",
         }
     }
 

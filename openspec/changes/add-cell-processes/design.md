@@ -452,7 +452,17 @@ a test in it.
   the files, which in a crew is the wrong order. A process takes from the files what
   to ask, lets go, and asks. It joins the sockets' queues with the look at them, under
   their lock, as today; and it goes among those that wait for the files only if they
-  did not change since the first hold. So what gets ready in between is seen.
+  did not change since the first hold, its own pieces apart; else it is woken at
+  once and looks again. So what gets ready in between is seen.
+- *A one-shot entry of `epoll` fires for one.* Of several processes that wait with one
+  instance, the one that takes the event in its piece has it; one whose memory cannot
+  take the answer gives it back.
+- *So does an edge* (`report-edges-once`). It is noted as reported in the hold that saw
+  it. One whose memory cannot take the answer moves the count of changes, which makes
+  every note void and wakes who waits.
+- *A pipe gives bytes only to pages that are there.* A read looks at them in the same
+  hold. A missing one is brought in outside and the read starts over, so no other
+  process reads in the middle of it.
 
 **What a call counts is what its pieces changed.** A call counts against the memory
 limit the difference between two readings of what the files hold. In a crew another
