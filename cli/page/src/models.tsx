@@ -2,7 +2,7 @@
 // `add-web-models`).
 
 import { type KeyboardEvent as Press, type ReactNode, useEffect, useRef, useState } from "react";
-import type { Model, Models, Task } from "./server.ts";
+import type { Affected, Model, Models, Task } from "./server.ts";
 import type { Store } from "./store.ts";
 
 /** How often the open list is asked for, in milliseconds. */
@@ -75,18 +75,82 @@ function arrows(e: Press) {
   const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
   if (!by) return;
   e.preventDefault();
-  const rows = [...e.currentTarget.querySelectorAll<HTMLElement>("button:enabled")];
+  const rows = [...e.currentTarget.querySelectorAll<HTMLElement>("[aria-pressed]:enabled")];
   rows[rows.indexOf(e.target as HTMLElement) + by]?.focus();
+}
+
+/** Takes a loaded model out of memory, after a second word if tasks use it. */
+function Unload({ store, model }: { store: Store; model: Model }) {
+  const [asked, setAsked] = useState<Affected | string>();
+  const [busy, setBusy] = useState(false);
+  const unload = async (confirm?: string) => {
+    setBusy(true);
+    setAsked(await store.unload(model.name, confirm));
+    setBusy(false);
+  };
+  if (!model.loaded) return null;
+  const affected = typeof asked === "object" ? asked : undefined;
+  return (
+    <div className="px-2.5 pb-1.5 compact:px-2 compact:pb-1" aria-live="polite">
+      {affected && (
+        <>
+          <p>Used by these tasks, whose next question loads it again:</p>
+          <ul className="my-1 list-disc pl-5">
+            {affected.tasks.map(({ task, name, known }) => (
+              <li key={task} className="wrap-anywhere">
+                {name}
+                {!known && " (perhaps: its model is not known here)"}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button
+          className={`button flex items-center gap-1.5 ${affected ? "text-danger" : "text-muted hover:text-text"}`}
+          disabled={busy}
+          onClick={() => void unload(affected?.confirm)}
+        >
+          <svg
+            className="size-3.5 shrink-0"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M8 3l5 6H3zM3 12.5h10" />
+          </svg>
+          {busy ? "Unloading" : affected ? "Unload all the same" : "Unload"}
+          <span className="sr-only"> {model.name}</span>
+        </button>
+        {affected && (
+          <button className="button" onClick={() => setAsked(undefined)}>
+            Keep it
+          </button>
+        )}
+      </div>
+      {typeof asked === "string" && (
+        <p className="mt-1 text-danger" role="alert">
+          Not unloaded: {asked}.
+        </p>
+      )}
+    </div>
+  );
 }
 
 /** The models to choose from: `now` is the one there is, and `pick` takes
  * another, which reads some `said` tokens first. */
 function List({
+  store,
   models,
   now,
   said,
   pick,
 }: {
+  store: Store;
   models: Models;
   now: string;
   said: number;
@@ -145,6 +209,7 @@ function List({
                 </span>
               ))}
             </button>
+            {models.kind === "ollama" && <Unload store={store} model={model} />}
           </li>
         ))}
       </ul>
@@ -154,6 +219,12 @@ function List({
           <p>This server does not say what is loaded nor its size.</p>
         ) : (
           <p>Whether a model fits is an estimate, and it can be chosen all the same.</p>
+        )}
+        {models.kind === "ollama" && models.models.some((m) => m.loaded) && (
+          <p>
+            Unloading a model frees its memory. Other programs may be using it, which is not known
+            here.
+          </p>
         )}
         {models.models.some(isShort) && <p>{HOW}</p>}
       </div>
@@ -224,6 +295,7 @@ function Picker({
         >
           {children && <div className="px-2.5 pt-1 pb-1.5 compact:px-2">{children}</div>}
           <List
+            store={store}
             models={models}
             now={name}
             said={said}

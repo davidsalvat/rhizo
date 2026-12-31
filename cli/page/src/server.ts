@@ -41,6 +41,13 @@ export type Model = {
   loaded: { size: number; card: number; context: number | null; until: string } | null;
 };
 
+/** What unloading a model takes from: the tasks, and whether each is known to
+ * use it. `confirm` works once, for a minute. */
+export type Affected = {
+  confirm: string;
+  tasks: { task: number; name: string; known: boolean }[];
+};
+
 export type Models = {
   /** What the server tells: all, names alone, or nothing. */
   kind: "ollama" | "names" | "none";
@@ -210,6 +217,12 @@ export class Server {
   /** Has `model` answer in a task from its next question on. */
   async change(task: number, model: string): Promise<void> {
     await this.do({ do: "model", task, model }, "/administer");
+  }
+
+  /** Has the model server unload `model`. If tasks may use it, only with the
+   * number that the first request got, which names them. */
+  unload(model: string, confirm?: string): Promise<Partial<Affected>> {
+    return this.do({ do: "unload", model, confirm }, "/administer");
   }
 
   /** What there is to choose from, for who may. */

@@ -34,6 +34,7 @@ type Asked = {
   task?: number;
   text: string;
   model?: string;
+  confirm?: string;
   sheet: Sheet;
   group: string;
   code: string;
@@ -276,6 +277,18 @@ export class Pretend {
     if (!models) return new Response(null, { status: 403 });
     if (asked.do === "models") return Response.json(models);
     const refuse = (why: string) => Response.json({ why }, { status: 409 });
+    if (asked.do === "unload") {
+      const all = [...this.tasks.values()].filter((t) => t.model === asked.model);
+      const answers = all.find((t) => t.state === "working");
+      if (answers) return refuse(`it is answering in “${answers.name}”: wait until it ends`);
+      const tasks = all.map((t) => ({ task: t.id, name: t.name, known: true }));
+      if (tasks.length && asked.confirm !== "a number")
+        return Response.json({ confirm: "a number", tasks });
+      models.models = models.models.map((m) =>
+        m.name === asked.model ? { ...m, loaded: null } : m,
+      );
+      return Response.json({});
+    }
     if (!models.models.some((m) => m.name === asked.model && !m.hosted))
       return refuse("the model server does not have that model now");
     if (asked.do === "new") return this.command(asked);

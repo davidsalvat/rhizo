@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const FRESH: Duration = Duration::from_secs(5);
 /// How long the server has for all it is asked.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long it has to unload a model.
+const UNLOADING: Duration = Duration::from_secs(15);
 /// Most bytes of one of its answers.
 const MAX_ANSWER: u64 = 1 << 20;
 /// Most models, and characters of a name.
@@ -128,6 +130,30 @@ impl Models {
             // Until there is a way to accept it (design D9).
             Some(m) if m.hosted => Err("that model does not run on this computer".into()),
             Some(m) => Ok(m.name.clone()),
+        }
+    }
+
+    /// The model that the page has as `name`, if it can be unloaded.
+    pub fn loaded(&self, name: &str) -> Result<String, String> {
+        self.list();
+        let last = lock(&self.last);
+        let mut loaded = last.models.iter().filter(|m| m.loaded.is_some());
+        let model = loaded.find(|m| shown(m.name.as_bytes()) == name);
+        let model = model.ok_or("the model server does not have it loaded now")?;
+        Ok(model.name.clone())
+    }
+
+    /// Has the server unload `model`, as Ollama documents it.
+    pub fn unload(&self, model: &str) -> Result<(), String> {
+        let ask = json!({ "model": model, "keep_alive": 0, "stream": false }).to_string();
+        let path = self.server.path("/api/generate");
+        let until = Instant::now() + UNLOADING;
+        let answer = send(self.server.address(), "POST", &path, &ask, until);
+        // What there is now is not what was read before.
+        lock(&self.last).read = None;
+        match answer.is_some_and(|a| a["done_reason"] == "unload") {
+            true => Ok(()),
+            false => Err("the model server did not say that it unloaded it".into()),
         }
     }
 
@@ -284,6 +310,17 @@ fn named(answer: &Value) -> Option<Vec<Model>> {
 
 /// The JSON at `path` of the server at `address`, if it is whole by `until`.
 fn get(address: SocketAddrV4, path: &str, until: Instant) -> Option<Value> {
+    send(address, "GET", path, "", until)
+}
+
+/// The JSON it answers to `body`.
+fn send(
+    address: SocketAddrV4,
+    method: &str,
+    path: &str,
+    body: &str,
+    until: Instant,
+) -> Option<Value> {
     let left = until.checked_duration_since(Instant::now())?;
     let stream = TcpStream::connect_timeout(&address.into(), left).ok()?;
     let mut stream = Timed {
@@ -291,8 +328,12 @@ fn get(address: SocketAddrV4, path: &str, until: Instant) -> Option<Value> {
         until,
     };
     // HTTP/1.0: the answer is not in chunks, and the connection ends with it.
-    let head = format!("GET {path} HTTP/1.0\r\nHost: {address}\r\n\r\n");
-    stream.write_all(head.as_bytes()).ok()?;
+    let length = body.len();
+    let request = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {address}\r\n\
+         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
     let mut from = BufReader::new(stream);
     let head = Head::read(&mut from).ok()??;
     if head.status() != Some(200) {

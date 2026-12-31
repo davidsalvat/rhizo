@@ -277,6 +277,8 @@ them is answering: what Ollama does then is not documented. Their next question
 loads it again; nothing is lost but that time.
 
 Other programs may be using it, which the page cannot know, and says.
+A task that `rhizo web` joined may use it too: its model is not known here, so
+it is named as one that perhaps does, and asks for the second confirmation.
 
 ## D7. Downloading models: later
 

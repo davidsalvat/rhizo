@@ -880,3 +880,33 @@ test("another model goes on with a conversation", async () => {
   await page.getByText("Not changed: it is answering: wait until it ends.").waitFor();
   expect(await chooser(page).innerText()).toContain("qwen3:8b");
 });
+
+test("a loaded model is unloaded, after a second word if a task uses it", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const loaded = { size: 5e9, card: 5e9, context: 32768, until: "" };
+  pretend.models!.models = [model("gpt-oss:20b", { loaded }), model("qwen3:8b", { loaded })];
+  pretend.slow = 1500;
+  await send(page, "Look at the docs");
+  await log(page).getByText("Thinking").waitFor();
+  await chooser(page).click();
+  const unload = (name: string) => models(page).getByRole("button", { name: `Unload ${name}` });
+  await unload("gpt-oss:20b").click();
+  await models(page).getByText("Not unloaded: it is answering in “Look at the docs”").waitFor();
+  // Nobody uses this one.
+  await unload("qwen3:8b").click();
+  await unload("qwen3:8b").waitFor({ state: "detached" });
+  await log(page).getByText("Worked").waitFor();
+
+  await unload("gpt-oss:20b").click();
+  await models(page)
+    .getByRole("listitem")
+    .filter({ hasText: /^Look at the docs$/ })
+    .waitFor();
+  await models(page).getByRole("button", { name: "Keep it" }).click();
+  expect(pretend.models!.models[0]!.loaded).not.toBeNull();
+  await unload("gpt-oss:20b").click();
+  await models(page).getByRole("button", { name: "Unload all the same" }).click();
+  await models(page).getByText("loaded:").waitFor({ state: "detached" });
+  expect(pretend.models!.models[0]!.loaded).toBeNull();
+});

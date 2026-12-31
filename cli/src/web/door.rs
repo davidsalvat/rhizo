@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-type Digest = [u8; 32];
+pub type Digest = [u8; 32];
 
 /// Most sessions at once: one more ends the one that has had no request open
 /// for longest.
@@ -52,7 +52,8 @@ impl Session {
 /// A request of a session, which does not end while there is one.
 pub struct Visit<'a> {
     door: &'a Door,
-    cookie: Digest,
+    /// The digest of its session's cookie, which tells sessions apart.
+    pub cookie: Digest,
     /// Whether its session began on this computer: only those administer.
     pub here: bool,
 }

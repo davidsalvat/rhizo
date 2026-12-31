@@ -279,8 +279,18 @@ fn only_this_computer_administers() {
     assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({})));
 
     assert_eq!(status(&site.ask(line, &here, command)), 200);
-    let asked = site.asked.recv().unwrap();
-    assert_eq!(asked, Asked::Administer(json!({ "do": "models" })));
+    let models = json!({ "do": "models" });
+    let session = || match site.asked.recv().unwrap() {
+        Asked::Administer(command, session) if command == models => session,
+        other => panic!("{other:?}"),
+    };
+    let first = session();
+    // Each has its own.
+    let other = site.session_from(true);
+    for (keys, same) in [(&here, true), (&other, false)] {
+        assert_eq!(status(&site.ask(line, keys, command)), 200);
+        assert_eq!(session() == first, same);
+    }
     assert_eq!(status(&site.ask("GET /administer", &here, "")), 405);
 }
 
@@ -820,7 +830,7 @@ fn a_hostile_cell_only_shows_text() {
             let id = query.strip_prefix("id=").unwrap().parse().unwrap();
             json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
-        Asked::Files(_) | Asked::Administer(_) => Reply::status(404),
+        Asked::Files(_) | Asked::Administer(..) => Reply::status(404),
     };
     let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
     let link = format!("http://{at}/#{}", server.door.link().unwrap());
