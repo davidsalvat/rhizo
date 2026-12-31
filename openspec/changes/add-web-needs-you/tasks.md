@@ -1,0 +1,4 @@
+# Tasks
+
+- [ ] 1.1 The list with what the page knows already: cells outside the rules, tasks not started or ended, answers not seen (D1, D2, D3). Verify: host tests of the times the server sends; tests of the order and of one row for a task; Playwright tests of each kind opened in its place, by keyboard too, of a row that goes, of none that moves under the pointer, and of a phone; images in the pull request in both modes, light and dark.
+- [ ] 1.2 Modules (D4). Verify: the `control` step has a cell ask for a module, approves it through HTTP and sees the module answer, denies another, and has one answered from a terminal; host tests that a wrong code, a changed request and a session that may not administer are refused, each with nothing done, and that no record means no approval; the browser test with a hostile label.

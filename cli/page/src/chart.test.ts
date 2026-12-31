@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  axes,
   axis,
   change,
   chart,
@@ -255,4 +256,12 @@ test("a chart is told from one of something else", () => {
     false,
   );
   expect(isChanged(first, read({ title: "Rain", x: [1, 2, 3, 4] }))).toBe(false);
+});
+
+test("two axes both have their 0, or none has", () => {
+  const starts = (left: number[], right: number[]) =>
+    axes(left, false, right, 3).map((a) => a.from);
+  expect(starts([1600, 7800], [18.6, 47.4])).toEqual([0, 0]);
+  expect(starts([18.6, 47.4], [1600, 7800])).toEqual([0, 0]);
+  expect(starts([1000, 1010], [20, 21]).every((from) => from > 0)).toBe(true);
 });
