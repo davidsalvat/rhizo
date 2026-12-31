@@ -126,8 +126,9 @@ value), read a file, write a file, list a directory. A call the model
 writes into its text instead of making it (`{"name": "run_python",
 "arguments": {...}}`, as small Qwen models sometimes do) runs as a call.
 Type a message, read
-the answer, type the next; after each answer `rhizo` prints the turn's
-time, the model's apart from Rhizo's.
+the answer as the model writes it, type the next; after each answer `rhizo`
+prints the turn's time, the model's apart from Rhizo's. When the model thinks
+before it answers, the chat says `[thinking]`.
 
 ```text
 $ rhizo up
@@ -185,7 +186,7 @@ Inside a chat:
 
 | Type | What happens |
 |---|---|
-| a message | It goes to the agent's standard input; its answer, and each tool call with its result, is shown whole, then the time split. A message typed while a turn runs waits for it (`[rhizo] queued for the next turn`) |
+| a message | It goes to the agent's standard input; its answer is shown as it comes, each tool call with its result, then the time split. A message typed while a turn runs waits for it (`[rhizo] queued for the next turn`) |
 | `/fork K` | Forks the conversation into `K` new cells sharing its memory and history copy-on-write; you stay on the current one |
 | `/branches` | The branches this session knows (the first cell and those it forked or switched to), with their states |
 | `/switch N` | Talk to cell `N` from now on (resumed first if suspended) |
@@ -208,10 +209,11 @@ standard input from a file or a pipe, `rhizo chat` echoes each line
 (`> ...`) instead of prompting, so a conversation can be scripted: CI does
 exactly that against the fake model (`cargo xtask test --only control`).
 
-Limits: one conversation on screen; answers appear whole, not token by
-token; a turn cannot be interrupted (a snippet stops by itself after 10 s,
-but a single long call into C runs to its end); a new `rhizo chat N` knows
-only cell `N` until you fork or switch.
+Limits: one conversation on screen; with `--agent python` answers appear
+whole, not word by word; an answer that is cut half way stays on screen, and
+the model does not remember it; a turn cannot be interrupted (a snippet stops
+by itself after 10 s, but a single long call into C runs to its end); a new
+`rhizo chat N` knows only cell `N` until you fork or switch.
 
 The static agent runs its snippets in module `python`
 ([modules](cell-hierarchy.md#modules-capabilities-as-child-cells)): `rhizo chat` loads the kernel's CPython,

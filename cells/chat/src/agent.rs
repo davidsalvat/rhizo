@@ -2,12 +2,13 @@
 //! tool calls.
 
 use crate::far::Far;
-use crate::http::Failure;
+use crate::http::{BODY, Failure, too_long};
 use crate::json::{self, Json};
 use crate::model::Model;
 use crate::skills::{READ_SKILL, Skills};
 use crate::tools::{self, Tool, Tools, as_text};
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 use std::time::Instant;
 
 /// Most model requests per message: each round of tools is one.
@@ -17,8 +18,11 @@ const SEARCHED: usize = 16 << 20;
 /// Most bytes of a failure that are shown.
 const SHOWN: usize = 300;
 
-/// What `\x1eready`, `\x1eturn` and [`LOST`] start with, by which `rhizo` knows them.
+/// What `\x1eready`, `\x1eturn`, [`THINK`] and [`LOST`] start with, by which
+/// `rhizo` knows them.
 const MARK: u8 = 0x1e;
+/// What a line of the model's thinking starts with.
+const THINK: &[u8] = b"\x1ethink ";
 
 /// The host's fake model (`xtask/src/fake_api.rs`) knows the agent by
 /// "inside an isolated Rhizo cell".
@@ -99,6 +103,9 @@ struct Talk {
     /// Where each message starts, its comma included, and whether it is
     /// the user's.
     starts: Vec<(usize, bool)>,
+    /// Where the thinking of this turn is, which goes back to the model with
+    /// the calls it led to until the turn ends.
+    thoughts: Vec<Range<usize>>,
 }
 
 impl Talk {
@@ -108,8 +115,11 @@ impl Talk {
         request.extend(b", \"messages\": [{\"role\": \"system\", \"content\": ");
         json::write_text(&mut request, system);
         request.push(b'}');
-        let starts = Vec::new();
-        Self { request, starts }
+        Self {
+            request,
+            starts: Vec::new(),
+            thoughts: Vec::new(),
+        }
     }
 
     /// Adds the message `write` writes.
@@ -123,6 +133,53 @@ impl Talk {
                 "the conversation is longer than {} MiB",
                 json::WRITTEN >> 20
             ))),
+        }
+    }
+
+    /// Adds what the model answered, with its thinking if calls follow.
+    fn add_answer(&mut self, message: &Message) -> Result<(), Failure> {
+        let mut thought = 0..0;
+        let added = self.add(false, |m| {
+            m.extend(b"{\"role\": \"assistant\", \"content\": ");
+            match message.text.is_empty() && !message.calls.is_empty() {
+                true => m.extend(b"null"),
+                false => json::write_text(m, &message.text),
+            }
+            for (i, call) in message.calls.iter().enumerate() {
+                m.extend(if i == 0 {
+                    &b", \"tool_calls\": ["[..]
+                } else {
+                    b", "
+                });
+                call.write(m);
+            }
+            if !message.calls.is_empty() {
+                m.push(b']');
+                if !message.thought.is_empty() {
+                    thought.start = m.len();
+                    m.extend(b", \"reasoning\": ");
+                    json::write_text(m, &message.thought);
+                    thought.end = m.len();
+                }
+            }
+            m.push(b'}');
+        });
+        self.thoughts.push(thought);
+        added
+    }
+
+    /// Takes the thinking of the turn out of the request.
+    fn forget_thoughts(&mut self) {
+        for Range { start, end } in self.thoughts.drain(..).rev() {
+            self.request.drain(start..end);
+            for (at, _) in self
+                .starts
+                .iter_mut()
+                .rev()
+                .take_while(|(at, _)| *at > start)
+            {
+                *at -= end - start;
+            }
         }
     }
 
@@ -150,6 +207,13 @@ impl Agent {
     /// One message of the user: requests and tool calls until the model
     /// answers in text.
     fn turn(&mut self, text: &[u8], out: &mut impl Write) -> io::Result<Result<(), Failure>> {
+        let done = self.steps(text, out);
+        // Thinking goes back to the model only until it has answered.
+        self.talk.forget_thoughts();
+        done
+    }
+
+    fn steps(&mut self, text: &[u8], out: &mut impl Write) -> io::Result<Result<(), Failure>> {
         let said = self.talk.add(true, |m| {
             m.extend(b"{\"role\": \"user\", \"content\": ");
             json::write_text(m, text);
@@ -159,32 +223,17 @@ impl Agent {
             return Ok(Err(why));
         }
         for _ in 0..STEPS {
-            let (content, calls) = match self.ask() {
+            let message = match self.ask(out)? {
                 Ok(message) => message,
                 Err(why) => return Ok(Err(why)),
             };
-            let kept = self.talk.add(false, |m| {
-                m.extend(b"{\"role\": \"assistant\", \"content\": ");
-                content.write(m);
-                if let Some(calls) = &calls {
-                    m.extend(b", \"tool_calls\": ");
-                    calls.write(m);
-                }
-                m.push(b'}');
-            });
-            if let Err(why) = kept {
+            if let Err(why) = self.talk.add_answer(&message) {
                 return Ok(Err(why));
             }
-            let Some(Json::List(calls)) = calls else {
-                let mut shown = content.text().unwrap_or_default().to_vec();
-                shown.retain(|b| *b != MARK);
-                let shown = strip(&shown);
-                let none = shown.is_empty();
-                show(out, &[if none { b"(no answer)" } else { shown }])?;
+            if message.calls.is_empty() {
                 return Ok(Ok(()));
-            };
-            drop(content);
-            for call in &calls {
+            }
+            for call in &message.calls {
                 if let Err(why) = self.call(call, out)? {
                     return Ok(Err(why));
                 }
@@ -194,10 +243,39 @@ impl Agent {
         Ok(Ok(()))
     }
 
-    /// The model's next message: its content, and its tool calls if any.
-    /// A call written into the text is made a real one, which its result
-    /// answers; the text is then no answer.
-    fn ask(&mut self) -> Result<(Json, Option<Json>), Failure> {
+    /// The model's next message, shown as it comes. A call written into its
+    /// text is made a real one, which its result answers; the text is then no
+    /// answer.
+    fn ask(&mut self, out: &mut impl Write) -> io::Result<Result<Message, Failure>> {
+        let mut shown = Shown::new(out, !self.offered.is_empty());
+        let mut message = match self.hear(&mut shown)? {
+            Ok(message) => message,
+            Err(why) => {
+                shown.end()?;
+                return Ok(Err(why));
+            }
+        };
+        if message.calls.is_empty() {
+            match text_call(&message.text, &self.offered) {
+                Some(call) => {
+                    message.calls.push(call);
+                    message.text.clear();
+                    // It was the call, and is shown as one.
+                    shown.held.clear();
+                }
+                None if strip(&message.text).is_empty() => shown.text(b"(no answer)")?,
+                None => {}
+            }
+        }
+        shown.end()?;
+        if message.short {
+            show(out, &[b"[agent] the answer reached the model's limit"])?;
+        }
+        Ok(Ok(message))
+    }
+
+    /// Sends what was said, and gives `shown` what comes.
+    fn hear(&mut self, shown: &mut Shown<impl Write>) -> io::Result<Result<Message, Failure>> {
         let request = &mut self.talk.request;
         let messages = request.len();
         request.push(b']');
@@ -205,46 +283,63 @@ impl Agent {
             request.extend(b", \"tools\": ");
             tools::tell(request, &self.offered);
         }
-        request.push(b'}');
-        let answer = self.model.ask(request);
+        request.extend(b", \"stream\": true}");
+        let head = self.model.ask(request);
         request.truncate(messages);
-        let answer = answer?;
-        if !answer.ok() {
-            let body = &answer.body[..answer.body.len().min(SHOWN)];
-            return Err(Failure::Bad([&answer.status, &b": "[..], body].concat()));
-        }
-        let reply = json::parse(&answer.body).map_err(|e| {
-            self.model.disconnect();
-            Failure::bad(match e {
-                json::Error::Syntax => "the answer is not JSON".into(),
-                json::Error::TooMany => {
-                    format!("the answer has more than {} JSON values", json::VALUES)
+        let head = match head {
+            Ok(head) => head,
+            Err(why) => return Ok(Err(why)),
+        };
+        let mut message = Message::default();
+        if head.ok() && head.events {
+            let (mut came, mut read) = (Vec::new(), 0);
+            loop {
+                match self.model.more(&mut came) {
+                    Ok(true) => {}
+                    // Its server says when it is done.
+                    Ok(false) if message.done => return Ok(Ok(message)),
+                    Ok(false) => return Ok(Err(Failure::bad("the answer was cut"))),
+                    Err(why) => return Ok(Err(why)),
                 }
-            })
-        })?;
-        drop(answer);
-        let message = match member(reply, "choices") {
-            Some(Json::List(choices)) => choices.into_iter().next(),
-            Some(_) => None,
-            None => return Err(Failure::bad("'choices'")),
-        };
-        let Some(mut message) = message.and_then(|c| member(c, "message")) else {
-            return Err(Failure::bad("'message'"));
-        };
-        let calls = take(&mut message, "tool_calls");
-        let content = take(&mut message, "content").unwrap_or(Json::Null);
-        if let Some(Json::List(calls)) = calls
-            && !calls.is_empty()
-        {
-            return Ok((content, Some(Json::List(calls))));
+                while let Some(end) = came[read..].iter().position(|b| *b == b'\n') {
+                    let line = came[..read + end].trim_ascii();
+                    let took = match line.strip_prefix(b"data:").map(<[u8]>::trim_ascii) {
+                        None => Ok(Ok(())),
+                        Some(b"[DONE]") => {
+                            message.done = true;
+                            Ok(Ok(()))
+                        }
+                        Some(data) => message.take(data, "delta", shown),
+                    }?;
+                    if let Err(why) = took {
+                        self.model.disconnect();
+                        return Ok(Err(why));
+                    }
+                    came.drain(..=read + end);
+                    read = 0;
+                }
+                read = came.len();
+                if read > BODY {
+                    self.model.disconnect();
+                    return Ok(Err(too_long()));
+                }
+            }
         }
-        let content = match content {
-            Json::Text(t) => t,
-            _ => Vec::new(),
+        let body = match self.model.whole() {
+            Ok(body) => body,
+            Err(why) => return Ok(Err(why)),
         };
-        Ok(match text_call(&content, &self.offered) {
-            Some(call) => (Json::Null, Some(Json::List(vec![call]))),
-            None => (Json::Text(content), None),
+        if !head.ok() {
+            let body = &body[..body.len().min(SHOWN)];
+            let why = [&head.status, &b": "[..], body].concat();
+            return Ok(Err(Failure::Bad(why)));
+        }
+        Ok(match message.take(&body, "message", shown)? {
+            Ok(()) => Ok(message),
+            Err(why) => {
+                self.model.disconnect();
+                Err(why)
+            }
         })
     }
 
@@ -303,9 +398,194 @@ impl Agent {
     }
 }
 
-/// Member `name` of `of`, the rest dropped.
-fn member(mut of: Json, name: &str) -> Option<Json> {
-    take(&mut of, name)
+/// What the model answered, as far as it came.
+#[derive(Debug, Default)]
+struct Message {
+    thought: Vec<u8>,
+    text: Vec<u8>,
+    calls: Vec<Json>,
+    /// What all of it takes.
+    size: usize,
+    /// It stopped at a limit of its server.
+    short: bool,
+    /// The server said that it was all.
+    done: bool,
+}
+
+impl Message {
+    /// Takes `data` of an answer, in whose choice `name` has the message or
+    /// what comes of it, and gives it to `shown`.
+    fn take(
+        &mut self,
+        data: &[u8],
+        name: &str,
+        shown: &mut Shown<impl Write>,
+    ) -> io::Result<Result<(), Failure>> {
+        let (thought, text) = match self.read(data, name) {
+            Ok(parts) => parts,
+            Err(why) => return Ok(Err(why)),
+        };
+        shown.thought(&thought)?;
+        shown.text(&text)?;
+        self.thought.extend(thought);
+        self.text.extend(text);
+        Ok(Ok(()))
+    }
+
+    /// Reads `data`: the thinking and the text in it.
+    fn read(&mut self, data: &[u8], name: &str) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+        let mut reply = json::parse(data).map_err(|e| {
+            Failure::bad(match e {
+                json::Error::Syntax => "the answer is not JSON".into(),
+                json::Error::TooMany => {
+                    format!("the answer has more than {} JSON values", json::VALUES)
+                }
+            })
+        })?;
+        let whole = name == "message";
+        // Only here can a server say that an answer it began failed.
+        if let (false, Some(error)) = (whole, take(&mut reply, "error")) {
+            let words = error.get("message").unwrap_or(&error);
+            return Err(Failure::Bad(as_text(words)));
+        }
+        let mut choice = match take(&mut reply, "choices") {
+            Some(Json::List(choices)) => choices.into_iter().next(),
+            Some(_) => None,
+            None => return Err(Failure::bad("'choices'")),
+        };
+        // A stream may end with one that only counts.
+        if !whole && choice.is_none() {
+            return Ok(Default::default());
+        }
+        let Some(mut message) = choice.as_mut().and_then(|c| take(c, name)) else {
+            return Err(Failure::bad(format!("'{name}'")));
+        };
+        let end = choice.as_ref().and_then(|c| c.get("finish_reason"));
+        let end = end.and_then(Json::text);
+        self.short |= end == Some(b"length");
+        self.done |= end.is_some();
+        if let Some(Json::List(calls)) = take(&mut message, "tool_calls") {
+            for call in calls {
+                let function = call.get("function");
+                // The rest of a call that began: putting them together is the
+                // gate's (`stream-answers`, 1.1).
+                if !whole && function.and_then(|f| f.get("name")).is_none() {
+                    return Err(Failure::bad("its server sends tool calls in parts"));
+                }
+                let mut written = Vec::new();
+                call.write(&mut written);
+                self.size += written.len();
+                self.calls.push(call);
+            }
+        }
+        let mut text = |name| match take(&mut message, name) {
+            Some(Json::Text(text)) => text,
+            _ => Vec::new(),
+        };
+        let (thought, text) = (text("reasoning"), text("content"));
+        self.size += thought.len() + text.len();
+        match self.size > BODY {
+            true => Err(too_long()),
+            false => Ok((thought, text)),
+        }
+    }
+}
+
+/// What shows an answer as it comes: its thinking as lines with [`THINK`],
+/// then its text, both without the blanks around them.
+struct Shown<'a, W: Write> {
+    out: &'a mut W,
+    /// There are tools: a text may be a call.
+    tools: bool,
+    /// What came last.
+    part: Part,
+    /// Some of it was written.
+    within: bool,
+    /// Blanks of it that wait for another word, or a text that may be a call.
+    held: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Thought,
+    Text,
+}
+
+impl<'a, W: Write> Shown<'a, W> {
+    fn new(out: &'a mut W, tools: bool) -> Self {
+        Self {
+            out,
+            tools,
+            part: Part::Thought,
+            within: false,
+            held: Vec::new(),
+        }
+    }
+
+    fn thought(&mut self, piece: &[u8]) -> io::Result<()> {
+        self.piece(Part::Thought, piece)
+    }
+
+    fn text(&mut self, piece: &[u8]) -> io::Result<()> {
+        self.piece(Part::Text, piece)
+    }
+
+    fn piece(&mut self, part: Part, piece: &[u8]) -> io::Result<()> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        if part != self.part {
+            self.end()?;
+            self.part = part;
+        }
+        self.held.extend(piece.iter().filter(|b| **b != MARK));
+        if !self.within {
+            let blanks = self.held.len() - strip_start(&self.held).len();
+            self.held.drain(..blanks);
+            if part == Part::Text && self.tools && may_be_call(&self.held) {
+                return Ok(());
+            }
+        }
+        self.write()
+    }
+
+    /// Writes what is held, but the blanks at its end.
+    fn write(&mut self) -> io::Result<()> {
+        let to = strip_end(&self.held).len();
+        if to == 0 {
+            return Ok(());
+        }
+        let mut text: Vec<u8> = self.held.drain(..to).collect();
+        let first = !std::mem::replace(&mut self.within, true);
+        if self.part == Part::Thought {
+            let lines: Vec<&[u8]> = text.split(|b| *b == b'\n').collect();
+            let start = if first { THINK } else { b"" };
+            text = [start, &lines.join(&[b"\n", THINK].concat()[..])].concat();
+        }
+        self.out.write_all(&text)?;
+        // Not at the end of the line.
+        self.out.flush()
+    }
+
+    /// Shows what is held but blanks, and ends the line.
+    fn end(&mut self) -> io::Result<()> {
+        self.write()?;
+        self.held.clear();
+        match std::mem::take(&mut self.within) {
+            true => self.out.write_all(b"\n"),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Whether a text that starts so may be a tool's call, as some models write
+/// them.
+fn may_be_call(text: &[u8]) -> bool {
+    let fence = b"```";
+    text.starts_with(b"{")
+        || text.starts_with(b"<")
+        || text.starts_with(fence)
+        || fence.starts_with(text)
 }
 
 /// Takes member `name` out of `of`.
@@ -376,15 +656,24 @@ fn indented(out: &mut impl Write, text: &[u8]) -> io::Result<()> {
     }
 }
 
-/// `text` without the blanks around it that Python's `str.strip` strips of
-/// ASCII.
+/// The blanks that Python's `str.strip` strips of ASCII.
+fn blank(b: &u8) -> bool {
+    matches!(b, 9..=13 | 28..=32)
+}
+
+/// `text` without the blanks around it.
 fn strip(text: &[u8]) -> &[u8] {
-    let blank = |b: &u8| matches!(b, 9..=13 | 28..=32);
-    let Some(from) = text.iter().position(|b| !blank(b)) else {
-        return b"";
-    };
-    let to = text.iter().rposition(|b| !blank(b)).unwrap_or(from);
-    &text[from..=to]
+    strip_start(strip_end(text))
+}
+
+fn strip_start(text: &[u8]) -> &[u8] {
+    let from = text.iter().position(|b| !blank(b));
+    &text[from.unwrap_or(text.len())..]
+}
+
+fn strip_end(text: &[u8]) -> &[u8] {
+    let to = text.iter().rposition(|b| !blank(b));
+    &text[..to.map_or(0, |to| to + 1)]
 }
 
 /// `text` with every run of blanks as one space, none around it.
