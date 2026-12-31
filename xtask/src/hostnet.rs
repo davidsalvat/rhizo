@@ -671,8 +671,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// `add-web-chat`), in an answer and in the names of a tool and its argument.
 /// One that asks [`WHICH`] gets the name of the model asked for, and the
 /// number of the user's messages so far (change `add-web-models`).
-/// One without tools (change `add-chat-tools`) gets the number of the user's
-/// messages so far.
+/// One that begins with `js: ` is answered with a call to `run_js` with the
+/// rest as its code, and one without tools gets the number of the user's
+/// messages so far (change `add-chat-tools`).
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
@@ -682,6 +683,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let content = last["content"].as_str().unwrap_or_default();
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
+    let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
+    let code = code.flatten();
     let message = match last["role"].as_str() {
         _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
         _ if asked(WHICH) => {
@@ -693,6 +696,14 @@ fn chat_answer(body: &[u8], served: u32) -> String {
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
             format!(r#""content": "No tools: message {n}.""#)
+        }
+        _ if let Some(code) = code => {
+            let call = serde_json::json!({"name": "run_js", "arguments":
+                serde_json::json!({ "code": code }).to_string()});
+            format!(
+                r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {call}}}]"#,
+                hash as u32
+            )
         }
         _ if asked("square root") => format!(
             r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {{"name": "run_python", "arguments": "{{\"code\": \"import math\\nresult = 18 * 8\\nsqrt_result = math.sqrt(result)\\nsqrt_result\"}}"}}}}]"#,
