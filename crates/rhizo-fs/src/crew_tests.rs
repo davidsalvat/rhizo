@@ -623,7 +623,7 @@ fn a_program_another_runs_is_not_written() {
         let mut a = lead({
             let mut own = fs.clone();
             own.own();
-            own.room = u64::MAX;
+            own.own.room = u64::MAX;
             own
         });
         let mut b = fork(&mut a);
@@ -825,4 +825,58 @@ proptest! {
             prop_assert!(open <= named, "{} open, {} numbers", open, named);
         }
     }
+}
+
+/// Two processes ask to change the same directory, whose names a copy of the
+/// cell has not counted yet and another cell holds: the names are counted
+/// once, and so is the copy.
+#[test]
+fn what_two_ask_to_copy_is_counted_once() {
+    let mut fs = Fs::new();
+    for name in [&b"/a"[..], b"/b", b"/c"] {
+        fs.open(None, name, CREATE, 1).unwrap();
+        fs.close(0).unwrap();
+    }
+    let _other = fs.clone();
+    fs.own();
+    let names = fs.uncounted();
+    let mut a = lead(fs);
+    let mut b = fork(&mut a);
+    let make = |p: &mut Member, name: &[u8]| p.on(|fs| fs.mkdir(None, name));
+    let asks = [&mut a, &mut b].map(|p| {
+        assert_eq!(make(p, b"/new"), Err(Error::NoMemory));
+        p.look(|fs| fs.copies())
+    });
+    assert_eq!(asks.map(|c| c.names), [names; 2]);
+    let asked = asks[1].bytes;
+    assert!(asked > 0);
+
+    // Each with the room it asked for, `b` first.
+    let done = |p: &mut Member, name: &[u8]| {
+        let twice = p.on(|fs| fs.grant());
+        p.lend(asked);
+        make(p, name).unwrap();
+        p.on(|fs| fs.end_grant());
+        (twice, p.end_lend())
+    };
+    assert_eq!(done(&mut b, b"/of-b"), (0, 0));
+    assert_eq!(done(&mut a, b"/of-a"), (names, asked));
+}
+
+/// A block copied by one process is no copy of another's.
+#[test]
+fn each_counts_the_blocks_it_copies() {
+    let mut fs = Fs::new();
+    let fd = fs.open(None, b"/f", CREATE, 1).unwrap();
+    fs.write(fd, &[1; 100], None).unwrap();
+    let _other = fs.clone();
+    fs.own();
+    fs.unasked(|fs| fs.set_offset(fd, 0)).unwrap();
+    let mut a = lead(fs);
+    let mut b = fork(&mut a);
+    let before = [&mut a, &mut b].map(|p| p.copied());
+    b.on(|fs| fs.unasked(|fs| fs.write(fd, b"x", None)))
+        .unwrap();
+    let after = [&mut a, &mut b].map(|p| p.copied());
+    assert_eq!(after, [before[0], before[1] + 1]);
 }
