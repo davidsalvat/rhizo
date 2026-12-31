@@ -11,7 +11,9 @@ use rhizo_cell::quota::Quota;
 use rhizo_control::cell::kernel;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[ktest_case!(work_times, 900)];
+pub(super) const ALL: &[TestCase] = &[
+    ktest_case!(free_times, 900),
+];
 
 const MIB: u64 = 1 << 20;
 
