@@ -5,6 +5,7 @@
 use crate::errors;
 use crate::far::Far;
 use crate::json::{self, Json};
+use crate::review::CALLS_LEFT;
 use crate::skills::Skills;
 use rhizo_control::Limits;
 use rhizo_control::cell::{Add, CellReply, CellRequest};
@@ -92,11 +93,26 @@ pub const TOOLS: &[Tool] = &[
 ];
 
 /// Writes the list of `tools` a request carries.
-pub fn tell(out: &mut Vec<u8>, tools: &[Tool]) {
+///
+/// With `paced` each call may say how many more the model expects to need.
+pub fn tell(out: &mut Vec<u8>, tools: &[Tool], paced: bool) {
+    const PARAMS: &str = r#""properties": {"#;
     out.push(b'[');
     for (i, tool) in tools.iter().enumerate() {
         out.extend(if i > 0 { &b", "[..] } else { b"" });
-        out.extend(tool.told.as_bytes());
+        // After its own, which come first to the model.
+        match tool.told.rfind(r#"}, "required""#).filter(|_| paced) {
+            Some(end) => {
+                let (before, after) = tool.told.split_at(end);
+                out.extend(before.as_bytes());
+                if !before.ends_with(PARAMS) {
+                    out.extend(b", ");
+                }
+                out.extend(CALLS_LEFT.as_bytes());
+                out.extend(after.as_bytes());
+            }
+            None => out.extend(tool.told.as_bytes()),
+        }
     }
     out.push(b']');
 }
