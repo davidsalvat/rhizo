@@ -59,6 +59,7 @@ mod net;
 mod node;
 #[cfg(feature = "packages")]
 mod packages;
+mod procs;
 mod prof;
 mod quotas;
 mod requests;
@@ -100,6 +101,7 @@ const AREAS: &[&[TestCase]] = &[
     libc::ALL,
     cpu::ALL,
     exec::ALL,
+    procs::ALL,
     start::ALL,
     files::ALL,
     disk::ALL,

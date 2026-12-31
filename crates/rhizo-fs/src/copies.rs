@@ -866,7 +866,8 @@ impl Tables {
 
     /// As [`may_change`](Self::may_change), for file `ino`, about to have
     /// block `b`: its list may have to grow too, both held meanwhile.
-    #[inline]
+    /// Inlined, as [`to_change`](crate::to_change) is, for each block of a write.
+    #[inline(always)]
     pub(crate) fn may_grow(&mut self, ino: Ino, b: usize) -> Result<()> {
         /// Slots up to which a list of the cell's own grows without asking
         /// (32 KiB).
