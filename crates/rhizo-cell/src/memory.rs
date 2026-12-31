@@ -137,6 +137,17 @@ pub fn copy_to<F: EntryFormat>(
     })
 }
 
+/// Whether [`copy_to`] of `len` bytes to cell address `addr` would work, and
+/// the first page that is missing.
+pub fn writable<F: EntryFormat>(
+    pt: &PageTable<F>,
+    mem: &mut impl PhysicalMemory,
+    addr: u64,
+    len: usize,
+) -> Result<(), Fault> {
+    for_each_piece(pt, mem, addr, len, true, |_, _, _, _| {})
+}
+
 /// What a [`Pager`] did about a page that was missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
