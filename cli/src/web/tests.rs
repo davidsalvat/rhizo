@@ -810,6 +810,13 @@ fn a_hostile_cell_only_shows_text() {
         ),
         (
             format!(
+                "```figure\n{{\"type\":\"guide\",\"title\":\"<img src={evil}/p>\",\"items\":[{{\"name\":\"[a]({evil}/q)\",\"run\":\"<script>alert(23)</script>\",\"check\":\"<b onclick=alert(24)>\"}}]}}\n```"
+            ),
+            "```figure\n{\"type\":\"guide\",\"title\":\"a\",\"items\":[{\"name\":\"[a](b)\",\"run\":\"c\",\"check\":\"d\"}]}\n```",
+            "<script>alert(23)</script>".into(),
+        ),
+        (
+            format!(
                 "```mermaid\nflowchart TD\nA[<img src={evil}/n>] -->|<script>alert(21)</script>| B\nclick A \"javascript:alert(22)\"\nstyle A fill:url({evil}/o)\n```"
             ),
             "```mermaid\nflowchart TD\nA[a] -->|b| B\n```",

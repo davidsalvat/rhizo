@@ -13,6 +13,9 @@ const WIDEST = 170;
 const PAD = 12;
 /** Between a box and the next, beside it and below it. */
 const GAP = 22;
+/** Straight before a turn, so that the head of an arrow is, and between two
+ * lines side by side. */
+const [STRAIGHT, BESIDE] = [14, 8];
 
 /** `text` in lines no wider than `most`, but for a word that is wider alone. */
 export function wrap(text: string, measure: Measure, most = WIDEST): string[] {
@@ -34,8 +37,9 @@ export type Drawn = {
   h: number;
   nodes: (Box & { node: Node; lines: string[] })[];
   groups: (Box & { title: string })[];
-  /** Each goes through its points, and has its text in a box of its own. */
-  edges: { edge: Edge; points: Point[]; label?: Box & { lines: string[] } }[];
+  /** Each goes through its points in straight lines, along or across, and has
+   * its text in a box of its own. One that is `back` goes to a node before. */
+  edges: { edge: Edge; points: Point[]; back: boolean; label?: Box & { lines: string[] } }[];
 };
 
 type Placed = Omit<Drawn, "w" | "h"> & {
@@ -86,6 +90,10 @@ function crossings(layers: Item[][]): number {
 }
 
 type Link = { from: number; to: number };
+/** Where a line may come to a part, from its middle: best at `at`. */
+type Reach = { from: number; to: number; at: number };
+
+const clamp = (x: number, from: number, to: number) => Math.min(Math.max(x, from), to);
 
 /** Which of `links` between `many` parts go back to one before, in the order
  * the parts are met. */
@@ -110,8 +118,13 @@ function goBack(many: number, links: Link[]): boolean[] {
 
 /** Gives each of `items` its layer and its place in it, with the way of each of
  * `links`, none of which goes back, from a layer to the next. `last` are in the
- * last layer. */
-function layered(items: Item[], links: (Link & { w: number; h: number })[], last: Set<Item>) {
+ * last layer. A way is straight where it can be. */
+function layered(
+  items: Item[],
+  links: (Link & { w: number; h: number; turned: boolean; out: Reach; into: Reach })[],
+  last: Set<Item>,
+  doors: Set<Item>,
+) {
   // Two layers from one to the next: that between them is for the texts.
   for (let more = true; more;) {
     more = false;
@@ -194,7 +207,136 @@ function layered(items: Item[], links: (Link & { w: number; h: number })[], last
         return near.length ? mean(near.map((n) => n.at)) : i.at;
       });
   }
+
+  /** How far each of `these`, of a layer each, may go to the same place. */
+  const room = (these: Item[]) => {
+    const all = these.map((i) => {
+      const [layer, of] = [best[i.layer]!, apart[i.layer]!];
+      const at = layer.indexOf(i);
+      const [before, after] = [layer[at - 1], layer[at + 1]];
+      return [
+        before ? before.at + of[at]! : -Infinity,
+        after ? after.at - of[at + 1]! : Infinity,
+      ] as const;
+    });
+    return [Math.max(...all.map((a) => a[0])), Math.min(...all.map((a) => a[1]))] as const;
+  };
+  const fits = (these: Item[], x: number) => {
+    const [from, to] = room(these);
+    return x >= from - 0.01 && x <= to + 0.01;
+  };
+  // What only follows one another is in one line.
+  const count = (end: "from" | "to", i: number) =>
+    links.filter((l) => l[end] === i && !l.turned).length;
+  const follows = (l: (typeof links)[number]) =>
+    !l.turned && !l.out.at && !l.into.at && count("from", l.from) === 1 && count("to", l.to) === 1;
+  const after = new Map(links.flatMap((l, i) => (follows(l) ? [[l.from, i] as const] : [])));
+  const later = new Set([...after.values()].map((i) => links[i]!.to));
+  const line = new Map(items.map((i) => [i, [i]]));
+  for (const start of after.keys()) {
+    if (later.has(start)) continue;
+    const these = [items[start]!];
+    for (let i = after.get(start); i !== undefined; i = after.get(links[i]!.to))
+      these.push(...ways[i]!.slice(1));
+    const x = [these.at(-1)!, ...these].map((i) => i.at).find((x) => fits(these, x));
+    if (x === undefined) continue;
+    these.forEach((i) => (i.at = x));
+    these.forEach((i) => line.set(i, these));
+  }
+  // What one way alone comes to, or leaves, is where that way is.
+  const fixed = new Set<Item[]>();
+  for (const end of ["to", "from"] as const)
+    links.forEach((l, i) => {
+      const its = line.get(items[l[end]]!)!;
+      const only = doors.has(items[l[end]]!) || (!l.turned && count(end, l[end]) === 1);
+      if (!only || (end === "to" ? l.into : l.out).at || fixed.has(its)) return;
+      const these = [...new Set([...its, ...ways[i]!.slice(1, -1)])];
+      const [from, to] = room(these);
+      if (from > to) return;
+      const x = clamp(items[l[end]]!.at, from, to);
+      these.forEach((i) => (i.at = x));
+      fixed.add(its);
+    });
+  // Then each way turns as little as it can.
+  links.forEach(({ out, into }, i) => {
+    const way = ways[i]!;
+    const steps = way.slice(1, -1);
+    const [from, to] = room(steps);
+    if (from > to) return;
+    const ends = [
+      { at: way[0]!.at, reach: out },
+      { at: way.at(-1)!.at, reach: into },
+    ];
+    const turns = (x: number) =>
+      ends.filter(({ at, reach }) => x < at + reach.from - 0.01 || x > at + reach.to + 0.01).length;
+    const places = [
+      ...ends.toReversed().map(({ at, reach }) => at + reach.at),
+      ...ends.flatMap(({ at, reach }) => [at + reach.from, at + reach.to]),
+      steps[0]!.at,
+    ].map((x) => clamp(x, from, to));
+    const x = places.reduce((a, b) => (turns(b) < turns(a) ? b : a));
+    steps.forEach((s) => (s.at = x));
+  });
   return { layers: best, ways };
+}
+
+/** What goes aside between two layers, in one line: from its places above to
+ * those below. */
+type Aside = { above: number[]; below: number[] };
+
+/** Which line each of `asides` has, so that few cross and none is on another. */
+function lines(asides: Aside[]): number[] {
+  const ends = asides.map(({ above, below }) => {
+    const all = [...above, ...below];
+    return [Math.min(...all), Math.max(...all)] as const;
+  });
+  const near = (a: number, b: number) => Math.abs(a - b) < 3;
+  // What it costs that `a` is above `b`.
+  const cost = asides.map((a, i) =>
+    asides.map((b, j) => {
+      if (i === j) return 0;
+      const within = (x: number, [from, to]: readonly [number, number]) => x > from && x < to;
+      const over = a.below.some((x) => b.above.some((y) => near(x, y))) ? 100 : 0;
+      return (
+        over +
+        b.above.filter((x) => within(x, ends[i]!)).length +
+        a.below.filter((x) => within(x, ends[j]!)).length
+      );
+    }),
+  );
+  let order = asides.map((_, i) => i);
+  for (let round = 0; round < 4; round++)
+    for (const i of asides.keys()) {
+      const others = order.filter((j) => j !== i);
+      // Its cost at each place: below those before it, above the others.
+      let now = others.reduce((sum, j) => sum + cost[i]![j]!, 0);
+      let [least, at] = [now, 0];
+      others.forEach((j, k) => {
+        now += cost[j]![i]! - cost[i]![j]!;
+        if (now < least) [least, at] = [now, k + 1];
+      });
+      order = others.toSpliced(at, 0, i);
+    }
+  const line = asides.map(() => 0);
+  order.forEach((i, k) => {
+    for (const j of order.slice(0, k)) {
+      const [a, b] = [ends[i]!, ends[j]!];
+      if (a[0] < b[1] + BESIDE && b[0] < a[1] + BESIDE) line[i] = Math.max(line[i]!, line[j]! + 1);
+    }
+  });
+  return line;
+}
+
+/** `points` without those that change nothing. */
+function plain(points: Point[]): Point[] {
+  const same = (a: number, b: number) => Math.abs(a - b) < 0.01;
+  return points.reduce<Point[]>((all, p) => {
+    const [a, b] = [all.at(-2), all.at(-1)];
+    if (b && same(b[0], p[0]) && same(b[1], p[1])) return all;
+    if (a && b && [0, 1].some((c) => same(a[c]!, b[c]!) && same(b[c]!, p[c]!))) all.pop();
+    all.push(p);
+    return all;
+  }, []);
 }
 
 function move(of: Placed, dx: number, dy: number): Placed {
@@ -203,8 +345,9 @@ function move(of: Placed, dx: number, dy: number): Placed {
   return {
     nodes: of.nodes.map(moved),
     groups: of.groups.map(moved),
-    edges: of.edges.map(({ edge, points, label }) => ({
+    edges: of.edges.map(({ edge, points, back, label }) => ({
       edge,
+      back,
       points: all(points),
       ...(label && { label: moved(label) }),
     })),
@@ -281,27 +424,146 @@ export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
       return item(w, h);
     });
     const doors = ports.map(() => item());
+
+    /** An end of a link: at a side of a part of this level, with those that
+     * leave or come there as it does; else where a line comes out of a group,
+     * or into it, or at the side of all this. */
+    type End = { part: number; at?: number; key?: string };
+    const endOf = (part: number, id: string, edge: number, out: boolean, how: string): End => {
+      const points = parts[part]!.of.stubs.get(stub(edge, out));
+      if (points) {
+        const { w, h } = parts[part]!;
+        const [x, y] = out ? points.at(-1)! : points[0]!;
+        return { part, at: across ? y - h / 2 : x - w / 2 };
+      }
+      return { part, key: `${part} ${out} ${how}` };
+    };
+    const how = ({ edge, turned }: { edge: Edge; turned: boolean }) => `${turned} ${edge.dashed}`;
+    const ends = [
+      ...here.map((l) => ({
+        from: endOf(l.from, l.first, l.i, true, how(l)),
+        to: endOf(l.to, l.last, l.i, false, how(l)),
+      })),
+      ...ports.map(({ edge, id, out }, i): { from: End; to: End } => {
+        const door = { part: many + i, at: 0 };
+        const its = endOf(
+          within.get(id)!,
+          id,
+          edge,
+          out,
+          `port ${flow.edges[edge]!.from === id} ${flow.edges[edge]!.dashed}`,
+        );
+        return out ? { from: its, to: door } : { from: door, to: its };
+      }),
+    ];
+    const shared = new Map<string, number[]>();
+    ends.forEach(({ from, to }, link) => {
+      for (const { key } of [from, to])
+        if (key) shared.set(key, [...(shared.get(key) ?? []), link]);
+    });
+    const pointed = (part: number) => {
+      const shape = group.nodes[part]?.shape;
+      return shape === "choice" || shape === "circle";
+    };
+    /** How far from the middle of a side a line may be. */
+    const half = (part: number) => Math.max(0, items[part]!.w / 2 - 10);
+    const reach = ({ part, at, key }: End): Reach => {
+      if (at !== undefined) return { from: at, to: at, at };
+      const far = shared.get(key!)!.length > 1 || pointed(part) ? 0 : half(part);
+      return { from: -far, to: far, at: 0 };
+    };
     const links = [
       ...here.map(turn),
       ...ports.map(({ id, out }, i) => {
         const [part, door] = [within.get(id)!, many + i];
-        return { ...(out ? { from: part, to: door } : { from: door, to: part }), w: 0, h: 0 };
+        return {
+          ...(out ? { from: part, to: door } : { from: door, to: part }),
+          w: 0,
+          h: 0,
+          turned: true,
+        };
       }),
-    ];
+    ].map((l, i) => ({ ...l, out: reach(ends[i]!.from), into: reach(ends[i]!.to) }));
     const last = new Set(doors.filter((_, i) => ports[i]!.out));
-    const { layers, ways } = layered([...items, ...doors], links, last);
+    const every = [...items, ...doors];
+    const { layers, ways } = layered(every, links, last, new Set(doors));
+
+    // Where the lines at each side of a part are.
+    const doorsAt = new Map<string, number>();
+    for (const part of items.keys())
+      for (const out of [true, false]) {
+        const its = [...shared]
+          .filter(([key]) => key.startsWith(`${part} ${out} `))
+          .map(([key, of]) => {
+            const next = of.map((link) => ways[link]!.at(out ? 1 : -2)!.at);
+            return {
+              key,
+              next: mean(next),
+              wanted: of.length > 1 ? 0 : next[0]! - items[part]!.at,
+            };
+          })
+          .toSorted((a, b) => a.next - b.next);
+        const far = half(part);
+        const alone = its.length === 1 && pointed(part);
+        const wide = Math.min(20, (2 * far) / Math.max(1, its.length - 1));
+        const at = spread(
+          its.map(({ wanted }) => (alone ? 0 : clamp(wanted, -far, far))),
+          its.map((_, i) => (i ? wide : 0)),
+        );
+        const aside = at.length ? clamp(0, -far - at[0]!, far - at.at(-1)!) : 0;
+        its.forEach(({ key }, i) => doorsAt.set(key, items[part]!.at + at[i]! + aside));
+      }
+    const placeOf = ({ part, at, key }: End) => (key ? doorsAt.get(key)! : every[part]!.at + at!);
+
+    // What goes aside between a layer and the next, those of one side in one.
+    const asidesOf = layers.map(() => new Map<string, Aside>());
+    const placesOf = ways.map((way, link) => [
+      placeOf(ends[link]!.from),
+      ...way.slice(1, -1).map((i) => i.at),
+      placeOf(ends[link]!.to),
+    ]);
+    const asideOf = (link: number, step: number) => {
+      const { from, to } = ends[link]!;
+      const end = step === 0 ? from.key : step === ways[link]!.length - 2 ? to.key : undefined;
+      return end ?? `link ${link}`;
+    };
+    placesOf.forEach((places, link) =>
+      places.slice(1).forEach((to, step) => {
+        const from = places[step]!;
+        const asides = asidesOf[ways[link]![step]!.layer]!;
+        const key = asideOf(link, step);
+        const its = asides.get(key) ?? { above: [], below: [] };
+        its.above.push(from);
+        its.below.push(to);
+        asides.set(key, its);
+      }),
+    );
+    const turns = asidesOf.map((asides) => {
+      const aside = [...asides].filter(([, { above, below }]) =>
+        [...above, ...below].some((x) => Math.abs(x - above[0]!) > 0.01),
+      );
+      const line = lines(aside.map(([, of]) => of));
+      return {
+        many: Math.max(0, ...line.map((l) => l + 1)),
+        line: new Map(aside.map(([key], i) => [key, line[i]!])),
+      };
+    });
+
     let down = 0;
-    const bands = layers.map((layer) => {
+    const bands = layers.map((layer, i) => {
       const h = Math.max(0, ...layer.map((i) => i.h));
       const from = down;
-      down += h + GAP;
-      return [from, from + h] as const;
+      const { many } = turns[i]!;
+      const gap = many ? 2 * STRAIGHT + (many - 1) * BESIDE : GAP;
+      down += h + gap;
+      return { from, to: from + h, gap };
     });
+    down -= bands.at(-1)!.gap;
     const left = Math.min(...layers.flat().map((i) => i.at - i.w / 2));
     const right = Math.max(...layers.flat().map((i) => i.at + i.w / 2));
     const turned = (x: number, y: number): Point => (across ? [y, x] : [x, y]);
     const middle = (i: Item) => {
-      const [from, to] = bands[i.layer]!;
+      const { from, to } = bands[i.layer]!;
       return turned(i.at - left, (from + to) / 2);
     };
     const placed = nothing();
@@ -313,108 +575,57 @@ export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
       placed.edges.push(...at.edges);
       at.stubs.forEach((points, key) => placed.stubs.set(key, points));
     });
-    const box = new Map<string, Box>(placed.nodes.map((n) => [n.node.id, n]));
-    const known = (g: Group): Group[] => g.groups.flatMap((g) => [g, ...known(g)]);
-    // They are in the same order, each before those within it.
-    known(group).forEach((g, i) => box.set(g.id, placed.groups[i]!));
 
-    /** The way out of an end, or into it, to where its layer ends. */
-    const end = (edge: number, id: string, out: boolean, layer: number): Point[] => {
-      const { x, y, w, h } = box.get(id)!;
-      const face: Point = across ? [out ? x + w : x, y + h / 2] : [x + w / 2, out ? y + h : y];
-      const points = placed.stubs.get(stub(edge, out)) ?? [face];
-      const near = (out ? points.at(-1)! : points[0]!)[across ? 1 : 0];
-      const edgeOf = turned(near, bands[layer]![out ? 1 : 0]);
-      return out ? [...points, edgeOf] : [edgeOf, ...points];
+    /** Where a line at `x` meets the side of a part: that of a rhomb is not
+     * straight. */
+    const side = ({ part }: End, x: number, out: boolean) => {
+      const { at, w, h, layer } = items[part]!;
+      const { from, to } = bands[layer]!;
+      const shape = group.nodes[part]?.shape;
+      const off = Math.min(1, Math.abs(x - at) / (w / 2));
+      const bent = 1 - Math.sqrt(1 - off * off);
+      const less =
+        shape === "choice"
+          ? (off * h) / 2
+          : shape === "circle"
+            ? (bent * h) / 2
+            : shape === "store" && !across
+              ? bent * 6
+              : 0;
+      return (from + to) / 2 + (out ? 1 : -1) * (h / 2 - less);
     };
-    // Straight through each layer, where no box is in the way.
-    const through = (way: Item[]) =>
-      way.flatMap((step) => {
-        const [from, to] = bands[step.layer]!;
-        return from === to ? [] : [turned(step.at - left, from), turned(step.at - left, to)];
+    const pointsOf = (link: number, edge: number): Point[] => {
+      const { from, to } = ends[link]!;
+      const [way, places] = [ways[link]!, placesOf[link]!];
+      const end = (of: End, x: number, out: boolean): Point[] => {
+        if (of.key) return [turned(x - left, side(of, x, out))];
+        if (of.part < many) return placed.stubs.get(stub(edge, out))!;
+        return [turned(x - left, out ? 0 : down)];
+      };
+      const steps = places.slice(1).flatMap((x, step): Point[] => {
+        const layer = way[step]!.layer;
+        const y =
+          bands[layer]!.to + STRAIGHT + (turns[layer]!.line.get(asideOf(link, step)) ?? 0) * BESIDE;
+        return [turned(places[step]! - left, y), turned(x - left, y)];
       });
-    here.forEach(({ edge, i, lines, w, h, first, last, turned }, at) => {
-      const way = ways[at]!;
-      const points = [
-        ...end(i, first, true, way[0]!.layer),
-        ...through(way.slice(1, -1)),
-        ...end(i, last, false, way.at(-1)!.layer),
-      ];
+      return plain([...end(from, places[0]!, true), ...steps, ...end(to, places.at(-1)!, false)]);
+    };
+    here.forEach(({ edge, i, lines, w, h, turned }, at) => {
+      const points = pointsOf(at, i);
       if (turned) points.reverse();
-      const [x, y] = middle(way[1]!);
+      const [x, y] = middle(ways[at]![1]!);
       const label = { lines, x: x - w / 2, y: y - h / 2, w, h };
-      placed.edges.push({ edge, points, ...(lines.length && { label }) });
+      placed.edges.push({ edge, points, back: turned, ...(lines.length && { label }) });
     });
-    ports.forEach(({ edge, id, out }, i) => {
-      const way = ways[here.length + i]!;
-      const door = way[out ? way.length - 1 : 0]!;
-      const points = out
-        ? [...end(edge, id, true, way[0]!.layer), ...through(way.slice(1, -1))]
-        : [...through(way.slice(1, -1)), ...end(edge, id, false, way.at(-1)!.layer)];
-      const own = turned(door.at - left, bands[door.layer]![out ? 0 : 1]);
-      const outside = turned(door.at - left, out ? down - GAP : 0);
-      placed.stubs.set(
-        stub(edge, out),
-        out ? [...points, own, outside] : [outside, own, ...points],
-      );
+    ports.forEach(({ edge, out }, i) => {
+      placed.stubs.set(stub(edge, out), pointsOf(here.length + i, edge));
     });
-    const [w, h] = [right - left, down - GAP];
+    const [w, h] = [right - left, down];
     return { ...placed, ...(across ? { w: h, h: w } : { w, h }) };
   };
 
   const { nodes, groups, edges, w, h } = lay(flow.whole, []);
-  const c = across ? 1 : 0;
-  // The arrows at one side of a node part there, but where it has a corner.
-  for (const n of nodes) {
-    if (n.node.shape === "choice" || n.node.shape === "circle") continue;
-    for (const out of [true, false]) {
-      const face = across ? (out ? n.x + n.w : n.x) : out ? n.y + n.h : n.y;
-      const ends = edges.flatMap(({ edge, points }) => {
-        const ways = [
-          ...(edge.from === n.node.id ? [points] : []),
-          ...(edge.to === n.node.id ? [points.toReversed()] : []),
-        ];
-        return ways.filter((way) => Math.abs(way[0]![1 - c]! - face) < 0.01);
-      });
-      const middle = across ? n.y + n.h / 2 : n.x + n.w / 2;
-      const next = (way: Point[]) =>
-        way.find((p) => Math.abs(p[c]! - middle) > 0.01)?.[c] ?? middle;
-      const apart = Math.min(16, (0.6 * (across ? n.h : n.w)) / ends.length);
-      ends
-        .toSorted((a, b) => next(a) - next(b))
-        .forEach((way, i) => {
-          const at = middle + (i - (ends.length - 1) / 2) * apart;
-          way[0]![c] = way[1]![c] = at;
-        });
-    }
-  }
-  const parted = edges.map((e) => ({
-    ...e,
-    points: e.points.filter((p, i, all) => {
-      const before = all[i - 1];
-      return !before || Math.hypot(p[0] - before[0], p[1] - before[1]) > 0.01;
-    }),
-  }));
-  return { nodes, groups, edges: parted, w, h };
-}
-
-/** The line through `points`, which leaves and comes straight along the way. */
-export function path(points: Point[], across: boolean): string {
-  const at = ([x, y]: Point) => `${x.toFixed(1)} ${y.toFixed(1)}`;
-  return points.reduce((d, to, i) => {
-    if (!i) return `M${at(to)}`;
-    const from = points[i - 1]!;
-    const half: [Point, Point] = across
-      ? [
-          [(from[0] + to[0]) / 2, from[1]],
-          [(from[0] + to[0]) / 2, to[1]],
-        ]
-      : [
-          [from[0], (from[1] + to[1]) / 2],
-          [to[0], (from[1] + to[1]) / 2],
-        ];
-    return `${d}C${at(half[0])} ${at(half[1])} ${at(to)}`;
-  }, "");
+  return { nodes, groups, edges, w, h };
 }
 
 export type Lines = {

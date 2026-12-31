@@ -452,6 +452,20 @@ test("figures are drawn, one for each thing to explain", async () => {
     "1\n<b>A</b> code\n4",
     "2\nThen",
   ]);
+  const guide = await figure(1006, "guide", [
+    { name, run: "cd a\nls <b>", check: "It says b" },
+    { name: "Then" },
+  ]);
+  const now = guide.locator("[aria-current=step]");
+  expect(await now.innerText()).toContain("ls <b>");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await guide.getByRole("button", { name: "Copy" }).click();
+  await guide.getByRole("button", { name: "Copied" }).waitFor();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("cd a\nls <b>");
+  await guide.getByRole("button", { name: "Step 1 done" }).click();
+  expect(await now.innerText()).toContain("Then");
+  await guide.getByRole("button", { name: "Step 1 done" }).click();
+  expect(await now.innerText()).toContain("ls <b>");
   const options = await figure(1002, "options", [
     { name: "Large", bad: "slow" },
     { name: "Small", good: ["fast"], best: true },
@@ -474,7 +488,7 @@ test("figures are drawn, one for each thing to explain", async () => {
     ["line", "rect", "circle"].map((of) => time.locator(of).first().boundingBox()),
   );
   expect(half!.width / line!.width).toBeCloseTo(0.5, 1);
-  expect(end!.x + end!.width / 2).toBeCloseTo(line!.x + line!.width, -1);
+  expect(end!.x + end!.width).toBeCloseTo(line!.x + line!.width, -1);
   const parts = await figure(1005, "parts", [{ name: "Cell", items: ["Memory", "Files"] }]);
   expect(await parts.getByRole("listitem").count()).toBe(3);
   expect(await log(page).locator("b").count()).toBe(0);

@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from "react";
+import { memo, type ReactNode, useRef, useState } from "react";
 import { figure, type Figure, spans } from "./figure.ts";
 
 type Say = (text: string) => ReactNode;
@@ -14,6 +14,7 @@ export const Figured = memo(
       <figure className="@container wrap-anywhere">
         {of.title && <figcaption className="mb-3 font-semibold">{say(of.title)}</figcaption>}
         {of.type === "steps" && <Steps of={of} say={say} />}
+        {of.type === "guide" && <Guide of={of} say={say} />}
         {of.type === "options" && <Options of={of} say={say} />}
         {of.type === "change" && <Change of={of} say={say} />}
         {of.type === "time" && <Time of={of} say={say} />}
@@ -28,23 +29,31 @@ function Text({ text, say }: { text: string; say: Say }) {
   return text ? <div className="text-muted">{say(text)}</div> : null;
 }
 
-/** A path from one step to the next, with what each gives at its side. */
+/** The line from the number of a step to that of the next. */
+const Line = () => (
+  <span className="absolute top-7 bottom-1 left-3 w-px bg-line group-last:hidden" />
+);
+
+/** What was done, step by step, with what each gave at its side. The eye is
+ * led to what the last gave. */
 function Steps({ of, say }: Of<"steps">) {
   return (
     <ol>
       {of.items.map((step, i) => (
         <li key={i} className="group relative flex gap-3 pb-4 last:pb-0">
-          <span className="absolute top-6 bottom-0 left-3 w-px bg-edge group-last:hidden" />
-          <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-accent text-[13px] font-semibold text-on-accent">
+          <Line />
+          <span className="flex size-6 shrink-0 items-center justify-center rounded border border-line text-[13px] text-muted">
             {i + 1}
           </span>
           <div className="grow @lg:flex @lg:items-start @lg:gap-6">
             <div className="grow">
-              <div className="font-semibold">{say(step.name)}</div>
+              <div className="font-medium">{say(step.name)}</div>
               <Text text={step.text} say={say} />
             </div>
             {step.result && (
-              <div className="mt-1 w-fit shrink-0 rounded-md bg-hover px-2.5 py-0.5 font-semibold @lg:mt-0 @lg:max-w-1/2">
+              <div
+                className={`mt-1 w-fit shrink-0 rounded px-2.5 py-0.5 font-semibold @lg:mt-0 @lg:max-w-1/2 ${i === of.items.length - 1 ? "bg-accent text-on-accent" : "bg-hover"}`}
+              >
                 {say(step.result)}
               </div>
             )}
@@ -52,6 +61,91 @@ function Steps({ of, say }: Of<"steps">) {
         </li>
       ))}
     </ol>
+  );
+}
+
+/** What the user is to do: the step they are at stands out, what is to be
+ * written is there to copy, and a press on a number says it is done. */
+function Guide({ of, say }: Of<"guide">) {
+  const [done, setDone] = useState(0);
+  return (
+    <ol>
+      {of.items.map((step, i) => {
+        const now = i === done;
+        const number = now
+          ? "border-accent bg-accent text-on-accent"
+          : i < done
+            ? "border-line text-accent"
+            : "border-edge text-muted";
+        return (
+          <li
+            key={i}
+            aria-current={now ? "step" : undefined}
+            className="group relative flex gap-3 pb-4 last:pb-0"
+          >
+            <Line />
+            <button
+              type="button"
+              aria-label={`Step ${i + 1} done`}
+              aria-pressed={i < done}
+              onClick={() => setDone(i < done ? i : i + 1)}
+              className={`flex size-6 shrink-0 cursor-pointer items-center justify-center rounded border text-[13px] font-semibold hover:border-accent ${number}`}
+            >
+              {i < done ? "✓" : i + 1}
+            </button>
+            <div className="min-w-0 grow">
+              <div className={now ? "font-semibold" : "text-muted"}>{say(step.name)}</div>
+              <Text text={step.text} say={say} />
+              {step.run && <Run text={step.run} now={now} />}
+              {step.check && (
+                <div className={`mt-1.5 flex gap-2 ${now ? "" : "text-muted"}`}>
+                  <span
+                    role="img"
+                    aria-label="It went well if"
+                    className={now ? "text-accent" : ""}
+                  >
+                    ✓
+                  </span>
+                  <span>{say(step.check)}</span>
+                </div>
+              )}
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** What is copied is what is shown, to the letter. */
+function Run({ text, now }: { text: string; now: boolean }) {
+  const shown = useRef<HTMLPreElement>(null);
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // The browser does not let it: it is chosen, ready for the keys.
+      getSelection()?.selectAllChildren(shown.current!);
+    }
+  };
+  return (
+    <div
+      className={`mt-1.5 flex items-start gap-2 rounded border bg-panel ${now ? "border-edge" : "border-line text-muted"}`}
+    >
+      <pre ref={shown} className="min-w-0 grow overflow-x-auto px-3 py-2 font-mono text-[13px]">
+        {text}
+      </pre>
+      <button
+        type="button"
+        onClick={() => void copy()}
+        className={`shrink-0 cursor-pointer px-3 py-2 text-[13px] font-semibold hover:underline ${now ? "text-accent" : "text-muted"}`}
+      >
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </div>
   );
 }
 
@@ -70,7 +164,7 @@ function Options({ of, say }: Of<"options">) {
       {of.items.map((option, i) => (
         <li
           key={i}
-          className={`rounded-lg border px-3 py-2.5 ${option.best ? "border-accent ring-1 ring-accent" : "border-line"}`}
+          className={`rounded border px-3 py-2.5 ${option.best ? "border-accent ring-1 ring-accent" : "border-line"}`}
         >
           <div className="flex items-baseline justify-between gap-2">
             <span className="font-semibold">{say(option.name)}</span>
@@ -143,14 +237,21 @@ function Time({ of, say }: Of<"time">) {
           <svg aria-hidden className="mt-1 block h-2.5 w-full overflow-visible">
             <line x1="0" x2="100%" y1="5" y2="5" className="stroke-line" />
             {from === to ? (
-              <circle cx={`${at[i]!.at}%`} cy="5" r="5" className="fill-accent" />
+              <circle
+                cx={`${at[i]!.at}%`}
+                cy="5"
+                r="5"
+                // Whole at both ends.
+                transform={`translate(${5 - at[i]!.at / 10} 0)`}
+                className="fill-accent"
+              />
             ) : (
               <rect
                 x={`${at[i]!.at}%`}
                 // The shortest is seen too.
                 width={`${Math.max(at[i]!.long, 0.6)}%`}
                 height="10"
-                rx="3"
+                rx="1"
                 className="fill-accent"
               />
             )}
@@ -163,15 +264,15 @@ function Time({ of, say }: Of<"time">) {
 
 function Parts({ of, say }: Of<"parts">) {
   return (
-    <ul className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,190px),1fr))] gap-3 rounded-lg border border-edge p-3">
+    <ul className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,190px),1fr))] gap-3 rounded border border-edge p-3">
       {of.items.map((part, i) => (
-        <li key={i} className="rounded-md bg-panel px-3 py-2.5">
+        <li key={i} className="rounded bg-panel px-3 py-2.5">
           <div className="font-semibold">{say(part.name)}</div>
           <Text text={part.text} say={say} />
           {part.items.length > 0 && (
             <ul className="mt-2 space-y-1.5">
               {part.items.map((one, i) => (
-                <li key={i} className="rounded-md border border-line bg-bg px-2.5 py-1">
+                <li key={i} className="rounded border border-line bg-bg px-2.5 py-1">
                   {say(one.name)}
                   <Text text={one.text} say={say} />
                 </li>
