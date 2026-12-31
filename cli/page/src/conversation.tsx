@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
 import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
@@ -10,6 +11,7 @@ import {
   failed,
   type Notice,
   type Step,
+  type Review,
   type Thought,
   time,
   type Work,
@@ -133,6 +135,18 @@ function Thinks({ of }: { of: Thought }) {
   );
 }
 
+function Reviews({ of }: { of: Review }) {
+  return (
+    <li>
+      <p>Review of its own work</p>
+      <p className="mb-1">
+        The agent asked the model to doubt what it had done so far. It may be wrong too.
+      </p>
+      <Thoughts text={of.review.join("\n")} />
+    </li>
+  );
+}
+
 /** What the agent thought and did before it said something, folded in one
  * line. `busy` is how long it has worked, while it is at this; `end` that of
  * an answer with no other such line. */
@@ -145,7 +159,9 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
   const now =
     last && "tool" in last && !last.result.length
       ? (TOOLS.get(last.tool)?.[0] ?? `Using ${last.tool}`)
-      : "Thinking";
+      : last && "review" in last
+        ? "Reviewing its work"
+        : "Thinking";
   const only = work.length === 1 && last && "thought" in last ? last : undefined;
   const thought = only?.to !== undefined && only.from !== undefined ? only.to - only.from : 0;
   const says = [
@@ -156,13 +172,26 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
     ) : end ? (
       `Worked ${time(end.total_ns ?? 0)}`
     ) : (
-      !steps.length && (thought ? `Thought for ${time(thought * 1e6)}` : "Thought")
+      !steps.length &&
+      (last && "review" in last
+        ? "Reviewed its work"
+        : thought
+          ? `Thought for ${time(thought * 1e6)}`
+          : "Thought")
     ),
     steps.length > 0 && `${steps.length} ${steps.length === 1 ? "step" : "steps"}`,
     fails > 0 && <span className="text-danger">{fails} failed</span>,
   ].filter(Boolean);
   return (
-    <details className="group text-sm text-muted" onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <details
+      className="group text-sm text-muted"
+      onToggle={(e) => {
+        const { open, firstElementChild: line } = e.currentTarget;
+        flushSync(() => setOpen(open));
+        // Many steps would push it out of what is seen.
+        line!.scrollIntoView({ block: "nearest" });
+      }}
+    >
       <Folded>
         <span className="min-w-0 wrap-anywhere">
           {says.map((part, i) => (
@@ -175,7 +204,7 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
       </Folded>
       {open && (
         <div className="mt-1 mb-2 border-l-2 border-line pl-3">
-          {steps.length < work.length && (
+          {work.some((w) => "thought" in w) && (
             <p className="mb-2">
               A thought is what the model wrote before answering. It may be wrong, and it is not the
               answer.
@@ -184,7 +213,13 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
           <ol className="space-y-3">
             {work.map((w, i) =>
               // They are only added to.
-              "tool" in w ? <Did key={i} step={w} /> : <Thinks key={i} of={w} />,
+              "tool" in w ? (
+                <Did key={i} step={w} />
+              ) : "review" in w ? (
+                <Reviews key={i} of={w} />
+              ) : (
+                <Thinks key={i} of={w} />
+              ),
             )}
           </ol>
           {end && <Times end={end} />}
@@ -542,8 +577,10 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       return (
         <p key={line.n} className="mb-6 text-sm text-muted compact:mb-3">
           Stopped. The conversation and its files are as they were before that message.
-          {!task.bare && " What snippets kept, variables and files of their own, is gone."} What it
-          did outside its cell stays done.
+          {!task.bare &&
+            !task.keeps &&
+            " What snippets kept, variables and files of their own, is gone."}{" "}
+          What it did outside its cell stays done.
         </p>
       );
     if (line.kind === "model")

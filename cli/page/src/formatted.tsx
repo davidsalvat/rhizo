@@ -1,5 +1,6 @@
 import { memo, type ReactNode } from "react";
-import { type Block, blocks, inline, type Inline } from "./marks.ts";
+import { Drawn, Formula } from "./formula.tsx";
+import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
 
 /** How deep lists and quotes go, one in the other. What is deeper is shown as
  * it was written. */
@@ -16,6 +17,7 @@ function show(parts: Inline[]): ReactNode[] {
           {part.text}
         </code>
       );
+    if (part.kind === "math") return <Formula key={i} {...part} />;
     // Nothing a cell says can be pressed. Its address is always seen, and by
     // itself: letters that go from right to left do not reorder it.
     return (
@@ -61,6 +63,8 @@ function Part({ block, deep }: { block: Block; deep: number }) {
       );
     case "code":
       return <pre className={CODE}>{block.text}</pre>;
+    case "math":
+      return <Formula tex={block.tex} display source={block.source} />;
     case "rule":
       return <hr className="border-line" />;
     case "quote":
@@ -133,11 +137,12 @@ export const Formatted = memo(function Formatted({
   deep?: number;
 }) {
   if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
-  return (
+  const parts = (
     <div className={`wrap-anywhere ${deep ? "space-y-1" : "space-y-3 compact:space-y-2"}`}>
       {blocks(text).map((block, i) => (
         <Same key={i} block={block} deep={deep} />
       ))}
     </div>
   );
+  return deep ? parts : <Drawn value={fewFormulas(text)}>{parts}</Drawn>;
 });

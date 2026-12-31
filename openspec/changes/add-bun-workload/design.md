@@ -258,3 +258,61 @@ on write fill pages, and entries are changed by a read and a write while other
 threads of the cell run, which can lose a bit the CPU sets in between.
 
 `MADV_FREE` stays ignored: Linux also lets such memory keep its bytes.
+
+## D9. Beside a Firecracker VM for each copy
+
+The compiled demo, warmed once, then copied. On one side Firecracker restores
+a snapshot of a VM with the program in it for each copy; on the other Rhizo
+forks a cell, in a kernel that itself runs in a Firecracker VM with 1 CPU
+(runs 52814489926 and 52818565953, GitHub's machines).
+
+**These figures were taken while an idle Bun kept its CPU busy.** The change
+`report-edges-once` ended that. Those with several live copies are to be
+measured again, and a demo that compares the two must use the new ones.
+
+Memory for each copy after 10 s, in MiB. Rhizo's is without what there is once
+in a VM, the warm cell of some 95 MiB and the kernel:
+
+| Copies | Firecracker | Rhizo | Rhizo without the rule of `cow-groups` |
+|---|---|---|---|
+| 1 | 36 to 37 | 8.4 to 9.3 | 4.1 to 4.6 |
+| 10 | 7.2 to 7.9 | 6.9 to 8.7 | 3.5 to 4.0 |
+| 100 | 4.8 to 5.0 | 6.9 to 8.7 | 3.5 to 4.0 |
+
+So at 100 copies each takes more memory in Rhizo than in Firecracker. The rule
+of `cow-groups` maps a 2 MiB page whole at its sixth write, and this program
+writes that many groups in pages it does not fill.
+
+Time until all copies answered:
+
+| | EPYC 9V45 | EPYC 7763 |
+|---|---|---|
+| 1 copy, Firecracker | 47 to 49 ms | 108 to 110 ms |
+| 1 copy, Rhizo | 2.0 to 2.4 ms | 2.9 to 3.1 ms |
+| 100 copies, Firecracker one by one | 5.1 to 5.4 s | 11.2 to 11.5 s |
+| 100 copies, Firecracker at its best, 4 or 8 at once | 2.4 s | 3.6 s |
+| 100 copies, Rhizo, the first time in the VM | 1.8 to 1.9 s | 2.1 to 2.3 s |
+| 100 copies, Rhizo, in memory the VM used before | 0.14 to 0.21 s | 0.25 to 0.27 s |
+
+The first time costs more because the host backs the VM's memory then. That is
+likely, as the same 100 copies took 0.34 to 0.37 s the first time in QEMU on a
+Xeon 6975P-C, but which pages each host gave is not measured. Without the rule
+of `cow-groups` the first 100 take 1.2 to 1.3 s in a run where they took 2.4 to
+2.6 s with it, and `workload.fork_touch_us` goes from 5 to 8.5 ms up to 11 to
+16 ms.
+
+## D10. Noted: a published file is in memory twice
+
+A file of a published image that programs map is held twice: as blocks of the
+file system and as pages of the page cache. If a mapping took the block's own
+page, one copy would do. **These figures are calculated from page counts, not
+measured:**
+
+| | Saved once in a VM |
+|---|---|
+| Bun as the tools of a chat (`add-chat-tools` D3) | 173 MiB of 402 |
+| Node.js, once it is published | about 108 MiB (27,654 pages) |
+
+It needs blocks that have a heap page of their own first. The page cache's
+entry would then keep the block until the file is withdrawn and the last
+mapping gone. It is not part of this change.

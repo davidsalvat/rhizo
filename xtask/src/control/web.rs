@@ -12,9 +12,26 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// One that is free now.
+fn free_port() -> Result<u16> {
+    let at = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr());
+    at.map(|at| at.port())
+        .map_err(|e| format!("no free port: {e}"))
+}
+
+/// A program that ends with this.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
-    child: Child,
+    _child: Ended,
     port: u16,
     /// The headers that prove its session.
     keys: String,
@@ -27,20 +44,9 @@ struct Page {
     no_stop: String,
 }
 
-impl Drop for Page {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 impl Page {
     fn open(rhizo: &Path, state: &Path, words: &[&str]) -> Result<Self> {
-        // One that is free now.
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|l| l.local_addr())
-            .map_err(|e| format!("no free port: {e}"))?
-            .port();
+        let port = free_port()?;
         let mut child = Command::new(rhizo)
             .arg("--state")
             .arg(state)
@@ -53,7 +59,7 @@ impl Page {
             .map_err(|e| format!("cannot run `rhizo web`: {e}"))?;
         let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let mut page = Page {
-            child,
+            _child: Ended(child),
             port,
             keys: String::new(),
             events: None,
@@ -61,11 +67,12 @@ impl Page {
             made: Vec::new(),
             no_stop: String::new(),
         };
+        let link = format!("http://127.0.0.1:{port}/#");
+        // It may tell of Bun first.
         let mut line = String::new();
-        let _ = out.read_line(&mut line);
+        while !line.contains(&link) && out.read_line(&mut line).is_ok_and(|n| n > 0) {}
         // What it says later is not looked at, but it can go on saying it.
         std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-        let link = format!("http://127.0.0.1:{port}/#");
         let secret = line
             .split_once(&link)
             .and_then(|(_, rest)| rest.split(' ').next())
@@ -981,6 +988,185 @@ fn writes(text: &str) -> String {
     )
 }
 
+/// Takes all the memory of the VM but `leave` MiB: the cell that has it.
+fn fill(ok: &dyn Fn(&[&str]) -> Result<String>, leave: u64) -> Result<String> {
+    let stats = ok(&["stats", "--json"])?;
+    let stats: Value = serde_json::from_str(stats.lines().next().unwrap_or(""))
+        .map_err(|e| format!("no JSON: {e}"))?;
+    let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
+    let most = format!("{}M", free.saturating_sub(leave));
+    let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
+    let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
+    let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
+    Ok(rest.into())
+}
+
+/// What a snippet that a page's agent runs gives in `turns` tasks.
+fn snippets(page: &mut Page, turns: usize, expected: &str) -> Result {
+    let got = printed(&page.said(turns)?);
+    match got.matches(&format!("printed {expected}.")).count() == turns {
+        true => Ok(()),
+        false => Err(format!("not {expected}: {got}")),
+    }
+}
+
+/// A variable and a file, and the snippet that reads them, `40,one`.
+const KEEPS: &str = "js: let n = 40; await Bun.write('/tmp/f', 'one'); n + 1";
+const KEPT: &str = "[n, await Bun.file('/tmp/f').text()].join()";
+
+/// Spec `web-chat`, "Tools in a cell of their own", in a VM of the size that
+/// `rhizo` names for Bun: what snippets kept is as before a message that was
+/// stopped, and no cell of the copy is listed. Two ideas do not fit there, a
+/// new task takes the room of a copy, and without room for a copy the message
+/// is answered.
+pub(super) fn a_page_with_bun(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "bun"];
+    let mut page = Page::open(rhizo, state, &[&words[..], &["--yes"]].concat())?;
+    let task = page.does(&json!({ "do": "new", "text": KEEPS }))?["task"].clone();
+    snippets(&mut page, 1, "41")?;
+    // What is listed of it, also what ended: the agent, its tools' cell and
+    // the template of that one, once the copies are gone.
+    let alone = || -> Result {
+        let asked = Instant::now();
+        loop {
+            let ps = ok(&["ps"])?;
+            if ps.lines().filter(|l| l.contains(" chat")).count() == 3 {
+                return Ok(());
+            }
+            if asked.elapsed() > CHAT_STEP {
+                return Err(format!("a copy is still listed: {ps}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let say =
+        |page: &Page, text: &str| page.does(&json!({ "do": "say", "task": task, "text": text }));
+    // The answer repeats what it printed, whose last word waits.
+    let changes = "js: n = 7; await Bun.write('/tmp/f', 'two'); console.log('one three')";
+    say(&page, changes)?;
+    let stopped = page.stops("The snippet printed");
+    hostnet::go_on();
+    stopped?;
+    say(&page, &format!("js: {KEPT}"))?;
+    snippets(&mut page, 1, "'40,one'")?;
+    alone()?;
+
+    let tries = json!({ "do": "ideas", "task": task, "texts": ["a", "b"] });
+    let (status, why) = page.ask("POST", "/do", &tries)?;
+    if status != 409 || !why.contains("larger VM") {
+        return Err(format!("two ideas had room: {status} {why}"));
+    }
+    alone()?;
+
+    // Room for a copy, or for another task.
+    let rest = fill(ok, 300)?;
+    say(&page, changes)?;
+    while page.event()?["task"]["stop"] != true {}
+    let other = page.does(&json!({ "do": "new", "text": "js: 6 * 7" }))?["task"].clone();
+    let said = page.said(1);
+    hostnet::go_on();
+    let got = printed(&said?);
+    if !got.contains("printed 42.") || !page.no_stop.contains("another task") {
+        return Err(format!("not in a copy's place: {got}, {}", page.no_stop));
+    }
+    page.said(1)?;
+    page.deletes(&other)?;
+    ok(&["kill", &rest])?;
+
+    // Room for a copy of the agent, and not for the one of its tools.
+    let rest = fill(ok, 224)?;
+    page.no_stop.clear();
+    say(&page, &format!("js: {KEPT}"))?;
+    snippets(&mut page, 1, "'7,two'")?;
+    if !page.no_stop.contains("no memory for the copy") {
+        return Err(format!("not said why it cannot stop: {}", page.no_stop));
+    }
+    page.deletes(&task)?;
+    ok(&["kill", &rest]).map(drop)
+}
+
+/// Reads `out` into `said` until it holds `what`.
+fn until(out: &mut impl Read, said: &mut String, what: &str) -> Result {
+    let mut part = [0; 512];
+    while !said.contains(what) {
+        match out.read(&mut part) {
+            Ok(n) if n > 0 => said.push_str(&String::from_utf8_lossy(&part[..n])),
+            other => return Err(format!("no `{what}` ({other:?}): {said}")),
+        }
+    }
+    Ok(())
+}
+
+/// Spec `web-chat`, "Bun is asked for", before Bun was fetched: `rhizo web`
+/// asks at a terminal and serves nothing until then; without one it refuses.
+pub(super) fn bun_is_asked_for(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let port = free_port()?;
+    let web = "exec \"$RHIZO\" --state \"$STATE\" web --llm \"$LLM\" --model fake \
+               --tools bun --port \"$PORT\"";
+    let run = |program: &str, words: &[&str]| -> Result<Ended> {
+        Command::new(program)
+            .args(words)
+            .env("RHIZO", rhizo)
+            .env("STATE", state)
+            .env("LLM", llm)
+            .env("PORT", port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map(Ended)
+            .map_err(|e| format!("cannot run `{program}`: {e}"))
+    };
+    let mut alone = run("sh", &["-c", &format!("{web} 2>&1")])?;
+    let (mut out, mut said) = (alone.0.stdout.take().expect("it is piped"), String::new());
+    until(&mut out, &mut said, "`--yes` lets it be fetched and run")?;
+    if said.contains("[y/N]") || alone.0.wait().is_ok_and(|status| status.success()) {
+        return Err(format!("not refused without a terminal: {said}"));
+    }
+    // `script`, of util-linux, gives it a terminal, whose text is its output.
+    for (answer, then) in [
+        ("n", "not approved: nothing fetched"),
+        // It is ended here: a chat fetches it whole.
+        ("y", "fetching Bun, "),
+    ] {
+        let mut asked = run("script", &["-qefc", web, "/dev/null"])?;
+        let (mut out, mut said) = (asked.0.stdout.take().expect("it is piped"), String::new());
+        until(&mut out, &mut said, "[y/N] ")?;
+        for told in ["to fetch", "of the VM's memory", "for each chat"] {
+            if !said.contains(told) {
+                return Err(format!("`{told}` is not in the question: {said}"));
+            }
+        }
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Err("a page is served before the answer".into());
+        }
+        let stdin = asked.0.stdin.as_mut().expect("it is piped");
+        writeln!(stdin, "{answer}").map_err(|e| format!("cannot answer: {e}"))?;
+        until(&mut out, &mut said, then)?;
+    }
+    Ok(())
+}
+
+/// The same of ideas, in a VM with room for two: each has what snippets kept.
+pub(super) fn a_page_tries_ideas_with_bun(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "bun"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let task = page.does(&json!({ "do": "new", "text": KEEPS }))?["task"].clone();
+    snippets(&mut page, 1, "41")?;
+    let one = format!("js: n += 1; {KEPT}");
+    let tries = json!({ "do": "ideas", "task": task, "texts": [one, one] });
+    let ideas = page.does(&tries)?["tasks"].clone();
+    snippets(&mut page, 2, "'41,one'")?;
+    for task in [&ideas[0], &ideas[1], &task] {
+        page.deletes(task)?;
+    }
+    Ok(())
+}
+
 /// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
 /// a second task says why it has none and keeps its message, `rhizo chat`
 /// says the same, and once the first is deleted the message is answered.
@@ -991,18 +1177,8 @@ pub(super) fn a_page_in_a_full_vm(
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
     const AGENT: u64 = 32;
-    // Takes all but the room of so many agents, and a half: its cell.
-    let fill = |agents: u64| -> Result<String> {
-        let stats = ok(&["stats", "--json"])?;
-        let stats: Value = serde_json::from_str(stats.lines().next().unwrap_or(""))
-            .map_err(|e| format!("no JSON: {e}"))?;
-        let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
-        let most = format!("{}M", free.saturating_sub(AGENT * agents + AGENT / 2));
-        let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
-        let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
-        let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
-        Ok(rest.into())
-    };
+    // Takes all but the room of so many agents, and a half.
+    let fill = |agents: u64| fill(ok, AGENT * agents + AGENT / 2);
     let rest = fill(1)?;
 
     let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
@@ -1201,5 +1377,21 @@ pub(super) fn a_page_talks_to_an_agent(
     let mut page = Page::open(rhizo, state, &words)?;
     page.does(&json!({ "do": "new", "text": STRANGE }))?;
     unended(&page.said(1)?, "=\n")?;
-    agents(2)
+    agents(2)?;
+    drop(page);
+    // Of 8 requests one is a review, and the last an answer.
+    let words = ["--llm", llm, "--model", "fake", "--steps", "8"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    page.does(&json!({ "do": "new", "text": hostnet::CALLING }))?;
+    let said = page.said(1)?;
+    let of = |kind: &str| {
+        said.iter()
+            .filter(|s| s["kind"] == kind)
+            .collect::<Vec<_>>()
+    };
+    let reviews = of("review");
+    if of("tool").len() != 6 || reviews.len() != 1 || reviews[0]["text"] != hostnet::REVIEWED {
+        return Err(format!("not 6 calls and a review: {}", printed(&said)));
+    }
+    agents(3)
 }

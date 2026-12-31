@@ -35,6 +35,10 @@ not from the user. A message SHALL have two at most.
 - **WHEN** the review fails, is empty or calls a tool
 - **THEN** no tool runs for it, and the conversation goes on without it
 
+#### Scenario: Whoever reads sees it
+- **WHEN** the model reviews its work
+- **THEN** the page shows the review as the model's own, folded with the thoughts and steps, and the terminal says that there is one
+
 ### Requirement: Hard limit of a message
 The static chat agent SHALL send the model no more requests for a message than
 its limit, 30 unless the user gives another, reviews included. The last one
@@ -43,3 +47,7 @@ SHALL offer no tools and ask what was done, what is missing and what is next.
 #### Scenario: The limit is reached
 - **WHEN** the model goes on calling tools until the last request
 - **THEN** the user reads an answer with what there is and what is missing
+
+#### Scenario: Another limit
+- **WHEN** `rhizo chat` or `rhizo web` gets `--steps 8`
+- **THEN** each message has 8 requests at most, and a number under 4 or over 200, or `--agent python` beside it, is refused before a cell starts

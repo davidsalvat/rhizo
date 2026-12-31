@@ -21,6 +21,9 @@ pub struct Repeats {
     calls: Vec<(u64, u64, u32)>,
     /// What the last calls failed with, and how many did.
     failed: (u64, u32),
+    /// A call failed or repeated since that was asked, and a repetition was
+    /// told or refused.
+    stuck: (bool, bool),
 }
 
 /// What tells one call from another: its tool and its arguments, in any order.
@@ -44,17 +47,29 @@ fn of(bytes: &[u8]) -> u64 {
 
 impl Repeats {
     /// Whether `call` is not worth running once more.
-    pub fn refuses(&self, call: u64) -> bool {
-        self.calls.iter().any(|c| c.0 == call && c.2 > 1)
+    pub fn refuses(&mut self, call: u64) -> bool {
+        let refused = self.calls.iter().any(|c| c.0 == call && c.2 > 1);
+        if refused {
+            self.stuck = (true, true);
+        }
+        refused
+    }
+
+    /// Whether a call failed or repeated since this was last asked, and
+    /// whether that is reason enough to look at the way at once.
+    pub fn stuck(&mut self) -> (bool, bool) {
+        std::mem::take(&mut self.stuck)
     }
 
     /// `call` gave `result`, which is told what it repeats.
     pub fn note(&mut self, call: u64, result: &mut Vec<u8>) {
         let gave = of(result);
         let error = error(result).map(of);
+        self.stuck.0 |= error.is_some();
         match self.calls.iter_mut().find(|c| c.0 == call) {
             Some((_, before, times)) if *before == gave => {
                 *times += 1;
+                self.stuck.0 = true;
                 result.extend(AGAIN);
             }
             known => {
@@ -71,6 +86,7 @@ impl Repeats {
         self.failed = match error {
             Some(error) if self.failed == (error, 2) => {
                 result.extend(SAME_ERROR);
+                self.stuck.1 = true;
                 (error, 0)
             }
             Some(error) if self.failed.0 == error => (error, self.failed.1 + 1),

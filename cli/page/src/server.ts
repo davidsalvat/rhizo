@@ -24,6 +24,8 @@ export type Task = {
   cut: boolean;
   /** Its agent is known to have no tools. */
   bare: boolean;
+  /** Its copies have what snippets kept. */
+  keeps?: boolean;
   /** It is a cell made from a sheet: it prints, and nothing is written to it. */
   made?: boolean;
   /** Its agent only proposes cells. */
@@ -148,6 +150,7 @@ export type Said = {
     | "unsent"
     | "stopped"
     | "thought"
+    | "review"
     | "text"
     | "tool"
     | "args"

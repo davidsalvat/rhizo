@@ -227,6 +227,8 @@ Commands:
       --tools-memory <size>  Memory of that cell (128M)
       --tools-cpus <cpus>    CPUs of that cell (1)
       --yes                  Fetch and run the image without asking
+      --steps <n>            Most requests to the model for one message, from
+                             4 to 200 (30); the last one is for an answer
   chat <id>                  Talk to it again, resuming it if suspended
   web <the same> [--port <n>]
                              The same on a page that only this computer
@@ -561,6 +563,8 @@ pub enum Chat {
         llm: String,
         model: String,
         agent: Agent,
+        /// The most model requests for a message, if not the agent's own.
+        steps: Option<u32>,
     },
     /// An existing chat cell.
     Cell(u32),
@@ -1081,6 +1085,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     llm,
                     model,
                     agent: Agent::Static,
+                    steps: None,
                 } => Command::Write {
                     sheet: sheet.into(),
                     checks: checks.into(),
@@ -2005,14 +2010,18 @@ fn parse_web(args: &[String]) -> Result<Web, String> {
     Ok(Web { chat, port })
 }
 
+/// What `--steps` takes.
+const STEPS: std::ops::RangeInclusive<u32> = 4..=200;
+
 const WRITE: &str = "usage: rhizo write <sheet> <checks> --llm http://HOST:PORT --model NAME";
 
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
     const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none|bun] \
                          [--tools-memory SIZE] [--tools-cpus N] [--yes] \
-                         [--agent static|python], or rhizo chat <id>";
+                         [--steps N] [--agent static|python], or rhizo chat <id>";
     let (mut llm, mut model, mut python, mut tools) = (None, None, false, None);
     let (mut size, mut yes, mut of_bun) = (tools::SIZE, false, None);
+    let mut steps = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -2038,6 +2047,13 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
                 size.cpus = cpu_max(&cpus)
                     .map_err(|_| format!("--tools-cpus {cpus}: a number of CPUs, such as 1.5"))?;
             }
+            "--steps" => match value("--steps")?.parse() {
+                Ok(n) if STEPS.contains(&n) => steps = Some(n),
+                _ => {
+                    let (least, most) = (STEPS.start(), STEPS.end());
+                    return Err(format!("--steps: a number from {least} to {most}"));
+                }
+            },
             "--yes" => (of_bun, yes) = (Some("--yes"), true),
             "--agent" => {
                 python = match value("--agent")?.as_str() {
@@ -2063,7 +2079,15 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
             if let (Some(option), false) = (of_bun, matches!(agent, Agent::Bun { .. })) {
                 return Err(format!("{option} needs --tools bun"));
             }
-            Ok(Chat::New { llm, model, agent })
+            if steps.is_some() && agent == Agent::Python {
+                return Err("--steps is for the static agent, not --agent python".into());
+            }
+            Ok(Chat::New {
+                llm,
+                model,
+                agent,
+                steps,
+            })
         }
         (Some(_), Some(_)) => Err("the model's name cannot be empty or hold spaces".into()),
         _ => Err(USAGE.into()),
@@ -3135,6 +3159,7 @@ mod tests {
                 llm: "http://127.0.0.1:8080".into(),
                 model: "qwen2.5".into(),
                 agent: Agent::Static,
+                steps: None,
             })
         );
         assert_eq!(
@@ -3143,6 +3168,7 @@ mod tests {
                 llm: "http://h:1".into(),
                 model: "m".into(),
                 agent: Agent::Python,
+                steps: None,
             })
         );
         assert_eq!(
@@ -3151,6 +3177,7 @@ mod tests {
                 llm: "http://h:1".into(),
                 model: "m".into(),
                 agent: Agent::Bare,
+                steps: None,
             })
         );
         let bun = |words: &str| match command(&format!("chat --llm http://h:1 --model m {words}")) {
@@ -3173,9 +3200,22 @@ mod tests {
             "--tools none --yes",
             "--tools-memory 64M",
             "--tools bun --tools-cpus 0",
+            "--steps",
+            "--steps 3",
+            "--steps 201",
+            "--steps many",
+            "--steps 8 --agent python",
         ] {
             assert!(parse_words(&format!("chat --llm http://h:1 --model m {words}")).is_err());
         }
+        for n in [4, 200] {
+            let words = format!("chat --llm http://h:1 --model m --steps {n}");
+            let Command::Chat(Chat::New { steps, .. }) = command(&words) else {
+                panic!("not a new chat");
+            };
+            assert_eq!(steps, Some(n));
+        }
+        assert!(parse_words("write s c --llm http://h:1 --model m --steps 8").is_err());
         assert!(parse_words("chat --llm http://h:1 --model m --agent static").is_ok());
         assert!(parse_words("chat --llm http://h:1 --model m --agent perl").is_err());
         assert!(parse_words("chat --llm http://h:1 --model m --agent").is_err());
