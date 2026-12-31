@@ -209,6 +209,8 @@ export function blocks(lines: Said[]): Block[] {
       parts.push({ correction: wrong ?? line.text, right, n: line.n });
       const before = all.findLast((b) => "answer" in b && b.answer !== answer);
       if (before && "answer" in before) before.answer.corrected ??= line.n;
+    } else if (line.kind === "explain") {
+      // The page has no place for it yet.
     } else if (line.kind === "reply") {
       answer.reply = line.text;
     } else if (line.kind === "text" && NOTICE.test(line.text)) {

@@ -6,14 +6,18 @@ Some answers are seen sooner than read: a comparison, a trend, how parts
 connect. The page of `rhizo web` draws text, code, tables and formulas. A chart
 that a model makes today comes as a drawing of characters, or as code for a
 library that the page does not have. The owner asks for visual resources in the
-answers, soon.
+answers, soon, and with a condition: a drawing is there because it is understood
+sooner than the words, never for its own sake, and its form follows what is to be
+explained, so not everything is a chart.
 
 ## What Changes
 
 - Charts from a small block of data in the answer: bars, lines, points.
-- Pictures that a task's own tools made, shown in the answer.
+- Figures for what is not a number: steps, options, before and after, a time line,
+  the parts of a thing.
 - Diagrams of boxes and arrows, from the part of Mermaid's language that models
   write most.
+- Pictures that a task's own tools made, shown in the answer.
 - Whatever is not understood is shown as the code it is.
 
 Not here: maps, 3D, animation, and pages that a model writes and the browser

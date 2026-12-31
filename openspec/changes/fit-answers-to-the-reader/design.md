@@ -39,7 +39,7 @@ written: nothing that was on the screen is taken away. If the rest ends at under
 200 characters it opens by itself, which only adds below.
 
 Otherwise the answer is whole, as today. So a model that ignores the instruction
-costs its reader nothing. What is folded says how much it is ("12 lines more"),
+costs its reader nothing. What is folded says how much it is ("12 lines more", and "with a drawing" if it has one),
 is found by the browser's search (in Chromium; others not tried), and is copied with the rest.
 
 ## D2. Three levels, in plain words
@@ -122,7 +122,7 @@ things they may want to know, offered below it, without getting in the way.
 
 - **The model writes them, at the end of the same answer**, as lines
   `[explain] How it got there`: no second request, so they cost what 20 to 40
-  tokens cost. The sentence of the quick level asks for them: two or three, of
+  tokens cost. The sentence of the quick level asks for them, on the page only (`--page`): two or three, of
   this answer and not general ones, and none if nothing is worth it.
 - The agent takes the lines that begin so at the end of an answer, 3 at most and
   60 characters each, and prints each as a line of its own kind. They go out of

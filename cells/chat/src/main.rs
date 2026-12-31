@@ -1,6 +1,6 @@
-//! `chat [--steps N] URL MODEL [no-tools|bun|python|design THERE|check THERE|write THERE]`:
+//! `chat [--page] [--steps N] URL MODEL [no-tools|bun|python|design THERE|check THERE|write THERE]`:
 //! the agent on its standard input and output, with `N` model requests at most
-//! for a message.
+//! for a message. With `--page` its answers have what `rhizo web` shows.
 //! It ends at the end of its input.
 
 #![forbid(unsafe_code)]
@@ -16,14 +16,18 @@ use std::process::ExitCode;
 fn usage() -> ExitCode {
     let _ = writeln!(
         io::stderr(),
-        "usage: chat [--steps N] URL MODEL [no-tools|bun|python|design THERE|check THERE|write THERE]"
+        "usage: chat [--page] [--steps N] URL MODEL [no-tools|bun|python|design THERE|check THERE|write THERE]"
     );
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (steps, args) = match &args[..] {
+    let (page, args) = match &args[..] {
+        [flag, rest @ ..] if flag == "--page" => (true, rest),
+        all => (false, all),
+    };
+    let (steps, args) = match args {
         [flag, n, rest @ ..] if flag == "--steps" => {
             (n.to_str().and_then(|n| n.parse().ok()).unwrap_or(0), rest)
         }
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
     }
     let _ = agent::run(
         model,
-        (name.as_bytes(), steps),
+        (name.as_bytes(), steps, page),
         tools,
         far,
         Skills::of(Path::new("/skills")),

@@ -14,6 +14,12 @@
   --color-accent: light-dark(#12795a, #4cc496);
   --color-on-accent: light-dark(#ffffff, #0b2018);
   --color-danger: light-dark(#b42318, #f58a80);
+  --color-chart-1: light-dark(#257de0, #338ced);
+  --color-chart-2: light-dark(#f47230, #e76624);
+  --color-chart-3: light-dark(#00b894, #00a888);
+  --color-chart-4: light-dark(#f2a600, #d28e05);
+  --color-chart-5: light-dark(#ee7fac, #e24d8b);
+  --color-chart-6: light-dark(#008a17, #0aac23);
   --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
 }
 
