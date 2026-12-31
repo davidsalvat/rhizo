@@ -39,6 +39,14 @@ fn written(fields: &Value) -> String {
         .map(|a| quoted(a.as_str().unwrap_or_default()))
         .collect();
     out += &format!("args = [{}]\n", args.join(", "));
+    if fields["model"].is_object() {
+        let (name, server) = (
+            text(&fields["model"]["name"]),
+            text(&fields["model"]["server"]),
+        );
+        let (name, server) = (quoted(&name), quoted(&server));
+        out += &format!("[model]\nname = {name}\nserver = {server}\n");
+    }
     for file in list(&fields["files"]) {
         let (from, at) = (quoted(&text(&file["from"])), quoted(&text(&file["at"])));
         out += &format!("[[file]]\nfrom = {from}\nat = {at}\n");
@@ -76,7 +84,7 @@ const RULES: &[&str] = &[
     "each-memory",
     "each-cpus",
 ];
-const LISTS: &[&str] = &["programs", "images", "skills"];
+const LISTS: &[&str] = &["programs", "images", "skills", "models"];
 
 /// The rules in `asked`: those kept of a group it names, or those of the form.
 fn rules(dir: &Dir, asked: &Value) -> Result<Rules, String> {
@@ -228,14 +236,16 @@ pub fn proposal(dir: &Dir, python: bool, written: &str) -> (Value, Option<String
     (sheet, why)
 }
 
-/// What the form offers.
-pub fn choices(dir: &Dir) -> Value {
+/// What the form offers; `agent` is the server and the name of the model that
+/// new tasks have.
+pub fn choices(dir: &Dir, agent: Option<(&str, &str)>) -> Value {
     let skills = Skill::all()
         .map(|s| json!({ "name": s.name, "description": s.description, "asks": s.asks() }));
     json!({
         "images": image::pulled(dir),
         "skills": skills.collect::<Vec<_>>(),
         "groups": group::names(dir),
+        "models": agent.iter().map(|(at, name)| json!({ "name": name, "server": at })).collect::<Vec<_>>(),
     })
 }
 
@@ -269,6 +279,15 @@ pub fn card(dir: &Dir, asked: &Value) -> Result<Value, String> {
 }
 
 impl Work {
+    pub(super) fn choices(&self) -> Value {
+        // One way to write a server, which rules compare.
+        let agent = self.agent.as_ref();
+        choices(
+            &self.dir,
+            agent.map(|(llm, model, _)| (llm.trim_end_matches('/'), &model[..])),
+        )
+    }
+
     /// A task for what `text` says: its agent asks and proposes, and makes
     /// nothing.
     pub(super) fn design(self: &Arc<Self>, asked: &Value) -> Result<Value, String> {
@@ -413,10 +432,16 @@ impl Work {
     fn made(self: &Arc<Self>, it: Proposal) -> Result<u32, String> {
         let name = it.sheet.sheet.name.clone();
         let approved = it.approve(&self.dir)?;
-        let id = self.board.with(|t| t.make(&name, Instant::now()))?;
+        let id = self
+            .board
+            .with(|t| t.make(&name, approved.talks(), Instant::now()))?;
         self.listen(id, move |work, client| {
             let cell = approved.make(&work.dir)?;
-            match (work.board).with(|t| t.is_made(id, cell, Instant::now())) {
+            let there = (work.board).with(|t| match approved.talks() {
+                true => t.started(id, cell, true, Instant::now()),
+                false => t.is_made(id, cell, Instant::now()),
+            });
+            match there {
                 true => client.send(&Request::Output(cell)).map(drop),
                 // Its task was deleted meanwhile.
                 false => client.call(&Request::Kill(cell)).map(drop),

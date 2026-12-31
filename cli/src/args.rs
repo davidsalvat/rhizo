@@ -595,6 +595,8 @@ pub struct Run {
     pub publish: crate::publish::Publish,
     /// The saved image it is of, instead of a template (`add-images`).
     pub image: Option<crate::image::run::Image>,
+    /// Whether it may be written to: an agent from a sheet.
+    pub input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

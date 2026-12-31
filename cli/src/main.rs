@@ -168,7 +168,13 @@ fn main() -> ExitCode {
                 code,
                 check,
             } => match sheet::approved(&dir, &file, group.as_deref(), code.as_deref(), check)? {
-                Some(cell) => cell.make(&dir).map(drop),
+                Some(cell) => {
+                    let id = cell.make(&dir)?;
+                    if cell.talks() {
+                        println!("talk to it: `rhizo chat {id}`");
+                    }
+                    Ok(())
+                }
                 None => Ok(()),
             },
             Command::GroupStart { file, code, check } => {
@@ -802,6 +808,7 @@ fn template(run: &args::Run) -> Result<Run, String> {
             .collect(),
         envp: run.env.iter().map(|e| e.clone().into_bytes()).collect(),
         files: files(run)?,
+        input: run.input,
         modules: match &run.modules {
             None => None,
             Some(path) => {

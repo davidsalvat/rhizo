@@ -378,7 +378,7 @@ impl Work {
                     (Some("say" | "start" | "delete" | "answer" | "wake"), None) => {
                         return Reply::status(404);
                     }
-                    (Some("choices"), _) => Ok(maker::choices(&self.dir)),
+                    (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
                     (Some("groups"), _) => maker::groups(&self.dir),
@@ -477,6 +477,9 @@ impl Work {
     }
 
     fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
+        if self.board.with(|t| t.is_suspended(id)) {
+            self.wake(id)?;
+        }
         let (n, then) = self.board.with(|t| t.say(id, text, Instant::now()))?;
         match then {
             Then::Wait => {}
