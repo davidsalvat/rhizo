@@ -1470,9 +1470,6 @@ pub mod tests {
             let words: Vec<String> = std::env::args().skip(1).collect();
             match &words[..] {
                 [command, given @ ..] if command == COMMAND => child::main(given),
-                [command, given @ ..] if command == crate::gate::COMMAND => {
-                    crate::gate::serve(given)
-                }
                 [command, args @ ..] if command == crate::confine::tests::COMMAND => {
                     crate::confine::tests::run(args)
                 }

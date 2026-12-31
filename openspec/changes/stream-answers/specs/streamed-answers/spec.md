@@ -52,8 +52,8 @@ until the turn's answer, and SHALL NOT send it afterwards.
 
 ### Requirement: An answer without end
 The thinking, the text and the calls of an answer SHALL have a bound together, at
-the gate and in the agent. Thinking SHALL be dropped from a task before anything
-that was said, the oldest first.
+the gate and in the agent. Thinking of answers that ended SHALL be dropped from a
+task before anything that was said.
 
 #### Scenario: A model that repeats itself
 - **WHEN** a model sends words without end

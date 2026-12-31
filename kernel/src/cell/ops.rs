@@ -285,15 +285,6 @@ impl Host {
         self.with_live(id, |live| live.frames.heap())
     }
 
-    /// Of the frames counted for suspended cell `id`, those for the note of
-    /// what its files did not count, and what its limit sets aside besides.
-    #[cfg(feature = "ktest")]
-    pub fn noted_and_aside(&self, id: u32) -> Option<(u64, u64)> {
-        let s = self.suspended.iter().find(|s| s.id == id)?;
-        let without = (s.heap - s.note()).div_ceil(FRAME_SIZE);
-        Some((s.heap.div_ceil(FRAME_SIZE) - without, self.aside(id)))
-    }
-
     /// What is set aside for the file blocks live cell `id` shares: which
     /// pot, and the frames in it.
     #[cfg(feature = "ktest")]

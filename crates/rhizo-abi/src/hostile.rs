@@ -7,7 +7,7 @@
 
 use super::*;
 use proptest::prelude::*;
-use rhizo_cell::testing::{CountingFrames, LOCKED};
+use rhizo_cell::testing::CountingFrames;
 use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
 use rhizo_mm::paging::{Aarch64, PageSize, X86_64};
 
@@ -42,7 +42,6 @@ impl Services for Quiet {
         out.fill(0x5a);
     }
     fn can_store(&mut self, bytes: u64, _holds: u64) -> bool {
-        assert!(!LOCKED.get(), "room asked for under a lock");
         let ok = bytes <= self.room;
         if ok {
             self.room -= bytes;
@@ -50,7 +49,6 @@ impl Services for Quiet {
         ok
     }
     fn set_aside(&mut self, bytes: u64, _: u64, _: u64, _: u64) -> bool {
-        assert!(!LOCKED.get(), "room asked for under a lock");
         bytes <= self.room
     }
     fn release(&mut self) {}
@@ -93,41 +91,6 @@ std::thread_local! {
     static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
-std::thread_local! {
-    /// While this thread has a crew's lock, the file blocks it allocated and
-    /// freed.
-    static HELD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-/// The system allocator, which counts file blocks in [`HELD`].
-struct Counting;
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
-
-fn count_block(layout: std::alloc::Layout) {
-    if (layout.size(), layout.align()) == (rhizo_fs::BLOCK, 1)
-        && let Ok(Some(blocks)) = HELD.try_with(std::cell::Cell::get)
-    {
-        HELD.set(Some(blocks + 1));
-    }
-}
-
-// SAFETY: every call goes to the system allocator unchanged; counting
-// allocates nothing.
-unsafe impl std::alloc::GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        count_block(layout);
-        // SAFETY: the caller's contract is the system allocator's.
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        count_block(layout);
-        // SAFETY: `ptr` came from `alloc` above, with this layout.
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
-    }
-}
-
 impl rhizo_fs::CrewLock for Crew {
     fn with<R>(&self, f: impl FnOnce(&mut rhizo_fs::Crew) -> R) -> R {
         let other = BETWEEN.take();
@@ -135,14 +98,7 @@ impl rhizo_fs::CrewLock for Crew {
             other();
             BETWEEN.set(Some(other));
         }
-        let mut crew = self.0.try_lock().expect("one piece at a time");
-        HELD.set(Some(0));
-        LOCKED.set(true);
-        let done = f(&mut crew);
-        LOCKED.set(false);
-        let blocks = HELD.replace(None);
-        assert_eq!(blocks, Some(0), "file blocks allocated or freed in a piece");
-        done
+        f(&mut self.0.try_lock().expect("one piece at a time"))
     }
 
     fn into_inner(self) -> rhizo_fs::Crew {
@@ -773,13 +729,11 @@ impl Other {
     /// Runs `op` as `Context::copying` does and counts what it changed.
     fn run<R>(&mut self, mut op: impl FnMut(&mut rhizo_fs::Tables) -> rhizo_fs::Result<R>) {
         let was = self.process.sums();
-        self.process.spare(2);
         while let Err(rhizo_fs::Error::NoMemory) = self.process.on(&mut op) {
             let copies = self.process.look(|t| t.copies());
             let (counted, _) = copies.paid(u64::MAX);
             let others = self.process.on(|t| t.grant());
             self.process.lend(counted - copies.names);
-            self.process.spare(2);
             let done = self.process.on(&mut op);
             self.process.on(|t| t.end_grant());
             let back = self.process.end_lend() + others;
@@ -813,119 +767,6 @@ impl Other {
             6 => self.run(|t| t.write(3, &[what; 300], Some(u64::from(what) << 6))),
             _ => self.run(|t| t.truncate(3, u64::from(what) << 6)),
         }
-    }
-}
-
-/// A process of a crew whose files are `/f`, with two blocks, and another
-/// that does `change` as the lock is free for the `at`th time.
-fn beside(
-    at: usize,
-    mut change: impl FnMut(&mut Other) + 'static,
-) -> (Machine<X86_64>, std::rc::Rc<std::cell::RefCell<Other>>) {
-    let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
-    m.becomes_a_crew();
-    let process = m.process.as_mut().unwrap().fork(2).unwrap();
-    let other = std::rc::Rc::new(std::cell::RefCell::new(Other {
-        process,
-        counted: 0,
-    }));
-    let (second, mut left) = (other.clone(), at);
-    BETWEEN.set(Some(Box::new(move || {
-        if left == 0 {
-            change(&mut second.borrow_mut());
-        }
-        left = left.wrapping_sub(1);
-    })));
-    (m, other)
-}
-
-/// Another process cuts the file between any two pieces of a write to a
-/// block it had: the write adds none that was not counted.
-#[test]
-fn a_write_adds_what_it_asked_for() {
-    for at in 0..8 {
-        let (mut m, other) = beside(at, |other| other.run(|t| t.truncate(3, 0)));
-        m.frames.kernel = 1 << 20;
-        m.frames.kernel_limit = m.frames.kernel;
-        let (_, wrote) = m.call(18, [FILE_FD, DATA, 100, 0, 0, 0]); // pwrite64
-        BETWEEN.set(None);
-        let blocks = m.process.as_mut().unwrap().look(|t| t.blocks());
-        assert!(
-            blocks == 0 || (wrote, blocks) == (100, 2),
-            "{at}: {wrote} with {blocks} blocks"
-        );
-        drop(other);
-    }
-}
-
-/// Another process maps the file between any two pieces of a cut within a
-/// block: the block is copied only if there was room for that.
-#[test]
-fn a_cut_copies_what_it_asked_for() {
-    for at in 0..6 {
-        let page = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let held = page.clone();
-        let (mut m, other) = beside(at, move |other| {
-            let (ino, _) = other.process.look(|t| t.file(3)).unwrap();
-            *held.borrow_mut() = Some(other.process.look(|t| t.page(ino, 0)).unwrap());
-        });
-        m.services.room = 0;
-        let before = m.process.as_mut().unwrap().copied();
-        let (_, cut) = m.call(77, [FILE_FD, 100, 0, 0, 0, 0]); // ftruncate
-        BETWEEN.set(None);
-        let copied = m.process.as_mut().unwrap().copied() - before;
-        assert!(
-            copied == 0 && (cut == 0 || cut == -28),
-            "{at}: {cut}, {copied} copied"
-        );
-        drop((page, other));
-    }
-}
-
-/// A socket that another process binds first refuses the name made for it:
-/// the name goes, and what was counted for it. Another file that a process
-/// put there meanwhile stays.
-#[test]
-fn a_name_its_socket_refuses_goes() {
-    for at in [0, 1, 2, 100] {
-        let there = std::rc::Rc::new(std::cell::Cell::new(false));
-        let put = there.clone();
-        let (mut m, other) = beside(at, move |other| {
-            let moved = |t: &mut rhizo_fs::Tables| t.rename(None, b"/n", None, b"/moved");
-            let _ = other.process.on(moved);
-            other.process.on(|t| t.mkdir(None, b"/n")).unwrap();
-            put.set(true);
-        });
-        let h = m
-            .net
-            .socket(rhizo_net::Family::Unix, rhizo_net::Type::Stream);
-        let h = h.unwrap();
-        let name = m.net.new_name();
-        let path = b"/first".to_vec();
-        m.net
-            .bind(h, &rhizo_net::Addr::Unix { name, path })
-            .unwrap();
-        m.frames.kernel = 1 << 20;
-        let mut process = m.process.take().unwrap();
-        let mut cx: Context<_, _, _, _, (_, _, _, _, _)> = Context {
-            pt: PageTable::<X86_64>::from_root(m.cell.root),
-            mem: &mut m.mem,
-            tlb: &mut m.tlb,
-            frames: &mut m.frames,
-            services: &mut m.services,
-            fs: &mut process,
-            net: &mut m.net,
-            deadline: None,
-            pager: &mut m.pager,
-            pages: &mut m.pages,
-        };
-        let refused = sockets::bind_path(&mut cx, h, b"/n");
-        BETWEEN.set(None);
-        assert_eq!(refused, Err(if at == 0 { -98 } else { -22 }), "{at}");
-        let stays = process.look(|t| t.lstat(None, b"/n")).is_ok();
-        assert_eq!(stays, there.get(), "{at}");
-        assert!(there.get() || m.frames.kernel == 1 << 20, "{at}");
-        drop(other);
     }
 }
 

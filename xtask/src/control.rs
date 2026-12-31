@@ -24,7 +24,6 @@ mod ports;
 mod records;
 mod restart;
 mod scoped;
-mod sheets;
 mod timing;
 mod transfer;
 mod usage;
@@ -554,10 +553,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         reports("after `rhizo up`")?;
         images::check(&files, (rhizo, &state), &rhizo_run)
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
-        sheets::check(&files, &ok, &rhizo_run)
-            .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
-        sheets::groups(&files, &ok, &rhizo_run)
-            .map_err(|e| fail(&e, "a group within its totals and its rules"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");
@@ -2023,14 +2018,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         let before = cells(ok(&["ps"])?);
         web::a_page_without_tools(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a page without tools"))?;
-        web::words_come_as_they_are_sent(rhizo, &state, &llm)
-            .and_then(|()| chat::words_come_as_they_are_sent(rhizo, &state, &llm))
-            .map_err(|e| fail(&e, "the first words before the last is sent"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;
             }
         }
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
         web::a_page_makes_a_cell(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell made on the page"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
@@ -2039,6 +2032,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a group on the page"))?;
         web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a page in a full VM"))?;
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;
@@ -2624,17 +2619,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .filter(|l| !l.starts_with("[rhizo]") && !l.starts_with("> /"))
                 .map(|l| format!("{l}\n"))
                 .collect();
-            // The static agent shows the words around a call that is written
-            // in them, as they came before it was one (design D2 of
-            // `stream-answers`); `agent_chat.py`, whose transcript it is, does
-            // not.
-            let call = "  [tool] run_python\n      6 * 7\n";
-            let text = r#"Sure {"name": "run_python", "arguments": {"code": "6 * 7"}}"#;
-            let recorded = expected::CHAT_TRANSCRIPT.replace(call, &format!("{text}\n{call}"));
             must(
-                transcript == recorded,
+                transcript == expected::CHAT_TRANSCRIPT,
                 "the chat prints the recorded transcript",
-                &recorded,
+                expected::CHAT_TRANSCRIPT,
             )?;
             must(
                 log.borrow().matches("chat| [rhizo] model ").count()
@@ -2929,25 +2917,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
     // and so do the answers to `run --image` (design D5 of `add-images`),
-    // the rules of groups, which start a group again (design D5 of
-    // `add-cell-creator`), the lockfiles `module request` took (design D5), and the
+    // the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built.
     let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &[
-            "audit",
-            "console.log",
-            "groups",
-            "images",
-            "proxy",
-            "requests",
-        ][..],
-        false => &["audit", "console.log", "groups", "images", "requests"][..],
+        true => &["audit", "console.log", "images", "proxy", "requests"][..],
+        false => &["audit", "console.log", "images", "requests"][..],
     };
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the groups' rules, the answers, the lockfiles taken and the proxy's cache, \
+            "`rhizo down` leaves only the logs, the answers, the lockfiles taken and the proxy's cache, \
              not {left:?}"
         ),
         &format!("{kept:?}"),

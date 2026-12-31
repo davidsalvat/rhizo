@@ -52,10 +52,7 @@ pub(crate) fn maps<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
         return Err(-ENOMEM);
     }
     let opened = match text(cx, cell) {
-        Some(text) => {
-            cx.fs.spare(text.0.len().div_ceil(rhizo_fs::BLOCK));
-            cx.fs.on(|t| t.open_data(&text.0, (flags & O_PATH) as u32))
-        }
+        Some(text) => cx.fs.on(|t| t.open_data(&text.0, (flags & O_PATH) as u32)),
         None => Err(Error::NoMemory),
     };
     cx.settle(most, before);

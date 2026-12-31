@@ -4,8 +4,7 @@
 //! everything a stranger can make it hold is bounded.
 
 mod door;
-pub(crate) mod http;
-mod maker;
+mod http;
 mod tasks;
 
 use crate::chat::session::Session;
@@ -16,14 +15,13 @@ use crate::state::Dir;
 use crate::{args, screen};
 use door::{Door, Visit};
 use http::{Head, Reply, body};
-use rhizo_control::{Error, Request};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tasks::{Give, Tasks, Then};
+use tasks::{Give, Tasks};
 use xtask::vmm::Vmm;
 
 /// How long a request may take to come, and each part of its reply to go.
@@ -344,8 +342,6 @@ struct Work {
     agent: Option<(String, String, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
-    /// Whether the VM has Python, once a designer was told.
-    python: OnceLock<bool>,
 }
 
 impl Work {
@@ -356,8 +352,8 @@ impl Work {
             Asked::Task(query) => {
                 let id = query.strip_prefix("id=").and_then(|id| id.parse().ok());
                 let tasks = lock(&self.board.tasks);
-                return match id.and_then(|id| tasks.conversation(id)) {
-                    Some(said) => json_reply(200, said),
+                return match id.filter(|&id| tasks.has(id)) {
+                    Some(id) => json_reply(200, tasks.conversation(id)),
                     None => Reply::status(404),
                 };
             }
@@ -365,9 +361,9 @@ impl Work {
             Asked::Do(command) => {
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
-                let task = task.filter(|&id| lock(&self.board.tasks).has(id));
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
                     (Some("design"), _) => self.design(command),
                     (Some("say"), Some(id)) => self.say(id, text),
                     (Some("start"), Some(id)) => self.start_again(id),
@@ -383,6 +379,12 @@ impl Work {
                     (Some("rules"), _) => maker::rules_card(&self.dir, command),
                     (Some("start-group"), _) => maker::start_group(&self.dir, command),
                     (Some("stop-group"), _) => maker::stop_group(&self.dir, command),
+=======
+                    (Some("say"), Some(id)) if lock(&self.board.tasks).has(id) => {
+                        self.say(id, text)
+                    }
+                    (Some("say"), _) => return Reply::status(404),
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
                     _ => return Reply::status(400),
                 }
             }
@@ -393,20 +395,24 @@ impl Work {
         }
     }
 
-    fn has_model(&self) -> Result<(), String> {
-        match self.agent {
-            Some(_) => Ok(()),
-            None => Err("started with no model: `rhizo web --llm URL --model NAME`".into()),
-        }
-    }
-
     fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
-        self.has_model()?;
+        let Some((llm, model, agent)) = self.agent.clone() else {
+            return Err("started with no model: `rhizo web --llm URL --model NAME`".into());
+        };
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
-        self.start(id);
+        self.listen(id, move |work, client| {
+            let one = lock(&work.starting);
+            let (cell, agent) = Session::new(client).start(&llm, &model, agent, screen::say)?;
+            drop(one);
+            let bare = agent == args::Agent::Bare;
+            work.board
+                .with(|t| t.started(id, cell, bare, Instant::now()));
+            Ok(())
+        });
         Ok(json!({ "task": id }))
     }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
     /// Starts an agent for task `id`, which waits for one.
     fn start(self: &Arc<Self>, id: u32) {
         let Some((llm, model, agent)) = self.agent.clone() else {
@@ -469,6 +475,12 @@ impl Work {
             Then::Wait => {}
             Then::Give(give) => self.give(give),
             Then::Start => self.start(id),
+=======
+    fn say(&self, id: u32, text: &str) -> Result<Value, String> {
+        let (n, give) = self.board.with(|t| t.say(id, text, Instant::now()))?;
+        if let Some(give) = give {
+            self.give(give);
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
         }
         Ok(json!({ "n": n }))
     }
@@ -479,7 +491,7 @@ impl Work {
     fn give(&self, give: Give) {
         let mut next = Some(give);
         while let Some(give) = next {
-            let input = Request::Input {
+            let input = rhizo_control::Request::Input {
                 cell: give.cell,
                 // The agent reads a message up to its first newline.
                 data: format!("{}\n", give.text.replace('\n', "\r")).into_bytes(),
@@ -507,7 +519,6 @@ impl Work {
                 let (_, message) = client.next()?;
                 let ended = matches!(message, rhizo_control::Message::Ended { .. });
                 let give = (work.board).with(|t| t.hear(id, message, Instant::now()));
-                work.look(id);
                 if ended {
                     return Ok(());
                 }
@@ -545,7 +556,6 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
-        python: OnceLock::new(),
     };
     let mut joined = None;
     match web.chat {

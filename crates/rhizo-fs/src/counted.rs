@@ -40,27 +40,6 @@ impl Content {
     pub(crate) fn account(&self) -> Account {
         self.account
     }
-
-    /// Becomes what `other` is, in the memory it has.
-    pub(crate) fn copy_from(&mut self, other: &Self) {
-        *self.data = *other.data;
-        self.account = other.account;
-    }
-}
-
-impl Changing {
-    /// A block of zeros that `account` counts.
-    #[inline]
-    pub(crate) fn fresh(&mut self, account: Account) -> Shared {
-        match self.spare.take() {
-            Some(mut spare) => {
-                let content = Arc::get_mut(&mut spare).expect("held by nobody else");
-                content.account = account;
-                spare
-            }
-            None => Content::new([0; BLOCK], account),
-        }
-    }
 }
 
 impl core::ops::Deref for Content {
@@ -98,11 +77,13 @@ impl core::ops::AddAssign for Sum {
 }
 
 /// `block` to change, from now on counted by `account`, which did not: a copy
-/// if others hold it.
-pub(crate) fn take_over(block: &mut Shared, account: Account, changing: &mut Changing) {
-    to_change(block, changing);
+/// if others hold it. Returns whether it is one others still did then.
+pub(crate) fn take_over(block: &mut Shared, account: Account) -> bool {
+    let mut copied = 0;
+    to_change(block, &mut copied);
     // Nobody else has it now.
     Arc::make_mut(block).account = account;
+    copied > 0
 }
 
 impl Tables {
@@ -147,10 +128,6 @@ impl Tables {
     #[inline(always)]
     pub(crate) fn blocks_charged(&self) -> u64 {
         self.used * BLOCK as u64 + (self.used + self.holes) * SLOT_COST
-    }
-
-    fn held_blocks(&self) -> u64 {
-        self.used + self.apart
     }
 
     /// [`charged`](Self::charged) and the blocks and holes others count.
@@ -201,35 +178,21 @@ impl Fs {
         all - blocks - volumes.sum::<u64>()
     }
 
-    /// The blocks [`uncounted_data`](Self::uncounted_data) notes at most;
-    /// `None` if the cell counts all it has, and there is nothing to note.
-    #[inline]
-    pub fn blocks_to_note(&self) -> Option<u64> {
+    /// What the cell has not counted, for its files once decoded; `None` if
+    /// it counts all it has.
+    pub fn uncounted_data(&self) -> Option<Box<Uncounted>> {
         let t = &self.tables;
         let (blocks, holes) = match self.counts() {
             true => (t.apart, t.gaps),
             false => (t.apart + t.used, t.gaps + t.holes),
         };
-        // What its volumes have not counted, only the look at each block says.
-        let volumes = t.owned_volumes(Tables::held_blocks);
-        match blocks + holes + volumes {
-            0 => None,
-            _ => Some(t.held_blocks() + volumes),
+        // Its volumes are asked only by the look at each block.
+        if blocks + holes == 0 && t.views.is_none() {
+            return None;
         }
-    }
-
-    /// What the cell has not counted of `most` blocks, for its files once
-    /// decoded. Takes [`Uncounted::room`] once: a volume others wrote to since
-    /// they were looked at may have more, which are not noted.
-    pub fn uncounted_data(&self, most: u64) -> Box<Uncounted> {
-        let t = &self.tables;
-        let holes = t.gaps + if self.counts() { 0 } else { t.holes };
-        let (mut blocks, mut n) = (Vec::with_capacity(most.div_ceil(64) as usize), 0);
+        let (mut blocks, mut n) = (Vec::new(), 0);
         t.encoded_files(&mut |file, account| {
             for block in file.blocks.iter().flatten() {
-                if n as u64 == most {
-                    return;
-                }
                 if n % 64 == 0 {
                     blocks.push(0);
                 }
@@ -238,7 +201,7 @@ impl Fs {
                 n += 1;
             }
         });
-        Box::new(Uncounted { blocks, holes })
+        Some(Box::new(Uncounted { blocks, holes }))
     }
 
     /// Files just decoded do not count what `uncounted` says, as before they
@@ -285,16 +248,4 @@ pub struct Uncounted {
     /// A bit for each block, in the order of the encoding.
     blocks: Vec<u64>,
     holes: u64,
-}
-
-impl Uncounted {
-    /// The bytes a note of `most` blocks takes.
-    pub fn room(most: u64) -> u64 {
-        most.div_ceil(64) * 8 + size_of::<Self>() as u64
-    }
-
-    /// The bytes this one takes.
-    pub fn bytes(&self) -> u64 {
-        Self::room(self.blocks.capacity() as u64 * 64)
-    }
 }

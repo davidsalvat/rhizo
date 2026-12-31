@@ -31,8 +31,7 @@ const log = page.getByRole("log");
 const show = async (task: string) => {
   await page.getByRole("navigation").getByRole("button", { name: task }).click();
   await log.getByText("the last line").waitFor();
-  for (const line of await log.locator("summary").all()) await line.click();
-  await log.getByText("the last thought").waitFor();
+  await log.locator("summary").click();
 };
 
 await page.goto(link);

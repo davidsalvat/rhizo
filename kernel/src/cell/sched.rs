@@ -609,13 +609,17 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
     // The cell back, and whether it is filed (else requeued).
     let (ended, back) = match how {
         Back::End(ending) => {
-            shared.with(|s| {
+            let others = shared.with(|s| {
                 s.nudged.remove(&live.cell.id);
                 // Its last slice, without its teardown (design D3 of
                 // `charge-gangs`).
                 charge_if_shared(s, cpu, live.cell.id);
                 s.sched.uncount(live.cell.id);
+                s.idle & !(1 << cpu)
             });
+            if others != 0 {
+                pass_on_woken(shared, cpu);
+            }
             (Some(end(live, ending)), None)
         }
         Back::Requeue => {
@@ -670,6 +674,24 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
     });
     wake_cpus(wake);
+}
+
+/// Wakes the cells the one that ends on `cpu` woke, and another CPU, if it
+/// idles, for what is runnable: they do not wait for its memory to be free
+/// (change `wake-before-freeing`). Out of line and in a hold of its own, so
+/// that putting back any other cell carries nothing of it.
+#[cold]
+#[inline(never)]
+fn pass_on_woken(shared: &Global<Shared>, cpu: usize) {
+    wake_cpus(shared.with(|s| {
+        let others = s.idle & !(1 << cpu);
+        wake_woken(s, cpu, now_ns);
+        match s.sched.sets() {
+            Some(_) => s.sched.wanting(others.into(), None) as u32,
+            None if others != 0 && s.sched.runnable() > 0 => others & others.wrapping_neg(),
+            None => 0,
+        }
+    }));
 }
 
 /// Puts back `live`, refused its tables on `cpu`: as it was, or to the host
@@ -805,6 +827,8 @@ fn ready_now() -> Ready {
 /// it. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
 pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
+    #[cfg(feature = "ktest")]
+    super::budgets::drag(live.cell.id);
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;

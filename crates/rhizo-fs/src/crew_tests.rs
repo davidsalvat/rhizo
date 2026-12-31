@@ -29,19 +29,6 @@ fn lead(fs: Fs) -> Member {
     Process::first(fs, Mutex::new)
 }
 
-/// What a call lets go of is released before it ends, by its process: no
-/// other finds it.
-#[test]
-fn a_process_releases_what_it_let_go_of() {
-    let mut first = lead(Fs::new());
-    let s = first.on(|t| t.socket_fd(7, false, false)).unwrap();
-    let mut second = fork(&mut first);
-    first.on(|t| t.close(s)).unwrap();
-    second.on(|t| t.close(s)).unwrap();
-    assert!(!first.look(|t| t.has_released()));
-    assert_eq!(second.on(|t| t.take_released()), [7]);
-}
-
 /// A child, with a number no other has.
 fn fork(p: &mut Member) -> Member {
     static NEXT: AtomicU32 = AtomicU32::new(2);
@@ -892,41 +879,4 @@ fn each_counts_the_blocks_it_copies() {
         .unwrap();
     let after = [&mut a, &mut b].map(|p| p.copied());
     assert_eq!(after, [before[0], before[1] + 1]);
-}
-
-/// The crew of a copy counts a block its source counts once a process writes
-/// it or cuts it short, whether with a block set aside for it or not, and
-/// what it lets go of is nothing it counted.
-#[test]
-fn a_crew_counts_the_blocks_it_takes_over() {
-    let mut source = Fs::new();
-    let fd = source.open(None, b"/f", CREATE, 1).unwrap();
-    for _ in 0..4 {
-        source.write(fd, &[1; BLOCK], None).unwrap();
-    }
-    let mut fs = source.clone();
-    fs.own();
-    let mut a = lead(fs);
-    let mut b = fork(&mut a);
-    let write = |fs: &mut Tables, at: usize| {
-        fs.set_offset(fd, (at * BLOCK) as u64)?;
-        fs.write(fd, b"x", None)
-    };
-    let short = 3 * BLOCK as u64 - 1;
-    // A process's say only what changed.
-    let sums = |p: &mut Member| (p.sums().charged, p.sums().kept, p.copied());
-    let before = [&mut a, &mut b].map(sums);
-    a.spare(1);
-    a.on(|fs| fs.unasked(|fs| write(fs, 0))).unwrap();
-    b.on(|fs| fs.unasked(|fs| write(fs, 1))).unwrap();
-    b.spare(1);
-    b.on(|fs| fs.unasked(|fs| fs.truncate(fd, short))).unwrap();
-    a.on(|fs| fs.unasked(|fs| write(fs, 0))).unwrap(); // its own by now
-
-    let [mut of_a, mut of_b] = before;
-    (of_a.0, of_b.0) = (of_a.0 + BLOCK_COST, of_b.0 + 2 * BLOCK_COST);
-    assert_eq!([&mut a, &mut b].map(sums), [of_a, of_b]);
-    assert_eq!(a.on(|fs| fs.blocks()), 3);
-    let old = tests::read_all(&mut source, b"/f");
-    assert_eq!(old, Ok(vec![1; 4 * BLOCK]), "the source's is as it was");
 }

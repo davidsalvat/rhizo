@@ -3,7 +3,6 @@
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright";
-import type { Said } from "../src/server.ts";
 import { Pretend, recording } from "./serve.ts";
 
 let browser: Browser;
@@ -56,10 +55,8 @@ test("a conversation shows what was said and done", async () => {
   await log(page).getByText("Ten of ten pass.").waitFor();
   const step = log(page).getByText("wrote 61 bytes");
   expect(await step.isVisible()).toBe(false);
-  await log(page).getByText("1 step").click();
+  await log(page).getByText("Worked 3.5 s · 1 step").click();
   await step.waitFor();
-  await log(page).getByText("Worked 3.5 s").click();
-  await log(page).getByText("model 2 ms · rhizo 3.5 s").waitFor();
   await log(page).getByText("Not sent: not running: the cell is suspended.").waitFor();
   await log(page).getByRole("button", { name: "Send again" }).click();
   await log(page).getByText("This is a pretend answer").waitFor();
@@ -164,79 +161,6 @@ test("what is written while a task fails to begin stays in the box", async () =>
     .toBe("And the tests\nAnd the build\nThen the code");
 });
 
-test("thinking opens while it comes, and stays open", async () => {
-  await using at = await open("conversation");
-  const { page, pretend } = at;
-  await row(page, "The checkout test").click();
-  await log(page).getByText("Ten of ten pass.").waitFor();
-  pretend.slow = 60_000;
-  await send(page, "How long?");
-  await log(page).getByText("How long?").waitFor();
-  const says = (n: number, kind: Said["kind"], text: string, at_ms?: number) =>
-    pretend.tell({ said: { task: 1, n: 1000 + n, kind, text, at_ms } });
-  const more = (n: number, at: number, text: string) =>
-    pretend.tell({ more: { task: 1, n: 1000 + n, at, text } });
-  says(1, "thought", "The user", 0);
-  const thinking = log(page).getByText(/^Thinking \d+ s$/);
-  await thinking.waitFor();
-  expect(await log(page).getByText("The user").count()).toBe(0);
-  await thinking.click();
-  await log(page).getByText("The user").waitFor();
-  await log(page).getByText("It may be wrong, and it is not the answer.").waitFor();
-  // What it holds is text, whatever it looks like.
-  more(1, 8, " asks **how** <b>long</b>.");
-  await log(page).getByText("The user asks **how** <b>long</b>.").waitFor();
-  says(2, "text", "It takes **ten", 12_300);
-  await log(page).getByText("Thought for 12.3 s").waitFor();
-  await log(page).getByText("It takes **ten").waitFor();
-  more(2, 14, " minutes**.");
-  await log(page).getByText("ten minutes", { exact: true }).waitFor();
-  expect(await log(page).getByText("The user asks").isVisible()).toBe(true);
-  // The agent goes on in the order it says.
-  says(3, "tool", "list_dir");
-  says(4, "thought", "Done.", 13_000);
-  says(5, "text", "[agent] the model failed: the answer was cut", 14_000);
-  says(6, "turn", "");
-  await log(page).getByText("the answer was cut").waitFor();
-  const order = ["Thought for 12.3 s", "It takes", "1 step", "Thought for 1.0 s", "was cut"];
-  const text = await log(page).innerText();
-  const found = order.map((t) => text.lastIndexOf(t));
-  expect(found).toEqual(found.toSorted((a, b) => a - b));
-  expect(found).not.toContain(-1);
-});
-
-test("who reads above stays there while an answer comes", async () => {
-  await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
-  const { page, pretend } = at;
-  await row(page, "The checkout test").click();
-  await log(page).getByText("Ten of ten pass.").waitFor();
-  const lines = (from: number, n: number) =>
-    Array.from({ length: n }, (_, i) => `- line ${from + i}\n`).join("");
-  let text = lines(0, 40);
-  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
-  const last = (n: number) => log(page).getByText(`line ${n}`, { exact: true });
-  await last(39).waitFor();
-  const grow = (n: number) => {
-    const add = lines(n, 20);
-    pretend.tell({ more: { task: 1, n: 1001, at: text.length, text: add } });
-    text += add;
-  };
-  const inView = (n: number) =>
-    last(n).evaluate((e) => {
-      const { top, bottom } = e.getBoundingClientRect();
-      const view = e.closest("[role=log]")!.getBoundingClientRect();
-      return top >= view.top && bottom <= view.bottom;
-    });
-  grow(40);
-  await expect.poll(() => inView(59)).toBe(true);
-  await last(20).evaluate((e) => e.scrollIntoView({ block: "center" }));
-  const before = await last(20).boundingBox();
-  grow(60);
-  await last(79).waitFor();
-  await page.waitForTimeout(100);
-  expect((await last(20).boundingBox())!.y).toBeCloseTo(before!.y, 0);
-});
-
 test("a slow conversation has a shape, and what is sent shows at once", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;
@@ -273,60 +197,6 @@ test("a message that does not arrive says so and can be sent again", async () =>
   await page.getByText("The server does not answer. Trying again.").waitFor();
   pretend.down = false;
   await row(page, "The checkout test").waitFor();
-});
-
-test("a message waits for an agent that did not start", async () => {
-  await using at = await open("conversation");
-  const { page, pretend } = at;
-  await row(page, /Look for a race.*, not started/).click();
-  await log(page).getByText("the VM has no memory for one more agent").waitFor();
-  await log(page).getByText("rhizo down", { exact: true }).waitFor();
-  const again = log(page).getByRole("button", { name: "Try again" });
-  pretend.down = true;
-  await again.click();
-  await log(page).getByText("Not tried: it may not have arrived.").waitFor();
-  pretend.down = false;
-  pretend.full = true;
-  await again.click();
-  await send(page, "And the tests");
-  await log(page).getByText("And the tests").waitFor();
-  expect(await log(page).getByText("This is a pretend answer").count()).toBe(0);
-  pretend.full = false;
-  await again.click();
-  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
-  expect(await log(page).innerText()).toMatch(/Look for a race[^]*answer[^]*And the tests/);
-  expect(await again.count()).toBe(0);
-});
-
-test("a task is deleted once one says so, and in every page", async () => {
-  await using at = await open("conversation");
-  const { page, pretend, context, url } = at;
-  const other = await context.newPage();
-  await other.goto(`${url}`);
-  for (const one of [page, other]) await row(one, "The checkout test").click();
-  const button = page.getByRole("button", { name: "Delete task" });
-  await button.click();
-  await page.keyboard.press("Enter");
-  // The first is to keep it, and one is where one was.
-  await expect.poll(() => button.evaluate((b) => b === document.activeElement)).toBe(true);
-  await button.click();
-  await page.keyboard.press("Escape");
-  await button.click();
-  pretend.down = true;
-  const sure = page.getByRole("button", { name: "Delete", exact: true });
-  await sure.click();
-  await page.getByText("Not deleted: it may not have arrived.").waitFor();
-  await log(page).getByText("Ten of ten pass.").waitFor();
-  pretend.down = false;
-  await button.click();
-  await sure.click();
-  for (const one of [page, other]) {
-    await one.getByText("What should we do?").waitFor();
-    expect(await row(one, "The checkout test").count()).toBe(0);
-  }
-  await expect.poll(() => box(page).evaluate((b) => b === document.activeElement)).toBe(true);
-  await send(page, "Another");
-  await log(page).getByText("This is a pretend answer").waitFor();
 });
 
 test("a task says when its agent has no tools", async () => {
@@ -511,7 +381,7 @@ for (const width of [360, 1280])
     await keys.press("Enter");
     await log(page).getByText("Ten of ten pass.").waitFor();
     await reach("Conversation");
-    await reach("1 step");
+    await reach("Worked 3.5 s");
     await keys.press("Enter");
     await log(page).getByText("wrote 61 bytes").waitFor();
     await reach("Message");
@@ -570,6 +440,7 @@ test("both modes can be read", async () => {
     expect((await answer.boundingBox())!.width).toBeLessThan(760);
   }
 });
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
 
 test("a cell is made from its form once its card was seen", async () => {
   await using at = await open("conversation");
@@ -709,3 +580,5 @@ test("the form fits a phone", async () => {
   const wide = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(wide).toBeLessThanOrEqual(375);
 });
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d

@@ -245,20 +245,19 @@ impl Tables {
     /// counts it if the cell did not; `false` if others let go of it meanwhile.
     pub fn own_block(&mut self, at: &Leaving) -> bool {
         let account = self.account;
-        let mut changing = Changing::default();
+        let mut copied = 0;
         if let Node::File(f) = &mut self.inode_mut(at.at as Ino).node
             && let Some(Some(block)) = f.blocks.get_mut(at.block)
         {
             if block.account() != account {
-                counted::take_over(block, account, &mut changing);
+                let copied = counted::take_over(block, account);
                 f.count_by(account);
                 self.take_blocks(1);
-                return changing.old.is_some_and(leave);
+                return copied;
             }
-            to_change(block, &mut changing);
+            to_change(block, &mut copied);
         }
-        let before = self.copied;
-        self.changed_block(changing);
-        self.copied > before
+        self.copied += copied;
+        copied > 0
     }
 }

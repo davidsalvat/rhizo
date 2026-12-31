@@ -23,9 +23,8 @@ pub struct Fs {
     /// moved together with the pointer beside it, as every cell holds one.
     shared: Cell<u64>,
     /// What the cell counts for others that hold what it copied
-    /// ([`lend`](Self::lend)), and the edges it was told of; its forks have
-    /// their own.
-    pub(crate) lent: Option<Box<Lent>>,
+    /// ([`lend`](Self::lend)); its forks count their own.
+    lent: Option<Box<Lent>>,
     /// The program's file while the tables may be shared, as [`LIMITS`]:
     /// a cell started from files many share copies none of them. [`ROOT`]:
     /// none waits, and [`NO_PROGRAM`]: the cell has none, whatever the one
@@ -45,7 +44,7 @@ pub(crate) enum Held {
 /// still hold: one side holds the old one and the other the copy, and only
 /// one of them is counted as part of the cell's files.
 #[derive(Debug, Default)]
-pub(crate) struct Lent {
+struct Lent {
     /// The old ones, while others hold them, in parts: these of
     /// [`PART`](Self::PART), and the last. No step copies all of them, and a
     /// look goes on where the last one stopped, at the first part.
@@ -58,10 +57,6 @@ pub(crate) struct Lent {
     sure: usize,
     /// How many there may be before those let go of are looked for.
     most: usize,
-    /// No part of that, but beside the tables too: the edge-triggered entries
-    /// that were reported (module `edges`). A field of [`Fs`] would move what
-    /// every cell has in its first cache lines.
-    pub(crate) reported: edges::Reported,
 }
 
 /// An old one, and the bytes counted for it.
@@ -654,7 +649,7 @@ impl Fs {
         let held = lent.len();
         lent.most = held + held.min(Lent::LOOK) / 2;
         lent.sure = held;
-        if lent.bytes == 0 && lent.reported.is_empty() {
+        if lent.bytes == 0 {
             self.lent = None;
         }
         back

@@ -21,11 +21,10 @@ top of the one before.
 - [x] 3.5 The width of a phone, light and dark, keyboard only. Verify: images of each in the pull request; contrast of 4.5 for all text. What is sent while a task begins shows at once too. Verify: a Playwright test of each, and of another task opened while one begins.
 - [x] 3.6 The page says when an agent has no tools (`add-chat-tools`). Verify: a Playwright test, and the `control` step with `--tools none` and for a kernel without Python.
 - [x] 3.7 An answer's marks are shown, the compact mode can be read, and what is sent comes into view (D2, D7). Verify: host tests of the reader, one with 256 KiB of each kind of nested or repeated mark; the browser test with a hostile cell gets links, images, tags in marks and characters that reorder an address, and fails when a link can be pressed, tried once by hand; Playwright tests that no text is under 13 pixels in either mode and lines keep their measure on a wide screen, and that an answer moves nobody who reads above.
-- [x] 3.8 A full VM is said as such, a message waits for its agent, and a task can be deleted (D2). Verify: the `control` step fills a VM, sees the words on the page and in `rhizo chat`, deletes a task and gets the kept message answered; it fails before the change; host tests that what waits is given in order once an agent starts, that a deleted task leaves nothing and its number is not used again, also while its agent starts, and that 256 deleted ones leave room for 256 more; Playwright tests of both, the question by keyboard too.
 
 ## 4. Ideas and Stop
 
-- [ ] 4.1 Several ideas, use and bring back (D2). Verify: the `control` step does each through HTTP and `rhizo ps` agrees; a cell of no task is refused; a task ended or suspended from a terminal shows so, and a message wakes the second; the seventeenth set aside ends the first; a task deleted ends those set aside from it.
+- [ ] 4.1 Several ideas, use, bring back and delete (D2). Verify: the `control` step does each through HTTP and `rhizo ps` agrees; a cell of no task is refused; a task ended or suspended from a terminal shows so, and a message wakes the second; the seventeenth set aside ends the first; a task deleted gives its place back, and so its number and what was said in it: 256 deleted ones leave room for 256 more.
 - [ ] 4.2 Stop (D2). First the time and memory of the copy before a message, for a branch with a module child and for one with 40 MiB touched, to the coordinator: past some tens of milliseconds, whether every message gets a copy is decided again. Verify: the `control` step stops a turn whose model never answers, and the task goes on with the files and the conversation from before it; no copy is left after a turn ends; those figures in the pull request; with no room for it the message is sent and the page says so.
 
 ## 5. The local network
@@ -41,4 +40,4 @@ top of the one before.
 
 ## 7. The guide
 
-- [ ] 7.1 `docs/web.md`: starting it, entering, checking the certificate in each browser, what it does not protect from, WSL 2 (D9); how to work on the page; that older Safari has no scroll anchoring, among what was not tried; a line in the README. Verify: the owner follows it on their computer and from another device; what they could not try stays marked as not verified.
+- [ ] 7.1 `docs/web.md`: starting it, entering, checking the certificate in each browser, what it does not protect from, WSL 2 (D9); how to work on the page; a line in the README. Verify: the owner follows it on their computer and from another device; what they could not try stays marked as not verified.

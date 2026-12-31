@@ -117,7 +117,6 @@ impl Tables {
     }
 
     /// Drops the record of `ino`, whose blocks are no longer held.
-    #[inline(always)]
     pub(super) fn drop_record(&mut self, ino: Ino) {
         let Some(record) = self.empty(ino) else {
             return;
@@ -126,7 +125,7 @@ impl Tables {
             self.let_go(f.held(self.account));
         }
         self.targets -= links::target_of(&record.node);
-        self.kept += Aside::record(&mut self.own.aside, record, self.account);
+        self.kept += leave_record(record, self.account);
     }
 
     /// Whether the record of inode `ino` stays once its name is gone: it is

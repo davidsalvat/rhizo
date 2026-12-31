@@ -4,8 +4,12 @@
 // `rhizo`.
 
 import page from "../index.html";
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
 import type { Card, Event, Group, Rules, RulesCard, Said, Sheet, Task } from "../src/server.ts";
 import { BLANK } from "../src/store.ts";
+=======
+import type { Event, Said, Task } from "../src/server.ts";
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 
 /** A line of a recording: an event, and how long after the one before. */
 type Step = { after: number; event: Event };
@@ -18,6 +22,7 @@ export async function recording(name: string): Promise<Step[]> {
     .map((line) => JSON.parse(line) as Step);
 }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
 type Asked = {
   do: string;
   task?: number;
@@ -29,6 +34,9 @@ type Asked = {
   answer?: string;
   rules?: Rules;
 };
+=======
+type Asked = { do: string; task?: number; text: string };
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 
 export class Pretend {
   readonly token = "pretend";
@@ -48,21 +56,14 @@ export class Pretend {
   held?: Promise<void>;
   /** What a new task waits for, and fails with. */
   begins?: Promise<void>;
-  /** Whether there is no room for an agent that did not start. */
-  full = false;
   /** Whether every request fails. */
   down = false;
 
   /** Something happens. */
   tell(event: Event) {
     if ("tasks" in event) this.tasks = new Map(event.tasks.map((t) => [t.id, t]));
-    else if ("gone" in event) this.tasks.delete(event.gone);
     else if ("task" in event) this.tasks.set(event.task.id, event.task);
-    else if ("more" in event) {
-      const { n, at, text } = event.more;
-      const grown = (s: Said) => ({ ...s, text: s.text.slice(0, at) + text });
-      this.said = this.said.map((s) => (s.n === n ? grown(s) : s));
-    } else {
+    else {
       const { said } = event;
       this.n = Math.max(this.n, said.n);
       this.said = [...this.said.filter((s) => s.n !== said.was), said];
@@ -99,20 +100,14 @@ export class Pretend {
     this.says(task, "you", text, { was });
     this.stands(task, { state: "working", busy_ms: 0 });
     await Bun.sleep(this.slow);
-    const [first, ...words] = "This is a pretend answer: there is no agent.".split(/(?= )/);
-    let at = first!.length;
-    const n = this.says(task, "text", first!);
-    for (const word of words) {
-      await Bun.sleep(this.slow / 20);
-      this.tell({ more: { task, n, at, text: word } });
-      at += word.length;
-    }
+    this.says(task, "text", "This is a pretend answer: there is no agent.");
     await Bun.sleep(this.slow);
     const [agent_ns, model_ns] = [2.02e9, 2e9];
     const answer = this.says(task, "turn", "", { total_ns: 2.05e9, model_ns, agent_ns });
     this.stands(task, { state: "idle", busy_ms: null, answer });
   }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
   /** Its card: what the real server reads in a sheet is not here. */
   private card(asked: Asked): Card {
     const { sheet, group } = asked;
@@ -226,12 +221,15 @@ export class Pretend {
       this.stands(id, { answer });
       return Response.json({ task: id });
     }
+=======
+  private command(asked: Asked): Response {
+    let id = asked.task ?? 0;
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
     if (asked.do === "new") {
-      id = Math.max(0, ...this.tasks.keys()) + 1;
+      id = this.tasks.size + 1;
       this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
     }
     const n = this.says(id, "waiting", asked.text);
-    if (this.tasks.get(id)?.state === "unstarted") return Response.json({ n });
     const before = this.turns.get(id) ?? Promise.resolve();
     this.turns.set(
       id,

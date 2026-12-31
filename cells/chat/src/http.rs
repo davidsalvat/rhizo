@@ -1,14 +1,12 @@
-//! Answers of an HTTP/1.1 server, read within bounds and as they come.
+//! One answer of an HTTP/1.1 server, read within bounds.
 
 use std::io::{self, BufRead, Read};
 
 /// Most bytes of the status line and headers together, of the line before
 /// a chunk, and of what follows the last one.
 pub const HEAD: usize = 64 << 10;
-/// Most bytes of an answer, without what wraps its pieces.
+/// Most bytes of a body.
 pub const BODY: usize = 1 << 20;
-/// The same with it, some 200 bytes for a word.
-const WRAPPED: usize = 64 << 20;
 
 /// Why there is no answer, in the words the chat shows.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,40 +29,27 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// The start of an answer.
+/// An answer read whole.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Head {
+pub struct Answer {
     /// Its status line.
     pub status: Vec<u8>,
-    /// Its body is a stream of events.
-    pub events: bool,
+    pub body: Vec<u8>,
 }
 
-impl Head {
+impl Answer {
     /// Whether the status is 200.
     pub fn ok(&self) -> bool {
         self.status.split(|b| *b == b' ').nth(1) == Some(b"200")
     }
 }
 
-/// What is left to read of a body, with a length or in chunks; without either
-/// it is empty.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Body {
-    chunked: bool,
-    /// Bytes left of the length, or of the chunk.
-    left: usize,
-    /// The end of a chunk's line is still to come.
-    within: bool,
-    /// The most that may still come in more chunks.
-    room: usize,
-}
-
-/// The start of the next answer from `from`, and its body, still to be read.
-pub fn head(from: &mut impl BufRead) -> Result<(Head, Body), Failure> {
+/// The next answer from `from`, with a length or in chunks; without either
+/// its body is empty.
+pub fn read(from: &mut impl BufRead) -> Result<Answer, Failure> {
     let mut left = HEAD;
     let status = line(from, &mut left)?;
-    let (mut length, mut chunked, mut events) = (0, false, false);
+    let (mut length, mut chunked) = (0, false);
     loop {
         let header = line(from, &mut left)?;
         if header.is_empty() {
@@ -74,62 +59,33 @@ pub fn head(from: &mut impl BufRead) -> Result<(Head, Body), Failure> {
             continue;
         };
         let (name, value) = (&header[..colon], header[colon + 1..].trim_ascii());
-        let starts = |with: &[u8]| {
-            let start = value.get(..with.len());
-            start.is_some_and(|v| v.eq_ignore_ascii_case(with))
-        };
         if name.eq_ignore_ascii_case(b"content-length") {
             length = size(value, 10)?;
         }
         if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            chunked |= starts(b"chunked");
-        }
-        if name.eq_ignore_ascii_case(b"content-type") {
-            events = starts(b"text/event-stream");
+            chunked |= value.len() >= 7 && value[..7].eq_ignore_ascii_case(b"chunked");
         }
     }
-    let body = Body {
-        chunked,
-        left: if chunked { 0 } else { length },
-        within: false,
-        room: if events { WRAPPED } else { BODY },
-    };
-    Ok((Head { status, events }, body))
-}
-
-impl Body {
-    /// Adds to `to` what is there of the body, waiting for some; `false` at
-    /// its end.
-    pub fn more(&mut self, from: &mut impl BufRead, to: &mut Vec<u8>) -> Result<bool, Failure> {
-        if self.left == 0 {
-            if !self.chunked {
-                return Ok(false);
-            }
-            if self.within && !line(from, &mut { HEAD })?.is_empty() {
-                return Err(Failure::bad("the answer has a chunk of another size"));
-            }
-            let head = line(from, &mut { HEAD })?;
-            let digits = head.split(|b| *b == b';').next().unwrap_or_default();
-            self.left = size(digits.trim_ascii(), 16)?;
-            self.within = true;
-            self.room = self.room.checked_sub(self.left).ok_or_else(too_long)?;
-            if self.left == 0 {
-                self.chunked = false;
-                let mut left = HEAD;
-                while !line(from, &mut left)?.is_empty() {}
-                return Ok(false);
-            }
-        }
-        let there = from.fill_buf()?;
-        if there.is_empty() {
-            return Err(closed());
-        }
-        let n = there.len().min(self.left);
-        to.extend_from_slice(&there[..n]);
-        from.consume(n);
-        self.left -= n;
-        Ok(true)
+    let mut body = Vec::new();
+    if !chunked {
+        take(from, length, &mut body)?;
+        return Ok(Answer { status, body });
     }
+    loop {
+        let head = line(from, &mut { HEAD })?;
+        let digits = head.split(|b| *b == b';').next().unwrap_or_default();
+        let size = size(digits.trim_ascii(), 16)?;
+        if size == 0 {
+            break;
+        }
+        take(from, size, &mut body)?;
+        if !line(from, &mut { HEAD })?.is_empty() {
+            return Err(Failure::bad("the answer has a chunk of another size"));
+        }
+    }
+    let mut left = HEAD;
+    while !line(from, &mut left)?.is_empty() {}
+    Ok(Answer { status, body })
 }
 
 /// A size in `digits` of base `radix`, within [`BODY`].
@@ -149,11 +105,11 @@ fn size(digits: &[u8], radix: u32) -> Result<usize, Failure> {
     }
 }
 
-pub fn too_long() -> Failure {
+fn too_long() -> Failure {
     Failure::bad(format!("the answer is longer than {} MiB", BODY >> 20))
 }
 
-pub fn closed() -> Failure {
+fn closed() -> Failure {
     Failure::Lost(b"the model closed the connection".into())
 }
 
@@ -176,4 +132,15 @@ fn line(from: &mut impl BufRead, left: &mut usize) -> Result<Vec<u8>, Failure> {
     }
     out.truncate(out.len() - 2);
     Ok(out)
+}
+
+/// The next `n` bytes, after what `body` has.
+fn take(from: &mut impl BufRead, n: usize, body: &mut Vec<u8>) -> Result<(), Failure> {
+    if body.len() + n > BODY {
+        return Err(too_long());
+    }
+    match from.by_ref().take(n as u64).read_to_end(body)? == n {
+        true => Ok(()),
+        false => Err(closed()),
+    }
 }
