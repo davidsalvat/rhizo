@@ -1,0 +1,38 @@
+name: answer-times
+on:
+  push:
+    branches: [probe-answer-times-3]
+permissions:
+  contents: read
+jobs:
+  times:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+        vmm: [firecracker, cloud-hypervisor]
+    env:
+      RHIZO_NODE_OFF: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "false"
+      - shell: bash {0}
+        run: |
+          cp kernel/src/tests/answers.rs area.rs
+          run() {
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm ${{ matrix.vmm }} > log.txt 2>&1
+            echo "RESULT $1 $(grep -a 'in-kernel tests on 4 CPUs\|a_ready_cell.*ok' log.txt | tr -d '\r' | tr '\n' ' ')"
+            grep -a 'PANIC\|^test result\|^error' log.txt | sed "s/^/RESULT $1 /"
+          }
+          for i in 1 2 3; do run with-area; done
+          python3 probe/one.py
+          for i in 1 2 3 4 5; do run with; done
+          sed -i '/if self.others {/{N;s/if self.others {\n *super::sched::wake_cpus/if false {\n super::sched::wake_cpus/}' kernel/src/cell/asks.rs
+          grep -c 'if false {' kernel/src/cell/asks.rs | sed 's/^/RESULT changed /'
+          for i in 1 2 3 4 5; do run without; done
+          echo "RESULT cpu$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
