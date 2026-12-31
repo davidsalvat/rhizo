@@ -184,7 +184,8 @@ function sequence(lines: string[]): Sequence {
       const [, kind, text] = block as unknown as [string, string, string];
       const more = ["else", "and", "option"].includes(kind);
       if (more ? open === 0 : ++open > 4) throw new None();
-      const said = plain(more || kind === "alt" ? text : `${kind} ${text}`);
+      // In no language but that of the answer.
+      const said = plain(kind === "loop" ? `↻ ${text}` : text);
       rows.push({ kind: more ? "else" : "open", text: said });
     } else if (line === "end") {
       if (open-- === 0) throw new None();

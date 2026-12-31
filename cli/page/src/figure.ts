@@ -4,6 +4,7 @@
 export type Item = { name: string; text: string };
 export type Figure = { title: string } & (
   | { type: "steps"; items: (Item & { result: string })[] }
+  | { type: "guide"; items: (Item & { run: string; check: string })[] }
   | { type: "options"; items: (Item & { good: string[]; bad: string[]; best: boolean })[] }
   | { type: "change"; items: (Item & { before: string; after: string })[] }
   | { type: "time"; items: (Item & { from: number; to: number; when: string })[] }
@@ -16,6 +17,8 @@ const MOST_OPTIONS = 6;
 const MOST_PARTS = 24;
 const MOST_NAME = 60;
 const MOST_TEXT = 200;
+/** What is to be written in a step of a guide. */
+const MOST_RUN = 1000;
 
 type Values = Record<string, unknown>;
 
@@ -68,6 +71,16 @@ function read({ type, title, items }: Values): Figure {
         ...named,
         type,
         items: all.map(({ values: v, said }) => ({ ...said, result: text(v.result) })),
+      };
+    case "guide":
+      return {
+        ...named,
+        type,
+        items: all.map(({ values: v, said }) => ({
+          ...said,
+          run: text(v.run, MOST_RUN),
+          check: text(v.check),
+        })),
       };
     case "options": {
       const why = (of: unknown) => list(of, MOST_ITEMS).map((one) => text(one));

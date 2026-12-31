@@ -452,18 +452,34 @@ test("figures are drawn, one for each thing to explain", async () => {
     "1\n<b>A</b> code\n4",
     "2\nThen",
   ]);
+  const guide = await figure(1006, "guide", [
+    { name, run: "cd a\nls <b>", check: "It says b" },
+    { name: "Then" },
+  ]);
+  const now = guide.locator("[aria-current=step]");
+  expect(await now.innerText()).toContain("ls <b>");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await guide.getByRole("button", { name: "Copy" }).click();
+  await guide.getByRole("button", { name: "Copied" }).waitFor();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("cd a\nls <b>");
+  await guide.getByRole("button", { name: "Step 1 done" }).click();
+  expect(await now.innerText()).toContain("Then");
+  await guide.getByRole("button", { name: "Step 1 done" }).click();
+  expect(await now.innerText()).toContain("ls <b>");
   const options = await figure(1002, "options", [
     { name: "Large", bad: "slow" },
     { name: "Small", good: ["fast"], best: true },
   ]);
-  const best = options.getByRole("listitem").filter({ hasText: "Best here" });
+  const best = options
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("img", { name: "Best" }) });
   expect(await best.getByRole("img", { name: "For" }).count()).toBe(1);
   expect(await best.getByRole("img", { name: "Against" }).count()).toBe(0);
   const change = await figure(1003, "change", [
     { name: "Start", before: "9 s", after: "3 s" },
     { name: "Size", before: "2 MB", after: "2 MB" },
   ]);
-  expect(await change.innerText()).toMatch(/Before:\s+9 s[^]*After:\s+3 s[^]*2 MB \(no change\)/);
+  expect(await change.innerText()).toMatch(/Before:\s+9 s[^]*After:\s+3 s[^]*= 2 MB/);
   const time = await figure(1004, "time", [
     { name: "Half", from: 0, to: 5 },
     { name: "End", from: 10 },
@@ -472,7 +488,7 @@ test("figures are drawn, one for each thing to explain", async () => {
     ["line", "rect", "circle"].map((of) => time.locator(of).first().boundingBox()),
   );
   expect(half!.width / line!.width).toBeCloseTo(0.5, 1);
-  expect(end!.x + end!.width / 2).toBeCloseTo(line!.x + line!.width, -1);
+  expect(end!.x + end!.width).toBeCloseTo(line!.x + line!.width, -1);
   const parts = await figure(1005, "parts", [{ name: "Cell", items: ["Memory", "Files"] }]);
   expect(await parts.getByRole("listitem").count()).toBe(3);
   expect(await log(page).locator("b").count()).toBe(0);
