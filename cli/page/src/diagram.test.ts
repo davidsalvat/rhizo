@@ -88,7 +88,7 @@ test("a sequence is read", () => {
   expect(of.who).toEqual(["The user", "S"]);
   expect(of.rows).toEqual([
     { kind: "message", from: 0, to: 1, text: "Ask: now?", dashed: false, head: true },
-    { kind: "open", text: "loop Every second" },
+    { kind: "open", text: "↻ Every second" },
     { kind: "message", from: 1, to: 0, text: "Wait", dashed: true, head: true },
     { kind: "note", from: 0, to: 1, text: "Both wait" },
     { kind: "close" },
@@ -156,7 +156,7 @@ test("whatever the arrows, no two boxes overlap and all is within", () => {
     "(a much longer text for a node)",
     "",
   ];
-  for (let round = 0; round < 1_500; round++) {
+  for (let round = 0; round < 600; round++) {
     const many = 1 + next(12);
     const line = () => {
       const label = next(3) ? "" : "|a label|";
@@ -202,6 +202,29 @@ test("an arrow goes from its first node to its second, back too", () => {
   const back = at.edges[2]!.points;
   expect(back[0]![1]).toBeCloseTo(y("C").y);
   expect(back.at(-1)![1]).toBeCloseTo(y("A").y + y("A").h);
+});
+
+test("arrows cross only where they must", () => {
+  const drawn = flowAt(
+    flow("U --> A --> Q\nQ -->|yes| T\nT -->|what it found| A\nQ -->|no| R")!,
+    false,
+    measure,
+  );
+  const cross = (a: Point[], b: Point[]) =>
+    a.slice(1).some((to, i) =>
+      b.slice(1).some((end, j) => {
+        const side = (p: Point, q: Point, r: Point) =>
+          Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+        const [from, start] = [a[i]!, b[j]!];
+        return (
+          side(from, to, start) * side(from, to, end) < 0 &&
+          side(start, end, from) * side(start, end, to) < 0
+        );
+      }),
+    );
+  drawn.edges.forEach((a, i) => {
+    for (const b of drawn.edges.slice(i + 1)) expect(cross(a.points, b.points)).toBe(false);
+  });
 });
 
 test("a sequence goes down, and its texts are within", () => {

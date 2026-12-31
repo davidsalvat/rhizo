@@ -151,7 +151,19 @@ function layered(items: Item[], links: (Link & { w: number; h: number })[], last
   place();
   let best = layers.map((l) => [...l]);
   let least = crossings(layers);
-  for (let round = 0; round < 12 && least > 0; round++) {
+  let seed = 1;
+  const first = layers.map((l) => [...l]);
+  for (let round = 0; round < 96 && least > 0; round++) {
+    // Another order to begin with, as some lead to no better one.
+    if (round && round % 12 === 0) {
+      const by = new Map<Item, number>();
+      for (const i of first.flat()) by.set(i, (seed = (seed * 48271) % 2147483647));
+      layers.forEach((l, at) => l.splice(0, l.length, ...first[at]!));
+      if (round === 12) layers.forEach((l) => l.reverse());
+      else layers.forEach((l) => l.sort((a, b) => by.get(a)! - by.get(b)!));
+      place();
+    }
+
     const down = round % 2 === 0;
     for (const layer of down ? layers : layers.toReversed()) {
       const by = new Map(

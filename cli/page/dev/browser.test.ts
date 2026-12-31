@@ -456,14 +456,16 @@ test("figures are drawn, one for each thing to explain", async () => {
     { name: "Large", bad: "slow" },
     { name: "Small", good: ["fast"], best: true },
   ]);
-  const best = options.getByRole("listitem").filter({ hasText: "Best here" });
+  const best = options
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("img", { name: "Best" }) });
   expect(await best.getByRole("img", { name: "For" }).count()).toBe(1);
   expect(await best.getByRole("img", { name: "Against" }).count()).toBe(0);
   const change = await figure(1003, "change", [
     { name: "Start", before: "9 s", after: "3 s" },
     { name: "Size", before: "2 MB", after: "2 MB" },
   ]);
-  expect(await change.innerText()).toMatch(/Before:\s+9 s[^]*After:\s+3 s[^]*2 MB \(no change\)/);
+  expect(await change.innerText()).toMatch(/Before:\s+9 s[^]*After:\s+3 s[^]*= 2 MB/);
   const time = await figure(1004, "time", [
     { name: "Half", from: 0, to: 5 },
     { name: "End", from: 10 },

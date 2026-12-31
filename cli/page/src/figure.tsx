@@ -75,7 +75,9 @@ function Options({ of, say }: Of<"options">) {
           <div className="flex items-baseline justify-between gap-2">
             <span className="font-semibold">{say(option.name)}</span>
             {option.best && (
-              <span className="shrink-0 text-[13px] font-semibold text-accent">Best here</span>
+              <span role="img" aria-label="Best" className="shrink-0 font-semibold text-accent">
+                ✓
+              </span>
             )}
           </div>
           <Text text={option.text} say={say} />
@@ -100,19 +102,24 @@ function Change({ of, say }: Of<"change">) {
             <Text text={text} say={say} />
           </div>
           {before === after ? (
-            <div className="grow text-muted">{say(after)} (no change)</div>
+            <div className="grow text-muted">
+              <span role="img" aria-label="No change">
+                =
+              </span>{" "}
+              {say(after)}
+            </div>
           ) : (
             <div className="grid grow grid-cols-[1fr_auto_1fr] gap-3">
               <div className="text-muted">
                 <span className="sr-only">Before: </span>
-                {before ? say(before) : "nothing"}
+                {before ? say(before) : "–"}
               </div>
               <span aria-hidden className="font-semibold text-accent">
                 →
               </span>
               <div className="font-semibold">
                 <span className="sr-only">After: </span>
-                {after ? say(after) : "nothing"}
+                {after ? say(after) : "–"}
               </div>
             </div>
           )}
