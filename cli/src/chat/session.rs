@@ -277,14 +277,28 @@ pub struct Heard {
     pub asked: HashMap<u32, Instant>,
     /// What happened and was not told yet.
     pub events: VecDeque<Event>,
+    /// The tools' cells each branch said it lost since its last message.
+    lost: HashMap<u32, u32>,
 }
 
-/// The channel an agent's line gives up, if it is such a line.
+/// The tools' cells a branch gets anew for one message. The line that asks for
+/// one comes from a cell, which can print it without end.
+pub const RENEWALS: u32 = 4;
+
+/// The channel an agent's line gives up, if it is such a line. The host counts
+/// channels from 1, one at a time: no true number is past 32 bits.
 fn lost(line: &str) -> Option<u64> {
-    line.strip_prefix("\x1etools lost ")?.parse().ok()
+    let number: u32 = line.strip_prefix("\x1etools lost ")?.parse().ok()?;
+    Some(number.into())
 }
 
 impl Heard {
+    /// Branch `cell` is given a message at `now`.
+    pub fn ask(&mut self, cell: u32, now: Instant) {
+        self.asked.insert(cell, now);
+        self.lost.remove(&cell);
+    }
+
     /// Takes `message`, which came at `now`.
     pub fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
         match message {
@@ -313,7 +327,23 @@ impl Heard {
                         let total = now.duration_since(asked);
                         Event::Turn { cell, total, times }
                     } else if let Some(channel) = lost(&text) {
-                        Event::Lost { cell, channel }
+                        let lost = self.lost.entry(cell).or_default();
+                        *lost = lost.saturating_add(1);
+                        if *lost > RENEWALS + 1 {
+                            continue;
+                        }
+                        match *lost <= RENEWALS {
+                            true => Event::Lost { cell, channel },
+                            false => Event::Said {
+                                cell,
+                                thought: false,
+                                text: format!(
+                                    "{RENEWALS} tools' cells were lost: no other before the next \
+                                     message"
+                                ),
+                                end: true,
+                            },
+                        }
                     } else {
                         continue;
                     };
@@ -323,6 +353,7 @@ impl Heard {
             Message::Ended { cell, state, .. } => {
                 self.partial.remove(&cell);
                 self.asked.remove(&cell);
+                self.lost.remove(&cell);
                 self.events.push_back(Event::Ended { cell, state });
             }
             Message::Failed { error, message, .. } => {
@@ -608,18 +639,19 @@ impl<'a> Session<'a> {
         loop {
             if let Some(event) = self.heard.events.pop_front() {
                 match event {
-                    Event::Lost { cell, channel } => match self.renew(cell, channel) {
-                        Ok(()) => continue,
-                        Err(why) => {
-                            let text = format!("cannot give it a new tools' cell: {why}");
-                            return Ok(Event::Said {
-                                cell,
-                                thought: false,
-                                text,
-                                end: true,
-                            });
+                    Event::Lost { cell, channel } => {
+                        match tools::replace(self.client, cell, self.cpus, channel) {
+                            Ok(()) => continue,
+                            Err(why) => {
+                                return Ok(Event::Said {
+                                    cell,
+                                    thought: false,
+                                    text: why,
+                                    end: true,
+                                });
+                            }
                         }
-                    },
+                    }
                     Event::Ended { cell, .. } => _ = self.watched.remove(&cell),
                     _ => {}
                 }
@@ -630,11 +662,6 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn renew(&mut self, cell: u32, channel: u64) -> Result<(), String> {
-        let _held = tools::locked(&self.client.dir)?;
-        tools::renew(self.client, cell, self.cpus, channel)
-    }
-
     /// Gives branch `cell` a message; [`Event::Turn`] ends its answer.
     pub fn send(&mut self, cell: u32, text: &str) -> Result<(), String> {
         let asked = Instant::now();
@@ -642,7 +669,7 @@ impl<'a> Session<'a> {
             cell,
             data: format!("{text}\n").into_bytes(),
         })?;
-        self.heard.asked.insert(cell, asked);
+        self.heard.ask(cell, asked);
         Ok(())
     }
 
@@ -787,7 +814,8 @@ mod tests {
     #[test]
     fn a_lost_tools_cell_is_told_apart() {
         let mut heard = Heard::default();
-        let said = "\x1etools lost 3\n\x1etools lost\n\x1etools lost x\n a \x1etools lost 4\n";
+        let said = "\x1etools lost 3\n\x1etools lost\n\x1etools lost x\n a \x1etools lost 4\n\
+                    \x1etools lost 18446744073709551615\n\x1etools lost 4294967296\n";
         heard.hear(output(1, said), Instant::now()).unwrap();
         let lost = Event::Lost {
             cell: 1,

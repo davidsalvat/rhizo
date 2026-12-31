@@ -98,7 +98,7 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 Tried in a cell: the first stops `while (true) {}`, and the second an endless `await` loop. `Bun.sleepSync` is the one call found that only the third stops, so snippets do not have it.
 
-**The clocks.** The first two are the server's, inside the tools' cell, and hold for code that does not attack it. The third is the agent's, in its own cell: it stops waiting, tells the model, and tells `rhizo`, which ends the cell. With no `rhizo` attached the cell stays, within its limit of CPU, until one settles the agent (D4). The model is told each time which of the three happened.
+**The clocks.** The first two are the server's, inside the tools' cell, and hold for code that does not attack it. The third is the agent's, in its own cell: it stops waiting, tells the model, and tells `rhizo`, which ends the cell. With no `rhizo` attached the cell stays, within its limit of CPU, until one settles the agent (D4). The line that tells `rhizo` comes from a cell, which can print it without end: `rhizo chat` and `rhizo web` make at most 4 new cells for one message, then say so and make no other before the next. The model is told each time which of the three happened.
 
 ## D6. The tools' cell is hostile (B)
 

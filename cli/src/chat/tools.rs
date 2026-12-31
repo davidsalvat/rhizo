@@ -467,6 +467,14 @@ pub fn renew(kernel: &mut impl Kernel, agent: u32, cpus: u32, number: u64) -> Re
     }
 }
 
+/// Gives `agent`, a branch heard on `client`, a new tools' cell as [`renew`]
+/// does, while no other `rhizo` changes its tools.
+pub fn replace(client: &mut Client, agent: u32, cpus: u32, number: u64) -> Result<(), String> {
+    let _held = locked(&client.dir)?;
+    renew(client, agent, cpus, number)
+        .map_err(|why| format!("cannot give it a new tools' cell: {why}"))
+}
+
 /// Makes `k` branches of `agent`, each with a copy of its tools' cell, in the
 /// order of design D4. If a step is refused nothing of it stays.
 pub fn fork(kernel: &mut impl Kernel, agent: u32, k: u32) -> Result<Vec<u32>, String> {
@@ -503,6 +511,7 @@ pub fn fork(kernel: &mut impl Kernel, agent: u32, k: u32) -> Result<Vec<u32>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::session::{Event, Heard, RENEWALS};
     use crate::proxy::tests::temp;
     use rhizo_control::{Error, GrantInfo, cell::Modules};
     use std::sync::{Arc, Mutex};
@@ -827,6 +836,36 @@ mod tests {
         vm.grants.clear();
         renew(&mut vm, agent, 1000, 7).unwrap();
         assert_eq!(look(&mut vm, agent).unwrap().unwrap().number, 8);
+    }
+
+    /// An agent that says without pause that its tools are lost gets so many
+    /// cells for a message, then a line that says so, and more for the next.
+    #[test]
+    fn cells_are_not_replaced_without_end() {
+        let (mut vm, agent) = Vm::new();
+        let mut heard = Heard::default();
+        for message in 0..2 {
+            heard.ask(agent, Instant::now());
+            let before = vm.next;
+            let mut said = 0;
+            for number in 1..100 {
+                let data = format!("\x1etools lost {}\n", message * 100 + number).into();
+                let output = rhizo_control::Message::Output { cell: agent, data };
+                heard.hear(output, Instant::now()).unwrap();
+                for event in std::mem::take(&mut heard.events) {
+                    match event {
+                        Event::Lost { cell, channel } => {
+                            renew(&mut vm, cell, 1000, channel).unwrap();
+                        }
+                        Event::Said { text, .. } if text.contains("next message") => said += 1,
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+            // Each is a cell and a channel, which the double numbers alike.
+            assert_eq!((vm.next - before, said), (2 * RENEWALS, 1));
+            vm.whole(agent);
+        }
     }
 
     #[test]
