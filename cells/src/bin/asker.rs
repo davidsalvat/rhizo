@@ -568,6 +568,11 @@ fn laps(kids: bool) -> i32 {
                 return 0;
             }
             refused += isize::from(errno_of(&buf) != 0);
+            if kids {
+                let mut path = *b"/run/rhizo/cell/a\0";
+                path[16] += i as u8 % 20;
+                syscall(UNLINKAT, [AT_FDCWD, path.as_ptr() as usize, 0, 0, 0, 0]);
+            }
         }
         let each = (rhizo_cells::now_ns() - from) / n as u64;
         line(if kids { b"kids" } else { b"laps" }, each as isize);
