@@ -712,7 +712,8 @@ impl Work {
     /// The files of `cell` now.
     fn held(&self, cell: u32) -> Result<files::Held, String> {
         let mut client = Client::connect(&self.dir)?;
-        files::held(&mut |r| Ok(client.call(r)?.body), cell)
+        let end = Instant::now() + files::MAX_TIME;
+        files::held(&mut |r| Ok(client.call(r)?.body), cell, end)
     }
 
     /// The files of the task that `query` names, or the one there that it

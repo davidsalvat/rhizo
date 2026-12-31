@@ -5,10 +5,13 @@ use crate::{shown, shown_lines};
 use rhizo_control::{Body, FileKind, Request};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 /// Most names read of a cell, and most bytes of its files.
 const MAX_NAMES: usize = 1000;
 const MAX_BYTES: u64 = 16 << 20;
+/// Longest that the files a task began with are read: its messages wait.
+pub const MAX_TIME: Duration = Duration::from_secs(10);
 /// Most of a file that the page shows.
 const MAX_SHOWN: usize = 256 << 10;
 
@@ -45,8 +48,13 @@ enum Was {
     Other(FileKind),
 }
 
-/// The files of `cell` with what is in them, or why they cannot be compared.
-pub fn held(ask: Ask, cell: u32) -> Result<Held, String> {
+/// The files of `cell` with what is in them, read by `end`, or why they cannot
+/// be compared.
+pub fn held(ask: Ask, cell: u32, end: Instant) -> Result<Held, String> {
+    let ask: Ask = &mut |request| match Instant::now() < end {
+        true => ask(request),
+        false => Err("the files it began with took too long to read".into()),
+    };
     let (names, more) = names(ask, cell)?;
     if more {
         return Err(format!("it began with more than {MAX_NAMES} files"));
@@ -236,6 +244,11 @@ fn text(bytes: &[u8]) -> Value {
 pub mod tests {
     use super::*;
 
+    /// Time enough for any of these.
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(600)
+    }
+
     /// A cell with `files`; those whose name ends in `/` are directories.
     /// Its kernel gives two names, or three bytes, at a time.
     pub fn kernel(files: &[(&str, &[u8])]) -> impl FnMut(&Request) -> Result<Body, String> + use<> {
@@ -308,7 +321,7 @@ pub mod tests {
             ("/d/f/g", b"deep"),
             ("/l", b"-> x"),
         ];
-        let held = held(&mut kernel(before), 7).unwrap();
+        let held = held(&mut kernel(before), 7, soon()).unwrap();
         let same = list(&mut kernel(before), 7, Ok(&held)).unwrap();
         let said = changes(&same);
         assert_eq!(said.len(), before.len());
@@ -363,13 +376,21 @@ pub mod tests {
     fn too_much_is_not_compared() {
         let names: Vec<_> = (0..=MAX_NAMES).map(|i| format!("/{i:04}")).collect();
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (&n[..], &b""[..])).collect();
-        let most = held(&mut kernel(&files[1..]), 7).unwrap();
+        let most = held(&mut kernel(&files[1..]), 7, soon()).unwrap();
         let mut many = kernel(&files);
-        assert!(held(&mut many, 7).unwrap_err().contains("1000 files"));
+        assert!(
+            held(&mut many, 7, soon())
+                .unwrap_err()
+                .contains("1000 files")
+        );
         let is = list(&mut many, 7, Ok(&most)).unwrap();
         assert_eq!(changes(&is).len(), MAX_NAMES);
         assert_eq!(is["more"], true);
         assert!(is["why"].is_string());
+
+        // Nor what takes long: no more is asked.
+        let why = held(&mut kernel(&files[..1]), 7, Instant::now()).unwrap_err();
+        assert!(why.contains("too long"), "{why}");
 
         // Of the size alone: nothing of it is read.
         let sizes = |sizes: &'static [u64]| {
@@ -388,10 +409,10 @@ pub mod tests {
             }
         };
         for large in [&[MAX_BYTES, 1][..], &[u64::MAX, u64::MAX]] {
-            let why = held(&mut sizes(large), 7).unwrap_err();
+            let why = held(&mut sizes(large), 7, soon()).unwrap_err();
             assert!(why.contains("16 MiB"), "{why}");
         }
-        let why = held(&mut sizes(&[MAX_BYTES]), 7).unwrap_err();
+        let why = held(&mut sizes(&[MAX_BYTES]), 7, soon()).unwrap_err();
         assert!(why.starts_with("asked ReadFile"), "{why}");
     }
 
