@@ -9,10 +9,10 @@
 
 ## 2. The page
 
-- [ ] 2.1 The level in `say` and `new`, checked by the server, for guests too, and remembered (D2). Verify: host tests with each value and a wrong one; a browser test that two people have their own.
-- [ ] 2.2 The fold and its two actions (D1, D3, D5). Verify: browser tests that nothing that was shown is folded by itself, that a short rest opens, that agent's lines, cards and corrections are outside, that search finds folded text, and that an answer without the form is whole; with the keyboard and a screen reader's names; pictures in light, dark and on a phone.
-- [ ] 2.3 The correction over the answer, on the answer before it, and in the list (D4). Verify: browser tests, one with hostile text; pictures in light, dark, and without colour.
-- [ ] 2.4 The first paragraph in the list (D6). Verify: a browser test with a task that ends while another is open.
+- [x] 2.1 The level in `say` and `new`, checked by the server, for guests too, and remembered (D2). Verify: host tests with each value and a wrong one; a browser test that two people have their own.
+- [x] 2.2 The fold and its two actions (D1, D3, D5). Verify: browser tests that nothing that was shown is folded by itself, that a short rest opens, that agent's lines, cards and corrections are outside, that search finds folded text, and that an answer without the form is whole; with the keyboard and a screen reader's names; pictures in light, dark and on a phone.
+- [x] 2.3 The correction over the answer, on the answer before it, and in the list (D4). Verify: browser tests, one with hostile text; pictures in light, dark, and without colour.
+- [x] 2.4 The first paragraph in the list (D6). Verify: a browser test with a task that ends while another is open.
 
 ## 3. The terminal
 

@@ -989,6 +989,8 @@ fn a_hostile_cell_only_shows_text() {
             hear(id, &format!("\n{start}"));
             hear(id, &format!("{rest}\n\n"));
         }
+        // Both long, as the page offers a shorter one of those only.
+        hear(id, &"as long as the other. ".repeat(20));
         hear(id, "the last line\n\u{1e}turn model_ns=1 agent_ns=1\n");
     }
 

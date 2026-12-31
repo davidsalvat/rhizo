@@ -39,7 +39,7 @@ written: nothing that was on the screen is taken away. If the rest ends at under
 200 characters it opens by itself, which only adds below.
 
 Otherwise the answer is whole, as today. So a model that ignores the instruction
-costs its reader nothing. What is folded says how much it is ("12 lines more"),
+costs its reader nothing. What is folded says how much it is ("12 lines more", and "with a drawing" if it has one),
 is found by the browser's search (in Chromium; others not tried), and is copied with the rest.
 
 ## D2. Three levels, in plain words
@@ -67,6 +67,8 @@ is found by the browser's search (in Chromium; others not tried), and is copied 
 An answer has two actions. **More detail** unfolds it if it is folded, which
 asks nobody. Otherwise both send a message of the page's own ("the same in two
 sentences", "the same with its detail") at that level. The first answer stays.
+An answer asked for with its detail begins unfolded, for a reader at Quick too.
+The two are on the last answer only, as "the same" is what was said last.
 No text is made shorter by anything but the model: a cut sentence can say the
 opposite.
 

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Branches, canTry, Ideas } from "./ideas.tsx";
 import { type Mine, NEW, type Store } from "./store.ts";
 import { Choose } from "./models.tsx";
-import type { Task } from "./server.ts";
+import type { Level, Task } from "./server.ts";
 
 export function focusBox() {
   // After what was asked for with it is drawn.
@@ -121,6 +121,17 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
           </button>
         )}
         {task?.stop && <Stop key={task.id} store={store} task={task} />}
+        <select
+          className="h-9 cursor-pointer rounded-lg px-1 text-sm text-muted outline-none hover:bg-hover hover:text-text compact:h-7.5 compact:rounded-md"
+          aria-label="Length of answers"
+          title="How much of an answer you want"
+          value={store.level}
+          onChange={(e) => store.setLevel(e.target.value as Level)}
+        >
+          <option value="quick">Quick</option>
+          <option value="normal">Normal</option>
+          <option value="detailed">Detailed</option>
+        </select>
         <button
           className="grid size-9 cursor-pointer place-items-center rounded-lg bg-accent text-on-accent compact:size-7.5 compact:rounded-md"
           aria-label="Send"
