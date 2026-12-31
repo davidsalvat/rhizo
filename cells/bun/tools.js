@@ -107,8 +107,10 @@ function runSnippets() {
         timeout: seconds * 1000,
         importModuleDynamically: (name) => import(name),
       });
+      // What a snippet returns itself, as in a function, comes bare.
+      const last = result && Object.getPrototypeOf(Object(result)) === null;
       // Models often call an async function and forget to wait for it.
-      const value = await result?.value;
+      const value = await (last ? result.value : result);
       if (value !== undefined) printed.add(`${inspect(value)}\n`);
     } catch (e) {
       printed.add(

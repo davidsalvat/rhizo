@@ -11,7 +11,8 @@ use std::io::{self, BufRead, Write};
 use std::ops::Range;
 use std::time::Instant;
 
-/// Most model requests per message: each round of tools is one.
+/// Most model requests per message: each round of tools is one, and the last
+/// offers none.
 const STEPS: usize = 8;
 /// Most bytes read in search of calls in one text.
 const SEARCHED: usize = 16 << 20;
@@ -28,8 +29,10 @@ const THINK: &[u8] = b"\x1ethink ";
 /// "inside an isolated Rhizo cell".
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
 /// The same with the tools' cell.
-const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help, then answer briefly.";
-const PYTHON: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
+const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help. ";
+const PYTHON: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help. ";
+/// How to go about it, after either.
+const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
@@ -90,6 +93,10 @@ impl Role {
     }
 }
 
+/// What the model reads after the results of the last round of tools.
+const LAST: &[u8] =
+    b"\n[no more tool calls for this message: answer now with what you have, and say what is missing]";
+
 /// What the line of a proposal starts with, and the most bytes of one.
 const PROPOSED: &[u8] = b"\x1epropose ";
 const PROPOSAL: usize = 16 << 10;
@@ -120,6 +127,9 @@ pub fn run(
         _ => SYSTEM,
     }
     .to_vec();
+    if far.is_some() {
+        system.extend(HOW);
+    }
     skills.tell(&mut system);
     let mut offered = offered.to_vec();
     if !skills.is_empty() {
@@ -319,8 +329,8 @@ impl Agent {
         if let Err(why) = said {
             return Ok(Err(why));
         }
-        for _ in 0..STEPS {
-            let message = match self.ask(out)? {
+        for left in (0..STEPS).rev() {
+            let message = match self.ask(left > 0, out)? {
                 Ok(message) => message,
                 Err(why) => return Ok(Err(why)),
             };
@@ -331,7 +341,7 @@ impl Agent {
                 return Ok(Ok(()));
             }
             for call in &message.calls {
-                if let Err(why) = self.call(call, input, out)? {
+                if let Err(why) = self.call(call, left == 1, input, out)? {
                     return Ok(Err(why));
                 }
             }
@@ -342,10 +352,14 @@ impl Agent {
 
     /// The model's next message, shown as it comes. A call written into its
     /// text is made a real one, which its result answers; the text is then no
-    /// answer.
-    fn ask(&mut self, out: &mut impl Write) -> io::Result<Result<Message, Failure>> {
+    /// answer. It is told of the tools if it `may_call` them.
+    fn ask(
+        &mut self,
+        may_call: bool,
+        out: &mut impl Write,
+    ) -> io::Result<Result<Message, Failure>> {
         let mut shown = Shown::new(out, !self.offered.is_empty());
-        let mut message = match self.hear(&mut shown)? {
+        let mut message = match self.hear(may_call, &mut shown)? {
             Ok(message) => message,
             Err(why) => {
                 shown.end()?;
@@ -372,11 +386,15 @@ impl Agent {
     }
 
     /// Sends what was said, and gives `shown` what comes.
-    fn hear(&mut self, shown: &mut Shown<impl Write>) -> io::Result<Result<Message, Failure>> {
+    fn hear(
+        &mut self,
+        may_call: bool,
+        shown: &mut Shown<impl Write>,
+    ) -> io::Result<Result<Message, Failure>> {
         let request = &mut self.talk.request;
         let messages = request.len();
         request.push(b']');
-        if !self.offered.is_empty() {
+        if may_call && !self.offered.is_empty() {
             request.extend(b", \"tools\": ");
             tools::tell(request, &self.offered);
         }
@@ -440,10 +458,12 @@ impl Agent {
         })
     }
 
-    /// Runs one tool call, shows it and adds its result.
+    /// Runs one tool call, shows it and adds its result, with [`LAST`] if it
+    /// is of the `last` round.
     fn call(
         &mut self,
         call: &Json,
+        last: bool,
         input: &mut impl BufRead,
         out: &mut impl Write,
     ) -> io::Result<Result<(), Failure>> {
@@ -464,7 +484,7 @@ impl Agent {
         let gives = |t: &Tool| [PROPOSE.name, CHECKS.name, WRITE.name].contains(&t.name);
         let offered = |t: &Tool| gives(t) && t.name.as_bytes() == name;
         let proposal = self.offered.iter().any(offered);
-        let result = match (
+        let mut result = match (
             &args,
             self.offered.iter().find(|t| t.name.as_bytes() == name),
         ) {
@@ -494,6 +514,9 @@ impl Agent {
         indented(out, &result)?;
         if let Some(channel) = self.tools.take_lost() {
             writeln!(out, "{LOST}{channel}")?;
+        }
+        if last {
+            result.extend(LAST);
         }
         Ok(self.answer_call(call, &result))
     }
