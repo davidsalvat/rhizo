@@ -1,7 +1,15 @@
 // What the page knows, and what it does with the server. The components show
 // it and call it; they keep nothing of a conversation themselves.
 
-import { type Event, Outside, Refused, type Said, type Server, type Task } from "./server.ts";
+import {
+  type Event,
+  Outside,
+  Refused,
+  type Said,
+  type Server,
+  type Sheet,
+  type Task,
+} from "./server.ts";
 import { Talk } from "./talk.ts";
 
 /** How the page stands with its server. */
@@ -17,6 +25,21 @@ type Open = { talk: Talk; asked: "no" | "now" | "yes"; mine: Mine[]; draft: stri
 
 /** The task that is not one yet: an empty box. */
 export const NEW = 0;
+
+const BLANK: Sheet = {
+  name: "",
+  purpose: "",
+  program: "",
+  image: "",
+  args: [],
+  memory: "",
+  cpus: "",
+  "cpu-time": "",
+  ends: "",
+  network: "",
+  files: [],
+  skills: [],
+};
 
 /** How often a page nobody sees looks whether there is an answer. A browser
  * opens 6 connections to a server, for all its pages: only those that are
@@ -49,6 +72,8 @@ export class Store {
   private begins = new Map<number, Task>();
   /** Whether a narrow page shows its tasks, in the place of one of them. */
   list = false;
+  /** The form of a new cell, and whether it is what the page shows. */
+  maker = { shown: false, sheet: BLANK, group: "" };
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -57,7 +82,7 @@ export class Store {
   private wake = () => {};
 
   constructor(
-    private server: Server,
+    readonly server: Server,
     private kept: Kept,
     private visible: () => boolean = () => true,
   ) {
@@ -211,8 +236,22 @@ export class Store {
     );
   }
 
+  setMaker(change: Partial<Store["maker"]>) {
+    this.maker = { ...this.maker, ...change };
+    if (change.shown) this.setList(false);
+    this.changed();
+  }
+
+  /** Makes the cell whose card has `code`, and goes to it. */
+  async make(sheet: Sheet, group: string, code: string): Promise<void> {
+    const task = await this.server.make(sheet, group, code);
+    this.maker = { shown: false, sheet: BLANK, group };
+    this.go(task);
+  }
+
   go(id: number) {
     this.current = id;
+    this.maker = { ...this.maker, shown: false };
     void this.ask(id);
     this.setList(false);
   }

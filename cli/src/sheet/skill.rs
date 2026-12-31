@@ -48,6 +48,11 @@ macro_rules! ours {
 const OURS: &[(&str, &[(&str, &str)])] = ours!("csv", "json", "report", "text");
 
 impl Skill {
+    /// All that `rhizo` brings.
+    pub fn all() -> impl Iterator<Item = Self> {
+        OURS.iter().filter_map(|(name, _)| Self::ours(name).ok())
+    }
+
     /// One that `rhizo` brings.
     pub fn ours(name: &str) -> Result<Self, String> {
         let (_, files) = OURS.iter().find(|(n, _)| *n == name).ok_or_else(|| {

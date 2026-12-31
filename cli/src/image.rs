@@ -43,6 +43,11 @@ pub fn digest(dir: &Dir, given: &Path) -> Result<String, String> {
     Ok(saved.digest.to_string())
 }
 
+/// The names of the images pulled.
+pub fn pulled(dir: &Dir) -> Vec<String> {
+    pull::pins(dir).map_or(Vec::new(), |pins| pins.into_keys().collect())
+}
+
 /// What the kernel lists an image as, before its digest.
 const LISTED: &[u8] = b"sha256:";
 
