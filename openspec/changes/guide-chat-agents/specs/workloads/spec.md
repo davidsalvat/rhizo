@@ -51,3 +51,27 @@ SHALL offer no tools and ask what was done, what is missing and what is next.
 #### Scenario: Another limit
 - **WHEN** `rhizo chat` or `rhizo web` gets `--steps 8`
 - **THEN** each message has 8 requests at most, and a number under 4 or over 200, or `--agent python` beside it, is refused before a cell starts
+
+### Requirement: Answers that do not end
+The static chat agent SHALL stop an answer whose end is the same piece again
+and again, in its text or its thinking, and ask the model once more for the
+message, saying why. The second one SHALL be left as the answer without what
+repeats. It SHALL also stop an answer that comes in pieces at 128 KiB of text
+and thinking. The user SHALL read that it was stopped.
+
+#### Scenario: Zeros without end
+- **WHEN** a model writes the zeros of a number and does not stop
+- **THEN** it is stopped after some 4 KiB of them, the user reads so, and the model is asked for a shorter answer
+
+#### Scenario: Much alike
+- **WHEN** an answer is a table of 2,000 rows that differ only in their number
+- **THEN** it is shown whole
+
+### Requirement: Reasoning is not the answer
+The instructions of the static chat agent with a tools' cell SHALL ask the
+model to keep its reasoning in its thinking, and to say in its answer what it
+rounded, left out or took for granted.
+
+#### Scenario: A model that thinks aloud
+- **WHEN** a chat with a tools' cell begins
+- **THEN** its first request asks for both

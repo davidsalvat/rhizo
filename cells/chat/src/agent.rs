@@ -18,10 +18,15 @@ use std::time::Instant;
 pub const STEPS: u32 = 30;
 /// Most of them that only ask again, as a call could not be read.
 const AGAINS: u32 = 6;
+/// Most bytes of thinking and text in one answer, some 30,000 tokens.
+const ANSWER: usize = 128 << 10;
 /// Most bytes read in search of calls in one text.
 const SEARCHED: usize = 16 << 20;
 /// Most bytes of a failure that are shown.
 const SHOWN: usize = 300;
+
+/// An answer's end is looked at after each so many bytes.
+const LOOK: usize = 1 << 10;
 
 /// What `\x1eready`, `\x1eturn`, [`THINK`] and [`LOST`] start with, by which
 /// `rhizo` knows them.
@@ -40,7 +45,7 @@ const BASE: &[u8] = include_bytes!("../words/base.txt");
 const BUN: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help. ";
 const PYTHON: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help. ";
 /// How to go about it, after either.
-const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly.";
+const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly. Keep your reasoning in your thinking: what you write is the answer, in the user's language. Say in it what you rounded, left out or took for granted.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
@@ -113,6 +118,9 @@ const NO_ROOM: &[u8] =
 /// writes them well.
 const UNREADABLE: &[u8] = b"error parsing tool call";
 const AGAIN: &[u8] = b"Your last tool call could not be read: its arguments were not a JSON object. Nothing ran. Call the tool again with its arguments as JSON, or answer.";
+
+/// What the model is told of an answer that went round.
+const ROUND: &[u8] = b"[not from the user: your last answer was stopped, as it repeated the same text without end. Answer again, briefly, and give what is very long, such as a number of many digits, in a short form.]";
 
 /// What each line of a review starts with.
 const REVIEW: &[u8] = b"\x1ereview ";
@@ -379,6 +387,7 @@ impl Agent {
         }
         let (mut repeats, mut pace) = (Repeats::default(), Pace::new(self.steps));
         let (mut left, mut agains) = (self.steps, AGAINS);
+        let mut went_round = false;
         while left > 0 {
             left -= 1;
             let message = match self.ask(left > 0, out)? {
@@ -394,6 +403,12 @@ impl Agent {
                 }
                 Err(why) => return Ok(Err(why)),
             };
+            if message.round && left > 0 && !std::mem::replace(&mut went_round, true) {
+                if let Err(why) = self.talk.add_said(false, ROUND) {
+                    return Ok(Err(why));
+                }
+                continue;
+            }
             let before = self.talk.end();
             let mut added = self.talk.add_answer(&message);
             if message.calls.is_empty() {
@@ -449,7 +464,7 @@ impl Agent {
             Err(why) => Err(why),
         };
         self.talk.go_back(before);
-        let Ok(message) = message else {
+        let Some(message) = message.ok().filter(|m| !m.round) else {
             return Ok(Ok(()));
         };
         let text = strip(&message.text);
@@ -481,7 +496,7 @@ impl Agent {
                 return Ok(Err(why));
             }
         };
-        if message.calls.is_empty() {
+        if message.calls.is_empty() && !message.round {
             match text_call(&message.text, &self.offered) {
                 Some(call) => {
                     message.calls.push(call);
@@ -496,6 +511,15 @@ impl Agent {
         shown.end()?;
         if message.short {
             show(out, &[b"[agent] the answer reached the model's limit"])?;
+        }
+        if message.long {
+            show(out, &[b"[agent] the answer was too long and was stopped"])?;
+        }
+        if message.round {
+            show(
+                out,
+                &[b"[agent] the answer repeated itself and was stopped"],
+            )?;
         }
         Ok(Ok(message))
     }
@@ -545,6 +569,11 @@ impl Agent {
                     if let Err(why) = took {
                         self.model.disconnect();
                         return Ok(Err(why));
+                    }
+                    if message.round || message.long {
+                        // Its server stops too.
+                        self.model.disconnect();
+                        return Ok(Ok(message));
                     }
                     came.drain(..=read + end);
                     read = 0;
@@ -690,6 +719,10 @@ struct Message {
     size: usize,
     /// It stopped at a limit of its server.
     short: bool,
+    /// It was stopped at [`ANSWER`].
+    long: bool,
+    /// It was stopped as its end repeats, which its text is without.
+    round: bool,
     /// The server said that it was all.
     done: bool,
 }
@@ -709,8 +742,18 @@ impl Message {
         };
         shown.thought(&thought)?;
         shown.text(&text)?;
-        self.thought.extend(thought);
-        self.text.extend(text);
+        for (all, piece) in [(&mut self.thought, thought), (&mut self.text, text)] {
+            let before = all.len() / LOOK;
+            all.extend(piece);
+            if all.len() / LOOK != before && self.calls.is_empty() && repeats::goes_round(all) {
+                self.round = true;
+                let whole = |b: &u8| b & 0xc0 != 0x80;
+                let to = all[..=all.len() - repeats::ROUND].iter().rposition(whole);
+                all.truncate(to.unwrap_or(0));
+            }
+        }
+        // One that came whole has no rest to stop.
+        self.long = name == "delta" && !self.round && self.thought.len() + self.text.len() > ANSWER;
         Ok(Ok(()))
     }
 

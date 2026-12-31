@@ -248,6 +248,16 @@ fn stream(deltas: &[String], finish: &str) -> Vec<u8> {
     (all + &event("[DONE]") + "0\r\n\r\n").into()
 }
 
+/// `n` letters, `a` or `b`, that never go round.
+fn mixed(n: usize, [a, b]: [char; 2]) -> String {
+    let mut seed = 1_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        if seed >> 30 & 1 == 0 { a } else { b }
+    };
+    (0..n).map(|_| next()).collect()
+}
+
 /// `text` in pieces of `size` characters, each as member `name`.
 fn pieces(name: &str, text: &str, size: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
@@ -452,7 +462,9 @@ fn what_ends_an_answer_in_pieces_is_said() {
     let begins = &begins[..begins.trim_end().rfind("\r\n").expect("a chunk") + 2];
     let part = r#""tool_calls": [{"index": 0, "function": {"arguments": "th\": 1}"}}]"#;
     let failed = "Some words\n[agent] the model failed:";
-    let long = pieces("reasoning", &"x".repeat(BODY), 64 << 10);
+    let long = pieces("reasoning", &mixed(BODY, ['x', 'y']), 64 << 10);
+    let calls = LIST.replace("/none", &"x".repeat(64 << 10));
+    let calls = vec![calls; 1 + (BODY >> 16)];
     for (answer, said) in [
         (
             stream(&words, "length"),
@@ -477,6 +489,10 @@ fn what_ends_an_answer_in_pieces_is_said() {
         ),
         (
             stream(&[words.clone(), long].concat(), "stop"),
+            "\n[agent] the answer was too long and was stopped".into(),
+        ),
+        (
+            stream(&calls, "tool_calls"),
             "[agent] the model failed: the answer is longer than 1 MiB".into(),
         ),
         (
@@ -532,7 +548,10 @@ fn an_error_status_is_shown_on_one_line_and_cut() {
 #[test]
 fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
     // Each byte above ASCII is written as six.
-    let long = say(&format!("\"{}\"", "\u{e9}".repeat(BODY / 2 - 100)));
+    let long = say(&format!(
+        "\"{}\"",
+        mixed(BODY / 2 - 100, ['\u{e9}', '\u{e8}'])
+    ));
     let input = "one\ntwo\nthree\n";
     let (out, seen) = talk(input, vec![vec![long.clone(), long, say(r#""fine""#)]]);
     let lines: Vec<&str> = out.lines().collect();
@@ -1094,6 +1113,63 @@ fn a_review_of_no_use_is_left_out() {
         assert!(out.contains("\ndone\n"), "{out}");
         let next = String::from_utf8_lossy(&seen[0][5]).into_owned();
         assert!(!next.contains("review"), "{next}");
+    }
+}
+
+/// Spec `workloads`, "Answers that do not end": in its text or its thinking,
+/// with a short piece or a long one, it is stopped long before the server
+/// ends it, and asked for once more.
+#[test]
+fn an_answer_that_goes_round_is_stopped_and_asked_for_again() {
+    let paragraph = "Let me produce the final answer. But maybe they want it whole? ".repeat(12);
+    for piece in [r"000\,", "0", "\u{e9}\u{20ac}", &paragraph] {
+        for part in ["content", "reasoning"] {
+            let begins = format!("It is 1.844 {}", piece.repeat(200_000 / piece.len()));
+            let round = stream(&pieces(part, &begins, 7), "stop");
+            let (out, seen) = talk(
+                "one\ntwo\n",
+                vec![vec![round], vec![say(r#""short""#), say(r#""fine""#)]],
+            );
+            let note = "\n[agent] the answer repeated itself and was stopped\nshort\nfine";
+            assert!(out.ends_with(note), "{piece}: {}", out.len());
+            // What came of it is about four times the piece, and 5 KiB more.
+            assert!(out.len() < 14 << 10, "{piece}: {}", out.len());
+            let again = String::from_utf8_lossy(&seen[1][0]).into_owned();
+            assert!(again.contains("without end") && !again.contains("1.844"));
+        }
+    }
+}
+
+/// The second time it is the answer, without what repeats.
+#[test]
+fn an_answer_that_goes_round_again_is_left() {
+    let round = || {
+        stream(
+            &pieces("content", &format!("It is {}", "0".repeat(90_000)), 9),
+            "stop",
+        )
+    };
+    let scripts = vec![vec![round()], vec![round()], vec![say(r#""fine""#)]];
+    let (out, seen) = talk("one\ntwo\n", scripts);
+    assert_eq!(out.matches("repeated itself").count(), 2);
+    assert!(out.ends_with("\nfine"));
+    let next = &seen[2][0];
+    let text = String::from_utf8_lossy(next);
+    assert!(text.contains("It is 0") && !text.contains(&"0".repeat(2 << 10)));
+    assert!(parse(next).is_ok());
+}
+
+/// Long lists, tables and code repeat a lot and do not go round.
+#[test]
+fn an_answer_with_much_alike_is_whole() {
+    let rows: String = (0..2000)
+        .map(|n| format!("| {n} | 0 | 0 | 0 |\n"))
+        .collect();
+    let zeros = format!("{}\nand then\n{}", "0".repeat(3000), "0".repeat(3000));
+    for text in [rows, zeros] {
+        let answer = stream(&pieces("content", &text, 11), "stop");
+        let (out, _) = talk("one\n", vec![vec![answer]]);
+        assert!(out.ends_with(text.trim_end()), "{}", out.len());
     }
 }
 

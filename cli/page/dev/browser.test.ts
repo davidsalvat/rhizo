@@ -1431,7 +1431,7 @@ test("one comes in from a network with a name, talks, and administers nothing", 
 
     await page.getByRole("button", { name: "People" }).click();
     const list = page.getByRole("list", { name: "Sessions" });
-    expect(await list.getByRole("listitem").count()).toBe(3);
+    await expect.poll(() => list.getByRole("listitem").count()).toBe(3);
     await list.getByRole("button", { name: "End the session of Eve" }).click();
     await expect.poll(() => list.getByRole("listitem").count()).toBe(2);
     // The owner's has no button.
