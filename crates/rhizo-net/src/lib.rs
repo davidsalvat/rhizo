@@ -373,6 +373,8 @@ struct Socket {
     /// Its wait queue: the waiters that looked at it before they blocked,
     /// woken by its next change.
     waiters: Vec<u32>,
+    /// Those changes so far ([`Net::edges`]).
+    changes: u64,
 }
 
 impl Socket {
@@ -427,6 +429,7 @@ impl Socket {
             refused: None,
             unbound: false,
             waiters: Vec::new(),
+            changes: 0,
         }
     }
 
@@ -994,8 +997,19 @@ impl Net {
     fn touch(&mut self, h: Handle) {
         self.changes += 1;
         if let Some(Some(s)) = self.sockets.get_mut(h as usize) {
+            s.changes += 1;
             self.woken.append(&mut s.waiters);
         }
+    }
+
+    /// How often `h` changed so that who waits for it was woken: what is
+    /// ready on it has a new edge once this moves (change
+    /// `report-socket-edges`). Only its own cell and its peer move it. `None`
+    /// for one on the network card, whose arrivals are not counted.
+    pub fn edges(&self, h: Handle) -> Option<u64> {
+        let s = self.get(h).ok()?;
+        let card = s.udp.is_some() || matches!(s.state, State::Wire { .. });
+        (!card).then_some(s.changes)
     }
 
     /// The current call looked at `h`: it may wait for it.
@@ -1565,6 +1579,7 @@ impl Net {
             queue.push_back(server);
         }
         self.touch(listener);
+        self.touch(h); // it could not be written to until now
         Ok(())
     }
 

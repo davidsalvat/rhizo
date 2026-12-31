@@ -499,15 +499,20 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         if e.events & !EPOLL_FLAGS == 0 {
             continue; // a one-shot entry that already fired
         }
-        if (cx.fs.alone()).is_some_and(|fs| fs.edge_is_old(epfd as u32, &e)) {
-            continue;
-        }
         let net = core::cell::RefCell::new(&mut *cx.net);
+        let edges = |h| net.borrow_mut().net().edges(h);
+        let mut stamp = None;
+        if let Some(fs) = cx.fs.alone() {
+            stamp = fs.look(|t| t.edge_stamp(&e, &edges));
+            if stamp.is_some_and(|stamp| fs.edge_is_old(epfd as u32, &e, stamp)) {
+                continue;
+            }
+        }
         let socket = |h| net.borrow_mut().net().poll(h);
         let ev = with_normal(cx.fs.look(|t| t.poll_listed(&e, &socket, true)));
         let hit = ev & (e.events | POLLERR | POLLHUP) & !EPOLL_FLAGS;
         if hit != 0 {
-            out.push((hit, e));
+            out.push((hit, e, stamp));
         }
     }
     if out.is_empty() {
@@ -521,7 +526,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         return 0;
     }
     // Refused before the cell sees any event.
-    if unseen > 0 || out.iter().any(|(_, e)| e.events & EPOLLONESHOT != 0) {
+    if unseen > 0 || out.iter().any(|(_, e, _)| e.events & EPOLLONESHOT != 0) {
         if cx.fs.is_shared() && !cx.own_tables() {
             return -ENOMEM;
         }
@@ -531,7 +536,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     }
     let (size, at) = arch.epoll_event();
     let mut bytes = vec![0u8; out.len() * size];
-    for (slot, (events, e)) in bytes.chunks_exact_mut(size).zip(&out) {
+    for (slot, (events, e, _)) in bytes.chunks_exact_mut(size).zip(&out) {
         slot[..4].copy_from_slice(&events.to_le_bytes());
         slot[at..at + 8].copy_from_slice(&e.data.to_le_bytes());
     }
@@ -541,9 +546,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     if unseen > 0 {
         let _ = cx.fs.on(|t| t.epoll_rotate(epfd as u32, unseen));
     }
-    for (_, e) in &out {
-        if let Some(fs) = cx.fs.alone() {
-            fs.edge_told(epfd as u32, e, changes);
+    for (_, e, stamp) in &out {
+        if let (Some(fs), Some(stamp)) = (cx.fs.alone(), *stamp) {
+            fs.edge_told(epfd as u32, e, changes, stamp);
         }
         if e.events & EPOLLONESHOT != 0 {
             let _ = cx.fs.on(|t| t.epoll_mask(epfd as u32, e, EPOLL_FLAGS));

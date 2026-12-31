@@ -513,9 +513,9 @@ fn an_edge_during_a_report_is_reported_too() {
     let entry = fs.epoll_interests(ep).unwrap()[0];
     let seen = fs.changes();
     fs.write_event(counter, 1).unwrap();
-    fs.edge_told(ep, &entry, seen);
-    assert!(!fs.edge_is_old(ep, &entry));
+    fs.edge_told(ep, &entry, seen, 0);
+    assert!(!fs.edge_is_old(ep, &entry, 0));
     let seen = fs.changes();
-    fs.edge_told(ep, &entry, seen);
-    assert!(fs.edge_is_old(ep, &entry), "nothing came since");
+    fs.edge_told(ep, &entry, seen, 0);
+    assert!(fs.edge_is_old(ep, &entry, 0), "nothing came since");
 }
