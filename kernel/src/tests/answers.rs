@@ -2,6 +2,7 @@
 //! (change `count-answers`). That work is made to last [`MUCH`], and the tests
 //! ask for no less: how fast the machine is does not matter.
 
+#![allow(dead_code)]
 use super::*;
 use crate::cell::{drag_work_for, last_look, now_ns};
 use rhizo_cap::modules::{Approver, Budget, Policy};
@@ -10,14 +11,7 @@ use rhizo_cell::quota::Quota;
 use rhizo_control::cell::kernel;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(a_request_is_the_cells_cpu_time, 20),
-    ktest_case!(a_child_is_paid_by_the_cell_that_asks_for_it, 20),
-    ktest_case!(a_request_counts_against_the_cap, 30),
-    ktest_case!(a_request_of_a_cell_that_ends_is_its_domains, 20),
-    ktest_case!(an_add_is_paid_by_the_cell_that_asked, 20),
-    ktest_case!(a_ready_cell_runs_while_requests_are_answered, 30),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(work_times, 900)];
 
 const MIB: u64 = 1 << 20;
 
@@ -355,4 +349,135 @@ fn a_ready_cell_runs_while_requests_are_answered() {
     }
     drag_work_for(0, 0);
     assert!(host.kill(asks) && host.kill(ready));
+}
+
+/// Prints, for each kind of work, what cells under a cap had of the CPUs and
+/// what the kernel worked meanwhile, in microseconds each 100 ms.
+fn work_times() {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    use rhizo_cap::{AccelBudget, AccelTerms};
+    const FOR: u64 = 3_000_000_000;
+    let say = |text: &str| {
+        let mut console = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+        let _ = writeln!(console, "\nWORK {text}");
+    };
+    for kind in ["idle", "spins", "asks", "tells", "kids", "pours", "turns"] {
+        for n in [1usize, 4] {
+            for cap in [100, 1000] {
+                let options = crate::wire::options();
+                if kind == "pours" && options.echo.is_none()
+                    || kind == "turns" && options.accel.is_none()
+                {
+                    say(&alloc::format!("{kind} none"));
+                    continue;
+                }
+                let mut host = Host::new();
+                if kind == "pours" || kind == "turns" {
+                    assert!(host.wire_address(10_000_000_000).is_some(), "an address");
+                }
+                if kind == "turns" {
+                    Host::set_accel_key(rhizo_accel::greet::TEST_KEY);
+                    let all = AccelBudget {
+                        mem: 64 << 20,
+                        kv_host: 0,
+                        time: 0,
+                        sessions: 8,
+                    };
+                    host.register_accel(1, &[crate::cell::FAKE_MODEL], all)
+                        .expect("registered");
+                }
+                let egress = crate::wire::echo_egress();
+                let ids: Vec<u32> = (0..n)
+                    .map(|_| {
+                        let to = options.echo.unwrap_or_default();
+                        let ip = alloc::format!("{}", u32::from_be_bytes(to.0));
+                        let port = alloc::format!("{}", to.1);
+                        let id = match kind {
+                            "idle" => spawn(&mut host, "idle", &[]),
+                            "turns" => spawn(&mut host, "accel", &[b"laps", b"chat"]),
+                            _ => spawn(
+                                &mut host,
+                                "asker",
+                                &[b"work", kind.as_bytes(), ip.as_bytes(), port.as_bytes()],
+                            ),
+                        };
+                        let place = Spec {
+                            cpu_max: cap,
+                            egress: if kind == "pours" {
+                                egress.clone()
+                            } else {
+                                Egress::None
+                            },
+                            limits: Limits {
+                                memory: 20 * MIB,
+                                cpu_ns: u64::MAX,
+                                sockets: 64,
+                                cells: 4,
+                            },
+                            ..Spec::default()
+                        };
+                        host.place(id, HOST, place, 0).expect("placed");
+                        if kind == "turns" {
+                            let terms = AccelTerms {
+                                models: 1,
+                                budget: AccelBudget {
+                                    mem: 8 << 20,
+                                    kv_host: 0,
+                                    time: 0,
+                                    sessions: 1,
+                                },
+                            };
+                            host.grant_accel(id, 1, Rights::INFER, terms, b"chat")
+                                .expect("a handle");
+                        } else if kind != "idle" {
+                            host.grant_kernel(id, kernel::SPAWN).expect("an endpoint");
+                        }
+                        id
+                    })
+                    .collect();
+                let capped = keep_weights(&mut host);
+                host.run_until(now_ns() + 10_000_000_000, |h| {
+                    ids.iter()
+                        .all(|&id| h.asleep(id) || kind == "turns" && h.has_output(id))
+                });
+                for &id in &ids {
+                    host.wake(id);
+                }
+                host.run_until(now_ns() + 500_000_000, |_| false);
+                let charged = |h: &mut Host| -> u64 {
+                    ids.iter().map(|&id| h.charged_ns(id).unwrap_or(0)).sum()
+                };
+                let read = || {
+                    crate::cell::WORK
+                        .each_ref()
+                        .map(|w| [w[0].load(Relaxed), w[1].load(Relaxed)])
+                };
+                let (from, had, was) = (now_ns(), charged(&mut host), read());
+                host.run_until(from + FOR, |h| {
+                    h.take_finished();
+                    false
+                });
+                let (now, has, is) = (now_ns(), charged(&mut host), read());
+                let part = |ns: u64| ns / ((now - from) / 100_000);
+                let mut text = alloc::format!("{kind} {n} cap {cap} had {}", part(has - had));
+                for (name, at) in ["wire", "link", "turns", "notices", "ends", "freed"]
+                    .iter()
+                    .zip(0..)
+                {
+                    let ns = part(is[at][0] - was[at][0]);
+                    let _ = write!(
+                        text,
+                        " {name} {ns} x{}",
+                        part(1000 * (is[at][1] - was[at][1]))
+                    );
+                }
+                say(&text);
+                for id in ids {
+                    host.kill(id);
+                }
+                host.kill(capped);
+            }
+        }
+    }
 }

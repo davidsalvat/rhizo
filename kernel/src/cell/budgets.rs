@@ -45,6 +45,24 @@ pub(super) fn follow(net: &mut Net, tree: &mut Tree) {
     }
 }
 
+/// Time per kind of work, and how often it was done.
+#[cfg(feature = "ktest")]
+pub static WORK: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+
+/// Times `f` as work of kind `at`.
+pub(super) fn timed<T>(at: usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "ktest")]
+    let from = now_ns();
+    let done = f();
+    #[cfg(feature = "ktest")]
+    {
+        WORK[at][0].fetch_add(now_ns() - from, Ordering::Relaxed);
+        WORK[at][1].fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = at;
+    done
+}
+
 /// The cell for which the kernel's work takes longer, and by how many
 /// nanoseconds (in-kernel tests).
 #[cfg(feature = "ktest")]

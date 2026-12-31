@@ -1,0 +1,32 @@
+name: work-times
+on:
+  push:
+    branches: [probe-work-times]
+permissions:
+  contents: read
+jobs:
+  times:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+        vmm: [firecracker, cloud-hypervisor]
+    env:
+      RHIZO_NODE_OFF: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "false"
+      - shell: bash {0}
+        run: |
+          for part in ktest ktest-smp; do
+            cargo xtask --arch x86_64 test --only $part --vmm ${{ matrix.vmm }} > log.txt 2>&1
+            grep -a 'PANIC\|^error' -A7 log.txt | head -60 | sed "s/^/RESULT $part /"
+            grep -a '^WORK' log.txt | tr -d '\r' | sed "s/^/RESULT $part /"
+            tail -3 log.txt | cut -c1-200
+          done
+          echo "RESULT cpu$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"

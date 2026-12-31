@@ -352,7 +352,7 @@ impl Host {
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
         if signals::NOTICES.load(Ordering::Relaxed) {
-            self.serve_notices();
+            super::budgets::timed(3, || self.serve_notices());
         }
         // Whether turns wait on accelerator sessions, learned with the last
         // request taken: no more locking for them when none do.
@@ -402,7 +402,7 @@ impl Host {
             ASKED.store(true, Ordering::Release);
         }
         if turns {
-            self.serve_turns();
+            super::budgets::timed(2, || self.serve_turns());
         }
     }
 

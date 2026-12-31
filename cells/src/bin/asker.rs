@@ -548,6 +548,77 @@ fn flood() -> i32 {
     }
 }
 
+/// Mode `work KIND`: the same work over and over once it is woken.
+fn work() -> i32 {
+    let kind = arg(2).expect("a kind");
+    let k = if kind == b"pours" { 0 } else { kernel_now() };
+    if kind == b"tells" {
+        send(k, SPAWN, fork(b"kid", false, false, false).get(), &[]);
+        if reply_frame(k).0 <= 0 {
+            loop {
+                rhizo_cells::sleep_ns(3_600_000_000_000);
+            }
+        }
+    }
+    let sock = if kind == b"pours" {
+        let number = |a: Option<&[u8]>| {
+            let digits = a.expect("a number").iter();
+            digits.fold(0u32, |n, d| n * 10 + u32::from(d - b'0'))
+        };
+        let (ip, port) = (number(arg(3)), number(arg(4)));
+        let mut to = [0u8; 16];
+        to[0] = 2;
+        to[2..4].copy_from_slice(&(port as u16).to_be_bytes());
+        to[4..8].copy_from_slice(&ip.to_be_bytes());
+        let s = syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]);
+        check(s >= 0, "a socket");
+        let c = syscall(nr::CONNECT, [s as usize, to.as_ptr() as usize, 16, 0, 0, 0]);
+        check(c == 0, "connect");
+        s as usize
+    } else {
+        0
+    };
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    let mut buf = [7u8; 4096];
+    for i in 0u32.. {
+        match kind {
+            b"spins" => core::hint::spin_loop(),
+            b"asks" => {
+                let _ = ask(k, SPAWN, &[], &[]);
+            }
+            b"tells" => {
+                #[cfg(target_arch = "x86_64")]
+                const KILL: usize = 62;
+                #[cfg(target_arch = "aarch64")]
+                const KILL: usize = 129;
+                check(syscall(KILL, [2, 28, 0, 0, 0, 0]) == 0, "tell it");
+            }
+            b"kids" => {
+                let label = [b'a' + (i % 20) as u8];
+                let mut p = Payload::new();
+                p.u8(0);
+                child(&mut p, &label, 1, 0, false, false, false);
+                send(k, SPAWN, p.get(), &[]);
+                if reply_frame(k).0 <= 0 {
+                    return 0;
+                }
+                let mut path = *b"/run/rhizo/cell/a\0";
+                path[16] = label[0];
+                syscall(UNLINKAT, [AT_FDCWD, path.as_ptr() as usize, 0, 0, 0, 0]);
+            }
+            _ => {
+                const DONTWAIT: usize = 0x40;
+                syscall(
+                    nr::SENDTO,
+                    [sock, buf.as_ptr() as usize, buf.len(), DONTWAIT, 0, 0],
+                );
+                read_now(sock, &mut buf);
+            }
+        }
+    }
+    0
+}
+
 /// Mode `goes`: asks for a channel and ends once the answer is there.
 fn goes() -> i32 {
     let k = open_kernel();
@@ -2088,6 +2159,7 @@ fn main() -> i32 {
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
         Some(b"goes") => goes(),
+        Some(b"work") => work(),
         Some(b"each-wake") => each_wake(),
         Some(b"tells") => tells(),
         Some(b"told") => told(),

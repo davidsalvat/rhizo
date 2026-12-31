@@ -805,6 +805,10 @@ fn ready_now() -> Ready {
 /// it. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
 pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
+    super::budgets::timed(5, || end_it(live, ending))
+}
+
+fn end_it(live: Box<Live>, ending: Ending) -> Finished {
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;

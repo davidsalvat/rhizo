@@ -618,7 +618,7 @@ impl Host {
     pub(super) fn collect(&mut self) {
         let ended = self.shared.with(|s| core::mem::take(&mut s.ended));
         if !ended.is_empty() {
-            self.collect_ended(ended);
+            super::budgets::timed(4, || self.collect_ended(ended));
         }
         if ASKED.load(Ordering::Relaxed) {
             self.serve_requests();
