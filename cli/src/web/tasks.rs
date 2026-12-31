@@ -176,6 +176,8 @@ struct Task {
     ended: bool,
     /// Its cell is suspended, as nobody used it or by somebody.
     suspended: bool,
+    /// When that was last known.
+    known: Option<Instant>,
     heard: Heard,
     /// Its agent's tools' cell, behind the channel of this number, is of no
     /// use, and nobody has looked at that yet.
@@ -821,6 +823,7 @@ impl Tasks {
             family: id,
             ended: false,
             suspended: false,
+            known: None,
             heard: Heard::default(),
             lost: None,
             part: Part::default(),
@@ -972,24 +975,42 @@ impl Tasks {
         self.over.extend(back.and_then(|b| b.to.ok()));
     }
 
-    /// No task can go back any more, as another needs the room of the
-    /// copies; whether there was any.
-    pub fn stay_all(&mut self, now: Instant) -> bool {
-        let before = self.over.len();
-        let mut told = Vec::new();
-        for task in &mut self.tasks {
-            if let Some(Back { to, .. }) = &mut task.back
-                && let Ok(copy) = *to
-            {
-                *to = Err("another task needed the memory of the copy".into());
-                self.over.push(copy);
-                told.push(task.id);
+    /// Ends as many of the copies kept for Stop, and then of the ideas set
+    /// aside from the first, as leave `short` bytes more, each having those
+    /// that `limit` gives for its cell. If all are not enough none is ended.
+    pub fn make_room(&mut self, short: u64, limit: impl Fn(u32) -> u64, now: Instant) -> bool {
+        let copies = self.tasks.iter().filter_map(|t| match t.back {
+            Some(Back { to: Ok(copy), .. }) => Some((t.id, None, copy)),
+            _ => None,
+        });
+        let aside = self.tasks.iter();
+        let aside = aside.filter_map(|t| Some((t.id, Some(t.aside?), t.cell?)));
+        let mut all: Vec<_> = copies.chain(aside).collect();
+        // Those of Stop have no number, which is before any.
+        all.sort_by_key(|&(_, aside, _)| aside);
+        let (mut left, mut ends) = (short, Vec::new());
+        for (id, aside, cell) in all {
+            let has = limit(cell);
+            if left > 0 && has > 0 {
+                left = left.saturating_sub(has);
+                ends.push((id, aside, cell));
             }
         }
-        for id in told {
+        if left > 0 {
+            return false;
+        }
+        for (id, aside, cell) in ends {
+            self.over.push(cell);
+            if aside.is_some() {
+                self.delete(id);
+                continue;
+            }
+            if let Some(back) = &mut self.at(id).back {
+                back.to = Err("another task needed the memory of the copy".into());
+            }
             self.tell(id, now);
         }
-        self.over.len() > before
+        true
     }
 
     /// Stops the turn of task `id`, which goes on in the copy from before it
@@ -1187,13 +1208,20 @@ impl Tasks {
         there.filter_map(|t| t.cell).collect()
     }
 
-    /// `cell` was suspended, or runs again.
-    pub fn suspended(&mut self, cell: u32, is: bool, now: Instant) {
-        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended && t.suspended != is;
-        if let Some(task) = self.tasks.iter_mut().find(of) {
-            task.suspended = is;
+    /// `cell` was suspended, or ran, at `then`: nothing if what is known of it
+    /// is newer.
+    pub fn suspended(&mut self, cell: u32, is: bool, then: Instant) {
+        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended;
+        let Some(task) = self.tasks.iter_mut().find(of) else {
+            return;
+        };
+        if task.known.is_some_and(|known| known > then) {
+            return;
+        }
+        task.known = Some(then);
+        if std::mem::replace(&mut task.suspended, is) != is {
             let id = task.id;
-            self.tell(id, now);
+            self.tell(id, Instant::now());
         }
     }
 
@@ -1894,9 +1922,9 @@ mod tests {
         assert_eq!(std::mem::take(&mut tasks.over), [9]);
 
         let give = given(tasks.say(id, "another needs it", now).unwrap().1);
-        assert!(!tasks.stay_all(now));
+        assert!(!tasks.make_room(1, |_| 32, now));
         tasks.copied(&give, Ok(10), now);
-        assert!(tasks.stay_all(now));
+        assert!(tasks.make_room(32, |_| 32, now));
         assert_eq!(std::mem::take(&mut tasks.over), [10]);
         assert!(tasks.stop(id, now).is_err());
         tasks.hear(id, output(7, TURN), now);
@@ -1914,6 +1942,48 @@ mod tests {
         tasks.copied(&give, Ok(13), now);
         assert_eq!(tasks.delete(id), Some(12));
         assert_eq!(tasks.over, [13]);
+    }
+
+    /// Only as much is ended as makes the room, copies for Stop before ideas
+    /// and those by age, and nothing if all would not be enough.
+    #[test]
+    fn nothing_is_ended_for_too_little_room() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        tasks.use_idea(blue, now).unwrap();
+        let other = tasks.join(20, now).unwrap();
+        let give = given(tasks.say(other, "x", now).unwrap().1);
+        tasks.copied(&give, Ok(21), now);
+        // The one of 7 was set aside first, then that of 8; 8 has ended.
+        let limit = |cell| match cell {
+            8 => 0,
+            7 | 21 => 32,
+            _ => panic!("{cell} is not to be ended"),
+        };
+        assert!(!tasks.make_room(65, limit, now));
+        assert!(tasks.over.is_empty());
+        assert!(tasks.has(id) && tasks.has(red));
+        assert_eq!(told(&tasks, other)["stop"], true);
+        assert!(tasks.make_room(32, limit, now));
+        assert_eq!(std::mem::take(&mut tasks.over), [21]);
+        assert_eq!(told(&tasks, other)["stop"], Value::Null);
+        assert!(tasks.has(id) && tasks.has(red));
+        assert!(tasks.make_room(1, limit, now));
+        assert_eq!(tasks.over, [7]);
+        assert!(!tasks.has(id) && tasks.has(red));
+    }
+
+    /// A list that was taken before a task was woken says nothing of it after.
+    #[test]
+    fn what_was_known_before_a_wake_is_old() {
+        let (mut tasks, id, now) = joined();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        tasks.suspended(7, true, at(1));
+        assert!(tasks.is_suspended(id));
+        tasks.suspended(7, false, at(3));
+        tasks.suspended(7, true, at(2));
+        assert!(!tasks.is_suspended(id));
+        tasks.suspended(7, true, at(4));
+        assert!(tasks.is_suspended(id));
     }
 
     /// An agent that did not start is said so, with all that waits for it kept

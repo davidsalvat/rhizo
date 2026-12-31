@@ -136,8 +136,10 @@ ideas)". An agent that only proposes cells has no ideas.
 they can be read. An idle cell waits for its input and shares its memory with
 its origin, but its limit stays set aside. At most 16 are kept. The oldest
 ends to make room for another, or when the kernel has no memory for a fork or a
-start, after the copies for Stop: it is then tried once more. A copy
-for Stop ends none. The page says before "Use this one" that they can go.
+start. Then the server counts what is free, what the copies for Stop have set
+aside and what these have, ends as many as that takes, in this order and the
+oldest first, and tries once more. If all would not be enough it ends none. A
+copy for Stop ends none either. The page says before "Use this one" that they can go.
 
 **Copies have one model** (`add-web-models`, D1). Changing it changes it for
 all, those set aside too, so the page names them first, and it is refused while
