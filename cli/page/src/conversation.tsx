@@ -644,7 +644,7 @@ function Explains({
         </div>
       )}
       {failed && (
-        <p role="status" className="text-sm wrap-anywhere">
+        <p role="status" className="basis-full text-sm wrap-anywhere">
           Not explained: {failed.why}.{" "}
           <button
             className="cursor-pointer underline underline-offset-4"
@@ -675,7 +675,10 @@ function Explained({ task, asked, store }: { task: Task; asked: boolean; store: 
   const all = blocks(store.open(task.id).talk.lines());
   const end = all.findLast((b) => "line" in b && b.line.kind === "end");
   return (
-    <details open={begun} className={`border-l-2 pl-3 ${pinned ? "border-accent" : "border-line"}`}>
+    <details
+      open={begun}
+      className={`basis-full border-l-2 pl-3 ${pinned ? "border-accent" : "border-line"}`}
+    >
       <Folded>{task.name}</Folded>
       <div className="mt-2 *:mb-2">
         {all.map(
@@ -781,10 +784,13 @@ function Agent({
         )}
         {turn && !one && <Worked end={turn} />}
         {answer.corrected && <Corrected n={answer.corrected} />}
-        {turn && say && said && !said.stopped && (
-          <Fit say={say} long={said.text.join("\n").length > REST} />
-        )}
-        {children}
+        {/* One row for all that can be asked of it. */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 *:max-w-full empty:hidden">
+          {turn && say && said && !said.stopped && (
+            <Fit say={say} long={said.text.join("\n").length > REST} />
+          )}
+          {children}
+        </div>
       </div>
     </Turn>
   );
