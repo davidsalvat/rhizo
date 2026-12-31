@@ -676,7 +676,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// One that asks [`WHICH`] gets the name of the model asked for, and the
 /// number of the user's messages so far (change `add-web-models`).
 /// One that begins with `js: ` is answered with a call to `run_js` with the
-/// rest as its code, and one without tools gets the number of the user's
+/// rest as its code, with `py: ` to `run_python`, and one without tools gets the number of the user's
 /// messages so far (change `add-chat-tools`). One that begins with `call: `
 /// gets the call of the JSON that follows, `name` and `arguments`.
 /// One that asks for [`CALLING`] gets calls until none is offered, and the
@@ -691,11 +691,12 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
     let going = said.iter().any(|m| m["content"] == CALLING);
-    let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
-    let code = code.flatten().map(|code| {
-        let code = serde_json::json!({ "code": code });
-        serde_json::json!({ "name": "run_js", "arguments": code })
+    let code = [("js: ", "run_js"), ("py: ", "run_python")].map(|(word, name)| {
+        let code = (last["role"] == "user").then(|| content.strip_prefix(word));
+        let code = serde_json::json!({ "code": code.flatten()? });
+        Some(serde_json::json!({ "name": name, "arguments": code }))
     });
+    let code = code.into_iter().flatten().next();
     let call = (last["role"] == "user").then(|| content.strip_prefix("call: "));
     let call = call.flatten().and_then(|c| serde_json::from_str(c).ok());
     let message = match last["role"].as_str() {

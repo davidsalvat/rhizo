@@ -4,10 +4,13 @@
 //! everything a stranger can make it hold is bounded.
 
 mod confirm;
+#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
 mod door;
 mod files;
 pub(crate) mod http;
 mod kept;
+#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
+mod lan;
 mod maker;
 mod models;
 mod tasks;
@@ -331,7 +334,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 
     /// Lets in, by the name `host`, who has the link's `secret`.
     fn enter(&self, host: &str, secret: &str) -> Reply {
-        match self.door.enter(host, secret, true, Instant::now()) {
+        match self.door.enter(host, secret, Instant::now()) {
             Ok(Some(keys)) => {
                 let token = json!({ "token": keys.token }).to_string();
                 let cookie = format!(
@@ -599,7 +602,7 @@ impl Work {
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
             let tools = match agent {
                 args::Agent::Bare => Tools::None,
-                args::Agent::Bun { .. } => Tools::Copied,
+                args::Agent::Apart { .. } => Tools::Copied,
                 _ => Tools::Afresh,
             };
             let there =
@@ -898,7 +901,7 @@ impl Work {
     ) {
         let work = Arc::clone(self);
         let cpus = match &work.agent {
-            Some((_, args::Agent::Bun { size, .. })) => size.cpus,
+            Some((_, args::Agent::Apart { size, .. })) => size.cpus,
             _ => tools::SIZE.cpus,
         };
         let hear = move || {
@@ -982,13 +985,18 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
             steps,
         } => {
             let server = crate::gate::server(&client, &llm)?;
-            if let args::Agent::Bun { size, yes } = agent {
+            if let args::Agent::Apart {
+                language,
+                size,
+                yes,
+            } = agent
+            {
                 // Asked before anything is served.
                 let asked = |question: &str| match yes {
                     true => Ok(Some(true)),
                     false => ask::at_terminal(question),
                 };
-                tools::template(&mut client, size.memory, asked, screen::say)?;
+                tools::template(&mut client, language, size.memory, asked, screen::say)?;
             }
             work.steps = steps;
             work.agent = Some((Models::new(server, llm, model), agent));

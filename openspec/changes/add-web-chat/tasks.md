@@ -32,7 +32,7 @@ top of the one before.
 
 ## 5. The local network
 
-- [ ] 5.1 `--lan`, the certificate, the password, the limits of tries, names and sessions (D5, D6). Verify: host tests that public and wildcard addresses and a port cells reach are refused, a public peer gets nothing, plain HTTP gets nothing, the sixth try in a minute is refused even if right, an ended session is refused at its next request and its open stream closed, and that the certificate is the one whose fingerprint was printed, also after a restart.
+- [ ] 5.1 `--lan`, the certificate, the password, the limits of tries, names and sessions (D5, D6). Verify: host tests that a guest's session is refused every command of the table that is not for it, and the end of a session that is here; that the cookie, the token and the name of each address open nothing on the other; that public and wildcard addresses and a port cells reach are refused, a public peer gets nothing, plain HTTP gets nothing, the sixth try in a minute is refused even if right, an ended session is refused at its next request and its open stream closed, and that the certificate is the one whose fingerprint was printed, also after a restart.
 - [ ] 5.2 `docs/security.md`, whole review of sections 2 to 5 before this one merges.
 
 ## 6. The files
