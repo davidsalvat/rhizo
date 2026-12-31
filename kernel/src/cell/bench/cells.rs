@@ -212,6 +212,29 @@ pub(super) fn copy_rewrites_files() -> u64 {
     robust(&mut samples)
 }
 
+/// `cell.fork_live`, as a robust figure (see [`robust`]): a copy of a cell
+/// that runs on and has no memory limit, which is no template.
+pub(super) fn fork_live() -> u64 {
+    let mut host = Host::new();
+    let source = host
+        .spawn(
+            test_image("ballast"),
+            &[b"ballast", b"hold", b"1"],
+            true,
+            false,
+        )
+        .expect("spawn");
+    host.run(|h| h.output(source) == Some(b"filled\n"));
+    let mut samples = Vec::with_capacity(3 * ROUNDS);
+    for _ in 0..3 * ROUNDS {
+        let t0 = bench_clock();
+        let copy = host.fork(source, 1).expect("fork")[0];
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        assert!(host.kill(copy));
+    }
+    robust(&mut samples)
+}
+
 /// `cell.make_file`: making a file in the files of a cell that holds 3,000,
 /// the mean of 16. What it takes may not grow with them.
 pub(super) fn make_file() -> u64 {

@@ -8,12 +8,16 @@ use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 /// Most tasks, those that ended included.
 const MAX_TASKS: usize = 256;
 /// Most messages that wait on a task.
 pub const MAX_WAITING: usize = 16;
+/// How many ideas are tried at once, and most of those set aside in all.
+const IDEAS: RangeInclusive<usize> = 2..=6;
+const MAX_ASIDE: usize = 16;
 /// Most of what was said that is kept, of a task and in all.
 const MAX_TASK: usize = 1 << 20;
 const MAX_SAID: usize = 64 << 20;
@@ -90,6 +94,7 @@ impl Part {
 }
 
 /// A line of what was said.
+#[derive(Clone)]
 struct Line {
     n: u64,
     kind: &'static str,
@@ -126,13 +131,22 @@ struct Back {
     to: Result<u32, String>,
 }
 
+/// The tools of a task's agent, and what a copy of it has of what they kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tools {
+    None,
+    /// They begin again: they are in its Python module, which is not copied.
+    Afresh,
+    /// All of it: their cell is copied too.
+    Copied,
+}
+
 struct Task {
     id: u32,
     name: String,
     /// Its agent's cell, once there is one.
     cell: Option<u32>,
-    /// Its agent is known to have no tools.
-    bare: bool,
+    tools: Tools,
     /// It was made from a sheet: it only prints, and nobody writes to it.
     made: bool,
     /// One that is an agent, which is written to as any other.
@@ -153,9 +167,19 @@ struct Task {
     unstarted: Option<String>,
     /// While it works on a message whose cell was copied, or could not be.
     back: Option<Back>,
+    /// The task it is an idea of, until somebody goes on with one or brings
+    /// this one back.
+    of: Option<u32>,
+    /// Another idea was gone on with: when, among those set aside.
+    aside: Option<u64>,
+    /// The first task of those that are copies of each other: they share a
+    /// path at the model gate, and so the model.
+    family: u32,
     ended: bool,
     /// Its cell is suspended, as nobody used it or by somebody.
     suspended: bool,
+    /// When that was last known.
+    known: Option<Instant>,
     heard: Heard,
     /// Its agent's tools' cell, behind the channel of this number, is of no
     /// use, and nobody has looked at that yet.
@@ -255,8 +279,18 @@ impl Task {
             "busy_ms": busy.map(|b| b.as_millis() as u64),
             "answer": self.answer,
             "cut": self.cut,
-            "bare": self.bare,
+            "bare": self.tools == Tools::None,
         });
+        if self.tools == Tools::Copied {
+            summary["keeps"] = json!(true);
+        }
+        if self.family != self.id {
+            summary["family"] = json!(self.family);
+        }
+        if let Some(of) = self.of {
+            summary["of"] = json!(of);
+            summary["aside"] = json!(self.aside.is_some());
+        }
         if self.designer.is_some() {
             summary["designer"] = json!(true);
             summary["group"] = json!(self.group);
@@ -307,15 +341,15 @@ pub struct Tasks {
     noes: VecDeque<(String, String, Instant)>,
     /// Cells of no task any more, to be ended.
     pub over: Vec<u32>,
+    /// How many times one was set aside.
+    asides: u64,
 }
 
 impl Tasks {
     /// A task that waits for its agent to start, to give it `text`.
     pub fn new_task(&mut self, text: &str, now: Instant) -> Result<u32, String> {
         let text = checked(text)?;
-        let name = text.lines().next().unwrap_or_default();
-        let name = name.chars().take(80).collect::<String>();
-        let id = self.open(&name, None, now)?;
+        let id = self.open(&named(text), None, now)?;
         self.wait(id, text);
         Ok(id)
     }
@@ -343,9 +377,18 @@ impl Tasks {
         has
     }
 
-    /// The path and the model of task `id`, if its model can be changed now.
+    /// The path and the model of task `id`, if its model can be changed now:
+    /// it is changed for its copies too.
     pub fn path(&mut self, id: u32) -> Result<(String, String), String> {
-        let task = self.find(id).ok_or("it was deleted")?;
+        let family = self.find(id).ok_or("it was deleted")?.family;
+        let works = |t: &&Task| t.family == family && t.id != id && t.busy.is_some();
+        if let Some(copy) = self.tasks.iter().find(works) {
+            return Err(format!(
+                "“{}”, a copy, is answering: wait until it ends",
+                copy.name
+            ));
+        }
+        let task = self.at(id);
         match (&task.path, &task.model) {
             _ if task.ended => Err("its agent has ended".into()),
             _ if task.busy.is_some() => Err("it is answering: wait until it ends".into()),
@@ -378,13 +421,147 @@ impl Tasks {
         Ok(users)
     }
 
-    /// Task `id` has `model` from now on.
+    /// Task `id` has `model` from now on, and its copies.
     pub fn changed(&mut self, id: u32, model: &str, now: Instant) {
-        if let Some(task) = self.find(id) {
-            task.model = Some(model.into());
+        let Some(family) = self.find(id).map(|t| t.family) else {
+            return;
+        };
+        let all = self.tasks.iter();
+        let all = all.filter(|t| t.family == family && !t.ended);
+        for id in all.map(|t| t.id).collect::<Vec<_>>() {
+            self.at(id).model = Some(model.into());
             self.add(id, "model", model, json!({}), now);
             self.tell(id, now);
         }
+    }
+
+    /// Whether `texts` can be tried now in copies of task `id`: its cell. The
+    /// task works until [`tried`](Self::tried), so what is written to it waits.
+    pub fn try_ideas(&mut self, id: u32, texts: &[&str], now: Instant) -> Result<u32, String> {
+        if !IDEAS.contains(&texts.len()) {
+            let (least, most) = (IDEAS.start(), IDEAS.end());
+            return Err(format!("{least} to {most} ideas are tried at once"));
+        }
+        for text in texts {
+            checked(text)?;
+        }
+        if self.tasks.len() + texts.len() > MAX_TASKS {
+            return Err(format!("there are at most {MAX_TASKS} tasks: delete one"));
+        }
+        let open = self.tasks.iter();
+        let open = open.filter(|t| t.of == Some(id) && t.aside.is_none());
+        let trying = open.count() > 0;
+        let task = self.find(id).ok_or("it was deleted")?;
+        let why = match task.cell {
+            _ if task.ended => "its agent has ended",
+            _ if task.of.is_some() => "it is an idea itself: go on with it first",
+            _ if trying => "ideas are being tried: go on with one first",
+            _ if task.designer.is_some() || (task.made && !task.talks) => {
+                "it is no agent to talk to"
+            }
+            _ if task.busy.is_some() => "it is answering: wait until it ends",
+            None => "its agent has not started",
+            Some(cell) => {
+                task.busy = Some(now);
+                self.tell(id, now);
+                return Ok(cell);
+            }
+        };
+        Err(why.into())
+    }
+
+    /// The copies of task `id` that try `texts`, in `cells`: their tasks, which
+    /// wait to be [`heard`](Self::heard). What was written to the task
+    /// meanwhile is to be given.
+    pub fn tried(
+        &mut self,
+        id: u32,
+        texts: &[&str],
+        cells: Vec<u32>,
+        now: Instant,
+    ) -> (Vec<(u32, u32)>, Option<Give>) {
+        let Some(from) = self.find(id) else {
+            self.over.extend(cells);
+            return (Vec::new(), None);
+        };
+        let (model, path) = (from.model.clone(), from.path.clone());
+        let (tools, made, talks) = (from.tools, from.made, from.talks);
+        let (family, cut, size) = (from.family, from.cut, from.size);
+        let (said, thoughts) = (from.said.clone(), from.thoughts.clone());
+        let mut ideas = Vec::new();
+        for (text, cell) in texts.iter().zip(cells) {
+            let text = text.trim();
+            let idea = self.put(&named(text), Some(cell), now);
+            let task = self.at(idea);
+            (task.model, task.path) = (model.clone(), path.clone());
+            (task.tools, task.made, task.talks) = (tools, made, talks);
+            (task.family, task.cut, task.size) = (family, cut, size);
+            (task.said, task.thoughts) = (said.clone(), thoughts.clone());
+            (task.of, task.starting, task.busy) = (Some(id), true, Some(now));
+            self.size += size;
+            self.fit(idea, now);
+            self.wait(idea, text);
+            self.tell(idea, now);
+            ideas.push((idea, cell));
+        }
+        let give = match self.at(id).ended {
+            true => None,
+            false => self.next(id, now),
+        };
+        (ideas, give)
+    }
+
+    /// Goes on with idea `id` in the place of the task it is of. That one and
+    /// its other ideas are set aside.
+    pub fn use_idea(&mut self, id: u32, now: Instant) -> Result<(), String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        let of = match task.of {
+            Some(_) if task.ended => return Err("its agent has ended".into()),
+            Some(of) if task.aside.is_none() => of,
+            _ => return Err("it is no idea being tried".into()),
+        };
+        let name = self.at(of).name.clone();
+        self.at(of).name = format!("{name} (before the ideas)");
+        let task = self.at(id);
+        (task.name, task.of) = (name, None);
+        let mut told = vec![id];
+        for task in &mut self.tasks {
+            if task.id == of || task.of == Some(of) {
+                task.of = Some(id);
+                if task.aside.is_none() {
+                    self.asides += 1;
+                    task.aside = Some(self.asides);
+                }
+                told.push(task.id);
+            }
+        }
+        for id in told {
+            self.tell(id, now);
+        }
+        while self.tasks.iter().filter(|t| t.aside.is_some()).count() > MAX_ASIDE {
+            self.drop_aside();
+        }
+        Ok(())
+    }
+
+    /// Idea `id`, set aside, is a task again.
+    pub fn bring_back(&mut self, id: u32, now: Instant) -> Result<(), String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        if task.aside.take().is_none() {
+            return Err("it is not set aside".into());
+        }
+        task.of = None;
+        self.tell(id, now);
+        Ok(())
+    }
+
+    /// Forgets the idea set aside first; whether there was one.
+    pub fn drop_aside(&mut self) -> bool {
+        let aside = self.tasks.iter().filter(|t| t.aside.is_some());
+        let first = aside.min_by_key(|t| t.aside).map(|t| t.id);
+        let cell = first.and_then(|id| self.delete(id));
+        self.over.extend(cell);
+        first.is_some()
     }
 
     /// Whether the agent of task `id` only proposes cells.
@@ -623,13 +800,17 @@ impl Tasks {
         if self.tasks.len() == MAX_TASKS {
             return Err(format!("there are {MAX_TASKS} tasks already: delete one"));
         }
+        Ok(self.put(name, cell, now))
+    }
+
+    fn put(&mut self, name: &str, cell: Option<u32>, now: Instant) -> u32 {
         self.last_task += 1;
         let id = self.last_task;
         self.tasks.push(Task {
             id,
             name: shown_lines(name.as_bytes()),
             cell,
-            bare: false,
+            tools: Tools::Afresh,
             made: false,
             talks: false,
             designer: None,
@@ -640,8 +821,12 @@ impl Tasks {
             busy: cell.is_none().then_some(now),
             unstarted: None,
             back: None,
+            of: None,
+            aside: None,
+            family: id,
             ended: false,
             suspended: false,
+            known: None,
             heard: Heard::default(),
             lost: None,
             part: Part::default(),
@@ -655,19 +840,19 @@ impl Tasks {
             waiting: VecDeque::new(),
         });
         self.tell(id, now);
-        Ok(id)
+        id
     }
 
     /// The agent of task `id` runs in `cell`, with `path` at the model gate,
-    /// and has no tools if `bare`; whether there is still such a task.
-    pub fn started(&mut self, id: u32, cell: u32, path: &str, bare: bool, now: Instant) -> bool {
+    /// and has `tools`; whether there is still such a task.
+    pub fn started(&mut self, id: u32, cell: u32, path: &str, tools: Tools, now: Instant) -> bool {
         let Some(task) = self.find(id) else {
             return false;
         };
         task.cell = Some(cell);
         task.path = Some(path.into());
-        task.bare = bare;
-        if bare {
+        task.tools = tools;
+        if tools != Tools::Afresh {
             self.tell(id, now);
         }
         true
@@ -694,9 +879,13 @@ impl Tasks {
         self.find(id)?.cell
     }
 
-    /// Forgets task `id`, and all that was said in it. Gives the cell it had,
-    /// which nobody can end from here afterwards.
+    /// Forgets task `id`, its ideas and all that was said in them. Gives the
+    /// cell it had, which nobody can end from here afterwards.
     pub fn delete(&mut self, id: u32) -> Option<u32> {
+        while let Some(idea) = self.tasks.iter().find(|t| t.of == Some(id)).map(|t| t.id) {
+            let cell = self.delete(idea);
+            self.over.extend(cell);
+        }
         self.stay(id);
         let at = self.tasks.iter().position(|t| t.id == id)?;
         let task = self.tasks.remove(at);
@@ -718,6 +907,9 @@ impl Tasks {
         }
         if task.made && !task.talks {
             return Err("it is no agent: nothing reads what is written to it".into());
+        }
+        if task.aside.is_some() {
+            return Err("it is set aside: bring it back first".into());
         }
         if task.waiting.len() == MAX_WAITING {
             return Err(format!("{MAX_WAITING} messages wait already"));
@@ -786,24 +978,42 @@ impl Tasks {
         self.over.extend(back.and_then(|b| b.to.ok()));
     }
 
-    /// No task can go back any more, as another needs the room of the
-    /// copies; whether there was any.
-    pub fn stay_all(&mut self, now: Instant) -> bool {
-        let before = self.over.len();
-        let mut told = Vec::new();
-        for task in &mut self.tasks {
-            if let Some(Back { to, .. }) = &mut task.back
-                && let Ok(copy) = *to
-            {
-                *to = Err("another task needed the memory of the copy".into());
-                self.over.push(copy);
-                told.push(task.id);
+    /// Ends as many of the copies kept for Stop, and then of the ideas set
+    /// aside from the first, as leave `short` bytes more, each having those
+    /// that `limit` gives for its cell. If all are not enough none is ended.
+    pub fn make_room(&mut self, short: u64, limit: impl Fn(u32) -> u64, now: Instant) -> bool {
+        let copies = self.tasks.iter().filter_map(|t| match t.back {
+            Some(Back { to: Ok(copy), .. }) => Some((t.id, None, copy)),
+            _ => None,
+        });
+        let aside = self.tasks.iter();
+        let aside = aside.filter_map(|t| Some((t.id, Some(t.aside?), t.cell?)));
+        let mut all: Vec<_> = copies.chain(aside).collect();
+        // Those of Stop have no number, which is before any.
+        all.sort_by_key(|&(_, aside, _)| aside);
+        let (mut left, mut ends) = (short, Vec::new());
+        for (id, aside, cell) in all {
+            let has = limit(cell);
+            if left > 0 && has > 0 {
+                left = left.saturating_sub(has);
+                ends.push((id, aside, cell));
             }
         }
-        for id in told {
+        if left > 0 {
+            return false;
+        }
+        for (id, aside, cell) in ends {
+            self.over.push(cell);
+            if aside.is_some() {
+                self.delete(id);
+                continue;
+            }
+            if let Some(back) = &mut self.at(id).back {
+                back.to = Err("another task needed the memory of the copy".into());
+            }
             self.tell(id, now);
         }
-        self.over.len() > before
+        true
     }
 
     /// Stops the turn of task `id`, which goes on in the copy from before it
@@ -996,13 +1206,26 @@ impl Tasks {
         self.find(id).is_some_and(|t| t.suspended)
     }
 
-    /// `cell` was suspended, or runs again.
-    pub fn suspended(&mut self, cell: u32, is: bool, now: Instant) {
+    /// The cells of the tasks that go on.
+    pub fn cells(&self) -> Vec<u32> {
+        let there = self.tasks.iter().filter(|t| !t.ended);
+        there.filter_map(|t| t.cell).collect()
+    }
+
+    /// `cell` was suspended, or ran, at `then`: nothing if what is known of it
+    /// is newer.
+    pub fn suspended(&mut self, cell: u32, is: bool, then: Instant) {
         let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended;
-        if let Some(task) = self.tasks.iter_mut().find(of) {
-            task.suspended = is;
+        let Some(task) = self.tasks.iter_mut().find(of) else {
+            return;
+        };
+        if task.known.is_some_and(|known| known > then) {
+            return;
+        }
+        task.known = Some(then);
+        if std::mem::replace(&mut task.suspended, is) != is {
             let id = task.id;
-            self.tell(id, now);
+            self.tell(id, Instant::now());
         }
     }
 
@@ -1162,6 +1385,12 @@ impl Tasks {
     }
 }
 
+/// The name of a task that begins with `text`.
+fn named(text: &str) -> String {
+    let first = text.lines().next().unwrap_or_default();
+    first.chars().take(80).collect()
+}
+
 /// A message as somebody wrote it, if it can be given.
 fn checked(text: &str) -> Result<&str, String> {
     let text = text.trim();
@@ -1241,7 +1470,7 @@ mod tests {
         let now = Instant::now();
         let mut tasks = Tasks::default();
         let id = tasks.design("a cell", None, now).unwrap();
-        tasks.started(id, 7, "p", true, now);
+        tasks.started(id, 7, "p", Tools::None, now);
         tasks.hear(id, output(7, READY), now).unwrap();
         let propose = |tasks: &mut Tasks| {
             tasks.hear(id, output(7, "\x1epropose {\"a\": 1}\n"), now);
@@ -1306,7 +1535,7 @@ mod tests {
         let mut tasks = Tasks::default();
         let design = |tasks: &mut Tasks, now| {
             let id = tasks.design("a cell", Some("team"), now).unwrap();
-            tasks.started(id, 100 + id, "p", true, now);
+            tasks.started(id, 100 + id, "p", Tools::None, now);
             tasks.hear(id, output(100 + id, READY), now).unwrap();
             id
         };
@@ -1364,7 +1593,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
         assert_eq!(tasks.say(id, "second", now).unwrap().1, Then::Wait);
-        tasks.started(id, 7, "p", false, now);
+        tasks.started(id, 7, "p", Tools::Afresh, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
@@ -1549,6 +1778,135 @@ mod tests {
 
     /// Without a copy the message is given, and why it cannot be stopped is
     /// said; whatever becomes of a turn, its copy is to be ended.
+    /// Two ideas of an idle task on cell 7, in cells 8 and 9.
+    fn tried() -> (Tasks, u32, [u32; 2], Instant) {
+        let (mut tasks, id, now) = joined();
+        tasks.model(id, "m", now);
+        given(tasks.say(id, "One", now).unwrap().1);
+        tasks.hear(id, output(7, &format!("Two\n{TURN}")), now);
+        let cell = tasks.try_ideas(id, &["Red", "Blue"], now);
+        assert_eq!(cell, Ok(7));
+        // What is written while the kernel copies it is not in the copies.
+        assert_eq!(tasks.say(id, "Later", now).unwrap().1, Then::Wait);
+        let (ideas, give) = tasks.tried(id, &["Red", "Blue"], vec![8, 9], now);
+        assert_eq!(give.unwrap().text, "Later");
+        tasks.hear(id, output(7, TURN), now);
+        let [(red, 8), (blue, 9)] = ideas[..] else {
+            panic!("{ideas:?}")
+        };
+        (tasks, id, [red, blue], now)
+    }
+
+    #[test]
+    fn ideas_go_on_each_from_what_was_said() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        for (idea, cell, text) in [(red, 8, "Red"), (blue, 9, "Blue")] {
+            assert_eq!(told(&tasks, idea)["of"], id);
+            assert_eq!(told(&tasks, idea)["aside"], false);
+            let give = tasks.heard(idea, now).unwrap();
+            assert_eq!((give.cell, &give.text[..]), (cell, text));
+            let said = shown(&tasks, idea);
+            let said: Vec<_> = said.iter().map(|(_, text)| &text[..]).collect();
+            assert_eq!(said, ["One", "Two", "", text]);
+        }
+        let why = tasks.try_ideas(id, &["a", "b"], now).unwrap_err();
+        assert!(why.contains("being tried"), "{why}");
+        let why = tasks.try_ideas(red, &["a", "b"], now).unwrap_err();
+        assert!(why.contains("an idea itself"), "{why}");
+    }
+
+    #[test]
+    fn what_cannot_be_tried_is_said() {
+        let (mut tasks, id, now) = joined();
+        for texts in [&["a"][..], &["a"; 7], &["a", " "]] {
+            assert!(tasks.try_ideas(id, texts, now).is_err());
+            assert_eq!(state(&tasks, id), "idle");
+        }
+        // The kernel made none: the task is as it was.
+        tasks.try_ideas(id, &["a", "b"], now).unwrap();
+        let why = tasks.try_ideas(id, &["a", "b"], now).unwrap_err();
+        assert!(why.contains("answering"), "{why}");
+        assert_eq!(tasks.tried(id, &["a", "b"], vec![], now), (vec![], None));
+        assert_eq!(state(&tasks, id), "idle");
+        // It was deleted while they were made.
+        tasks.try_ideas(id, &["a", "b"], now).unwrap();
+        tasks.delete(id);
+        let none = tasks.tried(id, &["a", "b"], vec![8, 9], now);
+        assert_eq!(none, (vec![], None));
+        assert_eq!(tasks.over, [8, 9]);
+    }
+
+    #[test]
+    fn one_idea_is_gone_on_with_and_another_comes_back() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        tasks.use_idea(blue, now).unwrap();
+        assert_eq!(told(&tasks, blue)["name"], "Cell 7");
+        assert_eq!(told(&tasks, blue).get("of"), None);
+        for other in [id, red] {
+            assert_eq!(told(&tasks, other)["of"], blue);
+            assert_eq!(told(&tasks, other)["aside"], true);
+            let why = tasks.say(other, "x", now).unwrap_err();
+            assert!(why.contains("set aside"), "{why}");
+            assert!(tasks.use_idea(other, now).is_err());
+        }
+        assert!(tasks.over.is_empty());
+        tasks.bring_back(red, now).unwrap();
+        assert!(tasks.bring_back(red, now).is_err());
+        assert_eq!(told(&tasks, red).get("of"), None);
+        // It is a task of its own, and the others are not.
+        assert_eq!(tasks.delete(blue), Some(9));
+        assert_eq!(tasks.over, [7]);
+        assert!(tasks.has(red) && !tasks.has(id));
+        assert_eq!(tasks.delete(red), Some(8));
+        assert_eq!(tasks.size, 0);
+    }
+
+    #[test]
+    fn the_seventeenth_set_aside_ends_the_first() {
+        let (mut tasks, id, now) = joined();
+        let (mut last, mut cell, mut shown) = (id, 7, vec![]);
+        for _ in 0..9 {
+            tasks.try_ideas(last, &["a", "b"], now).unwrap();
+            let cells = vec![cell + 1, cell + 2];
+            let (ideas, _) = tasks.tried(last, &["a", "b"], cells, now);
+            for &(idea, cell) in &ideas {
+                tasks.heard(idea, now).unwrap();
+                tasks.hear(idea, output(cell, TURN), now);
+            }
+            tasks.use_idea(ideas[0].0, now).unwrap();
+            shown.push(last);
+            (last, cell) = (ideas[0].0, cell + 2);
+        }
+        // Two each time: the first two went.
+        assert_eq!(tasks.over.len(), 2);
+        assert!(tasks.over.contains(&7), "{:?}", tasks.over);
+        assert!(!tasks.has(id) && tasks.has(last) && tasks.has(shown[1]));
+        while tasks.drop_aside() {}
+        assert_eq!(tasks.tasks.len(), 1);
+        assert!(tasks.has(last));
+    }
+
+    #[test]
+    fn copies_share_a_model() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        assert!(tasks.started(id, 7, "/p", Tools::Afresh, now));
+        let why = tasks.path(id).unwrap_err();
+        assert!(why.contains("“Red”, a copy, is answering"), "{why}");
+        for (idea, cell) in [(red, 8), (blue, 9)] {
+            tasks.heard(idea, now).unwrap();
+            tasks.hear(idea, output(cell, TURN), now);
+        }
+        assert_eq!(tasks.path(id), Ok(("/p".into(), "m".into())));
+        tasks.use_idea(red, now).unwrap();
+        tasks.changed(red, "n", now);
+        for task in [id, red, blue] {
+            assert_eq!(told(&tasks, task)["model"], "n");
+        }
+        assert_eq!(told(&tasks, red)["family"], id);
+        // Those set aside use it too.
+        assert_eq!(tasks.users("n").unwrap().len(), 3);
+    }
+
     #[test]
     fn a_copy_is_for_one_turn() {
         let (mut tasks, id, now) = joined();
@@ -1568,9 +1926,9 @@ mod tests {
         assert_eq!(std::mem::take(&mut tasks.over), [9]);
 
         let give = given(tasks.say(id, "another needs it", now).unwrap().1);
-        assert!(!tasks.stay_all(now));
+        assert!(!tasks.make_room(1, |_| 32, now));
         tasks.copied(&give, Ok(10), now);
-        assert!(tasks.stay_all(now));
+        assert!(tasks.make_room(32, |_| 32, now));
         assert_eq!(std::mem::take(&mut tasks.over), [10]);
         assert!(tasks.stop(id, now).is_err());
         tasks.hear(id, output(7, TURN), now);
@@ -1590,6 +1948,48 @@ mod tests {
         assert_eq!(tasks.over, [13]);
     }
 
+    /// Only as much is ended as makes the room, copies for Stop before ideas
+    /// and those by age, and nothing if all would not be enough.
+    #[test]
+    fn nothing_is_ended_for_too_little_room() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        tasks.use_idea(blue, now).unwrap();
+        let other = tasks.join(20, now).unwrap();
+        let give = given(tasks.say(other, "x", now).unwrap().1);
+        tasks.copied(&give, Ok(21), now);
+        // The one of 7 was set aside first, then that of 8; 8 has ended.
+        let limit = |cell| match cell {
+            8 => 0,
+            7 | 21 => 32,
+            _ => panic!("{cell} is not to be ended"),
+        };
+        assert!(!tasks.make_room(65, limit, now));
+        assert!(tasks.over.is_empty());
+        assert!(tasks.has(id) && tasks.has(red));
+        assert_eq!(told(&tasks, other)["stop"], true);
+        assert!(tasks.make_room(32, limit, now));
+        assert_eq!(std::mem::take(&mut tasks.over), [21]);
+        assert_eq!(told(&tasks, other)["stop"], Value::Null);
+        assert!(tasks.has(id) && tasks.has(red));
+        assert!(tasks.make_room(1, limit, now));
+        assert_eq!(tasks.over, [7]);
+        assert!(!tasks.has(id) && tasks.has(red));
+    }
+
+    /// A list that was taken before a task was woken says nothing of it after.
+    #[test]
+    fn what_was_known_before_a_wake_is_old() {
+        let (mut tasks, id, now) = joined();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        tasks.suspended(7, true, at(1));
+        assert!(tasks.is_suspended(id));
+        tasks.suspended(7, false, at(3));
+        tasks.suspended(7, true, at(2));
+        assert!(!tasks.is_suspended(id));
+        tasks.suspended(7, true, at(4));
+        assert!(tasks.is_suspended(id));
+    }
+
     /// An agent that did not start is said so, with all that waits for it kept
     /// in order: it is given once one starts, whoever asks for it.
     #[test]
@@ -1607,7 +2007,7 @@ mod tests {
         tasks.ended(id, "no room", now);
         assert!(tasks.start(id, now));
         assert!(!tasks.start(id, now), "one is being started");
-        assert!(tasks.started(id, 7, "p", false, now));
+        assert!(tasks.started(id, 7, "p", Tools::Afresh, now));
         for (text, line) in [("first", READY), ("second", TURN), ("third", TURN)] {
             let give = tasks.hear(id, output(7, line), now).unwrap();
             assert_eq!((give.cell, &*give.text), (7, text));
@@ -1636,7 +2036,7 @@ mod tests {
         assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
         assert_eq!(tasks.delete(id + 1), None);
         assert!(
-            !tasks.started(id + 1, 8, "p", false, now),
+            !tasks.started(id + 1, 8, "p", Tools::Afresh, now),
             "its cell is to end"
         );
         assert_eq!(tasks.delete(id), None);
@@ -1648,7 +2048,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first", now).unwrap();
         assert_eq!(tasks.cell(id), None);
-        assert!(tasks.started(id, 7, "p", false, now));
+        assert!(tasks.started(id, 7, "p", Tools::Afresh, now));
         assert_eq!(tasks.delete(id), Some(7));
     }
 
@@ -1899,7 +2299,7 @@ mod tests {
         let id = tasks.new_task("hello", now).unwrap();
         let (whole, seen) = tasks.whole(now);
         assert!(whole.contains("\"bare\":false"));
-        tasks.started(id, 7, "p", true, now);
+        tasks.started(id, 7, "p", Tools::None, now);
         assert!(tasks.changes(seen).unwrap().contains("\"bare\":true"));
     }
 
@@ -1976,7 +2376,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", Tools::Afresh, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -2016,7 +2416,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "How many primes are there below a million?";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", Tools::Afresh, now));
         r.prints(400, 1, 7, READY);
         let sum = "let n = 0;\n      for (let i = 2; i < 100; i++) {\n        \
                    if (prime(i)) n++;\n      }\n      console.log(n);";
@@ -2102,7 +2502,7 @@ mod tests {
         ];
         for (name, cell) in names.iter().zip(1..) {
             let id = tasks.new_task(name, now).unwrap();
-            tasks.started(id, cell, "p", false, now);
+            tasks.started(id, cell, "p", Tools::Afresh, now);
             tasks.hear(id, output(cell, READY), now);
             if id != 1 {
                 tasks.hear(id, output(cell, &format!("Done: {name}.\n{TURN}")), now);
