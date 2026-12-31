@@ -241,9 +241,9 @@ impl Volume {
         let mut f = Some(f);
         let mut out = None;
         let mut run = |t: &mut Tables, room| {
-            let was = core::mem::replace(&mut t.room, room);
+            let was = core::mem::replace(&mut t.own.room, room);
             let done = f.take().map(|f| f(t));
-            t.room = was;
+            t.own.room = was;
             out = done.map(|done| match done {
                 Err(Error::NoMemory) => Err(t.copies()),
                 done => Ok(done),
@@ -988,7 +988,7 @@ impl Tables {
         let file = self.through(fd)?.ok_or(Error::Io)?;
         self.may_write(fd, file)?;
         let limit = &file.volume.0.limit;
-        let done = file.change(self.room, |t, fd| {
+        let done = file.change(self.own.room, |t, fd| {
             match t.write_cost(fd, at).0 {
                 0 => {}
                 _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
@@ -1008,8 +1008,8 @@ impl Tables {
         done.unwrap_or_else(|mut needs| {
             // What others hold of a volume is not the cell's to count.
             needs.list += core::mem::take(&mut needs.lent).min(1024);
-            self.copies = needs;
-            self.sharing.clear();
+            self.own.copies = needs;
+            self.own.sharing.clear();
             Err(Error::NoMemory)
         })
     }
@@ -1037,7 +1037,7 @@ impl Tables {
             return Err(Error::ReadOnly);
         }
         let limit = &live.volume.0.limit;
-        let mut room = self.room;
+        let mut room = self.own.room;
         let done = live.volume.change(&mut room, |t| {
             t.disk_works()?;
             if change {
@@ -1048,7 +1048,7 @@ impl Tables {
             }
             f(t)
         });
-        self.room = room;
+        self.own.room = room;
         self.changed(done)
     }
 

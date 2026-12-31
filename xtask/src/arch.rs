@@ -44,6 +44,14 @@ impl Arch {
         }
     }
 
+    /// Rust target of the cells that use the standard library.
+    pub fn std_target(self) -> &'static str {
+        match self {
+            Arch::Aarch64 => "aarch64-unknown-linux-musl",
+            Arch::X86_64 => "x86_64-unknown-linux-musl",
+        }
+    }
+
     /// QEMU system emulator for this architecture.
     pub fn qemu(self) -> String {
         std::env::var("RHIZO_QEMU").unwrap_or_else(|_| {

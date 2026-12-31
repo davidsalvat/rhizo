@@ -83,6 +83,29 @@ impl KernelFrames {
     }
 }
 
+/// The lock of a crew's files.
+struct Crew(std::sync::Mutex<rhizo_fs::Crew>);
+
+std::thread_local! {
+    /// What another process does each time the lock is free.
+    static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl rhizo_fs::CrewLock for Crew {
+    fn with<R>(&self, f: impl FnOnce(&mut rhizo_fs::Crew) -> R) -> R {
+        let other = BETWEEN.take();
+        if let Some(mut other) = other {
+            other();
+            BETWEEN.set(Some(other));
+        }
+        f(&mut self.0.try_lock().expect("one piece at a time"))
+    }
+
+    fn into_inner(self) -> rhizo_fs::Crew {
+        self.0.into_inner().unwrap()
+    }
+}
+
 /// A cell and the kernel around it.
 struct Machine<F> {
     cell: Cell,
@@ -92,6 +115,8 @@ struct Machine<F> {
     frames: CountingFrames,
     services: Quiet,
     fs: rhizo_fs::Fs,
+    /// In place of `fs`, once the cell is a [crew](Self::becomes_a_crew).
+    process: Option<rhizo_fs::Process<Crew>>,
     net: rhizo_net::Net,
     pages: PageCache,
     /// Keeps write-or-execute ranges; never backs a page (the frames
@@ -199,6 +224,7 @@ impl<F: EntryFormat> Machine<F> {
                 ..Quiet::default()
             },
             fs,
+            process: None,
             net: rhizo_net::Net::new(),
             pages: PageCache::new(),
             pager: Ranges::default(),
@@ -266,19 +292,16 @@ impl<F: EntryFormat> Machine<F> {
                 }
             }
         }
-        let mut cx: Context<_, _, _, _, (_, _, _, _)> = Context {
-            pt: PageTable::<F>::from_root(self.cell.root),
-            mem: &mut self.mem,
-            tlb: &mut self.tlb,
-            frames: &mut self.frames,
-            services: &mut self.services,
-            fs: &mut self.fs,
-            net: &mut self.net,
-            deadline: None,
-            pager: &mut self.pager,
-            pages: &mut self.pages,
+        let outcome = if let Some(mut process) = self.process.take() {
+            let outcome = self.handle(&mut process);
+            self.process = Some(process);
+            outcome
+        } else {
+            let mut fs = core::mem::take(&mut self.fs);
+            let outcome = self.handle(&mut fs);
+            self.fs = fs;
+            outcome
         };
-        let outcome = self.abi.handle(&mut self.cell, &mut cx);
         // A call waiting on descriptors runs again as the next one. The
         // kernel looks for such a wait only after `Block`.
         if let rhizo_cell::threads::Wait::Io { .. } = self.cell.threads.current().wait {
@@ -286,6 +309,29 @@ impl<F: EntryFormat> Machine<F> {
             self.cell.threads.current_mut().wait = rhizo_cell::threads::Wait::Ready;
         }
         (outcome, self.cell.regs().gpr[0] as i64)
+    }
+
+    /// The call in the registers, on `files`.
+    fn handle(&mut self, files: &mut impl Files) -> Outcome {
+        let mut cx: Context<_, _, _, _, (_, _, _, _, _)> = Context {
+            pt: PageTable::<F>::from_root(self.cell.root),
+            mem: &mut self.mem,
+            tlb: &mut self.tlb,
+            frames: &mut self.frames,
+            services: &mut self.services,
+            fs: files,
+            net: &mut self.net,
+            deadline: None,
+            pager: &mut self.pager,
+            pages: &mut self.pages,
+        };
+        self.abi.handle(&mut self.cell, &mut cx)
+    }
+
+    /// The cell is the first process of a crew from now on.
+    fn becomes_a_crew(&mut self) {
+        let fs = core::mem::take(&mut self.fs);
+        self.process = Some(rhizo_fs::Process::first(fs, |crew| Crew(crew.into())));
     }
 
     fn pt_translate(&self, virt: u64) -> Option<rhizo_mm::paging::Translation> {
@@ -561,6 +607,87 @@ proptest! {
         survive::<Aarch64>(Arch::Aarch64, false, &page, &calls);
     }
 
+    /// The only process of a crew gets from every call what a cell that is
+    /// none gets. Without a second number for a file: `epoll` lets go of
+    /// what it watches there with the file, and in a cell that is no crew
+    /// with the number.
+    #[test]
+    fn a_process_alone_in_its_crew_is_as_a_cell(page in page(), calls in calls(Arch::X86_64)) {
+        const DUPS: [u64; 4] = [32, 33, 72, 292]; // dup, dup2, fcntl, dup3
+        let mut both = [false, true].map(|crew| {
+            let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+            m.fill(&page);
+            m.open_every_kind();
+            if crew {
+                m.becomes_a_crew();
+            }
+            m
+        });
+        for (nr, args) in calls.into_iter().filter(|(nr, _)| !DUPS.contains(nr)) {
+            let [cell, process] = both.each_mut().map(|m| m.call(nr, args));
+            prop_assert_eq!(cell, process, "call {} {:x?}", nr, args);
+            if let Outcome::Exit(_) = cell.0 {
+                break;
+            }
+        }
+        let [cell, process] = both.each_ref().map(|m| m.frames.outstanding());
+        prop_assert_eq!(cell, process, "frames");
+        both.into_iter().for_each(Machine::end);
+    }
+
+    /// Two processes of a crew change the same files, which another cell
+    /// shares, the second whenever the first lets go of them: what each
+    /// counts is what it changed, and together they count what there is.
+    #[test]
+    fn what_two_processes_change_is_counted_once(
+        page in page(),
+        calls in calls(Arch::X86_64),
+        other in prop::collection::vec(any::<u8>(), 200),
+    ) {
+        // Without calls for threads, which count too, and those that end the
+        // cell or its program.
+        const APART: [u64; 7] = [15, 56, 59, 60, 231, 322, 435];
+        const START: u64 = 1 << 40;
+        let holds = |fs: &rhizo_fs::Fs| {
+            let counted = files_hold(fs) + fs.lent();
+            counted as i64 - fs.uncounted() as i64
+        };
+        let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+        m.fill(&page);
+        m.open_every_kind();
+        (m.frames.kernel, m.frames.metered) = (START, Some((0, 1 << 30)));
+        let _shares = m.fs.clone();
+        m.fs.own();
+        let had = holds(&m.fs);
+        m.becomes_a_crew();
+        let process = m.process.as_mut().unwrap().fork(2).unwrap();
+        let second = Other { process, counted: 0 };
+        let second = std::rc::Rc::new(std::cell::RefCell::new(second));
+        let (mut all, beside) = (other.into_iter().cycle(), second.clone());
+        BETWEEN.set(Some(Box::new(move || {
+            beside.borrow_mut().change(all.next().unwrap());
+        })));
+        for (nr, args) in calls.into_iter().filter(|(nr, _)| !APART.contains(nr)) {
+            if let (Outcome::Exit(_), _) = m.call(nr, args) {
+                BETWEEN.set(None);
+                return Ok(()); // by a signal
+            }
+        }
+        BETWEEN.set(None);
+        let mut second = std::rc::Rc::into_inner(second).unwrap().into_inner();
+        second.run(|t| t.close_range(0, u32::MAX));
+        prop_assert!(second.process.leave().is_none());
+        m.call(436, [0, u64::from(u32::MAX), 0, 0, 0, 0]); // close_range
+        let mut first = m.process.take().unwrap();
+        first.close_all().unwrap();
+        let fs = first.leave().expect("the last");
+        let signals = m.cell.signals.as_ref().map_or(0, |s| s.bytes());
+        let counted = (m.frames.kernel - signals) as i64 - START as i64 + second.counted;
+        prop_assert_eq!(counted, holds(&fs) - had);
+        m.fs = fs;
+        m.end();
+    }
+
     /// Every call of [`pointer_calls`] answers `EFAULT` for one outside the
     /// cell: in the kernel half, non-canonical, the last page of the lower
     /// half, or simply unmapped.
@@ -586,6 +713,59 @@ proptest! {
             }
             prop_assert!(m.kernel_memory() == kernel, "kernel memory changed");
             m.end();
+        }
+    }
+}
+
+/// Another process of the crew of a [`Machine`], which changes the same
+/// files without its calls, and counts as they do.
+struct Other {
+    process: rhizo_fs::Process<Crew>,
+    /// The bytes it has counted.
+    counted: i64,
+}
+
+impl Other {
+    /// Runs `op` as `Context::copying` does and counts what it changed.
+    fn run<R>(&mut self, mut op: impl FnMut(&mut rhizo_fs::Tables) -> rhizo_fs::Result<R>) {
+        let was = self.process.sums();
+        while let Err(rhizo_fs::Error::NoMemory) = self.process.on(&mut op) {
+            let copies = self.process.look(|t| t.copies());
+            let (counted, _) = copies.paid(u64::MAX);
+            let others = self.process.on(|t| t.grant());
+            self.process.lend(counted - copies.names);
+            let done = self.process.on(&mut op);
+            self.process.on(|t| t.end_grant());
+            let back = self.process.end_lend() + others;
+            self.counted += counted as i64 - back as i64;
+            if !matches!(done, Err(rhizo_fs::Error::NoMemory)) {
+                break;
+            }
+        }
+        let is = self.process.sums();
+        let queues = |s: rhizo_fs::Sums| count::queues_of(s.sockets, s.pipes);
+        let [was, is] = [was, is].map(|s| (s.charged + queues(s)) as i64);
+        self.counted += is - was;
+    }
+
+    /// One change of many, as `what` says.
+    fn change(&mut self, what: u8) {
+        let how = rhizo_fs::OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            ..Default::default()
+        };
+        let name = [&b"/new"[..], b"/f", b"/d", b"/o"][usize::from(what >> 4) % 4];
+        match what % 8 {
+            0 => self.run(|t| t.open(None, name, how, 2)),
+            1 => self.run(|t| t.unlink(None, name, false)),
+            2 => self.run(|t| t.mkdir(None, name)),
+            3 => self.run(|t| t.unlink(None, name, true)),
+            4 => self.run(|t| t.pipe(true, false)),
+            5 => self.run(|t| t.close(u32::from(what >> 3))),
+            6 => self.run(|t| t.write(3, &[what; 300], Some(u64::from(what) << 6))),
+            _ => self.run(|t| t.truncate(3, u64::from(what) << 6)),
         }
     }
 }

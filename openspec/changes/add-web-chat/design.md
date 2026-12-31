@@ -13,12 +13,14 @@ What helps already: the deny floor keeps cells from the host's addresses
 
 ## D1. One session, two faces
 
-`cli/src/chat/session.rs` holds the branches, which was forked from which,
-their states, the turn each is on, the messages waiting for it, and what was
-said. It gets commands and the kernel's messages, and gives events: a line, a
-turn's end with its times, a branch made, a state changed. It prints nothing
-and reads no keyboard. `rhizo chat` prints the events; `rhizo web` sends them
-to the browsers.
+`cli/src/chat/session.rs` starts, forks, suspends and ends agents, and makes
+events of the kernel's messages: a line, a turn's end with its times, an end.
+It prints nothing and reads no keyboard. `rhizo chat` prints the events. What
+only the page has is in `cli/src/web/tasks.rs`: the messages that wait, the
+calls told apart, what was said, and each change as the browsers get it.
+
+An agent reads a message up to its first newline, so those within a message
+of the page go as carriage returns, which it sends on to the model as they are.
 
 As in the terminal, a message sent during a turn waits for its end and says
 so (at most 16 wait on a branch). A fork, a suspend and a look at the files
@@ -32,9 +34,11 @@ slow suspend holds nobody else.
 would parse text made for people, and one process talks to one branch.
 
 **What is a tool call?** The agent's own lines (`  [tool] NAME`), read once,
-in the session. A model can write such a line in its answer. The page shows
+by the server. A model can write such a line in its answer. The page shows
 what the cell printed, not a proof of what it did, and a marker of another
-form would change nothing: the cell writes that too.
+form would change nothing: the cell writes that too. What ends a turn is
+another line of the agent's, which no answer nor name a model chose can make:
+the agents take its first character out of both.
 
 ## D2. What the page does
 
@@ -52,10 +56,16 @@ do not change.
 | "Stop" | goes back to before the message (below) |
 | "Delete task", after a question | ends its cells, those set aside included |
 
-A green dot says that a task has an answer nobody has seen, and a ring that it
-works. "New task" is there if `rhizo web` got `--llm` and `--model`; nobody
+A green dot says that a task has an answer this browser has not shown, and a
+ring that it works. "New task" is there if `rhizo web` got `--llm` and `--model`; nobody
 can name another endpoint from the page. A task whose cell was suspended from
 a terminal is resumed by its next message.
+
+An agent opened with `rhizo web CELL` may be in the middle of an answer, which
+the kernel does not know. The rest of it is then under the first message, whose
+time ends with it, and the answer to that message comes after, with no time of
+its own and no green dot. No message is lost, and all is in step again once the
+agent has nothing left to answer.
 
 **Stop.** A turn cannot be interrupted, so the way out of one is another cell.
 The session forks the cell before each message it gives it, and ends that copy
@@ -80,18 +90,38 @@ a state and a wait, and may take more memory than it gives back.
 **Two modes.** Comfortable shows one thing at a time with room around it;
 compact shows tasks, conversation and changes at once, with single-key
 shortcuts that never work while one types. Both are the same parts with other
-measures.
+measures. Compact means less room between things, never smaller text: what one
+reads has the same size in both (15 pixels), nothing is under 13, and a line of
+the conversation takes some 100 characters at most, however wide the screen.
+There a person's messages are bands, so that one finds where each answer starts.
 
-**It must feel immediate.** The first state comes with the event stream's
-first line. A task's conversation is asked for when the pointer is over it,
-and kept. A shape of what comes shows only after 0.15 s. A message is drawn
-before the server has it, and says so with a way to send it again if it does
-not arrive. What an agent is doing is its real step and the seconds it takes,
-never an invented bar. Movement takes 0.12 to 0.22 s, and none where the
-system asks for less. A draft stays with its task.
+**A narrow page** (under 48 rem, as a phone) shows the tasks or one of them,
+with a bar that goes from one to the other and says that there is an answer.
+An answer behind the list is not taken for shown. Nothing is wider than 320
+pixels but what scrolls by itself.
 
-**Colour**: neutral greys, and one green for what deserves the eye: send,
-working, a new answer, an added line, links and the keyboard's focus. Ten
+**By keyboard** the list is one stop of the Tab key, in both modes, and arrows
+move in it: with 256 tasks the box would be 256 stops away.
+
+**It must feel immediate.** The first state comes with the event stream's first
+line. A task's conversation is asked for when the pointer is over it, and kept.
+A shape of what comes shows only after 0.15 s. A message is drawn before the
+server has it, and says so with a way to send it again if it does not arrive. A
+new task is shown as one from its first message on, before the server has given
+it a number. What an agent is doing is its real step and the seconds it takes,
+never an invented bar. What one sends is always seen: the conversation goes
+down to it. An answer that arrives moves nobody who reads above. Movement takes
+0.12 to 0.22 s, and none where the system asks for less. A draft stays with its
+task.
+
+**Many pages.** A browser opens 6 connections to one server, for all its
+pages, and a page needs one for its events. So a page that nobody sees ends
+its stream and looks once in 15 seconds, for the count of answers in its
+title.
+
+**Colour**: neutral greys, and one green for what deserves the eye: the task one
+is in, one's own messages in the compact mode, the marks of a list, send,
+working, a new answer, an added line and the keyboard's focus. Ten
 colours are named, in light and dark; no other is in the page.
 
 The server gives the page eight commands and no more: new, say, ideas, use,
@@ -115,7 +145,13 @@ package proxy's is. The page is a few files inside the executable (D10). `GET
 /events` sends the whole state and then each change, one JSON object a line;
 `GET /task` and `GET /files` read; `POST /enter` and `POST /do` are all that
 changes anything. A browser that reads too slowly is cut off and gets the whole state
-when it connects again.
+when it connects again: the last 4 MiB of changes are kept once for all, and
+each stream only knows how far it is. It holds no lock while it waits or
+writes, so a stuck browser holds up nobody.
+
+A browser that went is noticed by writing to it. So a stream with nothing to
+say sends an empty line every second, and pages closed or reloaded give their
+places back within two.
 
 Bounds: a head of 16 KiB, a body of 128 KiB (a message of 64 KiB, escaped), 10
 seconds for the TLS handshake and the request, 32 connections that have not
@@ -123,7 +159,8 @@ shown a session, and 64 that have. The two are counted apart, so strangers
 cannot take the places of those inside. Every request begins as a stranger's,
 so one more than the 32 closes the oldest of them instead of being refused:
 connections that say nothing cannot keep out the request of somebody inside.
-At most 64 sessions are open.
+At most 64 sessions are open: one more ends the one unused for longest, and is
+refused if all have a page open.
 
 **Considered: a web framework** (`hyper`, `axum`). An asynchronous runtime and
 tens of crates for five paths, in the program that holds the control socket.
@@ -152,8 +189,17 @@ site. The page's storage belongs to the address with its port, and another
 origin cannot send the header without a permission that is never given.
 
 Also checked, before anything else is read: `Host` is exactly the address and
-port served (which stops a name of somebody else's that points here), and
-`Origin` on each `POST` is exactly the page's. No `GET` changes anything.
+port served, or `localhost` and that port, and `Origin` on each `POST` is that
+of the same `Host`. That stops a name of somebody else's that points here. No
+`GET` changes anything.
+
+`localhost` is there for a browser on a Windows whose WSL2 runs `rhizo web`:
+that is the name by which Microsoft says it is reached, and 127.0.0.1 may not
+work. No one else can have the name, as browsers take it for this machine
+without asking a name server. A session is by the name it began with, and the
+other does not take it. The link has the address, and the name when the kernel
+says it is Microsoft's: over IPv6 another user's server could have the name.
+None of this was tried on a Windows.
 
 As `--publish` does, `rhizo web` refuses a port that an opening of the floor
 lets cells reach, on 127.0.0.1 and with `--lan` alike.
@@ -200,7 +246,8 @@ often used elsewhere, and kept on the disk (scrypt, already here).
 All who enter share the tasks and see each other's messages, with the name
 each typed on entering. All may do everything the page does. The page lists the
 sessions (name, address, since when) and any can be ended. A session ends by
-itself after 12 hours without a page open, and all end with `rhizo web`. The
+itself after 12 hours without a request open, which an open page always has,
+and all end with `rhizo web`. The
 terminal prints each entry, refusal and end.
 
 What this **does not** protect from, said in the guide and `docs/security.md`:
@@ -217,8 +264,22 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
 
 - The server writes out control characters and those that reorder text, with
   the function the terminal uses (`cli/src/screen.rs`), and sends JSON.
-- React puts it in the page as text. No Markdown, no links made from it, and
-  `dangerouslySetInnerHTML` is refused by the linter.
+- React puts it in the page as text, and `dangerouslySetInnerHTML` is refused
+  by the linter. What a tool printed and what a person wrote stay as they were
+  written.
+- The marks of a model's answer are shown: paragraphs, headings, bold, italics,
+  code, lists, quotes, rules and tables. This design first left them out; the
+  owner used the page with a real model, whose answers are full of them, and
+  asked. The page reads them itself (`cli/page/src/marks.ts`) into elements of
+  its own, with no class or attribute taken from the text but the number a list
+  starts with. It knows no HTML, but for a `<br>` in a table's cell, and no
+  images. **A link cannot be pressed**: it
+  is its text and then its address, always seen, and kept apart so that text
+  from right to left does not reorder it. Reading takes time in proportion to
+  the text, whatever it is; lists and quotes go eight deep, and are text from
+  there on. While an answer grows, only its last part is drawn again.
+  *Considered:* `marked` or `react-markdown` (both MIT): code for HTML, links
+  and extensions that would have to be turned off and kept so.
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
   'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types
@@ -230,10 +291,18 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
 - What `rhizo` says has its own place and look, where no cell's text goes.
 
 **The test that tries to break it** runs a real browser without a window on the
-page (the runner's Chrome, named by `RHIZO_BROWSER`), with a fake kernel whose
-cell prints tags, scripts, event handlers, `javascript:` links, JSON and header
-breaks, and gives its files such names. It reads the page the browser built:
+built page and the real server (Playwright's Chromium, when `RHIZO_BROWSER` is
+set, as in CI), with a cell's output that holds tags, scripts, event handlers,
+`javascript:` links, JSON and header breaks; from section 6 on, names of files
+too. It reads the page the browser built:
 the text is there, no element is new, and a listener beside it got no request.
+Hostile text in marks is put beside harmless text with the same ones: both give
+the same elements, none of which leads or loads anything.
+
+**A cell that prints without end.** The page keeps the last 256 KiB of a task,
+where the server keeps 1 MiB, and says that what was said first is not kept. It
+draws at most 20 times a second and holds nothing of tasks not opened, which it
+asks for when they are. So its box goes on taking messages.
 
 ## D8. The files, and the request they need
 
@@ -308,8 +377,10 @@ modes, by Microsoft's documentation. Other machines reach WSL only in
 guide has both steps. In the older mode Windows would forward the port: every
 visitor would have Windows' address, which defeats D5's check, and the page's
 address would not be WSL's. So on Windows 10, which has no other, the page is
-for that computer only, and the guide says so. **Not verified:** it needs a
-Windows machine, and the guide says so until somebody has tried.
+for that computer only, and the guide says so. The owner has
+opened the page from Windows 11 with WSL 2, by its first link, and had answers
+from Ollama. **Not verified:** the local network, which the guide says until
+somebody has tried.
 
 ## D10. What the page is made of
 

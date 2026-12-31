@@ -454,6 +454,16 @@ a test in it.
   their lock, as today; and it goes among those that wait for the files only if they
   did not change since the first hold. So what gets ready in between is seen.
 
+**What a call counts is what its pieces changed.** A call counts against the memory
+limit the difference between two readings of what the files hold. In a crew another
+process may change them in between, and both would count it. So each process adds up
+what its own pieces change, measured under the lock, and its readings are of that sum.
+The same goes for what is copied of files that others hold (`bound-file-copies`): what
+an operation asks to copy, the room it is given and the bytes counted for it are the
+process's own. If another process has made a copy by the time a piece begins, this one
+makes none, and its bytes go back. So do those of names that both counted. One copy is
+counted once.
+
 **A copy of a crew's files has tables of its own.** A cell alone is copied by
 reference: source and copy share the tables until one changes them, and that one makes
 its own. In a crew that would be the next piece of any process, with the lock held and

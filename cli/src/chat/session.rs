@@ -3,11 +3,12 @@
 //! asked to the kernel, and makes events of what comes back. It prints
 //! nothing and reads no keyboard.
 
+use crate::args::Agent;
 use crate::client::{Client, Reply};
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
-use rhizo_control::{Body, Egress, Limits, Message, Request, Run, State};
+use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
@@ -29,6 +30,12 @@ const STATIC_LIMITS: Limits = Limits {
     sockets: 8,
     cells: 1,
 };
+/// Its limits without tools: what it has for itself with them, and no child.
+const BARE_LIMITS: Limits = Limits {
+    memory: PYTHON_MEMORY,
+    cells: 0,
+    ..STATIC_LIMITS
+};
 /// The version `rhizo chat` loads it as: the kernel's CPython's.
 const PYTHON_VERSION: &str = "3.13";
 
@@ -37,12 +44,13 @@ const PYTHON_VERSION: &str = "3.13";
 /// serving `repl:python` (`rhizo_module.py`), frozen where it prints
 /// `warm` and loaded unsigned (design D6 of
 /// `add-cell-modules`). It comes from no file, so its digest is zero.
-fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
+/// `false` when the kernel holds no CPython.
+fn python_module(client: &mut Client, say: fn(&str)) -> Result<bool, String> {
     if crate::module_cmd::table(client)?
         .iter()
         .any(|m| m.name == b"python")
     {
-        return Ok(());
+        return Ok(true);
     }
     let server = Unfinished::new(&client.dir);
     let run = Request::Run(Run {
@@ -60,14 +68,18 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
         watch: true,
         ..Run::default()
     });
-    let (id, watch) = server.start(|| match client.call(&run)? {
+    let started = server.start(|| match client.call(&run)? {
         Reply {
             id: watch,
             body: Body::Cell(id),
             ..
         } => Ok((id, watch)),
         other => Err(format!("unexpected reply {:?}", other.body)),
-    })?;
+    });
+    let (id, watch) = match started {
+        Err(why) if why.starts_with(Error::NoImage.as_str()) => return Ok(false),
+        started => started?,
+    };
     crate::build::until(client, id, watch, None, "warm", None)
         .and_then(|_| client.call(&Request::Freeze(id)))
         .and_then(|_| {
@@ -92,8 +104,12 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<(), String> {
         "loaded module python {PYTHON_VERSION} (unsigned) as template {id}, for the agent's \
          snippets"
     ));
-    Ok(())
+    Ok(true)
 }
+
+/// Most of a line without its end that is held: past it, what came is given
+/// as a line, and so is what follows.
+const MAX_LINE: usize = 64 << 10;
 
 /// What a branch, named by its cell, did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,28 +128,53 @@ pub enum Event {
     Ended { cell: u32, state: State },
 }
 
+/// A cell's output after its last full line.
+#[derive(Debug, Default)]
+struct Partial {
+    data: Vec<u8>,
+    /// It goes on a line whose first [`MAX_LINE`] were given.
+    goes_on: bool,
+}
+
 /// What the kernel says of the branches, made into events.
 #[derive(Debug, Default)]
-struct Heard {
-    /// Each cell's output after its last full line.
-    partial: HashMap<u32, Vec<u8>>,
+pub struct Heard {
+    partial: HashMap<u32, Partial>,
     /// When each branch in a turn got its message.
-    asked: HashMap<u32, Instant>,
+    pub asked: HashMap<u32, Instant>,
     /// What happened and was not told yet.
-    events: VecDeque<Event>,
+    pub events: VecDeque<Event>,
+}
+
+/// How much of `buf` makes the next line, and what ends it.
+fn line_end(buf: &[u8]) -> Option<(usize, usize)> {
+    match buf.iter().position(|&b| b == b'\n') {
+        Some(end) if end <= MAX_LINE => Some((end, 1)),
+        None if buf.len() <= MAX_LINE => None,
+        // Not within a character.
+        _ => {
+            let whole = |at: &usize| buf[*at] & 0xc0 != 0x80;
+            let end = (MAX_LINE - 3..=MAX_LINE).rev().find(whole);
+            Some((end.unwrap_or(MAX_LINE), 0))
+        }
+    }
 }
 
 impl Heard {
     /// Takes `message`, which came at `now`.
-    fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
+    pub fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
         match message {
             Message::Output { cell, data } => {
-                let buf = self.partial.entry(cell).or_default();
+                let Partial { data: buf, goes_on } = self.partial.entry(cell).or_default();
                 buf.extend_from_slice(&data);
-                while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=end).collect();
+                while let Some((end, newline)) = line_end(buf) {
+                    let line: Vec<u8> = buf.drain(..end + newline).collect();
                     let text = String::from_utf8_lossy(&line[..end]).into_owned();
-                    let event = if text == CHAT_READY {
+                    // The agent's own lines are whole.
+                    let within = std::mem::replace(goes_on, newline == 0);
+                    let event = if within {
+                        Event::Line { cell, text }
+                    } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
                         // One that ends no turn says nothing.
@@ -192,62 +233,75 @@ impl<'a> Session<'a> {
     }
 
     /// Starts an agent in a cell of its own: the new branch, which is
-    /// [`Event::Ready`] later. `say` gets what is done meanwhile.
+    /// [`Event::Ready`] later, and the agent it is. `say` gets what is done
+    /// meanwhile.
     pub fn start(
         &mut self,
         llm: &str,
         model: &str,
-        python: bool,
+        agent: Agent,
         say: fn(&str),
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, Agent), String> {
         let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
         let url = format!("http://{endpoint}");
         let placement = agent::agent_placement(self.client, &endpoint)?;
-        let run = if python {
-            Run {
+        let agent = match agent {
+            Agent::Static if !python_module(self.client, say)? => {
+                say("no Python in this kernel: the agent has no tools (`--tools none`)");
+                Agent::Bare
+            }
+            agent => agent,
+        };
+        let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let run = match agent {
+            Agent::Python => Run {
                 image: b"cpython".to_vec(),
                 files_from: b"cpython-files".to_vec(),
-                argv: ["/usr/bin/python3", "/app/agent_chat.py", &url, model]
-                    .iter()
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect(),
+                argv: words(&["/usr/bin/python3", "/app/agent_chat.py", &url, model]),
                 input: true,
                 placement,
                 ..Run::default()
-            }
-        } else {
-            python_module(self.client, say)?;
-            // The agent may add `python`, unsigned as `rhizo chat` loads it,
-            // one at a time, approved by no one.
-            let policy = Modules {
-                children: 1,
-                memory: PYTHON_MEMORY,
-                cpu_ns: u64::MAX,
-                sockets: PYTHON_SOCKETS,
-                host: true,
-                entries: vec![Allow {
-                    module: b"python".to_vec(),
-                    version: Vec::new(),
-                    memory: u64::MAX,
-                    cpu_ns: u64::MAX,
-                    sockets: u32::MAX,
-                    flags: allow::UNSIGNED,
-                }],
-            };
-            let placement = rhizo_control::Placement {
-                limits: STATIC_LIMITS,
-                ..placement
-            };
-            Run {
+            },
+            Agent::Bare => Run {
                 image: b"chat".to_vec(),
-                argv: ["chat", &url, model]
-                    .iter()
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect(),
+                argv: words(&["chat", &url, model, "no-tools"]),
                 input: true,
-                placement,
-                modules: Some(Box::new(policy)),
+                placement: rhizo_control::Placement {
+                    limits: BARE_LIMITS,
+                    ..placement
+                },
                 ..Run::default()
+            },
+            Agent::Static => {
+                // The agent may add `python`, unsigned as `rhizo chat` loads it,
+                // one at a time, approved by no one.
+                let policy = Modules {
+                    children: 1,
+                    memory: PYTHON_MEMORY,
+                    cpu_ns: u64::MAX,
+                    sockets: PYTHON_SOCKETS,
+                    host: true,
+                    entries: vec![Allow {
+                        module: b"python".to_vec(),
+                        version: Vec::new(),
+                        memory: u64::MAX,
+                        cpu_ns: u64::MAX,
+                        sockets: u32::MAX,
+                        flags: allow::UNSIGNED,
+                    }],
+                };
+                let placement = rhizo_control::Placement {
+                    limits: STATIC_LIMITS,
+                    ..placement
+                };
+                Run {
+                    image: b"chat".to_vec(),
+                    argv: words(&["chat", &url, model]),
+                    input: true,
+                    placement,
+                    modules: Some(Box::new(policy)),
+                    ..Run::default()
+                }
             }
         };
         let reply = self.client.call(&Request::Run(run))?;
@@ -256,16 +310,16 @@ impl<'a> Session<'a> {
         };
         say(&format!(
             "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
-            if python {
-                "CPython with `agent_chat.py`"
-            } else {
-                "the static agent"
+            match agent {
+                Agent::Python => "CPython with `agent_chat.py`",
+                Agent::Static => "the static agent",
+                Agent::Bare => "the static agent without tools",
             },
             reply.timing()
         ));
         self.branches.push(id);
         self.watch(id)?;
-        Ok(id)
+        Ok((id, agent))
     }
 
     /// Makes cell `id` a branch that listens, resuming it if suspended;
@@ -314,7 +368,7 @@ impl<'a> Session<'a> {
 
     /// Makes cell `id` run: resumes it if suspended; returns what to say
     /// about that.
-    fn wake(&mut self, id: u32) -> Result<String, String> {
+    pub fn wake(&mut self, id: u32) -> Result<String, String> {
         match self.state(id)? {
             State::Running => Ok(String::new()),
             State::Suspended { .. } => {
@@ -450,6 +504,32 @@ mod tests {
         assert_eq!(events[0], Event::Ready { cell: 1 });
         assert!(matches!(events[1], Event::Turn { cell: 1, .. }));
         assert_eq!(events[2..], [line(1, "late")]);
+    }
+
+    /// A line without an end is given in pieces, none within a character, and
+    /// none of them ends a turn, whatever it holds.
+    #[test]
+    fn a_line_without_an_end_is_not_held() {
+        let mut heard = Heard::default();
+        heard.asked.insert(1, Instant::now());
+        let end = "\x1eturn model_ns=1 agent_ns=2";
+        // What follows it starts a piece, as a line of the agent's would.
+        let long = format!("a{}", "ñ".repeat(MAX_LINE - 1));
+        let mut all = String::new();
+        for piece in [&long[..], end, "\n", "next\n"] {
+            heard.hear(output(1, piece), Instant::now()).unwrap();
+            assert!(heard.partial[&1].data.len() <= MAX_LINE);
+        }
+        assert!(heard.asked.contains_key(&1), "the turn goes on");
+        assert_eq!(heard.events.pop_back(), Some(line(1, "next")));
+        for event in heard.events {
+            let Event::Line { text, .. } = event else {
+                panic!("{event:?}")
+            };
+            assert!(text.len() <= MAX_LINE);
+            all += &text;
+        }
+        assert_eq!(all, long + end);
     }
 
     /// A branch that ends in a turn ends it: nothing it was asked or half

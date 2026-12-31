@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_child_program_without_room_for_its_files),
     ktest_case!(a_child_program_refused_late_changes_nothing),
     ktest_case!(file_holes_count),
+    ktest_case!(names_of_sockets_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
     ktest_case!(the_meter_counts_split_pages),
@@ -1070,6 +1071,28 @@ fn file_holes_count() {
     assert!(host.set_quota(hog, quota));
     exhausted_within(&mut host, hog, free, QUOTA + SLACK);
     drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with a memory limit makes names until refused, gives a few back,
+/// and binds sockets to names that it removes: it may make as many names as
+/// it gave back.
+fn names_of_sockets_count() {
+    let run = || {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "namer", &[b"sockets"]);
+        let quota = Quota {
+            memory: 2 << 20,
+            ..Quota::NONE
+        };
+        assert!(host.set_quota(id, quota));
+        host.run(|_| false);
+        let done = (Ending::Exit(0), "as many names\n".into());
+        assert_eq!(ended(&host, id), done);
+    };
+    run(); // the first sockets make tables the kernel keeps
+    let before = memory_balance();
+    run();
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 

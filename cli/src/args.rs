@@ -176,12 +176,18 @@ Commands:
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
                              forked into 3 branches at its decision point
-  chat --llm <url> --model <name> [--agent static|python]
+  chat --llm <url> --model <name> [--tools none] [--agent static|python]
                              Talk to a new agent in a cell, its tools
                              running in the cell; /help inside. The static
                              agent (default) adds module `python` at its
-                             first snippet; `--agent python` is CPython
+                             first snippet; it has no tools with `--tools
+                             none`, or when the kernel holds no Python.
+                             `--agent python` is CPython
   chat <id>                  Talk to it again, resuming it if suspended
+  web <the same> [--port <n>]
+                             The same on a page that only this computer
+                             reaches, on 127.0.0.1 (port 7446): it prints
+                             a link that works once
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
@@ -504,15 +510,34 @@ pub enum FileValue {
 /// What `chat` talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Chat {
-    /// A new chat cell against this model: the static agent, or the
-    /// CPython one with `--agent python` (`python`).
+    /// A new chat cell against this model.
     New {
         llm: String,
         model: String,
-        python: bool,
+        agent: Agent,
     },
     /// An existing chat cell.
     Cell(u32),
+}
+
+/// The agent of a new chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    /// The static agent, its Python in a module; without tools when there is
+    /// no Python.
+    Static,
+    /// The static agent without tools (`--tools none`).
+    Bare,
+    /// The CPython agent (`--agent python`).
+    Python,
+}
+
+/// What `web` serves, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Web {
+    pub chat: Chat,
+    /// On 127.0.0.1.
+    pub port: u16,
 }
 
 /// Options of `run`.
@@ -560,6 +585,7 @@ pub enum Command {
     /// Boxed: the largest options by far.
     Run(Box<Run>),
     Chat(Chat),
+    Web(Web),
     Ps,
     /// `ps --tree`.
     PsTree,
@@ -936,6 +962,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "__serve" => Command::Serve(parse_up(args)?),
         "run" => Command::Run(Box::new(parse_run(args)?)),
         "chat" => Command::Chat(parse_chat(args)?),
+        "web" => Command::Web(parse_web(args)?),
         "ps" | "list" => match args {
             [] => Command::Ps,
             [flag] if flag == "--tree" => Command::PsTree,
@@ -1822,10 +1849,26 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
     Ok(up)
 }
 
+fn parse_web(args: &[String]) -> Result<Web, String> {
+    let mut args = args.to_vec();
+    let mut port = 7446;
+    if let Some(at) = args.iter().position(|a| a == "--port") {
+        let value = args.get(at + 1).ok_or("--port needs a value")?;
+        port = match value.parse() {
+            Ok(port) if port > 0 => port,
+            _ => return Err(format!("--port: `{value}` is no port")),
+        };
+        args.drain(at..at + 2);
+    }
+    let chat = parse_chat(&args).map_err(|e| e.replace("rhizo chat", "rhizo web"))?;
+    Ok(Web { chat, port })
+}
+
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
-    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--agent static|python], \
+    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none] \
+                         [--agent static|python], \
                          or rhizo chat <id>";
-    let (mut llm, mut model, mut python) = (None, None, false);
+    let (mut llm, mut model, mut python, mut tools) = (None, None, false, true);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -1836,6 +1879,10 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
         match arg.as_str() {
             "--llm" => llm = Some(value("--llm")?),
             "--model" => model = Some(value("--model")?),
+            "--tools" => match value("--tools")?.as_str() {
+                "none" => tools = false,
+                other => return Err(format!("--tools: none, not `{other}`")),
+            },
             "--agent" => {
                 python = match value("--agent")?.as_str() {
                     "static" => false,
@@ -1849,7 +1896,15 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
     }
     match (llm, model) {
         (Some(llm), Some(model)) if !model.is_empty() && !model.contains(char::is_whitespace) => {
-            Ok(Chat::New { llm, model, python })
+            let agent = match (python, tools) {
+                (false, true) => Agent::Static,
+                (false, false) => Agent::Bare,
+                (true, true) => Agent::Python,
+                (true, false) => {
+                    return Err("--tools none is for the static agent, not --agent python".into());
+                }
+            };
+            Ok(Chat::New { llm, model, agent })
         }
         (Some(_), Some(_)) => Err("the model's name cannot be empty or hold spaces".into()),
         _ => Err(USAGE.into()),
@@ -2897,7 +2952,7 @@ mod tests {
             Command::Chat(Chat::New {
                 llm: "http://127.0.0.1:8080".into(),
                 model: "qwen2.5".into(),
-                python: false,
+                agent: Agent::Static,
             })
         );
         assert_eq!(
@@ -2905,9 +2960,20 @@ mod tests {
             Command::Chat(Chat::New {
                 llm: "http://h:1".into(),
                 model: "m".into(),
-                python: true,
+                agent: Agent::Python,
             })
         );
+        assert_eq!(
+            command("chat --tools none --llm http://h:1 --model m"),
+            Command::Chat(Chat::New {
+                llm: "http://h:1".into(),
+                model: "m".into(),
+                agent: Agent::Bare,
+            })
+        );
+        for words in ["--tools", "--tools ruby", "--tools none --agent python"] {
+            assert!(parse_words(&format!("chat --llm http://h:1 --model m {words}")).is_err());
+        }
         assert!(parse_words("chat --llm http://h:1 --model m --agent static").is_ok());
         assert!(parse_words("chat --llm http://h:1 --model m --agent perl").is_err());
         assert!(parse_words("chat --llm http://h:1 --model m --agent").is_err());
@@ -2919,6 +2985,30 @@ mod tests {
         assert!(parse_words("chat --model m").is_err());
         assert!(parse_words("chat --llm http://h:1 --model").is_err());
         assert!(parse_words("chat --llm http://h:1 --model m 3").is_err());
+    }
+
+    #[test]
+    fn web_takes_what_chat_takes_and_a_port() {
+        let web = |port| {
+            Command::Web(Web {
+                chat: Chat::Cell(12),
+                port,
+            })
+        };
+        assert_eq!(command("web 12"), web(7446));
+        assert_eq!(command("web --port 80 12"), web(80));
+        assert_eq!(command("web 12 --port 80"), web(80));
+        assert!(matches!(
+            command("web --llm http://h:1 --port 9 --model m"),
+            Command::Web(Web {
+                chat: Chat::New { .. },
+                port: 9
+            })
+        ));
+        for words in ["web", "web --port 80", "web 12 --port", "web 12 --port 0"] {
+            assert!(parse_words(words).is_err(), "{words}");
+        }
+        assert!(parse_words("web x --port 1 --port 2").is_err());
     }
 
     #[test]

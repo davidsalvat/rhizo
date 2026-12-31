@@ -75,6 +75,11 @@ impl Site {
     fn session(&self) -> (String, String) {
         let reply = self.enter(&self.server.door.link().unwrap());
         assert_eq!(status(&reply), 200, "{reply}");
+        Self::keys(&reply)
+    }
+
+    /// The headers that prove the session that `reply` gives.
+    fn keys(reply: &str) -> (String, String) {
         let set = reply.split("Set-Cookie: ").nth(1).unwrap();
         let cookie = set.split(';').next().unwrap();
         let body: Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -89,7 +94,9 @@ impl Site {
     /// one could miss on a busy machine.
     fn session_at_the_door(&self) -> String {
         let door = &self.server.door;
-        let keys = door.enter(&door.link().unwrap()).unwrap().unwrap();
+        let host = &self.server.hosts[0];
+        let keys = door.enter(host, &door.link().unwrap(), Instant::now());
+        let keys = keys.unwrap().unwrap();
         format!(
             "Cookie: {}={}\r\nX-Rhizo-Token: {}\r\n",
             self.server.cookie, keys.cookie, keys.token
@@ -166,32 +173,94 @@ fn another_host_or_origin_is_refused() {
     let (at, port) = (site.at.to_string(), site.at.port());
     let good = site.request("POST /do", &format!("{cookie}{token}"), "{}");
     let host = format!("Host: {at}\r\n");
+    let refused = |request: &str| {
+        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{request}");
+    };
     for other in [
         String::new(),
-        format!("Host: localhost:{port}\r\n"),
         "Host: 127.0.0.1\r\n".into(),
+        "Host: localhost\r\n".into(),
+        format!("Host: localhost:{}\r\n", port ^ 1),
+        format!("Host: localhost:{port}.example\r\n"),
+        format!("Host: localhost.example:{port}\r\n"),
+        format!("Host: evil-localhost:{port}\r\n"),
         format!("Host: evil.example:{port}\r\n"),
         format!("{host}{host}"),
+        format!("{host}Host: localhost:{port}\r\n"),
     ] {
-        let request = good.replace(&host, &other);
-        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{other}");
-        let page = format!("GET / HTTP/1.1\r\n{other}\r\n");
-        assert_eq!(status(&site.raw(page.as_bytes())), 403, "{other}");
+        refused(&good.replace(&host, &other));
+        refused(&format!("GET / HTTP/1.1\r\n{other}\r\n"));
     }
     let origin = format!("Origin: http://{at}\r\n");
+    let named = format!("Origin: http://localhost:{port}\r\n");
     for other in [
         String::new(),
         "Origin: null\r\n".into(),
         format!("Origin: https://{at}\r\n"),
         format!("Origin: http://127.0.0.1:{}\r\n", port ^ 1),
+        format!("Origin: http://localhost:{}\r\n", port ^ 1),
+        named,
     ] {
         let request = good.replace(&origin, &other);
-        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{other}");
-        let enter = request.replace("/do", "/enter");
-        assert_eq!(status(&site.raw(enter.as_bytes())), 403, "{other}");
+        refused(&request);
+        refused(&request.replace("/do", "/enter"));
     }
+    // The other way round.
+    let by_name = good.replace(&host, &format!("Host: localhost:{port}\r\n"));
+    refused(&by_name);
+    refused(&by_name.replace("/do", "/enter"));
     assert!(site.asked.try_recv().is_err(), "something got inside");
     assert_eq!(status(&site.raw(good.as_bytes())), 200);
+}
+
+/// The server is also `localhost`, for the browser of a Windows with WSL2. A
+/// session is by one of the names, and a link lets in by one of them.
+#[test]
+fn a_session_is_by_the_name_it_began_with() {
+    let site = site();
+    let (at, port) = (site.at.to_string(), site.at.port());
+    let named = |request: String| request.replace(&at, &format!("localhost:{port}"));
+    let link = site.server.door.link().unwrap();
+    let body = json!({ "secret": link }).to_string();
+    let enter = site.request("POST /enter", "", &body);
+    let reply = site.raw(named(enter.clone()).as_bytes());
+    assert_eq!(status(&reply), 200, "{reply}");
+    assert_eq!(
+        status(&site.raw(enter.as_bytes())),
+        403,
+        "a link used twice"
+    );
+
+    let by_name = Site::keys(&reply);
+    let by_address = site.session();
+    for ((cookie, token), name) in [(by_name, true), (by_address, false)] {
+        for line in ["GET /events", "POST /do"] {
+            let request = site.request(line, &format!("{cookie}{token}"), "{}");
+            let (own, other) = match name {
+                true => (named(request.clone()), request),
+                false => (request.clone(), named(request)),
+            };
+            assert_eq!(status(&site.raw(other.as_bytes())), 403, "{other}");
+            assert!(site.asked.try_recv().is_err(), "something got inside");
+            assert_eq!(status(&site.raw(own.as_bytes())), 200, "{own}");
+            site.asked.try_recv().unwrap();
+        }
+    }
+}
+
+/// The link is by name only where Windows needs it so.
+#[test]
+fn the_link_is_by_name_in_wsl() {
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7446);
+    for release in [
+        "6.6.87.2-microsoft-standard-WSL2\n",
+        "4.4.0-19041-Microsoft",
+    ] {
+        assert_eq!(shown(at, release), "localhost:7446");
+    }
+    for release in ["6.8.0-49-generic\n", ""] {
+        assert_eq!(shown(at, release), "127.0.0.1:7446");
+    }
 }
 
 /// No `GET` changes anything.
@@ -398,13 +467,111 @@ fn a_slow_reader_is_cut_off() {
     }
 }
 
+/// One more session than there may be ends the one unused for longest; with
+/// a request open on each, nobody else gets in.
 #[test]
 fn sessions_are_bounded() {
     let door = Door::default();
-    for _ in 0..door::MAX_SESSIONS {
-        assert!(door.enter(&door.link().unwrap()).unwrap().is_some());
+    let now = Instant::now();
+    let enter = |after| door.enter("h", &door.link().unwrap(), now + Duration::from_secs(after));
+    let visit =
+        |keys: &door::Keys| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
+    let keys: Vec<_> = (0..door::MAX_SESSIONS as u64)
+        .map(|n| enter(n).unwrap().unwrap())
+        .collect();
+    let oldest = visit(&keys[0]);
+    let new = enter(100).unwrap().unwrap();
+    assert!(visit(&keys[1]).is_none(), "unused for longest");
+    let open: Vec<_> = keys[2..].iter().chain([&new]).map(visit).collect();
+    assert!(oldest.is_some() && open.iter().all(Option::is_some));
+    assert!(enter(200).is_err());
+    drop(open);
+    assert!(enter(300).unwrap().is_some());
+}
+
+/// Spec `web-chat`, "Sessions shared and ended": 12 hours with no page open.
+#[test]
+fn an_unused_session_ends() {
+    let door = Door::default();
+    let now = Instant::now();
+    let keys = door
+        .enter("h", &door.link().unwrap(), now)
+        .unwrap()
+        .unwrap();
+    let visit = |now| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
+    let late = now + door::UNUSED;
+    let page = visit(late - Duration::from_secs(1));
+    assert!(page.is_some());
+    assert!(visit(now + 2 * door::UNUSED).is_some(), "a page is open");
+    drop(page);
+    assert!(visit(Instant::now() + door::UNUSED).is_none());
+}
+
+/// A site whose inside sends the changes of `board`.
+fn board_site() -> (Site, Arc<Board>) {
+    let board = Arc::new(Board::default());
+    let of = Arc::clone(&board);
+    let events = move || Reply::Lines(Box::new(Arc::clone(&of).events()));
+    (site_with(LIMIT, events), board)
+}
+
+/// Pages that go while nothing happens leave their places: more of them than
+/// there are places keep nobody out.
+#[test]
+fn quiet_streams_of_pages_that_went_free_their_places() {
+    let (site, _board) = board_site();
+    let events = site.request("GET /events", &site.session_at_the_door(), "");
+    let open = || {
+        // Those before are noticed by the next lines written to them.
+        for _ in 0..200 {
+            let mut stream = site.connect();
+            stream.write_all(events.as_bytes()).unwrap();
+            let mut head = String::new();
+            BufReader::new(&stream).read_line(&mut head).unwrap();
+            if status(&head) == 200 {
+                return stream;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the places of pages that went are not free");
+    };
+    for _ in 0..2 * MAX_GUESTS {
+        drop(open());
     }
-    assert!(door.enter(&door.link().unwrap()).is_err());
+}
+
+/// A browser that does not read holds up nobody: another sees what happens,
+/// and what happens does not wait.
+#[test]
+fn a_stuck_page_holds_nobody_up() {
+    let (site, board) = board_site();
+    let events = site.request("GET /events", &site.session_at_the_door(), "");
+    let mut stuck = site.connect();
+    stuck.write_all(events.as_bytes()).unwrap();
+    site.asked.recv().unwrap();
+    let now = Instant::now();
+    let id = board.with(|t| t.join(1, now)).unwrap();
+    // More than its connection holds.
+    for _ in 0..64 {
+        let data = format!("{}\n", "x".repeat(60 << 10)).into_bytes();
+        let output = rhizo_control::Message::Output { cell: 1, data };
+        board.with(|t| t.hear(id, output, now));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut other = BufReader::new(site.connect());
+    other.get_mut().write_all(events.as_bytes()).unwrap();
+    let mut wait_for = |what: &str| {
+        let mut line = String::new();
+        while !line.contains(what) {
+            line.clear();
+            assert_ne!(other.read_line(&mut line).unwrap(), 0, "{what}");
+        }
+    };
+    wait_for("\"tasks\"");
+    let data = b"news\n".to_vec();
+    board.with(|t| t.hear(id, rhizo_control::Message::Output { cell: 1, data }, now));
+    wait_for("news");
+    drop(stuck);
 }
 
 /// Spec `web-chat`, "This computer only by default".
@@ -494,4 +661,141 @@ fn no_bytes_get_in_without_a_session() {
         .unwrap();
     let both = format!("{cookie}{token}");
     assert_eq!(status(&site.ask("GET /events", &both, "")), 200);
+}
+
+/// Spec `web-chat`, "A hostile cell", and a cell that prints as fast as it
+/// can: the page in a real browser, driven by `cli/page/dev/hostile.ts`,
+/// which says what it looks at. It needs Bun, the page's packages and
+/// Playwright's Chromium, so it runs only with `RHIZO_BROWSER` set.
+#[test]
+fn a_hostile_cell_only_shows_text() {
+    if std::env::var_os("RHIZO_BROWSER").is_none() {
+        eprintln!("RHIZO_BROWSER unset: skipped");
+        return;
+    }
+    let beside = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    beside.set_nonblocking(true).unwrap();
+    let evil = format!("http://{}", beside.local_addr().unwrap());
+    let lines = [
+        format!("<img src={evil}/a onerror=alert(1)>"),
+        format!("<script src={evil}/b></script><script>alert(2)</script>"),
+        format!("<iframe src={evil}/c srcdoc='<script>alert(3)</script>'></iframe>"),
+        "<a href=javascript:alert(4)>press here</a>".into(),
+        format!("{evil}/d"),
+        "</p></div></main><textarea autofocus onfocus=alert(5)>".into(),
+        format!("<style>@import url({evil}/g);*{{display:none}}</style>"),
+        "<svg onload=alert(6)><animate onbegin=alert(7)>".into(),
+        r#""}}]}{"task":{"id":1,"name":"forged","state":"idle"}}"#.into(),
+        format!("HTTP/1.1 302 Found\\r\\nLocation: {evil}/h"),
+        "{{constructor.constructor('alert(8)')()}} ${alert(9)} &lt;b&gt;".into(),
+    ];
+    // With marks the page shows: each beside one that is harmless and has the
+    // same, and what is to be seen of it.
+    let marked = [
+        (
+            format!("[a link]({evil}/e) and ![an image]({evil}/f)"),
+            "[a](b) and ![c](d)",
+            format!("a link ({evil}/e) and !an image ({evil}/f)"),
+        ),
+        (
+            "**[<b onclick=alert(10)>](javascript:alert%2811%29)**".into(),
+            "**[a](b)**",
+            "<b onclick=alert(10)> (javascript:alert%2811%29)".into(),
+        ),
+        (
+            "[https://bank.example/](https://\u{202e}moc.live/\u{200b}x)".into(),
+            "[a](b)",
+            r"https://bank.example/ (https://\u{202e}moc.live/\u{200b}x)".into(),
+        ),
+        (
+            "[\u{5d0}\u{5d1}](https://a.example/\u{5d2}/b)".into(),
+            "[a](b)",
+            "\u{5d0}\u{5d1} (https://a.example/\u{5d2}/b)".into(),
+        ),
+        (
+            format!("- `<img src={evil}/g>`\n> <script>alert(12)</script>"),
+            "- `a`\n> b",
+            format!("<img src={evil}/g>"),
+        ),
+        (
+            format!("|<td onclick=alert(13)>|a|\n|-|-|\n|<img src={evil}/h>|b|"),
+            "|a|b|\n|-|-|\n|c|d|",
+            format!("<img src={evil}/h>"),
+        ),
+        (
+            "```\"onload=alert(14)\n</pre><script>alert(15)</script>\n```".into(),
+            "```sh\na\n```",
+            "</pre><script>alert(15)</script>".into(),
+        ),
+    ];
+    let board = Arc::new(Board::default());
+    let now = Instant::now();
+    let hear = |id, text: &str| {
+        let data = text.as_bytes().to_vec();
+        let message = rhizo_control::Message::Output { cell: id, data };
+        board.with(|t| t.hear(id, message, Instant::now()));
+    };
+    let plain = lines.each_ref().map(|_| "plain".to_string());
+    for (cell, lines) in [(1, &plain), (2, &lines)] {
+        let id = board.with(|t| t.join(cell, now)).unwrap();
+        assert_eq!(id, cell);
+        board.with(|t| t.say(id, "hello", now)).unwrap();
+        for line in lines {
+            hear(id, &format!("  [tool] {line}\n    {line}:\n      {line}\n"));
+            hear(id, &format!("  [tool] ->\n      {line}\n{line}\n"));
+        }
+        for (hostile, harmless, _) in &marked {
+            let text = if id == 2 { hostile } else { *harmless };
+            hear(id, &format!("\n{text}\n\n"));
+        }
+        hear(id, "the last line\n\u{1e}turn model_ns=1 agent_ns=1\n");
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    let (tell, said) = channel();
+    let of = Arc::clone(&board);
+    let inside = move |asked: Asked| match asked {
+        Asked::Events => Reply::Lines(Box::new(Arc::clone(&of).events())),
+        Asked::Do(command) => {
+            let text = command["text"].as_str().unwrap();
+            let id = command["task"].as_u64().unwrap() as u32;
+            let (n, _) = of.with(|t| t.say(id, text, Instant::now())).unwrap();
+            tell.send(text.to_string()).unwrap();
+            json_reply(200, json!({ "n": n }).to_string())
+        }
+        Asked::Task(query) => {
+            let id = query.strip_prefix("id=").unwrap().parse().unwrap();
+            json_reply(200, lock(&of.tasks).conversation(id))
+        }
+        Asked::Files(_) => Reply::status(404),
+    };
+    let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
+    let link = format!("http://{at}/#{}", server.door.link().unwrap());
+    std::thread::spawn(move || server.serve(&listener));
+
+    let page = concat!(env!("CARGO_MANIFEST_DIR"), "/page");
+    let seen: Vec<_> = lines.iter().chain(marked.iter().map(|m| &m.2)).collect();
+    let mut browser = std::process::Command::new("bun")
+        .args(["dev/hostile.ts", &link, &json!(seen).to_string()])
+        .current_dir(page)
+        .spawn()
+        .unwrap();
+    let mut endless = false;
+    let mut messages = Vec::new();
+    let ended = loop {
+        if let Some(ended) = browser.try_wait().unwrap() {
+            break ended;
+        }
+        messages.extend(said.try_iter());
+        endless |= !messages.is_empty();
+        match endless {
+            true => hear(2, &format!("{}\n", lines[0]).repeat(1000)),
+            false => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(ended.success(), "the page is not as it should: see above");
+    messages.extend(said.try_iter());
+    assert_eq!(messages, ["print without end", "are you there?"]);
+    assert!(beside.accept().is_err(), "something was asked of {evil}");
 }

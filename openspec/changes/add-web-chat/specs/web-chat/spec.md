@@ -5,12 +5,17 @@
 one talks to the same agents. It SHALL show each message, each line the agent
 prints as it comes, each tool call with its arguments and result apart from
 the answer, and the times of each turn. A message sent during a turn SHALL
-wait for its end and be shown as waiting. The end of `rhizo web` SHALL leave
+wait for its end and be shown as waiting. It SHALL say when the agent it
+started has no tools. The end of `rhizo web` SHALL leave
 the cells as they are.
 
 #### Scenario: A message with a tool call
 - **WHEN** a message is sent from the page and the fake model answers with a tool call and then text
 - **THEN** the page shows the call, its result, the text and the turn's times
+
+#### Scenario: An agent without tools
+- **WHEN** a task is started with `--tools none`, or on a kernel without Python
+- **THEN** the task says that its agent has no tools
 
 #### Scenario: The same conversation logic
 - **WHEN** the recorded conversation is held with `rhizo chat` after this change
@@ -66,7 +71,8 @@ and the page SHALL say so.
 ### Requirement: What the user does shows at once
 A message SHALL be shown before the server has it, and marked with a way to
 send it again if it does not arrive. A draft SHALL stay with its task while
-the page is open. The page SHALL show the agent's step only as the agent
+the page is open; what is written or sent while a new task begins SHALL be
+that task's. The page SHALL show the agent's step only as the agent
 printed it. It SHALL have a comfortable and a compact mode, with the same
 functions, and be usable by keyboard alone; single-key shortcuts SHALL do
 nothing while one types.
@@ -78,6 +84,26 @@ nothing while one types.
 #### Scenario: A draft
 - **WHEN** a message is half written in one task and an answer comes in another, which is opened and left
 - **THEN** the half message is still there
+
+#### Scenario: Typing on while a task begins
+- **WHEN** a first message is sent, and a second is sent and a third half written before its task has begun
+- **THEN** both sent show at once, one task has them in that order, and the third is in its box, where typing goes on
+
+#### Scenario: Another task while one begins
+- **WHEN** a first message is sent, and another task is opened before its task has begun
+- **THEN** the page stays at the one opened, and the new one gets its messages and its draft
+
+### Requirement: A page for any screen
+All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
+a contrast of at least 4.5, in light and in dark.
+
+#### Scenario: A phone
+- **WHEN** the page is 320 pixels wide and an answer comes in a task that is not shown
+- **THEN** it says so without the list being open, and the list opens over the conversation
+
+#### Scenario: Keyboard alone
+- **WHEN** somebody with no pointer opens a task, unfolds a step and sends a message
+- **THEN** each is reached by Tab, arrows and Enter, and what has the focus can be seen
 
 ### Requirement: Built files that anybody can check
 The page's built files SHALL be in the repository, and CI SHALL build them
@@ -125,16 +151,22 @@ port that cells can reach by an opening of the deny floor, with `--lan` too.
 Every request but those for the page's own files and for entering SHALL need
 both a cookie, `HttpOnly` and `SameSite=Strict`, and a token that only the
 page's own origin, port included, can read. A request SHALL be refused if its
-`Host` is not the address served, and a `POST` if its `Origin` is not the
-page's. No `GET` SHALL change anything.
+`Host` is neither the address served nor, without `--lan`, `localhost` with its
+port, and a `POST` if its `Origin` is not that of its `Host`. A session SHALL be
+taken only by the one of the two names it began with. No `GET` SHALL change
+anything.
 
 #### Scenario: A page open in the same browser
 - **WHEN** a page of another site, or of another port of 127.0.0.1, sends a command to the server from a browser that has a session
 - **THEN** it is refused, and that page reads nothing of the answer
 
 #### Scenario: A name that points here
-- **WHEN** a request comes with the `Host` of a name that resolves to 127.0.0.1
+- **WHEN** a request comes with the `Host` of a name, other than `localhost`, that resolves to 127.0.0.1
 - **THEN** it is refused
+
+#### Scenario: From Windows
+- **WHEN** `rhizo web` runs in WSL2
+- **THEN** its link has `localhost`, and a session begun by it is refused by 127.0.0.1
 
 #### Scenario: A stolen cookie
 - **WHEN** another server on 127.0.0.1 sends the cookie it was given, without the token
@@ -184,13 +216,38 @@ with `rhizo web`.
 - **WHEN** one session ends another
 - **THEN** the other gets nothing more, and enters again only with the password
 
+### Requirement: The marks of an answer are shown
+The marks of a model's answer SHALL be shown as headings, bold, italics, code,
+lists, quotes and tables, by elements of the page's own that take nothing but
+text from it. A link SHALL be shown as its text and its whole address, and lead
+nowhere. What a tool printed or a person wrote SHALL be shown as it is. Reading
+an answer SHALL take time in proportion to its length, whatever it holds.
+
+#### Scenario: Hostile marks
+- **WHEN** a model's answer has links and images to elsewhere, tags within marks, and an address with characters that reorder or hide text
+- **THEN** the page has the elements that harmless text with the same marks has, none leads or loads anything, and each address is seen whole with those characters written out
+
+### Requirement: The conversation can be read
+What one reads SHALL have the same size in both modes, and its lines a bounded
+length however wide the screen. A message that is sent SHALL come into view,
+wherever one was reading; an answer that arrives SHALL NOT move what one reads.
+
+#### Scenario: Reading above
+- **WHEN** one reads an earlier answer while another arrives, and then sends a message
+- **THEN** nothing moves until the message is sent, and then it is in view
+
 ### Requirement: What a cell says is text
 What a cell, a model or a person writes, file names and contents included,
-SHALL be shown as text: it SHALL add no element to the page, run nothing and
-cause no request. Control characters and those that reorder text SHALL be
+SHALL be shown as text: no tag in it SHALL become an element, and it SHALL
+run nothing and cause no request. Control characters and those that reorder text SHALL be
 written out. The page SHALL load nothing from elsewhere, be shown inside no
 other page, and have a content policy that refuses inline script and markup
-made from strings.
+made from strings. It SHALL hold the last 256 KiB of a task at most, and say
+so when there was more.
+
+#### Scenario: A cell that prints without end
+- **WHEN** a cell prints as fast as it can and a message is written to it
+- **THEN** the page takes and sends the message, and says that what was said first is not kept
 
 #### Scenario: A hostile cell
 - **WHEN** a cell prints tags, scripts, event handlers and links, and names its files so, with the page open in a real browser
