@@ -332,6 +332,8 @@ impl<'a> Chat<'a> {
                         return Ok(None);
                     }
                 }
+                // Only the page has a form for it.
+                Event::Proposed { .. } => {}
                 Event::Ready { cell } | Event::Turn { cell, .. } => {
                     if *cell == self.current && done(&event) {
                         return Ok(Some(event));

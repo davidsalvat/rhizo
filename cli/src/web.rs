@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tasks::{Give, Tasks, Then};
 use xtask::vmm::Vmm;
@@ -344,6 +344,8 @@ struct Work {
     agent: Option<(String, String, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
+    /// Whether the VM has Python, once a designer was told.
+    python: OnceLock<bool>,
 }
 
 impl Work {
@@ -366,13 +368,21 @@ impl Work {
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
+                    (Some("design"), _) => self.design(command),
                     (Some("say"), Some(id)) => self.say(id, text),
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
-                    (Some("say" | "start" | "delete"), None) => return Reply::status(404),
+                    (Some("answer"), Some(id)) => self.answer_card(id, command),
+                    (Some("say" | "start" | "delete" | "answer"), None) => {
+                        return Reply::status(404);
+                    }
                     (Some("choices"), _) => Ok(maker::choices(&self.dir)),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
+                    (Some("groups"), _) => maker::groups(&self.dir),
+                    (Some("rules"), _) => maker::rules_card(&self.dir, command),
+                    (Some("start-group"), _) => maker::start_group(&self.dir, command),
+                    (Some("stop-group"), _) => maker::stop_group(&self.dir, command),
                     _ => return Reply::status(400),
                 }
             }
@@ -383,10 +393,15 @@ impl Work {
         }
     }
 
-    fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
-        if self.agent.is_none() {
-            return Err("started with no model: `rhizo web --llm URL --model NAME`".into());
+    fn has_model(&self) -> Result<(), String> {
+        match self.agent {
+            Some(_) => Ok(()),
+            None => Err("started with no model: `rhizo web --llm URL --model NAME`".into()),
         }
+    }
+
+    fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
+        self.has_model()?;
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
         self.start(id);
         Ok(json!({ "task": id }))
@@ -399,8 +414,17 @@ impl Work {
         };
         self.listen(id, move |work, client| {
             let one = lock(&work.starting);
+            let (designs, group) = work.board.with(|t| (t.designs(id), t.group(id)));
+            let there = designs.then(|| {
+                let python = *work.python.get_or_init(|| maker::has_python(client));
+                maker::there(&work.dir, python, group.as_deref())
+            });
             let mut session = Session::new(client);
-            let started = session.start(&llm, &model, agent, screen::say);
+            let started = match there {
+                Some(there) => (session.design(&llm, &model, &there, screen::say))
+                    .map(|cell| (cell, args::Agent::Bare)),
+                None => session.start(&llm, &model, agent, screen::say),
+            };
             drop(one);
             let (cell, agent) = started.map_err(|e| e.words(tasks::DELETE))?;
             let bare = agent == args::Agent::Bare;
@@ -483,6 +507,7 @@ impl Work {
                 let (_, message) = client.next()?;
                 let ended = matches!(message, rhizo_control::Message::Ended { .. });
                 let give = (work.board).with(|t| t.hear(id, message, Instant::now()));
+                work.look(id);
                 if ended {
                     return Ok(());
                 }
@@ -520,6 +545,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
+        python: OnceLock::new(),
     };
     let mut joined = None;
     match web.chat {
