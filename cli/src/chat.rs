@@ -18,7 +18,7 @@ pub mod tools;
 use crate::client::{Client, duration};
 use crate::{args, describe, screen};
 use rhizo_control::MAX_INPUT;
-use session::{Event, Kind, Session};
+use session::{Event, Kind, Level, Session};
 pub use session::{PYTHON_MEMORY, PYTHON_SOCKETS};
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -37,6 +37,8 @@ snippets, files) inside the cell. Commands:
   /switch N    Talk to branch (cell) N, resuming it if suspended
   /suspend     Suspend this branch and leave (`rhizo chat N` resumes it)
   /exit        End this branch and leave
+  /level L     Say little (quick), as asked (normal) or more (detailed) from
+               the next message on
   /help        This text
 Ctrl-D closes the agent's input: it ends, and so does the chat.";
 
@@ -53,6 +55,8 @@ pub enum Line {
     Switch(u32),
     Suspend,
     Exit,
+    /// How much the next answers are to say.
+    Level(Level),
     Help,
     /// An empty line.
     Nothing,
@@ -86,6 +90,10 @@ pub fn parse_line(line: &str) -> Result<Line, String> {
         ["switch", n] => Line::Switch(number("/switch", n)?),
         ["suspend"] => Line::Suspend,
         ["exit" | "quit"] => Line::Exit,
+        ["level", level] => match Level::called(level) {
+            Some(level) => Line::Level(level),
+            None => return Err("/level: quick, normal or detailed".into()),
+        },
         ["help"] => Line::Help,
         _ => return Err(format!("unknown command `{line}`: /help lists them")),
     })
@@ -266,6 +274,8 @@ struct Chat<'a> {
     words: Words,
     /// The branch receiving input.
     current: u32,
+    /// Of what is typed next.
+    level: Level,
 }
 
 /// `rhizo chat`: starts or resumes the conversation, then talks.
@@ -314,6 +324,7 @@ impl<'a> Chat<'a> {
             session,
             words,
             current,
+            level: Level::default(),
         }
     }
 
@@ -392,6 +403,10 @@ impl<'a> Chat<'a> {
                 Ok(Line::Nothing) => Ok(Some(String::new())),
                 Ok(Line::Help) => Ok(Some(HELP.to_string())),
                 Ok(Line::Say(text)) => self.turn(&text),
+                Ok(Line::Level(level)) => {
+                    self.level = level;
+                    Ok(Some(String::new()))
+                }
                 Ok(Line::Fork(k)) => self.fork(k),
                 Ok(Line::Branches) => self.list(),
                 Ok(Line::Switch(id)) => self.switch(id),
@@ -444,7 +459,7 @@ impl<'a> Chat<'a> {
     /// line that announces its end, for `talk` to print once the step is
     /// done; `None` if the branch ended.
     fn turn(&mut self, text: &str) -> Result<Option<String>, String> {
-        self.session.send(self.current, text)?;
+        self.session.send(self.current, self.level, text)?;
         let end = self.show(|e| matches!(e, Event::Turn { .. }))?;
         Ok(end.map(|e| match e {
             Event::Turn { total, times, .. } => rhizo(&turn_line(total.as_nanos() as u64, times)),
@@ -501,6 +516,10 @@ mod tests {
         assert_eq!(parse_line("/exit"), Ok(Line::Exit));
         assert_eq!(parse_line("/quit"), Ok(Line::Exit));
         assert_eq!(parse_line("/help"), Ok(Line::Help));
+        let quick = Ok(Line::Level(Level::Quick));
+        assert_eq!(parse_line("/level quick"), quick);
+        assert!(parse_line("/level").is_err());
+        assert!(parse_line("/level loud").is_err());
         assert!(parse_line("/fork 0").is_err());
         assert!(parse_line("/fork 65").is_err());
         assert!(parse_line("/fork many").is_err());

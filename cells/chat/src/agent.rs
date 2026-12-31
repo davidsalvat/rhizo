@@ -130,6 +130,23 @@ const EMPTY: &[u8] =
 /// What each line of a review starts with.
 const REVIEW: &[u8] = b"\x1ereview ";
 
+/// How an answer is laid out, for who reads it (change
+/// `fit-answers-to-the-reader`): after the instructions of every chat.
+const LAID_OUT: &[u8] = b"\n\n# Answers\nBegin an answer with its outcome: one or two sentences that can be read alone, without a greeting or an account of what you did. Put the detail after an empty line, and only what the user needs. If something in an earlier answer of yours was wrong, check it, and then begin the answer with one line: [correction] what was wrong -> what is right. Never correct it in passing.";
+
+/// How much a message's answer is to say: what its line starts with, after
+/// [`MARK`], and what the model reads after the message. Without one, nothing.
+const LEVELS: [(&[u8], &[u8]); 2] = [
+    (b"quick ", b"\n\n[not from the user: they are in a hurry. Answer with the outcome alone, in two sentences if they do, and say in them what you rounded, assumed or did not do.]"),
+    (b"detailed ", b"\n\n[not from the user: they want the detail. After the outcome explain how you got there, what you checked, and what other ways there are.]"),
+];
+
+/// How a model marks a correction, and how it is given to `rhizo`: a line of
+/// so many bytes at most.
+const CORRECTS: &[u8] = b"[correction] ";
+const CORRECTION: &[u8] = b"\x1ecorrection ";
+const CORRECTED: usize = 300;
+
 /// Whether what `tool` is called with is for `rhizo`.
 fn gives(tool: &Tool) -> bool {
     [PROPOSE.name, CHECKS.name, WRITE.name].contains(&tool.name)
@@ -171,6 +188,7 @@ pub fn run(
         }
         _ => SYSTEM.to_vec(),
     };
+    system.extend(LAID_OUT);
     skills.tell(&mut system);
     let mut offered = offered.to_vec();
     if !skills.is_empty() {
@@ -382,9 +400,14 @@ impl Agent {
         while input.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
             let started = Instant::now();
             self.model.waited = Default::default();
-            let text = strip(&line);
+            let Some(text) = at_level(&line) else {
+                show(&mut out, &[b"[agent] there is no such level of detail"])?;
+                out.write_all(b"\x1eturn model_ns=0 agent_ns=0\n")?;
+                line.clear();
+                continue;
+            };
             if !text.is_empty()
-                && let Err(why) = self.turn(text, &mut input, &mut out)?
+                && let Err(why) = self.turn(&text, &mut input, &mut out)?
             {
                 let (Failure::Lost(why) | Failure::Bad(why)) = why;
                 let words = one_line(&why);
@@ -929,12 +952,42 @@ impl<'a, W: Write> Shown<'a, W> {
             if part == Part::Text && self.tools && may_be_call(&self.held) {
                 return Ok(());
             }
+            if part == Part::Text && self.may_correct() {
+                return Ok(());
+            }
         }
         self.write()
     }
 
+    /// Whether what is held may still become the line of a correction.
+    fn may_correct(&self) -> bool {
+        let held = &self.held[..];
+        let starts = held.starts_with(CORRECTS) || CORRECTS.starts_with(held);
+        starts && held.len() <= CORRECTS.len() + CORRECTED && !held.contains(&b'\n')
+    }
+
+    /// Gives the first line of a text apart if it is a correction. One too
+    /// long is text.
+    fn correction(&mut self) -> io::Result<()> {
+        if self.within || self.part != Part::Text || !self.held.starts_with(CORRECTS) {
+            return Ok(());
+        }
+        let end = self.held.iter().position(|b| *b == b'\n');
+        let end = end.unwrap_or(self.held.len());
+        let line = strip(&self.held[CORRECTS.len()..end]);
+        if line.is_empty() || line.len() > CORRECTED {
+            return Ok(());
+        }
+        self.out.write_all(&[CORRECTION, line, b"\n"].concat())?;
+        self.held.drain(..end);
+        let blanks = self.held.len() - strip_start(&self.held).len();
+        self.held.drain(..blanks);
+        Ok(())
+    }
+
     /// Writes what is held, but the blanks at its end.
     fn write(&mut self) -> io::Result<()> {
+        self.correction()?;
         let to = strip_end(&self.held).len();
         if to == 0 {
             return Ok(());
@@ -959,6 +1012,20 @@ impl<'a, W: Write> Shown<'a, W> {
             true => self.out.write_all(b"\n"),
             false => Ok(()),
         }
+    }
+}
+
+/// The message of `line` as the model reads it, with what its level asks for
+/// unless it is empty; none if there is no such level.
+fn at_level(line: &[u8]) -> Option<Vec<u8>> {
+    let Some(marked) = line.strip_prefix(&[MARK]) else {
+        return Some(strip(line).into());
+    };
+    let of = |(name, asks)| Some((marked.strip_prefix(name)?, asks));
+    let (text, asks) = LEVELS.into_iter().find_map(of)?;
+    match strip(text) {
+        b"" => Some(Vec::new()),
+        text => Some([text, asks].concat()),
     }
 }
 

@@ -7,7 +7,7 @@
 
 use super::check::{Checks, Say, failed};
 use super::{Sheet, is_label, quoted, source};
-use crate::chat::session::{Event, Role, Session, Unstarted};
+use crate::chat::session::{Event, Level, Role, Session, Unstarted};
 use crate::client::Client;
 use crate::state::Dir;
 use crate::{audit, module, screen, shown};
@@ -100,7 +100,7 @@ fn given<T>(
     let (cell, _) = started.map_err(|e: Unstarted| e.words("End one with `rhizo kill`"))?;
     let mut wrong = 0;
     let mut talk = || {
-        session.send(cell, "Begin.")?;
+        session.send(cell, Level::Normal, "Begin.")?;
         loop {
             let why = match session.next()? {
                 Event::Proposed { cell: c, sheet } if c == cell => match take(&sheet)? {
@@ -120,7 +120,11 @@ fn given<T>(
                 return Err(why);
             }
             let why: String = why.replace('\n', " ").chars().take(TOLD).collect();
-            session.send(cell, &format!("error: {}", shown(why.as_bytes())))?;
+            session.send(
+                cell,
+                Level::Normal,
+                &format!("error: {}", shown(why.as_bytes())),
+            )?;
         }
     };
     let done = talk();
