@@ -53,4 +53,5 @@ for (const name of [...packages].sort()) {
 }
 // They say so of themselves; the package has no text of it.
 notices += `\n== The fonts KaTeX_*.woff2 (OFL-1.1)\n\n${await Bun.file("ofl.txt").text()}`;
+notices += `\n${await Bun.file("icons.txt").text()}`;
 await Bun.write("dist/licences.txt", notices);

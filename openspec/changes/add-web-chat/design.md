@@ -352,7 +352,7 @@ of them can have an agent say what it knows.
 with the model of the arguments, writes in all, stops, tries ideas, goes on
 with one, has a suspended cell go on, and deletes tasks. What makes, grants,
 keeps, answers a card or takes away what is not a task is only for a session
-that is here: `make`, `keep`, `forget`, `answer`, `start-group`,
+that is here: `design`, `make`, `keep`, `forget`, `answer`, `start-group`,
 `stop-group`, the models, and what only serves those (`choices`, `sheet`,
 `groups`, `rules`, `summary`). One table has every command and who may ask it.
 `/do` takes those for all and `/administer` the others, which it refuses to the
@@ -483,7 +483,9 @@ has a few small files, one request each and one for each directory. The most is
 serial line of a QEMU without KVM, which is the slowest link there is: 2 to 11 ms
 for a usual conversation, 1.3 s for 900 files, 2.1 s for 1.3 MB. The 16 MiB would
 take some 25 s there, so time has a bound of its own: a size says nothing of how
-fast the link is. Over vsock it was not measured. Changed text files show their lines side
+fast the link is. Over vsock with KVM, 900 files read twice, when the task
+begins and to compare them, take 306 ms on Firecracker and 527 ms on Cloud
+Hypervisor; over that serial line, 2.8 s. Changed text files show their lines side
 by side; others, that they changed. A note on a line stays in the page until
 all are sent, as one message with each file's path, line and text.
 

@@ -44,6 +44,8 @@ const BEFORE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The certificate of the page on a local network, with its key.
 pub struct Certificate {
     pub config: Arc<ServerConfig>,
+    #[cfg(test)]
+    pub der: Vec<u8>,
     /// Its SHA-256, as browsers show it.
     pub fingerprint: String,
 }
@@ -99,6 +101,8 @@ fn ready(certificate: Vec<u8>, key: Vec<u8>) -> Result<Certificate, String> {
     // As `rhizo proxy` does, and what that means here is in the design.
     #[allow(deprecated, reason = "ring has no post-quantum key exchange")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    #[cfg(test)]
+    let der = certificate.clone();
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .and_then(|config| {
@@ -110,6 +114,8 @@ fn ready(certificate: Vec<u8>, key: Vec<u8>) -> Result<Certificate, String> {
         .map_err(|e| format!("cannot use the certificate: {e}"))?;
     Ok(Certificate {
         config: Arc::new(config),
+        #[cfg(test)]
+        der,
         fingerprint: pairs.join(":"),
     })
 }
@@ -124,7 +130,14 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// The password of one start, by its digest, and the wrong ones given of late.
 pub struct Password {
     digest: super::door::Digest,
-    wrong: Mutex<Vec<(Instant, Ipv4Addr)>>,
+    wrong: Mutex<Wrong>,
+}
+
+#[derive(Default)]
+struct Wrong {
+    of_late: Vec<(Instant, Ipv4Addr)>,
+    /// Some were refused since the last one looked at.
+    refused: bool,
 }
 
 /// What became of a try.
@@ -132,8 +145,11 @@ pub struct Password {
 pub enum Tried {
     Right,
     Wrong,
-    /// Not looked at: there were too many wrong ones.
-    Refused,
+    /// Not looked at: there were too many wrong ones. Whether it is the
+    /// `first` since one was, as only that one is written down.
+    Refused {
+        first: bool,
+    },
 }
 
 impl Password {
@@ -153,15 +169,17 @@ impl Password {
     /// What `given` from `ip` is. Tries at once are looked at one by one.
     pub fn tried(&self, ip: Ipv4Addr, given: &str, now: Instant) -> Tried {
         let mut wrong = lock(&self.wrong);
-        wrong.retain(|(at, _)| now.saturating_duration_since(*at) < MINUTE);
-        let of = wrong.iter().filter(|(_, by)| *by == ip).count();
-        if of >= MAX_WRONG || wrong.len() >= MAX_ALL_WRONG {
-            return Tried::Refused;
+        (wrong.of_late).retain(|(at, _)| now.saturating_duration_since(*at) < MINUTE);
+        let of = wrong.of_late.iter().filter(|(_, by)| *by == ip).count();
+        if of >= MAX_WRONG || wrong.of_late.len() >= MAX_ALL_WRONG {
+            let first = !std::mem::replace(&mut wrong.refused, true);
+            return Tried::Refused { first };
         }
+        wrong.refused = false;
         if digest(given) == self.digest {
             return Tried::Right;
         }
-        wrong.push((now, ip));
+        wrong.of_late.push((now, ip));
         Tried::Wrong
     }
 }
@@ -260,14 +278,9 @@ mod tests {
         // Made and then read from the file.
         for _ in 0..2 {
             let server = certificate(&path, AT, SystemTime::now()).unwrap();
-            let of: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            let digits = of["certificate"].as_str().unwrap();
-            let bytes: Vec<u8> = (0..digits.len() / 2)
-                .map(|i| u8::from_str_radix(&digits[2 * i..][..2], 16).unwrap())
-                .collect();
             for (at, is) in [(AT, true), (Ipv4Addr::new(192, 168, 1, 6), false)] {
                 let mut roots = rustls::RootCertStore::empty();
-                roots.add(bytes.clone().into()).unwrap();
+                roots.add(server.der.clone().into()).unwrap();
                 let provider = Arc::clone(server.config.crypto_provider());
                 let client = rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
@@ -309,7 +322,9 @@ mod tests {
             assert_eq!(password.tried(AT, wrong, now), Tried::Wrong);
         }
         // The right one too, and no other address is held up.
-        assert_eq!(password.tried(AT, &shown, now), Tried::Refused);
+        for first in [true, false, false] {
+            assert_eq!(password.tried(AT, &shown, now), Tried::Refused { first });
+        }
         assert_eq!(password.tried(other, &shown, now), Tried::Right);
         let later = now + MINUTE;
         assert_eq!(password.tried(AT, &shown, later), Tried::Right);
@@ -318,7 +333,8 @@ mod tests {
             let from = Ipv4Addr::new(10, 0, 0, i);
             assert_eq!(password.tried(from, "x", later), Tried::Wrong);
         }
-        assert_eq!(password.tried(other, &shown, later), Tried::Refused);
+        let refused = Tried::Refused { first: true };
+        assert_eq!(password.tried(other, &shown, later), refused);
         assert_eq!(password.tried(other, &shown, later + MINUTE), Tried::Right);
     }
 }

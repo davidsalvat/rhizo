@@ -40,6 +40,8 @@ const elements = () =>
 const log = page.getByRole("log");
 const show = async (task: string) => {
   await page.getByRole("navigation").getByRole("button", { name: task }).click();
+  // It is in the last of the slides, which are all seen this way.
+  await log.getByRole("button", { name: "All", exact: true }).click();
   await log.getByText("the last line").waitFor();
   for (const line of await log.locator("summary").all()) await line.click();
   await log.getByText("the last thought").waitFor();
@@ -62,6 +64,21 @@ if (await log.locator("a, img, iframe, script, style, [href], [src]").count())
 const shown = await log.innerText();
 for (const text of JSON.parse(process.argv[3]!) as string[])
   if (!shown.includes(text)) wrong.push(`not shown: ${text}`);
+
+// The slides one at a time, whose names are what one presses.
+const slides = async (task: string) => {
+  await page.getByRole("navigation").getByRole("button", { name: task }).click();
+  await log.getByRole("button", { name: "Slides", exact: true }).click();
+  await log.getByRole("tab").last().click();
+  await log.getByText("the last line").waitFor();
+  return elements();
+};
+const plainSlides = await slides("Cell 1");
+const hostileSlides = await slides("Cell 2");
+if (JSON.stringify(plainSlides) !== JSON.stringify(hostileSlides))
+  wrong.push(
+    `other elements in slides: ${hostileSlides.filter((e) => !plainSlides.includes(e)).join("; ")}`,
+  );
 
 // Its files, whose names and lines are as bad.
 const files = page.getByRole("region", { name: "Files" });
