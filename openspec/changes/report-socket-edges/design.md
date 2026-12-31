@@ -41,4 +41,6 @@ A fork and a resumed cell start without a list (`report-edges-once`, D2), so wha
 
 ## D5. Cost
 
-8 bytes in each socket. A noted entry takes 12 more, so each entry of an `epoll` list counts 24 more against the memory of its cell. To be measured before it lands: the `net` and `tcp` counts of the benchmark, and their times on machines with KVM.
+8 bytes in each socket. A noted entry takes 12 more, so each entry of an `epoll` list counts 24 more against the memory of its cell.
+
+Instructions under `-icount` (x86_64, commit 5c2c936 with and without the change, 99 counts): `cell.loopback_rtt` 7,519 to 7,521, `cell.channel_rtt` 8,716 to 8,718, `cell.tcp_resume` 45,405 to 45,411. The largest differences are `cell.revoke` with 102 more (0.25 %) and `cell.copy_rewrites_files` with 4,096 more (0.16 %). Times on machines with KVM are still to come.
