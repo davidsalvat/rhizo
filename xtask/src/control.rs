@@ -2079,7 +2079,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "run",
                 "python",
                 "--file",
-                "/app/answer.py=import os; print(6 * 7, os.environ['WHO'])",
+                "/app/answer.py=import os, time; print(6 * 7, os.environ['WHO'], int(time.time()))",
                 "--env",
                 "WHO=cell",
                 "--",
@@ -2089,6 +2089,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 out.contains("42 cell") && out.contains(" exited 0"),
                 "`rhizo run python` runs a file it was given, with its environment",
                 "`42 cell` and `exited 0`",
+            )?;
+            let told = (out.split("42 cell ").nth(1))
+                .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            must(
+                told.is_some_and(|t| now.abs_diff(t) < 60),
+                "a cell knows the time (change `tell-the-time`)",
+                &format!("within a minute of {now}"),
             )?;
             // A builder (design D5 of `add-cell-modules`) installs the
             // wheel its lockfile pins from the package proxy, prints the
