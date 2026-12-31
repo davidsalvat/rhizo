@@ -365,6 +365,7 @@ fn work(name: &str) -> (Dir, Arc<Work>) {
         sweeping: Mutex::default(),
         confirm: Default::default(),
         python: std::sync::OnceLock::new(),
+        doors: Vec::new(),
     };
     (dir, Arc::new(work))
 }
