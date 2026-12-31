@@ -857,7 +857,7 @@ fn a_hostile_cell_only_shows_text() {
     let marked = [
         (
             format!("[a link]({evil}/e) and ![an image]({evil}/f)"),
-            "[a](b) and ![c](d)",
+            "[a](b) and ![c](http://c/d)",
             format!("a link ({evil}/e) and !an image ({evil}/f)"),
         ),
         (
@@ -945,7 +945,7 @@ fn a_hostile_cell_only_shows_text() {
         // Pictures, of this task and of another place.
         (
             format!("![<img src={evil}/u onerror=alert(30)>](/a.png) ![b]({evil}/v)"),
-            "![a picture of something](/a.png) ![b](c)",
+            "![a picture of something](/a.png) ![b](http://c/d)",
             format!("!b ({evil}/v)"),
         ),
         // Slides, whose names are tabs, and a word tied to a drawing.
