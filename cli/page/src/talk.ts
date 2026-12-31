@@ -90,7 +90,18 @@ export type Review = { review: string[] };
 export type Work = { work: (Thought | Step | Review)[] };
 
 /** What an agent said and did after a message, in the order it came. */
-export type Answer = { n: number; parts: Part[]; asked?: Said; end?: Said };
+export type Answer = {
+  n: number;
+  parts: Part[];
+  asked?: Said;
+  end?: Said;
+  /** What of it can be explained, by line. */
+  explains?: Said[];
+  /** What its owner may say next, as the model has it. */
+  reply?: string;
+  /** The line of a later answer that corrects something said up to here. */
+  corrected?: number;
+};
 
 /** How a program is written: line by line, and in the end its checks and it. */
 export type Written = { written: string[]; checks: string; program: string };
@@ -100,10 +111,19 @@ export type Written = { written: string[]; checks: string; program: string };
  * the message. */
 export type Notice = { notice: string; raw?: string; failed: boolean };
 
-export type Part = Work | { text: string[] } | Notice | { proposed: Said } | Written;
+/** What it said: `stopped`, if the agent gave it up and answered again. */
+export type Text = { text: string[]; stopped?: boolean };
+
+/** What it said before and was wrong, and what is right, if it says both. */
+export type Correction = { correction: string; right?: string; n: number };
+
+export type Part = Work | Text | Correction | Notice | { proposed: Said } | Written;
 
 /** What the agent prints when a model gave no answer, or not all of it. */
-const NOTICE = /^\[agent\] (?=the model failed: |stopped after |the answer reached )/;
+const NOTICE =
+  /^\[agent\] (?=the model failed: |stopped after |the answer reached |the answer repeated itself |the answer was too long )/;
+/** What it prints after an answer that it gives up. */
+const GIVEN_UP = /^\[agent\] the answer (repeated itself|was too long) /;
 
 /** What the agent printed of an answer, in words. */
 function notice(line: string): Notice {
@@ -186,7 +206,17 @@ export function blocks(lines: Said[]): Block[] {
       if (line.kind === "writing") part.written.push(line.text);
       else if (line.kind === "checks") part.checks = line.text;
       else part.program = line.text;
+    } else if (line.kind === "correction") {
+      const [, wrong, right] = /^(.*?) -> (.*)$/.exec(line.text) ?? [];
+      parts.push({ correction: wrong ?? line.text, right, n: line.n });
+      const before = all.findLast((b) => "answer" in b && b.answer !== answer);
+      if (before && "answer" in before) before.answer.corrected ??= line.n;
+    } else if (line.kind === "explain") {
+      (answer.explains ??= []).push(line);
+    } else if (line.kind === "reply") {
+      answer.reply = line.text;
     } else if (line.kind === "text" && NOTICE.test(line.text)) {
+      if (last && "text" in last && GIVEN_UP.test(line.text)) last.stopped = true;
       parts.push(notice(line.text));
     } else if (line.kind === "text") {
       if (last && "text" in last) last.text.push(line.text);
@@ -197,6 +227,27 @@ export function blocks(lines: Said[]): Block[] {
     }
   }
   return [...all, ...lines.filter((l) => l.kind === "waiting").map((line) => ({ line }))];
+}
+
+/** What the model suggests to say next: nothing once something was said, or
+ * where a card waits, as a cell puts no consent in its owner's box. */
+export function suggested(lines: Said[]): string | undefined {
+  const all = blocks(lines);
+  const last = all.at(-1);
+  const waits = all.some(
+    (b) =>
+      "answer" in b &&
+      b.answer.parts.some((p) => "proposed" in p && p.proposed.outside && !p.proposed.answer),
+  );
+  if (waits || !last || !("answer" in last) || last.answer.end?.kind !== "turn") return undefined;
+  return last.answer.reply?.trim() || undefined;
+}
+
+/** What the last answer that ended said last, if it was not given up. */
+export function last(lines: Said[]): string | undefined {
+  const block = blocks(lines).findLast((b) => "answer" in b && b.answer.end?.kind === "turn");
+  const said = block && "answer" in block && block.answer.parts.findLast((p) => "text" in p);
+  return said && !said.stopped ? said.text.join("\n").trim() : undefined;
 }
 
 /** A time for people. */

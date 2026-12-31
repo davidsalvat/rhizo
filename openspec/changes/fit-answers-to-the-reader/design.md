@@ -39,7 +39,7 @@ written: nothing that was on the screen is taken away. If the rest ends at under
 200 characters it opens by itself, which only adds below.
 
 Otherwise the answer is whole, as today. So a model that ignores the instruction
-costs its reader nothing. What is folded says how much it is ("12 lines more"),
+costs its reader nothing. What is folded says how much it is ("12 lines more", and "with a drawing" if it has one),
 is found by the browser's search (in Chromium; others not tried), and is copied with the rest.
 
 ## D2. Three levels, in plain words
@@ -67,6 +67,8 @@ is found by the browser's search (in Chromium; others not tried), and is copied 
 An answer has two actions. **More detail** unfolds it if it is folded, which
 asks nobody. Otherwise both send a message of the page's own ("the same in two
 sentences", "the same with its detail") at that level. The first answer stays.
+An answer asked for with its detail begins unfolded, for a reader at Quick too.
+The two are on the last answer only, as "the same" is what was said last.
 No text is made shorter by anything but the model: a cut sentence can say the
 opposite.
 
@@ -132,12 +134,15 @@ things they may want to know, offered below it, without getting in the way.
   copy of the task's cell, as an idea is made, and asks the copy. Its answer
   comes in a block under the answer it explains, which folds. The copy ends with
   its answer. The task's agent knows nothing of it and can be written to
-  meanwhile.
+  meanwhile: what is written while the copy is made, some milliseconds, waits
+  for that. The copy can be made only between two answers, and has no Stop:
+  removing the explanation ends it, and the option comes back.
 - **Pinned**, it counts: the block stays open, is marked as part of the thread,
   and its question and answer go with the user's next message, marked as an
   explanation they read, 4 KiB at most, the end cut and said. Unpinned before
   that message, nothing goes. After it, it is in what the model read and the
-  mark stays.
+  mark stays. If that message is stopped or does not arrive, the pin is as it
+  was before it. The message is shown as its writer wrote it.
 - Without room in the VM for a copy, the page says so and offers to ask it in
   the thread. It never does that by itself.
 
@@ -162,6 +167,51 @@ turn of the model each time, read or not.
   not put words of consent in its owner's box.
 - It goes with the next message, whatever that is, and is not in the
   conversation the model reads.
+
+## D10. Going deeper into what one points at
+
+The owner: pressing a thing that can be explained, such as a concept, should let
+one ask for more about it.
+
+What others do, read on 31 December 2026:
+
+- [Gloss](https://github.com/aayushch/gloss) puts the answer right under the
+  sentence that was selected, and it folds.
+- [Digress](https://github.com/NeejWeej/digress) opens a branch beside the text, with a mark
+  where it began.
+- [Rabbit Hole](https://danielivanov.me/blog/building-a-rabbit-hole) has the model
+  mark the terms. Its author found that the marks steer what is asked, that many of
+  them make the answer harder to read, and that any text must be selectable besides.
+- ChatGPT quotes the line in the next message, and
+  [the answer lands at the end](https://askquiri.com/guides/chatgpt-side-questions),
+  away from the place that raised the question.
+
+So here:
+
+- **Any text of an answer can be asked about.** Selecting it shows one small button
+  beside it, "Explain". On a touch screen it comes above the system's own menu.
+- **One press is enough on what is a thing already:** a term in bold, a name in
+  the first column of a table, a box, a bar or an item of a drawing. The page knows
+  these by itself, so they cost no tokens and nothing is asked of a small
+  model. They show it by the pointer and a dotted line on hover, not before: an
+  answer full of underlines is harder to read. A drawing that opens a detail when pressed
+  has the button in that detail.
+- **The explanation comes under the paragraph** that it is about, folds, and moves
+  nothing above it. It is the block of D8: a copy of the task's cell answers,
+  the thread knows nothing of it, and pinning makes it count.
+- The copy is asked with the exact words and the paragraph around them, 1 KiB at
+  most, and has read the conversation. It is told to explain that alone, for
+  the question that was asked, in the language and at the level of the reader.
+- **Deeper:** within an explanation one can ask again, three deep. A line says
+  the way there ("Spring Boot › Actuator › health") and each part goes back. Closing one
+  leaves the reader where they were.
+- The button's box also takes a question of one's own about what is selected;
+  Enter alone means "Explain".
+- One explanation at a time for a task. The same words of the same answer show the
+  one there is, and ask for no other.
+
+Marks written by the model, and a side panel, are left out: the first for the reasons
+above, the second as it takes the eye off the line and has no room on a phone.
 
 ## Risks
 

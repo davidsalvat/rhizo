@@ -20,4 +20,6 @@
 - [x] 3.11 Lines over bars, stacked bars and areas, and maps of heat, with less around the data (D2, D12). Verify: unit tests; a browser test of what each says; pictures in light, dark and on a phone.
 - [x] 3.12 Names of slides that shorten where they hardly fit, and no bar to scroll where all but a margin has room. Verify: a browser test at five widths of slides with each kind of drawing.
 - [x] 3.13 The form chosen by what must become clear, slides only for stages, and chains in less room (D4, D6). Verify: the agent's test of what the model reads; a unit test and a browser test of a chain with and without room.
+- [x] 3.14 Two axes, lines from 100, colours by name, and time as far apart as it is (D2). Verify: unit tests; a browser test of the three ways; pictures.
+- [x] 3.15 The versions of a chart, and what the agent is told of changing one (D2). Verify: unit tests of what is a change and what is not; a browser test; the agent's test of what the model reads.
 - [ ] 4.1 The count of D7, and the owner's look at each form, on the owner's machine. Its table goes in this design.

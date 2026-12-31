@@ -3,22 +3,28 @@ import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
 import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
-import type { Said, Task, Widening } from "./server.ts";
+import { blocks as marked, outcome, REST } from "./marks.ts";
 import { Pictures } from "./picture.tsx";
+import type { Level, Said, Task, Widening } from "./server.ts";
+import { slidesOf } from "./slides.ts";
+import { Versions } from "./versions.tsx";
 import { Slided } from "./slides.tsx";
 import type { Store } from "./store.ts";
 import {
   type Answer,
+  type Correction,
   blocks,
   failed,
   type Notice,
   type Step,
+  type Text,
   type Review,
   type Thought,
   time,
   type Work,
   type Written,
 } from "./talk.ts";
+import { DRAWN } from "./tied.ts";
 
 /** What a task is doing: a ring while it works, a dot when it has news. */
 export function Mark({ is }: { is: "working" | "news" | "" }) {
@@ -75,7 +81,7 @@ function You({
 function Fold() {
   return (
     <svg
-      className="size-3.5 transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none"
+      className="size-3.5 transition-transform duration-150 in-[details[open]>summary]:rotate-90 motion-reduce:transition-none"
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
@@ -197,7 +203,7 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
   ].filter(Boolean);
   return (
     <details
-      className="group text-sm text-muted"
+      className="text-sm text-muted"
       onToggle={(e) => {
         const { open, firstElementChild: line } = e.currentTarget;
         flushSync(() => setOpen(open));
@@ -263,7 +269,7 @@ function Noticed({ of, again }: { of: Notice; again?: () => void }) {
           )}
         </p>
         {raw && (
-          <details className="group text-muted">
+          <details className="text-muted">
             <Folded>What it said</Folded>
             <pre className={PRE}>{raw}</pre>
           </details>
@@ -279,7 +285,7 @@ function Writes({ of }: { of: Written }) {
   const pre =
     "my-1 max-h-80 overflow-auto rounded bg-panel px-3 py-2 font-mono text-[13px]/[1.5] text-text";
   return (
-    <details className="group text-sm text-muted">
+    <details className="text-sm text-muted">
       <Folded>
         Its program: {of.program ? "every check passed" : of.written.at(-1)?.split("\n")[0]}
       </Folded>
@@ -449,7 +455,7 @@ function Times({ end }: { end: Said }) {
 /** How long an answer took. */
 function Worked({ end }: { end: Said }) {
   return (
-    <details className="group text-sm text-muted">
+    <details className="text-sm text-muted">
       <Folded>Worked {time(end.total_ns ?? 0)}</Folded>
       <Times end={end} />
     </details>
@@ -477,27 +483,280 @@ function Live({ step, busy }: { step: string; busy: () => number }) {
   );
 }
 
+/** How much `text` is. */
+function amount(text: string): string {
+  const lines = text.split("\n").filter((l) => l.trim()).length;
+  return lines > 1 ? `${lines} lines` : `${text.length.toLocaleString("en")} characters`;
+}
+
+/** What the fold of `rest` says that it has. */
+function more(rest: string): string {
+  const all = marked(rest);
+  const drawn = all.filter((b) => b.kind === "code" && DRAWN.includes(b.of));
+  const words = all.filter((b) => !drawn.includes(b)).map((b) => b.source);
+  const slides = slidesOf(rest, false);
+  const much =
+    slides && !slides.before ? `${slides.slides.length} slides` : amount(words.join("\n"));
+  if (!drawn.length) return `${much} more`;
+  const drawing = drawn.length > 1 ? `${drawn.length} drawings` : "a drawing";
+  return words.length ? `${much} more, with ${drawing}` : `More, with ${drawing}`;
+}
+
+/** What it said. A `quick` reader has all but the first paragraph folded, from
+ * when it comes: nothing that was shown is taken away. */
+function Says({ of, quick, written }: { of: Text; quick: boolean; written: boolean }) {
+  const text = of.text.join("\n").trim();
+  if (of.stopped)
+    return (
+      <details className="text-sm text-muted">
+        <Folded>An answer that was stopped · {amount(text)}</Folded>
+        <pre className={`${PRE} mt-1 max-h-80 overflow-y-auto`}>{text}</pre>
+      </details>
+    );
+  const parts = quick ? outcome(text, written) : undefined;
+  if (!parts) return <Slided text={text} going={written} />;
+  const [first, rest] = parts;
+  return (
+    <>
+      <Formatted text={first} />
+      <details data-rest className="text-sm text-muted">
+        <Folded>{written ? "The rest is being written" : more(rest)}</Folded>
+        <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
+          <Slided text={rest} going={written} />
+        </div>
+      </details>
+    </>
+  );
+}
+
+/** What was wrong before and what is right: in words and signs, as a colour
+ * alone is not seen by all. */
+function Corrects({ of }: { of: Correction }) {
+  return (
+    <div
+      id={`said-${of.n}`}
+      tabIndex={-1}
+      role="note"
+      aria-label="Correction"
+      className="rounded-lg border border-edge px-3.5 py-2 wrap-anywhere"
+    >
+      <p className="text-sm font-semibold">≠ Correction</p>
+      {of.right === undefined ? (
+        <p>{of.correction}</p>
+      ) : (
+        <>
+          <p className="text-muted">
+            <span className="text-sm">Before: </span>
+            <s>{of.correction}</s>
+          </p>
+          <p>
+            <span className="text-sm">Now: </span>
+            <strong>{of.right}</strong>
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Goes to the correction at line `n`. */
+function Corrected({ n }: { n: number }) {
+  return (
+    <button
+      className="cursor-pointer text-left text-sm text-muted underline"
+      onClick={() => document.getElementById(`said-${n}`)?.focus()}
+    >
+      ≠ Something said up to here is corrected below
+    </button>
+  );
+}
+
+const QUIET = "cursor-pointer rounded px-1.5 py-0.5 text-muted hover:bg-hover hover:text-text";
+
+/** Asks for the last answer again, with less or with more. */
+function Fit({ say, long }: { say: (text: string, level: Level) => void; long: boolean }) {
+  return (
+    <div className="-ml-1.5 flex gap-1 text-sm">
+      {long && (
+        <button className={QUIET} onClick={() => say("The same in two sentences", "quick")}>
+          Shorter
+        </button>
+      )}
+      <button
+        className={QUIET}
+        onClick={(e) => {
+          // What is there already is asked of nobody.
+          const answer = e.currentTarget.closest("[data-answer]");
+          const rest = answer?.querySelector<HTMLDetailsElement>("details[data-rest]:not([open])");
+          if (!rest) return say("The same with its detail", "detailed");
+          rest.open = true;
+          rest.querySelector("summary")?.focus();
+        }}
+      >
+        More detail
+      </button>
+    </div>
+  );
+}
+
+/** What of an answer can be explained, and what was. The options of one that
+ * is not the `latest` show when they are pointed at or reached. */
+function Explains({
+  of,
+  latest,
+  task,
+  store,
+}: {
+  of: Said[];
+  latest: boolean;
+  task: Task;
+  store: Store;
+}) {
+  const [failed, setFailed] = useState<{ what: string; why: string }>();
+  const [asked, setAsked] = useState<number[]>([]);
+  const made = store.explained(task.id).filter((t) => of.some((o) => o.n === t.explains!.n));
+  const left = of.filter((o) => !made.some((t) => t.explains!.n === o.n));
+  const ready = task.state === "idle" || task.state === "suspended";
+  const hides =
+    "[clip-path:inset(50%)] group-hover/turn:[clip-path:none] focus-within:[clip-path:none] [@media(hover:none)]:[clip-path:none]";
+  return (
+    <>
+      {left.length > 0 && task.state !== "ended" && (
+        <div
+          role="group"
+          aria-label="Explain"
+          className={`-ml-1.5 flex flex-wrap items-center gap-x-1 text-sm ${latest ? "" : hides}`}
+        >
+          <span className="px-1.5 text-muted">Explain:</span>
+          {left.map((o) => (
+            <button
+              key={o.n}
+              className={`${QUIET} text-left wrap-anywhere underline decoration-line underline-offset-4 disabled:cursor-default disabled:no-underline`}
+              disabled={!ready}
+              onClick={async () => {
+                setFailed(undefined);
+                setAsked([...asked, o.n]);
+                const why = await store.explain(task.id, o.n);
+                if (why) setFailed({ what: o.text, why });
+              }}
+            >
+              {o.text}
+            </button>
+          ))}
+        </div>
+      )}
+      {failed && (
+        <p role="status" className="basis-full text-sm wrap-anywhere">
+          Not explained: {failed.why}.{" "}
+          <button
+            className="cursor-pointer underline underline-offset-4"
+            onClick={() => {
+              setFailed(undefined);
+              void store.say(task.id, `Explain this: ${failed.what}`);
+            }}
+          >
+            Ask it in the conversation
+          </button>
+        </p>
+      )}
+      {made.map((t) => (
+        <Explained key={t.id} task={t} asked={asked.includes(t.explains!.n)} store={store} />
+      ))}
+    </>
+  );
+}
+
+/** What a copy of the agent explained, beside the conversation: open if it was
+ * `asked` here, however soon it came. */
+function Explained({ task, asked, store }: { task: Task; asked: boolean; store: Store }) {
+  const { pinned, given } = task.explains!;
+  const working = task.state === "working";
+  const [begun] = useState(asked || pinned);
+  const [failed, setFailed] = useState<string>();
+  useEffect(() => void store.ask(task.id));
+  const all = blocks(store.open(task.id).talk.lines());
+  const end = all.findLast((b) => "line" in b && b.line.kind === "end");
+  return (
+    <details
+      open={begun}
+      className={`basis-full border-l-2 pl-3 ${pinned ? "border-accent" : "border-line"}`}
+    >
+      <Folded>{task.name}</Folded>
+      <div className="mt-2 *:mb-2">
+        {all.map(
+          (b) =>
+            "answer" in b && (
+              <Agent
+                key={b.answer.n}
+                answer={b.answer}
+                busy={working && !b.answer.end ? () => store.busy(task.id) : undefined}
+                store={store}
+              />
+            ),
+        )}
+        {working && !all.some((b) => "answer" in b) && (
+          <Live step="Thinking" busy={() => store.busy(task.id)} />
+        )}
+        {end && "line" in end && (
+          <p className="text-sm wrap-anywhere text-muted">Its copy ended: {end.line.text}.</p>
+        )}
+        <p className="-ml-1.5 flex flex-wrap items-center gap-1 text-sm text-muted">
+          {given ? (
+            <span className="px-1.5">The agent has read this.</span>
+          ) : (
+            <>
+              <button
+                className={QUIET}
+                aria-pressed={pinned}
+                onClick={async () => setFailed(await store.pin(task.id, !pinned))}
+              >
+                Pin
+              </button>
+              <button
+                className={QUIET}
+                onClick={async () => setFailed(await store.delete(task.id))}
+              >
+                Remove
+              </button>
+              <span>
+                {pinned ? "It goes with your next message." : "The agent does not know of this."}
+              </span>
+            </>
+          )}
+        </p>
+        {failed && <p className="text-sm text-danger">Not done: {failed}.</p>}
+      </div>
+    </details>
+  );
+}
+
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
 function Agent({
   answer,
   busy,
   again,
+  say,
   store,
+  children,
 }: {
   answer: Answer;
   busy?: () => number;
   again?: () => void;
+  /** Writes to the agent, if this is the last it said. */
+  say?: (text: string, level: Level) => void;
   store: Store;
+  children?: ReactNode;
 }) {
   const { parts, end } = answer;
   const last = parts.at(-1);
   // One line for all it did, with its time, where there is only one.
   const turn = end?.kind === "turn" ? end : undefined;
   const one = parts.filter((p) => "work" in p).length === 1;
+  const said = parts.findLast((p) => "text" in p);
   return (
     <Turn who="Agent">
-      <div className="space-y-2 compact:space-y-1">
+      <div data-answer className="group/turn space-y-2 compact:space-y-1">
         {parts.map((part, i) => {
           // They are only added to.
           if ("work" in part)
@@ -510,13 +769,15 @@ function Agent({
               />
             );
           if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
+          if ("correction" in part) return <Corrects key={i} of={part} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
           return (
-            <Slided
+            <Says
               key={i}
-              text={part.text.join("\n").trim()}
-              going={busy !== undefined && part === last}
+              of={part}
+              quick={store.level === "quick" && !answer.asked?.detailed}
+              written={!!busy && part === last}
             />
           );
         })}
@@ -524,6 +785,14 @@ function Agent({
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
         )}
         {turn && !one && <Worked end={turn} />}
+        {answer.corrected && <Corrected n={answer.corrected} />}
+        {/* One row for all that can be asked of it. */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 *:max-w-full empty:hidden">
+          {turn && say && said && !said.stopped && (
+            <Fit say={say} long={said.text.join("\n").length > REST} />
+          )}
+          {children}
+        </div>
       </div>
     </Turn>
   );
@@ -582,8 +851,13 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   const begun = lines.some((l) => l.kind !== "waiting");
   const working = task.state === "working";
   const busy = () => store.busy(task.id);
+  const say = (text: string, level: Level) => void store.say(task.id, text, undefined, level);
   const again = (line: Said) =>
-    task.state === "ended" ? undefined : () => store.say(task.id, line.text);
+    task.state === "ended"
+      ? undefined
+      : () => say(line.text, line.detailed ? "detailed" : store.level);
+  const latest = all.findLast((b) => "answer" in b);
+  const asks = task.state === "idle" && !task.made && !task.designer && !task.aside;
   const waiting = all.filter((b) => "line" in b && b.line.kind === "waiting");
   const show = (block: (typeof all)[number]) => {
     if ("answer" in block) {
@@ -594,8 +868,18 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           key={block.answer.n}
           answer={block.answer}
           store={store}
+          say={block === latest && asks ? say : undefined}
           busy={working && block === open ? busy : undefined}
-        />
+        >
+          {block.answer.explains && block.answer.end && (
+            <Explains
+              of={block.answer.explains}
+              latest={block === latest}
+              task={task}
+              store={store}
+            />
+          )}
+        </Agent>
       );
     }
     const { line } = block;
@@ -632,54 +916,56 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   };
   return (
     <Pictures value={picture}>
-      {/* Backwards, so that it stays at its end while it grows. */}
-      <div
-        ref={view}
-        className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"
-        tabIndex={0}
-        role="log"
-        aria-label="Conversation"
-        // Read out once it is whole, not at each word.
-        aria-busy={working}
-      >
-        <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
-          {(task.cut || talk.cut) && (
-            <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
-          )}
-          {all.filter((b) => !waiting.includes(b)).map(show)}
-          {working && begun && !open && (
-            <Turn who="Agent">
-              <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
-            </Turn>
-          )}
-          {task.writing && (
-            <p
-              className="mb-6 flex items-center gap-2 text-sm text-muted compact:mb-2"
-              role="status"
-            >
-              <Mark is="working" />
-              Its program is being written and tested
-            </p>
-          )}
-          {working && task.no_stop && (
-            <p className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
-              This answer cannot be stopped: {task.no_stop}. Only deleting the task ends it.
-            </p>
-          )}
-          {waiting.map(show)}
-          {own.map((m) => (
-            <You key={`mine ${m.key}`} text={m.text}>
-              <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
-            </You>
-          ))}
-          {task.state === "unstarted" && <Unstarted store={store} task={task} />}
-          {working && !begun && (
-            <Turn who="Agent">
-              <Live step="Starting" busy={busy} />
-            </Turn>
-          )}
+      <Versions key={task.id}>
+        {/* Backwards, so that it stays at its end while it grows. */}
+        <div
+          ref={view}
+          className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"
+          tabIndex={0}
+          role="log"
+          aria-label="Conversation"
+          // Read out once it is whole, not at each word.
+          aria-busy={working}
+        >
+          <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
+            {(task.cut || talk.cut) && (
+              <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
+            )}
+            {all.filter((b) => !waiting.includes(b)).map(show)}
+            {working && begun && !open && (
+              <Turn who="Agent">
+                <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
+              </Turn>
+            )}
+            {task.writing && (
+              <p
+                className="mb-6 flex items-center gap-2 text-sm text-muted compact:mb-2"
+                role="status"
+              >
+                <Mark is="working" />
+                Its program is being written and tested
+              </p>
+            )}
+            {working && task.no_stop && (
+              <p className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
+                This answer cannot be stopped: {task.no_stop}. Only deleting the task ends it.
+              </p>
+            )}
+            {waiting.map(show)}
+            {own.map((m) => (
+              <You key={`mine ${m.key}`} text={m.text}>
+                <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
+              </You>
+            ))}
+            {task.state === "unstarted" && <Unstarted store={store} task={task} />}
+            {working && !begun && (
+              <Turn who="Agent">
+                <Live step="Starting" busy={busy} />
+              </Turn>
+            )}
+          </div>
         </div>
-      </div>
+      </Versions>
     </Pictures>
   );
 }

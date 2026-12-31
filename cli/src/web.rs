@@ -16,7 +16,7 @@ mod picture;
 mod tasks;
 mod wire;
 
-use crate::chat::session::{Role, Session, Unstarted};
+use crate::chat::session::{Level, Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
@@ -591,9 +591,17 @@ impl Work {
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
+                let level = match &command["level"] {
+                    Value::Null => Some(Level::default()),
+                    level => level.as_str().and_then(Level::called),
+                };
+                let Some(level) = level else {
+                    return Reply::status(400);
+                };
                 let words = |text| Words {
                     text,
                     by: by.name.as_deref(),
+                    level,
                 };
                 let texts = command["texts"].as_array().into_iter().flatten();
                 match (command["do"].as_str(), task) {
@@ -610,14 +618,25 @@ impl Work {
                     (Some("stop"), Some(id)) => self.stop(id),
                     (Some("ideas"), Some(id)) => {
                         // One that is no text is empty, which is refused.
-                        let texts = texts.map(|t| t.as_str().unwrap_or_default());
-                        self.ideas(id, &texts.collect::<Vec<_>>(), by.name.as_deref())
+                        let texts = texts.map(|t| words(t.as_str().unwrap_or_default()));
+                        self.ideas(id, &texts.collect::<Vec<_>>())
                     }
                     (Some("use"), Some(id)) => {
                         let done = self.board.with(|t| t.use_idea(id, Instant::now()));
                         self.sweep();
                         done.map(|()| json!({}))
                     }
+                    (Some("explain"), Some(id)) => match command["n"].as_u64() {
+                        Some(n) => self.explain(id, n),
+                        None => return Reply::status(400),
+                    },
+                    (Some("pin"), Some(id)) => match command["on"].as_bool() {
+                        Some(on) => {
+                            let done = self.board.with(|t| t.pin(id, on, Instant::now()));
+                            done.map(|()| json!({}))
+                        }
+                        None => return Reply::status(400),
+                    },
                     (Some("bring-back"), Some(id)) => {
                         let done = self.board.with(|t| t.bring_back(id, Instant::now()));
                         done.map(|()| json!({}))
@@ -626,12 +645,12 @@ impl Work {
                     (
                         Some(
                             "say" | "start" | "delete" | "answer" | "wake" | "stop" | "ideas"
-                            | "use" | "bring-back" | "model",
+                            | "use" | "bring-back" | "model" | "explain" | "pin",
                         ),
                         None,
                     ) => return Reply::status(404),
                     (Some("new-with"), _) => match (command["text"].as_str(), model) {
-                        (Some(text), Some(model)) => self.new_with(text, model),
+                        (Some(text), Some(model)) => self.new_with(words(text), model),
                         _ => return Reply::status(400),
                     },
                     (Some("models"), _) => self.has_model().map(|(models, _)| models.list()),
@@ -711,9 +730,9 @@ impl Work {
     }
 
     /// A new task with the model that the page has as `model`.
-    fn new_with(self: &Arc<Self>, text: &str, model: &str) -> Result<Value, String> {
+    fn new_with(self: &Arc<Self>, words: Words, model: &str) -> Result<Value, String> {
         let model = self.has_model()?.0.choose(model)?;
-        let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
+        let id = self.board.with(|t| t.new_task(words, Instant::now()))?;
         self.board.with(|t| t.model(id, &model, Instant::now()));
         let record = json!({ "kind": "task-model", "task": id, "model": model });
         if let Err(why) = self.record(&record) {
@@ -852,38 +871,22 @@ impl Work {
         Ok(json!({ "text": text }))
     }
 
-    /// Tries each of `texts`, which `by` wrote, in a copy of task `id`.
-    fn ideas(self: &Arc<Self>, id: u32, texts: &[&str], by: Option<&str>) -> Result<Value, String> {
+    /// Tries each of `texts` in a copy of task `id`.
+    fn ideas(self: &Arc<Self>, id: u32, texts: &[Words]) -> Result<Value, String> {
         if self.board.with(|t| t.is_suspended(id)) {
             self.wake(id)?;
         }
         let cell = self
             .board
             .with(|t| t.try_ideas(id, texts, Instant::now()))?;
-        let copies = self.in_room(
-            |e: &String, limit| is_full(e).then(|| limit(cell).saturating_mul(texts.len() as u64)),
-            || self.copies(cell, texts.len() as u32),
-        );
-        // Those of a cell from a sheet are suspended and ended as it is.
-        let noted = copies.as_ref().map_or(Ok(()), |copies| {
-            (copies.iter()).try_for_each(|&copy| unused::goes_on(&self.dir, cell, copy))
-        });
+        let copies = self.beside(cell, texts.len() as u32);
         let ideas = self.board.with(|t| {
-            let mut there = copies.clone().unwrap_or_default();
-            if noted.is_err() {
-                t.over.append(&mut there);
-            }
-            t.tried(id, texts, by, there, Instant::now())
+            let there = copies.clone().unwrap_or_default();
+            t.tried(id, texts, there, Instant::now())
         });
         self.sweep();
         for &(idea, copy) in &ideas {
-            self.listen(idea, move |work, client| {
-                Session::new(client).join(copy)?;
-                if let Some(give) = work.board.with(|t| t.heard(idea, Instant::now())) {
-                    work.give(give);
-                }
-                Ok(())
-            });
+            self.hear_copy(idea, copy);
         }
         let work = Arc::clone(self);
         let made: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
@@ -897,7 +900,6 @@ impl Work {
                 work.give(give);
             }
         });
-        noted?;
         copies.map_err(|why| match is_full(&why) {
             true => {
                 "the VM has no memory for so many: try fewer, delete a task, or start a larger \
@@ -908,6 +910,63 @@ impl Work {
         })?;
         let ideas: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
         Ok(json!({ "tasks": ideas }))
+    }
+
+    /// Makes `n` copies of `cell` that show something beside its task.
+    fn beside(&self, cell: u32, n: u32) -> Result<Vec<u32>, String> {
+        let copies = self.in_room(
+            |e: &String, limit| is_full(e).then(|| limit(cell).saturating_mul(n.into())),
+            || self.copies(cell, n),
+        )?;
+        // Those of a cell from a sheet are suspended and ended as it is.
+        let noted = (copies.iter()).try_for_each(|&copy| unused::goes_on(&self.dir, cell, copy));
+        match noted {
+            Ok(()) => Ok(copies),
+            Err(why) => {
+                self.board.with(|t| t.over.extend(copies));
+                Err(why)
+            }
+        }
+    }
+
+    /// Hears `copy`, whose task `id` has a message for it.
+    fn hear_copy(self: &Arc<Self>, id: u32, copy: u32) {
+        self.listen(id, move |work, client| {
+            Session::new(client).join(copy)?;
+            if let Some(give) = work.board.with(|t| t.heard(id, Instant::now())) {
+                work.give(give);
+            }
+            Ok(())
+        });
+    }
+
+    /// Explains what line `n` of task `id` offers in a copy of it, which goes
+    /// on by itself (design D8 of `fit-answers-to-the-reader`).
+    fn explain(self: &Arc<Self>, id: u32, n: u64) -> Result<Value, String> {
+        if self.board.with(|t| t.is_suspended(id)) {
+            self.wake(id)?;
+        }
+        let cell = (self.board).with(|t| t.try_explain(id, n, Instant::now()))?;
+        let copy = self.beside(cell, 1).map(|copies| copies[0]);
+        let made = copy.map(|copy| {
+            let task = (self.board).with(|t| t.explained(id, n, copy, Instant::now()));
+            task.map(|task| (task, copy))
+        });
+        self.sweep();
+        if let Ok(Some((task, copy))) = made {
+            self.hear_copy(task, copy);
+        }
+        if let Some(give) = self.board.with(|t| t.goes_on(id, Instant::now())) {
+            self.give(give);
+        }
+        match made {
+            Ok(Some((task, _))) => Ok(json!({ "task": task })),
+            Ok(None) => Err("it was deleted".into()),
+            Err(why) if is_full(&why) => {
+                Err("the VM has no memory for a copy that explains".into())
+            }
+            Err(why) => Err(why),
+        }
     }
 
     /// The files of `cell` now.
@@ -1095,12 +1154,15 @@ impl Work {
         while let Some(give) = next {
             // The room of the last copy may be that of this one.
             self.sweep();
-            let copy = self.copy(give.cell);
+            // What explains is a copy itself: who does not want it deletes it.
+            let copy = match self.board.with(|t| t.explains(give.task)) {
+                true => Err("it is a copy already".into()),
+                false => self.copy(give.cell),
+            };
             (self.board).with(|t| t.copied(&give, copy, Instant::now()));
             let input = Request::Input {
                 cell: give.cell,
-                // The agent reads a message up to its first newline.
-                data: format!("{}\n", give.text.replace('\n', "\r")).into_bytes(),
+                data: give.line().into_bytes(),
             };
             let asked = Client::connect(&self.dir).and_then(|mut c| c.call(&input));
             next = match asked {

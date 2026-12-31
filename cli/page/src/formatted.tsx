@@ -40,6 +40,11 @@ function show(parts: Inline[]): ReactNode[] {
 
 const say = (text: string) => show(inline(text));
 
+/** One paragraph, within a line of something else. */
+export function Short({ text }: { text: string }) {
+  return say(text);
+}
+
 const CODE =
   "overflow-x-auto rounded-md bg-panel px-3 py-2 font-mono text-[13px]/[1.5] font-normal text-text";
 

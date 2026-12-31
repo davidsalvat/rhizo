@@ -4,6 +4,7 @@
 import {
   type Affected,
   type Event,
+  type Level,
   type Models,
   type More,
   Outside,
@@ -14,7 +15,7 @@ import {
   type Task,
 } from "./server.ts";
 import { message, type Note, sameLine, written } from "./notes.ts";
-import { Talk } from "./talk.ts";
+import { suggested, Talk } from "./talk.ts";
 
 /** How the page stands with its server. */
 export type Link = "waiting" | "inside" | "lost" | "outside";
@@ -25,6 +26,7 @@ export type Mode = "comfortable" | "compact";
 export type Mine = {
   key: number;
   text: string;
+  level: Level;
   n?: number;
   failed?: string;
   /** The server has told of one like it, and not answered yet: that one shows. */
@@ -39,6 +41,8 @@ type Open = {
   meanwhile: Change[];
   mine: Mine[];
   draft: string;
+  /** The suggestion that was put away. */
+  away?: string;
   /** The ideas being written, in the place of the draft. */
   ideas?: string[];
   /** Its files are shown, in the place of what was said. */
@@ -91,6 +95,8 @@ export class Store {
   name: string;
   current = NEW;
   mode: Mode;
+  /** How much of an answer this reader wants. */
+  level: Level;
   /** When the list was last told, for the time a task has worked. */
   private since = new Map<number, number>();
   private opens = new Map<number, Open>();
@@ -126,6 +132,8 @@ export class Store {
   ) {
     this.mode = kept.getItem("mode") === "compact" ? "compact" : "comfortable";
     this.model = kept.getItem("model") || undefined;
+    const level = kept.getItem("level");
+    this.level = level === "quick" || level === "detailed" ? level : "normal";
     this.name = kept.getItem("name") ?? "";
     this.seen = JSON.parse(kept.getItem("seen") ?? "{}") as Record<number, number>;
   }
@@ -309,7 +317,8 @@ export class Store {
       },
       () => {
         if (open.meanwhile === meanwhile) open.asked = "no";
-        setTimeout(() => this.current === id && void this.ask(id), RETRY);
+        const shown = () => [id, this.task(id)?.explains?.task].includes(this.current);
+        setTimeout(() => shown() && void this.ask(id), RETRY);
       },
     );
   }
@@ -396,6 +405,12 @@ export class Store {
     this.changed();
   }
 
+  setLevel(level: Level) {
+    this.level = level;
+    this.kept.setItem("level", level);
+    this.changed();
+  }
+
   task(id: number): Task | undefined {
     return this.begins.get(id) ?? this.tasks.find((t) => t.id === id);
   }
@@ -405,11 +420,16 @@ export class Store {
     return this.tasks.filter((t) => t.of === id && t.aside === aside);
   }
 
+  /** What was explained of task `id`. */
+  explained(id: number): Task[] {
+    return this.tasks.filter((t) => t.explains?.task === id);
+  }
+
   /** The tasks as the list has them: copies of one stay in its place, ideas
-   * being tried under theirs, and none that was set aside. */
+   * being tried under theirs, and none that was set aside or explains. */
   rows(): Task[] {
     return this.tasks
-      .filter((t) => !t.of)
+      .filter((t) => !t.of && !t.explains)
       .toSorted((a, b) => (a.family ?? a.id) - (b.family ?? b.id) || a.id - b.id)
       .flatMap((t) => [t, ...this.ideas(t.id, false)]);
   }
@@ -432,6 +452,11 @@ export class Store {
     return task.answer > (this.seen[task.id] ?? 0);
   }
 
+  /** Whether what is new of a task corrects what it said before. */
+  corrects(task: Task): boolean {
+    return this.news(task) && (task.corrected ?? 0) > (this.seen[task.id] ?? 0);
+  }
+
   /** What the open task has to say is seen, if the page is. */
   private look() {
     const task = this.task(this.current);
@@ -443,6 +468,19 @@ export class Store {
 
   write(id: number, draft: string) {
     this.open(id).draft = draft;
+    this.changed();
+  }
+
+  /** What the box of `task` suggests, while it is empty. */
+  suggests(task: Task): string | undefined {
+    const open = this.open(task.id);
+    if (open.draft || open.mine.length || task.state !== "idle") return undefined;
+    const reply = suggested(open.talk.lines());
+    return reply === open.away ? undefined : reply;
+  }
+
+  putAway(id: number, reply: string) {
+    this.open(id).away = reply;
     this.changed();
   }
 
@@ -520,7 +558,7 @@ export class Store {
     const open = this.open(id);
     const texts = (open.ideas ?? []).filter((t) => t.trim());
     try {
-      const [first] = await this.server.ideas(id, texts);
+      const [first] = await this.server.ideas(id, texts, this.level);
       open.ideas = undefined;
       // The first of them was the draft.
       open.draft = "";
@@ -528,6 +566,23 @@ export class Store {
     } catch (e) {
       return why(e);
     }
+  }
+
+  /** Explains what line `n` of task `id` offers: why not, if so. */
+  async explain(id: number, n: number): Promise<string | undefined> {
+    return this.server.explain(id, n).then(
+      () => undefined,
+      (e) => why(e),
+    );
+  }
+
+  /** Has what task `id` explains go with the next message, or not: why not,
+   * if so. */
+  async pin(id: number, on: boolean): Promise<string | undefined> {
+    return this.server.pin(id, on).then(
+      () => undefined,
+      (e) => why(e),
+    );
   }
 
   /** Goes on with idea `id`: why not, if so. */
@@ -572,7 +627,8 @@ export class Store {
       bare: false,
     });
     this.since.set(id, Date.now());
-    const first: Mine = { key: again?.key ?? ++this.keys, text };
+    const level = again?.level ?? this.level;
+    const first: Mine = { key: again?.key ?? ++this.keys, text, level };
     const open = this.open(id);
     Object.assign(open, { mine: [first], draft: box.draft });
     box.mine = box.mine.filter((m) => m !== again);
@@ -587,7 +643,7 @@ export class Store {
       if (this.current === id) this.current = to;
     };
     try {
-      const task = await this.server.start(text, this.model);
+      const task = await this.server.start(text, level, this.model);
       // Its first message is in what the server has of it.
       await this.ask(task);
       const later = open.mine.slice(1);
@@ -608,10 +664,14 @@ export class Store {
   }
 
   /** Sends `text`, or `again` what did not arrive. */
-  async say(id: number, text: string, again?: Mine): Promise<void> {
+  async say(id: number, text: string, again?: Mine, level = this.level): Promise<void> {
     if (id === NEW) return this.begin(text, again);
     const open = this.open(id);
-    const mine: Mine = { key: again?.key ?? ++this.keys, text };
+    const mine: Mine = {
+      key: again?.key ?? ++this.keys,
+      text,
+      level: again?.level ?? level,
+    };
     const change = (old: Mine | undefined, now: Mine[]) => {
       open.mine = open.mine.flatMap((m) => (m === old ? now : [m]));
       this.changed();
@@ -621,7 +681,7 @@ export class Store {
     // It is sent when its task has begun.
     if (id < NEW) return;
     try {
-      const n = await this.server.say(id, text);
+      const n = await this.server.say(id, text, mine.level);
       change(mine, open.talk.has(n) ? [] : [{ ...mine, n, told: false }]);
     } catch (e) {
       change(mine, [{ ...mine, failed: why(e), told: false }]);

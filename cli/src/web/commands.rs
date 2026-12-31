@@ -18,6 +18,8 @@ pub const COMMANDS: &[(&str, Who)] = &[
     ("wake", All),
     ("ideas", All),
     ("use", All),
+    ("explain", All),
+    ("pin", All),
     ("bring-back", All),
     ("delete", All),
     ("sessions", All),

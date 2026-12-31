@@ -532,6 +532,45 @@ test("a chart is drawn, and its values are read in three ways", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a chart that an answer changed has its versions, and other scales", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const x = ["1900", "1950", "2000", "2020"];
+  const world = { name: "Mundo", y: [1600, 2500, 6100, 7800] };
+  const spain = { name: "España", y: [18.6, 28, 40.5, 47.4], color: "red" };
+  const say = (n: number, title: string, series: object[]) => {
+    const text = `Hecho.\n\`\`\`chart\n${JSON.stringify({ type: "line", title, unit: "M", x, series })}\n\`\`\``;
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+    pretend.tell({ said: { task: 1, n: n + 1, kind: "turn", text: "", total_ns: 1, model_ns: 1 } });
+    pretend.tell({ said: { task: 1, n: n + 2, kind: "you", text: "otra" } });
+  };
+  say(1001, "Población", [{ ...world, name: "Total" }]);
+  const versions = log(page).getByRole("group", { name: "Versions of the chart" });
+  await log(page)
+    .getByRole("img", { name: /^Población\./ })
+    .waitFor();
+  expect(await versions.count()).toBe(0);
+  say(1011, "Mundo y España", [world, spain]);
+  await versions.getByText("Version 2 of 2").waitFor();
+  const last = log(page).getByRole("figure").last();
+  // Flat beside the other, it has its axis at the right, though nobody said so.
+  await last.getByText("M, right axis").or(last.getByText("right axis")).first().waitFor();
+  const scale = last.getByLabel("Scale");
+  await last.hover();
+  expect(await scale.inputValue()).toBe("two");
+  await scale.selectOption("index");
+  await last.getByText("the first of each is 100").waitFor();
+  await scale.selectOption("one");
+  expect(await last.getByText("right axis").count()).toBe(0);
+  await versions.getByRole("button", { name: "Version before" }).click();
+  await versions.getByText("Version 1 of 2").waitFor();
+  expect(await last.locator("figcaption").textContent()).toContain("Población");
+  await versions.getByRole("button", { name: "Version after" }).click();
+  expect(await last.locator("figcaption").textContent()).toContain("Mundo y España");
+});
+
 test("figures are drawn, one for each thing to explain", async () => {
   await using at = await open("conversation", { viewport: { width: 390, height: 800 } });
   const { page, pretend } = at;
@@ -905,6 +944,8 @@ test("a slow conversation has a shape, and what is sent shows at once", async ()
   const { page, pretend } = at;
   let arrive = () => {};
   pretend.held = new Promise((next) => (arrive = next));
+  // One with news was asked for already.
+  await page.reload();
   await row(page, "The checkout test").click();
   await page.getByRole("status", { name: "Loading" }).waitFor();
   arrive();
@@ -1936,4 +1977,455 @@ test("one comes in from a network with a name, talks, and administers nothing", 
     await context.close();
     await site.stop(true);
   }
+});
+
+test("a reader in a hurry has the outcome, and the rest folded", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const level = page.getByLabel("Length of answers");
+  await level.selectOption("quick");
+  const say = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n, kind, text } });
+  const lines = (from: number) =>
+    Array.from({ length: 9 }, (_, i) => `Detail ${from + i} of all that was done.`);
+
+  pretend.tell({ task: { ...pretend.task(1), state: "working", busy_ms: 0 } });
+  say(900, "you", "Is it done?");
+  say(901, "text", "It is done.");
+  await log(page).getByText("It is done.").waitFor();
+  // Its detail begins folded: nothing that was read goes away.
+  say(902, "text", "");
+  say(903, "text", "Detail 0 comes first.");
+  await log(page).getByText("The rest is being written").waitFor();
+  expect(await log(page).getByText("Detail 0 comes first.").isVisible()).toBe(false);
+  lines(1).forEach((line, i) => say(904 + i, "text", line));
+  say(920, "text", "[agent] stopped after 30 steps");
+  say(921, "turn", "");
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null } });
+  const more = log(page).locator("summary", { hasText: "10 lines more" });
+  await more.waitFor();
+  expect(await log(page).getByText("It is done.").isVisible()).toBe(true);
+  // What the agent says itself is not folded.
+  expect(await log(page).getByText("Stopped after 30 steps.").isVisible()).toBe(true);
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await log(page).getByText("Detail 9 of all that was done.").waitFor();
+
+  // Others have it whole, and one's choice is kept.
+  await level.selectOption("normal");
+  await expect.poll(() => more.count()).toBe(0);
+  expect(await log(page).getByText("Detail 9 of all that was done.").isVisible()).toBe(true);
+  await level.selectOption("quick");
+  await page.reload();
+  await page.getByRole("button", { name: "New task" }).waitFor();
+  expect(await level.inputValue()).toBe("quick");
+});
+
+test("a reader in a hurry has slides folded whole", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await page.getByLabel("Length of answers").selectOption("quick");
+  let text = "It is done.\n[slide] Comes in\n";
+  pretend.tell({ task: { ...pretend.task(1), state: "working", busy_ms: 0 } });
+  pretend.tell({ said: { task: 1, n: 900, kind: "you", text: "Is it done?" } });
+  pretend.tell({ said: { task: 1, n: 901, kind: "text", text } });
+  const grow = (add: string) => {
+    pretend.tell({ more: { task: 1, n: 901, at: text.length, text: add } });
+    text += add;
+  };
+  const fold = log(page).locator("details[data-rest] > summary");
+  const tab = (name: string) => log(page).getByRole("tab", { name });
+  await log(page).getByText("The rest is being written").waitFor();
+  expect(await tab("1 Comes in").isVisible()).toBe(false);
+  // It opens while it is written, and stays so.
+  await fold.click();
+  await tab("1 Comes in").waitFor();
+  const flow = "```mermaid\nflowchart LR\nLetter --> Agent\n```\n";
+  grow(`${"The agent reads it. ".repeat(12)}\n[slide] Decides\n${flow}It asks Python.`);
+  await tab("2 Decides").waitFor();
+  pretend.tell({ said: { task: 1, n: 902, kind: "turn", text: "" } });
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null, answer: 902 } });
+  await fold.getByText("2 slides more, with a drawing").waitFor();
+  await tab("1 Comes in").focus();
+  await page.keyboard.press("ArrowRight");
+  await log(page).getByText("It asks Python.").waitFor();
+  await expect.poll(() => log(page).getByRole("tabpanel").getByRole("img").count()).toBe(1);
+
+  await fold.click();
+  expect(await tab("2 Decides").isVisible()).toBe(false);
+  expect(await log(page).getByText("It is done.").isVisible()).toBe(true);
+});
+
+test("an answer that repeated itself is folded, and the one after it is not", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const say = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n, kind, text } });
+  say(900, "you", "What is 2 to the 100000?");
+  say(901, "text", "0".repeat(4096));
+  say(902, "text", "[agent] the answer repeated itself and was stopped");
+  say(903, "text", "A number of 30103 digits.");
+  say(904, "turn", "");
+  await log(page).getByText("A number of 30103 digits.").waitFor();
+  expect(await log(page).getByText("The answer repeated itself and was stopped.").isVisible()).toBe(
+    true,
+  );
+  const zeros = log(page).getByText("0".repeat(4096));
+  expect(await zeros.isVisible()).toBe(false);
+  await log(page).getByText("An answer that was stopped · 4,096 characters").click();
+  expect(await zeros.isVisible()).toBe(true);
+});
+
+test("a task that ended meanwhile says its outcome in the list", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const other = row(page, /^Look for a race/);
+  const say = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 2, n, kind, text } });
+  say(900, "you", "Is there one?");
+  say(901, "text", "There is **no race**: <b>one</b> lock covers both.");
+  say(902, "text", "");
+  say(903, "text", "The detail of it.");
+  say(904, "turn", "");
+  pretend.tell({ task: { ...pretend.task(2), state: "idle", busy_ms: null, answer: 904 } });
+  await other.getByText("There is no race: <b>one</b> lock covers both.").waitFor();
+  expect(await other.getByText("The detail of it.").count()).toBe(0);
+
+  // The compact mode has a line for each task.
+  await page.getByRole("button", { name: "Compact" }).click();
+  await expect.poll(() => other.getByText("There is").count()).toBe(0);
+  expect((await other.boundingBox())!.height).toBe(30);
+  await page.getByRole("button", { name: "Comfortable" }).click();
+  await other.getByText("There is no race").waitFor();
+
+  // Once it was seen, its name is enough.
+  await other.click();
+  await expect.poll(() => other.getByText("There is").count()).toBe(0);
+});
+
+/** Has task 1 of the conversation say `lines` as its next answer. */
+const answers = (pretend: Pretend, from: number, lines: [Said["kind"], string][]) => {
+  const all: [Said["kind"], string][] = [...lines, ["turn", ""]];
+  all.forEach(([kind, text], i) => pretend.tell({ said: { task: 1, n: from + i, kind, text } }));
+  const answer = from + lines.length;
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null, answer } });
+};
+
+test("a message goes with the level, and an answer can be asked for shorter or longer", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const asked = async (does: () => Promise<void>) => {
+    const sent = page.waitForRequest((r) => r.url().endsWith("/do") && r.method() === "POST");
+    await does();
+    const { text, level } = (await sent).postDataJSON();
+    return [text, level];
+  };
+  const button = (name: string) => log(page).getByRole("button", { name });
+  await page.getByLabel("Length of answers").selectOption("quick");
+  expect(await asked(() => send(page, "Is it done?"))).toEqual(["Is it done?", "quick"]);
+  await log(page).getByText("a pretend answer").waitFor();
+  await button("More detail").waitFor();
+
+  // Its detail is there: nobody is asked for it.
+  answers(pretend, 900, [
+    ["you", "And now?"],
+    ["text", "Yes."],
+    ["text", ""],
+    ["text", "All of it. ".repeat(30)],
+    ["text", "And more."],
+  ]);
+  await log(page).getByText("2 lines more").waitFor();
+  expect(await button("More detail").count()).toBe(1);
+  await button("More detail").focus();
+  await page.keyboard.press("Enter");
+  await log(page).getByText("All of it.").waitFor();
+  expect(await button("More detail").count()).toBe(1);
+
+  expect(await asked(() => button("Shorter").click())).toEqual([
+    "The same in two sentences",
+    "quick",
+  ]);
+  // The last answer has none while this one comes, and this is short.
+  await expect.poll(() => button("Shorter").count()).toBe(0);
+  await button("More detail").waitFor();
+  expect(await button("Shorter").count()).toBe(0);
+  expect(await asked(() => button("More detail").click())).toEqual([
+    "The same with its detail",
+    "detailed",
+  ]);
+  // The level of the box stays.
+  expect(await page.getByLabel("Length of answers").inputValue()).toBe("quick");
+});
+
+test("a correction is over its answer, on the one before and in the list", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "Look for a race").click();
+  const list = row(page, /checkout test/);
+  answers(pretend, 900, [
+    ["you", "2 and 3?"],
+    ["text", "It is 4."],
+  ]);
+  expect(await list.getByText("Corrected").count()).toBe(0);
+  answers(pretend, 910, [
+    ["you", "Is it?"],
+    ["correction", "<img src=x onerror=alert(1)> 4 -> **5**"],
+    ["text", "It is 5."],
+  ]);
+  pretend.tell({ task: { ...pretend.task(1), corrected: 911 } });
+  await list.getByText("Corrected").waitFor();
+
+  await list.click();
+  await expect.poll(() => list.getByText("Corrected").count()).toBe(0);
+  const note = page.getByRole("note", { name: "Correction" });
+  // It is words, whatever is in it.
+  await note.getByText("<img src=x onerror=alert(1)> 4").waitFor();
+  await note.getByText("**5**").waitFor();
+  expect(await page.locator("img").count()).toBe(0);
+  // What was said stays, with the way to what corrects it.
+  await log(page).getByText("It is 4.").waitFor();
+  await page.getByRole("button", { name: "is corrected below" }).click();
+  expect(await note.evaluate((is) => is === document.activeElement)).toBe(true);
+
+  // One that does not say both is shown as it is, in a hurry too.
+  await page.getByLabel("Length of answers").selectOption("quick");
+  answers(pretend, 920, [
+    ["you", "Sure?"],
+    ["correction", "It was no sum"],
+    ["text", "It is 6."],
+  ]);
+  await note.getByText("It was no sum").waitFor();
+  expect(await page.getByRole("button", { name: "is corrected below" }).count()).toBe(2);
+});
+
+test("each has a level of their own", async () => {
+  await using at = await open("conversation");
+  const other = await browser.newContext({ storageState: await at.context.storageState() });
+  try {
+    const page = await other.newPage();
+    page.setDefaultTimeout(4000);
+    await page.goto(at.url);
+    const level = (page: Page) => page.getByLabel("Length of answers");
+    await level(at.page).selectOption("quick");
+    await level(page).selectOption("detailed");
+    for (const one of [at.page, page]) await one.reload();
+    expect(await level(at.page).inputValue()).toBe("quick");
+    expect(await level(page).inputValue()).toBe("detailed");
+  } finally {
+    await other.close();
+  }
+});
+
+test("only a detail after a short beginning is folded", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await page.getByLabel("Length of answers").selectOption("quick");
+  const tell = (n: number, kind: Said["kind"], text: string, more = {}) =>
+    pretend.tell({ said: { task: 1, n, kind, text, ...more } });
+  const folded = log(page).locator("details[data-rest]");
+
+  // A rest that ends short opens: that only adds below.
+  pretend.tell({ task: { ...pretend.task(1), state: "working", busy_ms: 0 } });
+  tell(900, "you", "One?");
+  for (const [i, text] of ["It is one.", "", "Counted twice."].entries())
+    tell(901 + i, "text", text);
+  await log(page).getByText("The rest is being written").waitFor();
+  tell(904, "turn", "");
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null, answer: 904 } });
+  await log(page).getByText("Counted twice.").waitFor();
+  expect(await folded.count()).toBe(0);
+
+  // One without a short beginning is whole.
+  answers(pretend, 910, [
+    ["you", "Two?"],
+    ["text", `Whole. ${"It goes on. ".repeat(60)}`],
+  ]);
+  await log(page).getByText("Whole.").waitFor();
+  expect(await folded.count()).toBe(0);
+
+  // A card that waits is seen beside what is folded.
+  answers(pretend, 920, [
+    ["you", "Three?"],
+    ["text", "It is three."],
+    ["text", ""],
+    ["text", `The needle is here. ${"More of it. ".repeat(30)}`],
+    ["text", "The end of it."],
+  ]);
+  const sheet = { name: "counter", program: "", args: [], memory: "lots" };
+  tell(930, "sheet", "counter", { sheet, why: "`memory` is a size such as 256M" });
+  await log(page).getByText("is a size such as").waitFor();
+  expect(await folded.count()).toBe(1);
+  const needle = log(page).getByText("The needle is here.");
+  expect(await needle.isVisible()).toBe(false);
+});
+
+test("a drawing is folded with the detail, and the fold says so", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await page.getByLabel("Length of answers").selectOption("quick");
+  const chart = JSON.stringify({
+    type: "bar",
+    title: "Time to fork, ms",
+    x: ["16 MiB", "128 MiB", "256 MiB", "512 MiB"],
+    series: [{ name: "Rhizo", y: [147, 728, 1400, 2900] }],
+  });
+  const drawn = ["```chart", chart, "```"].map((l): [Said["kind"], string] => ["text", l]);
+  answers(pretend, 900, [
+    ["you", "How long?"],
+    ["text", "It grows with the memory."],
+    ["text", ""],
+    ...drawn,
+    ["text", "It was measured once on this machine, with nothing else beside it."],
+  ]);
+  const fold = log(page).getByText("66 characters more, with a drawing");
+  await fold.waitFor();
+  const figure = log(page).locator("figure");
+  expect(await figure.isVisible()).toBe(false);
+  await fold.click();
+  await figure.getByText("Time to fork, ms").first().waitFor();
+});
+
+test("a suggested reply is written by Tab and sent by Enter", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const suggests = (from: number, reply: string) =>
+    answers(pretend, from, [
+      ["you", "Well?"],
+      ["text", `It is so (${from}).`],
+      ["reply", reply],
+    ]);
+  const shown = (text: string) => page.getByPlaceholder(text, { exact: true });
+  const press = (key: string) => page.keyboard.press(key);
+
+  suggests(900, "Run it <b>again</b>");
+  await shown("Run it <b>again</b>").waitFor();
+  await box(page).focus();
+  // Enter sends nothing that was not written.
+  await press("Enter");
+  expect(await log(page).getByText("Run it").count()).toBe(0);
+  // What one writes goes before it.
+  await box(page).fill("My own");
+  await press("Tab");
+  expect(await box(page).inputValue()).toBe("My own");
+  await box(page).fill("");
+  await box(page).focus();
+  await press("Shift+Tab");
+  expect(await box(page).evaluate((is) => is === document.activeElement)).toBe(false);
+  expect(await box(page).inputValue()).toBe("");
+
+  await box(page).focus();
+  await press("Tab");
+  expect(await box(page).inputValue()).toBe("Run it <b>again</b>");
+  expect(await log(page).getByText("Run it").count()).toBe(0);
+  await press("Enter");
+  await log(page).getByText("Run it <b>again</b>").waitFor();
+  await log(page).getByText("a pretend answer").waitFor();
+  await shown("Message").waitFor();
+
+  // Put away, it does not come back, and Tab moves on.
+  suggests(920, "And then?");
+  await shown("And then?").waitFor();
+  await box(page).focus();
+  await press("Escape");
+  await shown("Message").waitFor();
+  await press("Tab");
+  expect(await box(page).inputValue()).toBe("");
+  expect(await box(page).evaluate((is) => is === document.activeElement)).toBe(false);
+
+  // Where a card waits, a cell puts no words in its owner's box.
+  suggests(940, "Yes, make it");
+  await shown("Yes, make it").waitFor();
+  const sheet = { name: "counter", program: "", args: [], memory: "16M" };
+  const outside = [{ what: "memory", asks: "16M", allowed: "8M" }];
+  const line = { task: 1, n: 950, kind: "sheet", text: "counter", sheet, why: null, outside };
+  pretend.tell({ said: line as unknown as Said });
+  await shown("Message").waitFor();
+  suggests(960, "Yes, make it");
+  await log(page).getByText("It is so (960).").waitFor();
+  expect(await shown("Message").count()).toBe(1);
+});
+
+test("a suggested reply is written with a button on a phone", async () => {
+  await using at = await open("conversation", { viewport: { width: 390, height: 700 } });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: /^Tasks/ }).click();
+  await row(page, "The checkout test").click();
+  const long = "Go on with the other one, and tell me how long it took. ".repeat(2).trim();
+  answers(pretend, 900, [
+    ["you", "Well?"],
+    ["text", "It is so."],
+    ["reply", long],
+  ]);
+  await page.getByRole("button", { name: "Write the suggested reply" }).click();
+  expect(await box(page).inputValue()).toBe(long);
+  const [body, view] = await page.evaluate(() => [document.body.scrollWidth, innerWidth]);
+  expect(body).toBe(view);
+});
+
+test("an answer is explained beside the conversation, and goes in it when pinned", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const tasks = await page.getByRole("navigation").getByRole("button").count();
+  answers(pretend, 900, [
+    ["you", "Is it done?"],
+    ["text", "It is."],
+    ["explain", "How <b>it</b> got there"],
+    ["explain", "What is left"],
+  ]);
+  const options = log(page).getByRole("group", { name: "Explain", exact: true });
+  await options.getByRole("button", { name: "How <b>it</b> got there" }).click();
+  // Beside it: no task of the list, and what was asked is no message here.
+  const block = log(page).locator("details", { hasText: "How <b>it</b> got there" });
+  await block.getByText("This is a pretend answer").waitFor();
+  expect(await page.getByRole("navigation").getByRole("button").count()).toBe(tasks);
+  expect(await log(page).getByText("Of what you answered").count()).toBe(0);
+  expect(await options.getByRole("button").allInnerTexts()).toEqual(["What is left"]);
+  await block.getByText("The agent does not know of this.").waitFor();
+  await block.locator("summary").first().click();
+  await block.getByText("This is a pretend answer").waitFor({ state: "hidden" });
+  await block.locator("summary").first().click();
+
+  await block.getByRole("button", { name: "Pin" }).click();
+  await block.getByText("It goes with your next message.").waitFor();
+  await send(page, "Go on");
+  await block.getByText("The agent has read this.").waitFor();
+  expect(await block.getByRole("button", { name: "Pin" }).count()).toBe(0);
+
+  // The options of an answer before the last show when they are reached.
+  await log(page).getByText("This is a pretend answer").last().waitFor();
+  const clip = () => options.evaluate((e) => getComputedStyle(e).clipPath);
+  await expect.poll(clip).toBe("inset(50%)");
+  await expect.poll(() => options.getByRole("button").isEnabled()).toBe(true);
+  await options.getByRole("button").focus();
+  expect(await clip()).toBe("none");
+  await page.keyboard.press("Enter");
+  const second = log(page).locator("details", { hasText: "What is left" });
+  await second.getByRole("button", { name: "Remove" }).click();
+  await options.getByRole("button", { name: "What is left" }).waitFor();
+});
+
+test("without room for a copy the page says so, and asks in the conversation if told", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  answers(pretend, 900, [
+    ["you", "Is it done?"],
+    ["text", "It is."],
+    ["explain", "How it got there"],
+  ]);
+  pretend.full = true;
+  await log(page).getByRole("button", { name: "How it got there" }).click();
+  await log(page).getByText("Not explained: the VM has no memory.").waitFor();
+  expect(await log(page).getByText("Explain this:").count()).toBe(0);
+  await log(page).getByRole("button", { name: "Ask it in the conversation" }).click();
+  await log(page).getByText("Explain this: How it got there").waitFor();
 });
