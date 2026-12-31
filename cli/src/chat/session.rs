@@ -5,13 +5,15 @@
 
 use super::tools;
 use crate::args::Agent;
-use crate::client::{Client, Reply};
+use crate::client::{Client, Reply, duration};
 use crate::gate::Way;
 use crate::image::ask;
 use crate::unfinished::Unfinished;
-use crate::{agent, describe};
+use crate::{agent, describe, volume};
 use rhizo_control::cell::{Allow, Modules, allow};
-use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
+use rhizo_control::{
+    Body, Budgets, Egress, Error, Limits, Message, OnDeadline, Request, Run, State,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
@@ -166,6 +168,8 @@ pub enum Event {
     Proposed { cell: u32, sheet: String },
     /// Its agent reads its input from now on.
     Ready { cell: u32 },
+    /// Its tools' cell, behind the channel of this number, is of no use.
+    Lost { cell: u32, channel: u64 },
     /// The answer to the message given to it is whole, `total` after it.
     Turn {
         cell: u32,
@@ -275,9 +279,28 @@ pub struct Heard {
     pub asked: HashMap<u32, Instant>,
     /// What happened and was not told yet.
     pub events: VecDeque<Event>,
+    /// The tools' cells each branch said it lost since its last message.
+    lost: HashMap<u32, u32>,
+}
+
+/// The tools' cells a branch gets anew for one message. The line that asks for
+/// one comes from a cell, which can print it without end.
+pub const RENEWALS: u32 = 4;
+
+/// The channel an agent's line gives up, if it is such a line. The host counts
+/// channels from 1, one at a time: no true number is past 32 bits.
+fn lost(line: &str) -> Option<u64> {
+    let number: u32 = line.strip_prefix("\x1etools lost ")?.parse().ok()?;
+    Some(number.into())
 }
 
 impl Heard {
+    /// Branch `cell` is given a message at `now`.
+    pub fn ask(&mut self, cell: u32, now: Instant) {
+        self.asked.insert(cell, now);
+        self.lost.remove(&cell);
+    }
+
     /// Takes `message`, which came at `now`.
     pub fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
         match message {
@@ -305,6 +328,24 @@ impl Heard {
                         };
                         let total = now.duration_since(asked);
                         Event::Turn { cell, total, times }
+                    } else if let Some(channel) = lost(&text) {
+                        let lost = self.lost.entry(cell).or_default();
+                        *lost = lost.saturating_add(1);
+                        if *lost > RENEWALS + 1 {
+                            continue;
+                        }
+                        match *lost <= RENEWALS {
+                            true => Event::Lost { cell, channel },
+                            false => Event::Said {
+                                cell,
+                                thought: false,
+                                text: format!(
+                                    "{RENEWALS} tools' cells were lost: no other before the next \
+                                     message"
+                                ),
+                                end: true,
+                            },
+                        }
                     } else {
                         continue;
                     };
@@ -314,6 +355,7 @@ impl Heard {
             Message::Ended { cell, state, .. } => {
                 self.partial.remove(&cell);
                 self.asked.remove(&cell);
+                self.lost.remove(&cell);
                 self.events.push_back(Event::Ended { cell, state });
             }
             Message::Failed { error, message, .. } => {
@@ -329,6 +371,42 @@ impl Heard {
     }
 }
 
+/// What an agent that only gives something to `rhizo` makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// A sheet, for as long as its owner talks to it.
+    Design,
+    /// The checks of a program.
+    Check,
+    /// A program.
+    Write,
+}
+
+impl Role {
+    /// As the agent's program knows it.
+    fn name(self) -> &'static str {
+        match self {
+            Role::Design => "design",
+            Role::Check => "check",
+            Role::Write => "write",
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Role::Design => "the designer of cells",
+            Role::Check => "who writes the checks",
+            Role::Write => "who writes the program",
+        }
+    }
+
+    /// The time it has, held by the kernel: a command that is stopped leaves
+    /// its agent behind.
+    fn time(self) -> Option<u64> {
+        (self != Role::Design).then_some(3_600_000_000_000)
+    }
+}
+
 pub struct Session<'a> {
     client: &'a mut Client,
     /// The branches known to this session, in the order met.
@@ -336,6 +414,8 @@ pub struct Session<'a> {
     /// Cells whose output this session streams.
     watched: HashSet<u32>,
     heard: Heard,
+    /// The CPUs of a tools' cell made anew.
+    cpus: u32,
 }
 
 impl<'a> Session<'a> {
@@ -345,7 +425,12 @@ impl<'a> Session<'a> {
             branches: Vec::new(),
             watched: HashSet::new(),
             heard: Heard::default(),
+            cpus: tools::SIZE.cpus,
         }
+    }
+
+    pub fn client(&mut self) -> &mut Client {
+        self.client
     }
 
     pub fn branches(&self) -> &[u32] {
@@ -455,19 +540,19 @@ impl<'a> Session<'a> {
         Ok((id, agent, way))
     }
 
-    /// As [`start`](Self::start), an agent that only proposes cells, made of
-    /// what `there` is. It has no tools, no files and no child.
-    pub fn design(
+    /// As [`start`](Self::start), an agent that only gives `rhizo` what its
+    /// `role` makes, of what `there` is. It has no tools, no files and no child.
+    pub fn giver(
         &mut self,
-        llm: &str,
-        model: &str,
+        (llm, model): (&str, &str),
+        role: Role,
         there: &str,
         say: fn(&str),
     ) -> Result<(u32, Way), Unstarted> {
         let way = crate::gate::open(self.client, llm, model)?;
         let url = way.url.as_str();
         let placement = agent::agent_placement(self.client, &way.endpoint)?;
-        let argv = ["chat", url, model, "design", there];
+        let argv = ["chat", url, model, role.name(), there];
         let run = Run {
             image: b"chat".to_vec(),
             argv: argv.iter().map(|w| w.as_bytes().to_vec()).collect(),
@@ -476,9 +561,13 @@ impl<'a> Session<'a> {
                 limits: BARE_LIMITS,
                 ..placement
             },
+            budgets: Budgets {
+                deadline: role.time().map(|ns| Some((ns, OnDeadline::Kill))),
+                ..Budgets::default()
+            },
             ..Run::default()
         };
-        let what = format!("the designer of cells, model `{model}` at {llm}");
+        let what = format!("{}, model `{model}` at {llm}", role.what());
         Ok((self.begin(run, None, &what, say)?, way))
     }
 
@@ -500,6 +589,7 @@ impl<'a> Session<'a> {
             return Err(format!("unexpected reply {:?}", reply.body).into());
         };
         if let Some((template, size)) = warm {
+            self.cpus = size.cpus;
             tools::give(self.client, id, template, size, 1).inspect_err(|_| {
                 let _ = self.client.call(&Request::Kill(id));
             })?;
@@ -531,6 +621,10 @@ impl<'a> Session<'a> {
     /// returns what to say about that.
     pub fn join(&mut self, id: u32) -> Result<String, String> {
         let resumed = self.wake(id)?;
+        if tools::are_apart(self.client, id)? {
+            let _held = tools::locked(&self.client.dir)?;
+            tools::settle(self.client, id, self.cpus, 0)?;
+        }
         if !self.branches.contains(&id) {
             self.branches.push(id);
         }
@@ -577,7 +671,11 @@ impl<'a> Session<'a> {
         match self.state(id)? {
             State::Running => Ok(String::new()),
             State::Suspended { .. } => {
-                let reply = self.client.call(&Request::Resume(id))?;
+                let resume = match tools::are_apart(self.client, id)? {
+                    true => Request::ResumeTree(id),
+                    false => Request::Resume(id),
+                };
+                let reply = self.client.call(&resume)?;
                 Ok(format!(", resumed in {}", reply.timing()))
             }
             ended => Err(format!("cell {id} {}: nothing to talk to", describe(ended))),
@@ -588,8 +686,22 @@ impl<'a> Session<'a> {
     pub fn next(&mut self) -> Result<Event, String> {
         loop {
             if let Some(event) = self.heard.events.pop_front() {
-                if let Event::Ended { cell, .. } = event {
-                    self.watched.remove(&cell);
+                match event {
+                    Event::Lost { cell, channel } => {
+                        match tools::replace(self.client, cell, self.cpus, channel) {
+                            Ok(()) => continue,
+                            Err(why) => {
+                                return Ok(Event::Said {
+                                    cell,
+                                    thought: false,
+                                    text: why,
+                                    end: true,
+                                });
+                            }
+                        }
+                    }
+                    Event::Ended { cell, .. } => _ = self.watched.remove(&cell),
+                    _ => {}
                 }
                 return Ok(event);
             }
@@ -605,48 +717,58 @@ impl<'a> Session<'a> {
             cell,
             data: format!("{text}\n").into_bytes(),
         })?;
-        self.heard.asked.insert(cell, asked);
+        self.heard.ask(cell, asked);
         Ok(())
     }
 
-    /// Makes `k` branches that share the conversation of `cell` up to here.
-    pub fn fork(&mut self, cell: u32, k: u32) -> Result<(Vec<u32>, Reply), String> {
-        self.whole(cell, "forked")?;
-        let reply = self.client.call(&Request::fork(cell, k)).map_err(|e| {
-            match e.starts_with(rhizo_control::Error::NoMemory.as_str()) {
-                true => format!("{e}: make fewer branches, or a larger VM (`rhizo up --memory`)"),
-                false => e,
-            }
-        })?;
-        let Body::Cells(children) = &reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
+    /// Makes `k` branches that share the conversation of `cell` up to here:
+    /// them, and how long it took.
+    pub fn fork(&mut self, cell: u32, k: u32) -> Result<(Vec<u32>, String), String> {
+        let more = |e: String| match e.starts_with(Error::NoMemory.as_str()) {
+            true => format!("{e}: make fewer branches, or a larger VM (`rhizo up --memory`)"),
+            false => e,
         };
-        let children = children.clone();
+        let (children, took) = if tools::are_apart(self.client, cell)? {
+            if self.heard.asked.contains_key(&cell) {
+                return Err("the agent answers: fork it after that".into());
+            }
+            let _held = tools::locked(&self.client.dir)?;
+            let started = Instant::now();
+            let children = tools::fork(self.client, cell, k).map_err(more)?;
+            (children, duration(started.elapsed().as_nanos() as u64))
+        } else {
+            let reply = self.client.call(&Request::fork(cell, k)).map_err(more)?;
+            let took = reply.timing();
+            match reply.body {
+                Body::Cells(children) => (children, took),
+                other => return Err(format!("unexpected reply {other:?}")),
+            }
+        };
         self.branches.extend(&children);
-        Ok((children, reply))
+        Ok((children, took))
     }
 
     /// Suspends branch `cell`: the bytes of its snapshot, and the reply.
     pub fn suspend(&mut self, cell: u32) -> Result<(u64, Reply), String> {
-        self.whole(cell, "suspended")?;
+        if tools::are_apart(self.client, cell)? {
+            let reply = self.client.call(&Request::SuspendTree(cell))?;
+            let Some((both, _)) = volume::cells(&reply.body) else {
+                return Err(format!("unexpected reply {:?}", reply.body));
+            };
+            let cells = tools::cells(self.client)?;
+            let bytes = cells.iter().filter(|c| both.contains(&c.id));
+            let bytes = bytes.map(|c| match c.state {
+                State::Suspended { bytes } => bytes,
+                _ => 0,
+            });
+            return Ok((bytes.sum(), reply));
+        }
         let reply = self.client.call(&Request::Suspend(cell))?;
         let bytes = match reply.body {
             Body::Bytes(b) => b,
             _ => 0,
         };
         Ok((bytes, reply))
-    }
-
-    /// Refuses what would leave the tools of `cell` behind, in a cell of
-    /// their own (task 2.5 of `add-chat-tools`).
-    fn whole(&mut self, cell: u32, done: &str) -> Result<(), String> {
-        match tools::are_apart(self.client, cell)? {
-            true => Err(format!(
-                "a chat whose tools run in Bun cannot be {done} yet; Ctrl-C leaves it running \
-                 and `rhizo chat {cell}` comes back to it"
-            )),
-            false => Ok(()),
-        }
     }
 
     /// Ends branch `cell` at once.
@@ -733,6 +855,22 @@ mod tests {
         assert_eq!(events[0], Event::Ready { cell: 1 });
         assert!(matches!(events[1], Event::Turn { cell: 1, .. }));
         assert_eq!(events[2..], [line(1, "late")]);
+    }
+
+    /// What an agent says of its tools' cell is no part of its answer, and
+    /// only a whole line of its own says it.
+    #[test]
+    fn a_lost_tools_cell_is_told_apart() {
+        let mut heard = Heard::default();
+        let said = "\x1etools lost 3\n\x1etools lost\n\x1etools lost x\n a \x1etools lost 4\n\
+                    \x1etools lost 18446744073709551615\n\x1etools lost 4294967296\n";
+        heard.hear(output(1, said), Instant::now()).unwrap();
+        let lost = Event::Lost {
+            cell: 1,
+            channel: 3,
+        };
+        let expected = [lost, line(1, " a \u{1e}tools lost 4")];
+        assert_eq!(Vec::from(heard.events), expected);
     }
 
     /// A line without an end is not kept, and nothing in it ends a turn.

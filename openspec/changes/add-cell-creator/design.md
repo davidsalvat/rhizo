@@ -48,7 +48,7 @@ ends = "24h"
 
 [model]
 name = "qwen2.5:7b"
-tokens = 200000
+server = "http://127.0.0.1:11434"
 
 [[file]]
 from = "/home/me/sales.csv"
@@ -74,7 +74,13 @@ version = "1.0.0"
 - **Bounds**: 16 KiB, 4 skills, 32 files. The files go to the kernel in the
   request that makes the cell, which has 1 MiB, so they hold 960 KiB together
   until larger ones can be written in parts (2.2).
-- **A key comes with what does it.** `[model]` is refused until 2.1, so no sheet says something that nothing holds.
+- **A key comes with what does it**, so no sheet says something that nothing holds.
+  A limit of tokens (`tokens`) is refused until the model gate counts them.
+- **As built (2.3): `[model]` makes the cell an agent to talk to**, the static one of
+  `rhizo chat --tools none`, with 32 MiB if `memory` is left out. It reaches its
+  model through the gate and nothing else. It has no tools yet, so `program`,
+  `image`, `args`, `network` and `[[file]]` are refused beside it, as they would do
+  nothing. The example above shows every key, not a sheet that is taken.
 
 `children` over 0 needs the `spawn` right, which no request of the host gives to
 a cell it starts. Until then a sheet that asks for children is refused, saying so.
@@ -145,7 +151,10 @@ skills = ["csv", "report"]
 What is left out is a sheet's own default for each, and 512 MiB, 1 CPU, 24 hours
 of CPU, 4 cells, no network, program, image or skill for all. The names of images and
 skills become digests before the owner sees the rules, so another version of one is
-outside them. A line for the model comes with `[model]` (2.1).
+outside them. A model is listed with its server, as
+`models = ["qwen2.5:7b http://127.0.0.1:11434"]`. One whose server is not on this
+computer is always asked, since what is said to it leaves. A group that starts with
+no model gets none later: what its cells reach is a total, as its network.
 
 A resolved sheet is **within** the rules when each of its lines is. Then the cell
 is made, with a record in the audit log. If not, there is a card with only the
@@ -220,8 +229,7 @@ one falls back to when the model does not manage.
 
 The agent of `rhizo chat` with one tool, `propose(sheet)`. No other tool, no files,
 no network but its model. It gets the list of programs and images by name, and
-later of models and skills: both are for a cell with a model (`[model]`), which a
-sheet does not have yet. It never gives a digest: `rhizo` resolves names.
+later of models and skills, for the agents that a sheet can have (`[model]`). It never gives a digest: `rhizo` resolves names.
 
 The tool is a line that its cell prints, `\x1epropose` and the sheet in JSON, and
 the line that `rhizo` writes back. `rhizo` looks up a name of its only in the lists
@@ -248,6 +256,36 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
 - **`rhizo` runs them**, in a cell with low limits and made-up data, and compares.
   A model's opinion is never a result.
 - A failure goes back to the builder, three times at most, then to the owner.
+- **As built (5.1): `rhizo test SHEET CHECKS`.** The checks are a file of their own, so
+  the sheet that is approved is the one that was tested, and whoever writes them
+  needs no more than the sheet. Each check runs in a new cell with the sheet's
+  program, skills and limits, no network, and a time of its own that the kernel
+  holds. The sheet's files are not read: each needs made-up data in its place, or
+  nothing runs. The exit code is compared, and all that is printed if the check says
+  it. A file that the program writes is compared later (5.1b).
+- **As built (5.2a): `rhizo write SHEET CHECKS`.** The sheet is whole and does not
+  change: the program is the one of its files that is not beside it yet. If there are
+  no checks, an agent writes them from the sheet's words, and they are kept in a file
+  before the other agent starts. That one is told the first check, since nobody guesses
+  an exact text, and of the others only what failed. What it gives is run by `rhizo`,
+  as `rhizo test` does, three times at most, and kept only if every check passes; no
+  file is written over. Each agent is a cell with one tool and its model alone, which
+  the kernel ends within an hour. A text in a check without its last end of line gets
+  one: it is what a program prints, and small models leave it out.
+- **As built (5.2b), on the page.** The designer may say in `write` where a program goes
+  that is still to be written. Its sheet is looked at first, without it: one for a group
+  has to be within the rules, and any has at most 512 MiB and 2 CPUs, as the program is
+  tried before its owner says yes to anything. The two agents do as in 5.2a, and the
+  conversation has how it goes, the checks and the program. The sheet comes then with
+  the program as a file; if none passed, without it and with why.
+- The program is kept in the VM's state folder under its digest, and only once its
+  checks passed. A file there with that digest is not one of the owner's: a group
+  within whose rules the rest is gets its cell without asking. Any other path or bytes
+  is a file of the owner's as before. An agent cannot name a file at all.
+- In a group the program is tried in children of the group's cell, so its totals hold
+  for them too, and the summary counts the checks that passed and that failed.
+- The program's own file is read by a test, not made up: the checks name it in `uses`.
+  An agent cannot say it: `rhizo` writes that line.
 - Files go one way: builder, test cell, new cell. Nothing from a cell that has seen
   the owner's data goes to a builder or a tester.
 
@@ -268,8 +306,8 @@ nothing new is made. **Considered: the gate**, which is always there. It reads w
 cells send and holds keys; making cells must not be in the same process.
 
 **The summary** of a group since its start: cells made and ended, the answers to
-its cards, and the memory and CPU time of the cells there now; tokens come with
-`[model]`, and checks passed and failed with 5.1. From the audit log and `stats`,
+its cards, and the memory and CPU time of the cells there now; tokens come once the
+model gate counts them, and checks passed and failed with 5.2. From the audit log and `stats`,
 not from what an agent says. What cells that ended used is in neither, so the
 summary says that its figures are of those there.
 
@@ -281,9 +319,19 @@ after the same time as one suspended here.
 
 ## D11. Keeping one that works
 
-Keeps the sheet and the builder's files, as a skill of the owner with a version.
+Keeps what the form had and the programs that agents wrote for it, by a name.
 **Not the cell's memory**: a snapshot has the data, the conversation and what the
 gate gave it. A new cell from it starts clean.
+
+- **As built (6.1).** "Keep it", beside "Make it", keeps the sheet whose card one sees,
+  in `kept/` of the VM's state folder, which outlives the VM. A program that agents
+  wrote is copied there under its digest and stays none of the owner's files; of
+  those, only where they are is kept, and they are read and shown again each time.
+- One is used by filling the form in with it, so its card is seen, or its group's
+  rules are asked, as for any other. Two have not the same name: to change one is to
+  keep it under another name, or to forget the first.
+- As a skill for an agent, which this design wanted first, it waits until an agent
+  made from a sheet has tools that run a program: today none could use it.
 
 ## D12. Risks
 

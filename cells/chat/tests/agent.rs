@@ -817,6 +817,9 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
     let mut theirs = (1..).zip(theirs);
     let mut next = move || theirs.next().map(|cell| give.send(cell));
     next();
+    // A call past the last that a cell answers finds them all ended.
+    let mut answered: usize = cells.iter().map(Vec::len).sum();
+    let (end, ended) = mpsc::channel::<()>();
     let host = thread::spawn(move || {
         let (mut got, mut call) = (Vec::new(), vec![0; 64 << 10]);
         for (cell, ours) in cells.into_iter().zip(&ours) {
@@ -834,10 +837,18 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
                 }
             }
         }
+        drop(ours);
+        drop(end);
         got
     });
     let far = Far::on(
-        Box::new(move |last| given.try_recv().ok().filter(|(k, _)| *k > last)),
+        Box::new(move |last| {
+            match answered.checked_sub(1) {
+                Some(left) => answered = left,
+                None => _ = ended.recv(),
+            }
+            given.try_recv().ok().filter(|(k, _)| *k > last)
+        }),
         Duration::from_millis(300),
         Duration::from_millis(50),
     );
@@ -1011,7 +1022,15 @@ fn a_designer_proposes_and_is_answered() {
     let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
     let input = &b"a cell\nerror: no\nshown\n"[..];
-    agent::design(model, b"m", b"Programs: python", input, &mut out).expect("written");
+    agent::give(
+        model,
+        b"m",
+        agent::Role::Design,
+        b"Programs: python",
+        input,
+        &mut out,
+    )
+    .expect("written");
     let out = String::from_utf8(out).expect("text");
     let lines: Vec<_> = out.lines().filter(|l| !l.contains("model_ns")).collect();
     assert_eq!(
@@ -1029,4 +1048,62 @@ fn a_designer_proposes_and_is_answered() {
     let last = |n: usize| &seen[n][seen[n].rfind(r#""role": "tool""#).expect("a result")..];
     assert!(last(1).contains("error: no") && last(2).contains("shown"));
     assert!(last(3).contains("too long") && last(4).contains("no tool named"));
+}
+
+/// Every wait of a call counts together: here two cells that read nothing.
+#[test]
+fn a_call_has_one_bound() {
+    let full = |_| {
+        let (ours, theirs) = UnixDatagram::pair().expect("a pair");
+        ours.set_nonblocking(true).expect("no wait");
+        while ours.send(b"x").is_ok() {}
+        ours.set_nonblocking(false).expect("a wait");
+        (ours, theirs)
+    };
+    let (ours, _theirs): (Vec<_>, Vec<_>) = (0..2).map(full).unzip();
+    let mut ours = (1..).zip(ours);
+    let mut far = Far::on(
+        Box::new(move |_| ours.next()),
+        Duration::from_millis(1000),
+        Duration::from_millis(100),
+    );
+    let started = Instant::now();
+    assert!(far.call("run_js", &[]).is_err());
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1700), "{took:?}");
+    assert_eq!(far.take_lost(), Some(2));
+}
+
+/// Who writes checks or a program has its one tool, and gives what it is
+/// called with in the line of a proposal.
+#[test]
+fn checks_and_a_program_are_given_the_same_way() {
+    for (name, tool) in [("check", "checks"), ("write", "write")] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let answers = [
+            call(r#""propose""#, r#""{}""#),
+            call(&format!(r#""{tool}""#), r#""{\"text\": \"a\"}""#),
+            say(r#""done""#),
+        ];
+        let server = thread::spawn(move || {
+            let mut from = BufReader::new(listener.accept().expect("a connection").0);
+            answers.map(|answer| {
+                let seen = request(&mut from).expect("a request");
+                from.get_mut().write_all(&answer).expect("sent");
+                String::from_utf8(seen).expect("text")
+            })
+        });
+        let mut out = Vec::new();
+        let model = Model::at(&url).expect("a model");
+        let role = agent::Role::of(name.as_bytes()).expect("a role");
+        let input = &b"Begin.\nerror: no\n"[..];
+        agent::give(model, b"m", role, b"It adds.", input, &mut out).expect("written");
+        let out = String::from_utf8(out).expect("text");
+        assert_eq!(out.matches("\x1epropose {\"text\": \"a\"}\n").count(), 1);
+        assert_eq!(out.matches("\x1epropose").count(), 1, "{out}");
+        let seen = server.join().expect("the server ends");
+        assert!(seen[0].contains("It adds.") && !seen[0].contains("propose"));
+        assert!(seen[1].contains("no tool named") && seen[2].contains("error: no"));
+    }
 }

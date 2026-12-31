@@ -16,6 +16,8 @@ pub struct Past {
     pub ended: usize,
     /// The answers to its cards: once, always and no.
     pub answers: [usize; 3],
+    /// Of the programs written for it: the checks that passed and that failed.
+    pub checks: [u64; 2],
 }
 
 /// What `rhizo web` records of an answer, in the order of [`Past::answers`].
@@ -47,7 +49,8 @@ impl Past {
         let mut there = BTreeSet::new();
         for v in since {
             let cell = v["cell"].as_u64();
-            if v["kind"] == created && v["domain"] == *root && v["cell"] != *root {
+            let new = v["kind"] == created && v["domain"] == *root && v["cell"] != *root;
+            if new && !is_copy(v["detail"].as_str().unwrap_or_default()) {
                 past.made += 1;
                 there.insert(cell);
             } else if v["kind"] == ended && there.remove(&cell) {
@@ -55,10 +58,21 @@ impl Past {
             } else if v["host"]["kind"] == "card-answered" && v["host"]["group"] == name {
                 let of = ANSWERS.iter().position(|&a| v["host"]["answer"] == a);
                 past.answers[of.unwrap_or(2)] += 1;
+            } else if v["host"]["kind"] == "program-written" && v["host"]["group"] == name {
+                for (sum, key) in past.checks.iter_mut().zip(["passed", "failed"]) {
+                    *sum += v["host"][key].as_u64().unwrap_or_default();
+                }
             }
         }
         past
     }
+}
+
+/// Whether the audit log tells a cell with `detail` as a copy: `rhizo web`
+/// makes one for each message, which nobody asked for.
+fn is_copy(detail: &str) -> bool {
+    let (n, _) = detail.split_once(" copies of cell ").unwrap_or_default();
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The summary of group `name`: rows, each a name and lines safe to show.
@@ -76,6 +90,11 @@ pub fn rows(client: &mut Client, name: &str) -> Result<Vec<(&'static str, String
             format!("{once} once, {always} always, {no} no"),
         ),
     ];
+    if let [passed, failed] = past.checks
+        && passed + failed > 0
+    {
+        rows.push(("checks", format!("{passed} passed, {failed} failed")));
+    }
     let Some(root) = cell else {
         return Ok(rows);
     };
@@ -125,6 +144,10 @@ mod tests {
             of("created", cell, cell, &detail)
         };
         let answer = |name: &str, answer: &str| json!({ "host": { "kind": "card-answered", "group": name, "answer": answer } });
+        let written = |name: &str, passed: u64, failed: u64| {
+            json!({ "host": { "kind": "program-written", "group": name,
+                "passed": passed, "failed": failed } })
+        };
         let mut log = vec![start("a"), root(1, "a"), of("created", 2, 1, "run x")];
         log.push(answer("a", "no"));
         assert_eq!(Past::read(&log, "a").made, 1);
@@ -135,6 +158,8 @@ mod tests {
             of("created", 7, 5, "run x"),
             of("created", 8, 6, "run x"),
             of("created", 9, 5, "run x"),
+            of("created", 10, 5, "1 copies of cell 7, egress None"),
+            of("ended", 10, 0, "Killed"),
             // Of a cell made before, and of another group's.
             of("ended", 2, 0, "Killed"),
             of("ended", 8, 0, "Killed"),
@@ -143,11 +168,15 @@ mod tests {
             answer("a", "always"),
             answer("b", "no"),
             answer("a", "once"),
+            written("a", 3, 1),
+            written("b", 5, 0),
+            written("a", 4, 0),
         ]);
         let past = Past {
             made: 2,
             ended: 1,
             answers: [2, 1, 0],
+            checks: [7, 1],
         };
         assert_eq!(Past::read(&log, "a"), past);
     }

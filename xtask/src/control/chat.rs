@@ -300,8 +300,9 @@ pub(super) fn no_room_for_bun(state: &Path, rhizo: super::sheets::Run) -> Result
 }
 
 /// `rhizo chat --tools bun`, whose image is fetched here: variables and files
-/// last from one message to the next, nothing is in reach of a snippet, and
-/// the next chat has a copy of the same Bun with its own random numbers.
+/// last from one message to the next, over a fork, each branch with its own,
+/// and over a suspend; nothing is in reach of a snippet; and a tools' cell
+/// that ends is replaced.
 pub(super) fn with_bun(
     rhizo: &Path,
     state: &Path,
@@ -364,22 +365,24 @@ pub(super) fn with_bun(
     if out != "no way" {
         return Err(format!("a snippet that connects gave `{out}`"));
     }
-    is(&mut talk, "await Bun.file('/tmp/f').text()", "one")?;
-    // What would leave the tools behind is refused, and the chat goes on.
-    for (command, refused) in [("/fork 1", "forked yet"), ("/suspend", "suspended yet")] {
-        match talk.send(command, "[rhizo] ") {
-            Err(e) if e.contains(refused) => {}
-            other => return Err(format!("`{command}` gave {other:?}, not `{refused}`")),
-        }
-    }
+    let both = "n += 1; [n, await Bun.file('/tmp/f').text()].join()";
     let draw = "[crypto.randomUUID(), Math.random()].join()";
+    let forked = talk.send("/fork 1", "[rhizo] forked")?;
+    let branch = between(&forked, "into [", "]")?;
+    is(&mut talk, both, "41,one")?;
+    is(&mut talk, "await Bun.write('/tmp/f', 'two'); 0", "0")?;
     let mut drawn = vec![js(&mut talk, draw)?];
+    talk.send(&format!("/switch {branch}"), "[rhizo] now talking")?;
+    is(&mut talk, both, "41,one")?;
+    is(&mut talk, both, "42,one")?;
+    drawn.push(js(&mut talk, draw)?);
+    // A chat of its own, from the same warm Bun.
     let mut other = Chat::start(rhizo, state, &new, log)?;
     let started = other.until("[rhizo] ready")?;
     if started.contains("Bun is ready") {
         return Err(format!("the second chat makes Bun again: {started}"));
     }
-    let second = between(
+    let third = between(
         &started,
         "[rhizo] chat cell ",
         ": the static agent, its tools",
@@ -387,11 +390,55 @@ pub(super) fn with_bun(
     drawn.push(js(&mut other, draw)?);
     let parts: Vec<_> = drawn.iter().flat_map(|d| d.split(',')).collect();
     let unlike: std::collections::HashSet<_> = parts.iter().collect();
-    if (parts.len(), unlike.len()) != (4, 4) {
+    if (parts.len(), unlike.len()) != (6, 6) {
         return Err(format!("copies draw the same: {drawn:?}"));
     }
-    drop((talk, other));
-    for id in [&agent, &second] {
+    drop(other);
+    ok(&["kill", &third])?;
+    // Suspended, and talked to again by another `rhizo`.
+    let words = |id: &str| ["chat".to_string(), id.to_string()];
+    talk.send("/suspend", "[rhizo] suspended cell")?;
+    let again = words(&branch);
+    let again: Vec<_> = again.iter().map(String::as_str).collect();
+    let mut talk = Chat::start(rhizo, state, &again, log)?;
+    talk.until("[rhizo] talking to cell")?;
+    is(&mut talk, both, "43,one")?;
+    // Its tools' cell ends: the next has nothing of it, and is told.
+    let tree = ok(&["ps", "--tree"])?;
+    let mut rows = tree.lines().map(str::trim_start);
+    rows.find(|l| l.split(' ').next() == Some(&branch))
+        .ok_or_else(|| format!("no cell {branch}: {tree}"))?;
+    let tools = rows.next().and_then(|l| l.split(' ').next());
+    ok(&["kill", tools.unwrap_or_default()])?;
+    let lost = js(&mut talk, "n")?;
+    let next = js(&mut talk, "typeof n")?;
+    if !lost.contains("no tools' cell") || !next.contains("earlier variables and files are gone") {
+        return Err(format!("a lost cell gave `{lost}`, then `{next}`"));
+    }
+    is(&mut talk, "6 * 7", "42")?;
+    drop(talk);
+    // More of them than the agent may have sockets, each a channel's end; and
+    // a branch that `rhizo fork` made has none until a chat joins it.
+    let forked = ok(&["fork", &branch, "1"])?;
+    let alone = between(&forked, "into [", "]")?;
+    let again = words(&alone);
+    let again: Vec<_> = again.iter().map(String::as_str).collect();
+    for _ in 0..9 {
+        let mut talk = Chat::start(rhizo, state, &again, log)?;
+        talk.until("[rhizo] talking to cell")?;
+        let got = js(&mut talk, "typeof n")?;
+        if !got.contains("earlier variables and files are gone") {
+            return Err(format!("a chat that gave new tools: `{got}`"));
+        }
+        drop(talk);
+        let tree = ok(&["ps", "--tree"])?;
+        let mut rows = tree.lines().map(str::trim_start);
+        rows.find(|l| l.split(' ').next() == Some(&alone));
+        let tools = rows.next().and_then(|l| l.split(' ').next());
+        ok(&["kill", tools.unwrap_or_default()])?;
+    }
+    ok(&["kill", &alone])?;
+    for id in [&agent, &branch] {
         ok(&["kill", id])?;
     }
     Ok(())
