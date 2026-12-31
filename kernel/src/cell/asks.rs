@@ -273,12 +273,16 @@ impl Host {
         if rights == 0 || rights & !kernel::ALL != 0 {
             return Err(CapError::Invalid);
         }
-        match self.with_live(id, |l| l.fs.rhizo_entry(None, &path(Place::Kernel)).is_ok()) {
+        match self.with_live(id, |l| {
+            l.fs.look(|t| t.rhizo_entry(None, &path(Place::Kernel)))
+                .is_ok()
+        }) {
             None => return Err(CapError::NotFound),
             Some(true) if with_net(|net| net.kernel_rights(id)) != 0 => {
                 return Err(CapError::Exists);
             }
-            Some(true) => match self.change_files(id, |l| l.fs.rhizo_take(Place::Kernel)) {
+            Some(true) => match self.change_files(id, |l| l.fs.on(|t| t.rhizo_take(Place::Kernel)))
+            {
                 Some(Ok(Kept::Socket(old))) => with_net(|net| net.release(old)),
                 Some(Err(rhizo_fs::Error::NoMemory)) => return Err(CapError::NoMemory),
                 _ => {}
@@ -286,7 +290,9 @@ impl Host {
             Some(false) => {}
         }
         let (g, s) = self.kernel_end(id, rights)?;
-        let put = self.change_files(id, |l| l.fs.rhizo_put(Place::Kernel, Kept::Socket(s)));
+        let put = self.change_files(id, |l| {
+            l.fs.on(|t| t.rhizo_put(Place::Kernel, Kept::Socket(s)))
+        });
         if put == Some(Ok(())) {
             return Ok(g);
         }
@@ -574,7 +580,8 @@ impl Host {
                     return Err(EINVAL);
                 }
                 let p = path(Place::Cell(l.as_bytes()));
-                let entry = self.with_live(asked.cell, |live| live.fs.rhizo_entry(None, &p));
+                let entry =
+                    self.with_live(asked.cell, |live| live.fs.look(|t| t.rhizo_entry(None, &p)));
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
@@ -684,7 +691,9 @@ impl Host {
             _ => return Err(EINVAL),
         };
         if let Some(p) = place {
-            match self.with_live(cell, |live| live.fs.rhizo_entry(None, &path(p)).is_ok()) {
+            match self.with_live(cell, |live| {
+                live.fs.look(|t| t.rhizo_entry(None, &path(p))).is_ok()
+            }) {
                 Some(false) => {}
                 Some(true) => return Err(EEXIST),
                 None => return Err(ENOENT),

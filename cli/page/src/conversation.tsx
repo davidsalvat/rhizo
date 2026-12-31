@@ -523,7 +523,7 @@ function Unstarted({ store, task }: { store: Store; task: Task }) {
 }
 
 /** The shape of what comes, seen only when it is late. */
-function Shape() {
+export function Shape() {
   return (
     <div role="status" aria-label="Loading" className="shape mx-auto grid max-w-3xl gap-2.5 p-6">
       {["w-2/5", "w-11/12", "w-4/5", "w-3/5"].map((width) => (

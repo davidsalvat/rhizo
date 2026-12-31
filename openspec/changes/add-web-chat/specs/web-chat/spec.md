@@ -218,8 +218,12 @@ written on lines of a change SHALL be sent together, as one message.
 - **THEN** the copy answers without waiting for the origin's files to be read, and the origin's message, held until then, is not part of what the copy is compared with
 
 #### Scenario: Too much to compare
-- **WHEN** a branch held more than 16 MiB of files at its fork
-- **THEN** the page lists its files and says that it cannot tell what changed
+- **WHEN** a branch held more than 16 MiB of files at its fork, or reading them takes more than 10 seconds
+- **THEN** the page lists its files and says that it cannot tell what changed, and the origin's message waits no longer
+
+#### Scenario: Notes on two files
+- **WHEN** notes are written on lines of two files and sent
+- **THEN** the agent gets one message with the path, the number, the line and the note of each
 
 ### Requirement: This computer only by default
 Without `--lan`, `rhizo web` SHALL listen on 127.0.0.1 only and print a link
@@ -260,9 +264,9 @@ anything.
 - **THEN** it is refused
 
 ### Requirement: The local network only when asked
-With `--lan ADDRESS`, `rhizo web` SHALL listen on that address only, which
-SHALL be one of the host's in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, with
-TLS and a password always. It SHALL close, before reading from it, a connection
+With `--lan ADDRESS`, `rhizo web` SHALL listen on 127.0.0.1 and on that address
+only, which SHALL be one of the host's in 10.0.0.0/8, 172.16.0.0/12 or
+192.168.0.0/16, there with TLS and a password always. It SHALL close, before reading from it, a connection
 from an address outside those ranges. It SHALL print the SHA-256 of its
 certificate, which stays the same from one start to the next while it is valid
 and the address is the same.
@@ -279,6 +283,20 @@ and the address is the same.
 - **WHEN** a browser asks for the page over plain HTTP
 - **THEN** it gets no page, and no password is asked for
 
+### Requirement: Two ways in, apart
+A session SHALL be here if it entered at 127.0.0.1 and a guest's if it entered
+at the address of `--lan`, whatever its requests say and wherever they come
+from. Each address SHALL answer only to its own name, and the link, the
+password, the cookie and the token of one SHALL open nothing on the other.
+
+#### Scenario: From this computer, by the network's address
+- **WHEN** somebody on this computer opens the network's address and gives the password
+- **THEN** the session is a guest's
+
+#### Scenario: Keys of the other side
+- **WHEN** a request comes to one address with the cookie and the token, or the name, of the other
+- **THEN** it is refused, and the link given on the network's side counts as a wrong password
+
 ### Requirement: Limited tries
 After 5 wrong passwords in a minute from an address, or 30 in all, `rhizo web`
 SHALL refuse further tries until the minute has passed, right ones included,
@@ -290,18 +308,27 @@ without effect on the sessions there are.
 
 ### Requirement: Sessions shared and ended
 All sessions SHALL see the same tasks and messages, each message with the
-name its sender gave, and have the same rights. The page SHALL list the
-sessions, and any SHALL be ended from it: its next request is refused and its
-stream closed. A session SHALL end after 12 hours without a page open, and all
-with `rhizo web`.
+name its sender gave. A guest SHALL NOT make, grant, keep or answer anything,
+nor choose a model. The page SHALL list the sessions; one that is here SHALL
+end any, and a guest only guests'. The next request of one that ended is
+refused and its stream closed. A session SHALL end after 12 hours without a
+page open, and all with `rhizo web`.
 
 #### Scenario: Two people
 - **WHEN** two people are inside and one sends a message
 - **THEN** both see it with the sender's name, and both see the answer
 
+#### Scenario: From the network
+- **WHEN** a guest sends any command that makes, grants, keeps or answers
+- **THEN** it is refused, before what it asks is read, and nothing is done
+
 #### Scenario: A session ended
 - **WHEN** one session ends another
 - **THEN** the other gets nothing more, and enters again only with the password
+
+#### Scenario: A guest ends the owner's
+- **WHEN** a guest asks to end a session that is here
+- **THEN** it is refused, and that session goes on
 
 ### Requirement: The marks of an answer are shown
 The marks of a model's answer SHALL be shown as headings, bold, italics, code,

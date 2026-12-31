@@ -10,7 +10,7 @@ import {
   type Page,
 } from "playwright";
 import type { Said } from "../src/server.ts";
-import { model, Pretend, recording } from "./serve.ts";
+import { file, model, Pretend, recording } from "./serve.ts";
 
 let browser: Browser;
 beforeAll(async () => {
@@ -602,6 +602,129 @@ test("several ideas are tried, one is used and another comes back", async () => 
   // Its copies have its model, and are named before it is changed.
   await page.getByRole("button", { name: "Model:" }).click();
   await page.getByText("changed for the copies too: “Name the ship").waitFor();
+});
+
+test("the files of a task show, and what changed in them", async () => {
+  await using site = await open("conversation");
+  const { page, pretend } = site;
+  pretend.slow = 20;
+  const files = page.getByRole("region", { name: "Files" });
+  const entry = (name: string) => files.getByRole("listitem").filter({ hasText: name });
+  await row(page, "The checkout test").click();
+  await page.getByRole("button", { name: "Files" }).click();
+  await entry("notes.md").getByText("changed, 34 bytes").waitFor();
+  expect(await log(page).count()).toBe(0);
+  expect(await files.getByText("What snippets write").count()).toBe(1);
+
+  await entry("notes.md").getByText("notes.md").click();
+  const side = (of: string) => entry("notes.md").locator(`[data-side=${of}]`).allInnerTexts();
+  await entry("notes.md").getByText("Its name is Ada.").waitFor();
+  const told = async (of: string) => (await side(of)).map((t) => t.replace(/\s+/g, " ").trim());
+  expect(await told("was")).toEqual(["1 # The ship", "2 − It has no name."]);
+  expect(await told("is")).toEqual(["1 # The ship", "2 + Its name is Ada."]);
+  // One that is gone shows what it was.
+  await entry("old.txt").getByText("old.txt").click();
+  await entry("old.txt").getByText("gone").waitFor();
+  expect(await entry("old.txt").getByText("no such file").count()).toBe(0);
+
+  // Once the task has answered they are read again.
+  const { files: list } = pretend.files as { files: ReturnType<typeof file>[] };
+  pretend.files = { files: [...list, file("/tmp/new.txt", { change: "added" })], more: true };
+  await send(page, "Write another");
+  // What was sent shows, not the files.
+  await log(page).getByText("Write another").waitFor();
+  await page.getByRole("button", { name: "Files" }).click();
+  await entry("new.txt").waitFor();
+  await files.getByText("It has more files than are listed.").waitFor();
+
+  pretend.files = { files: [file("/a")], more: false, why: "it began before this page" };
+  await page.getByRole("button", { name: "Read again" }).click();
+  await files.getByText("What changed cannot be told: it began before this page.").waitFor();
+  expect(await files.getByText("Changed since it began").count()).toBe(0);
+  pretend.files = "its cell has ended";
+  await page.getByRole("button", { name: "Read again" }).click();
+  await files.getByText("Not read: its cell has ended.").waitFor();
+
+  await page.getByRole("button", { name: "Files" }).click();
+  await log(page).getByText("Write another").waitFor();
+});
+
+test("notes on lines of two files are sent as one message", async () => {
+  await using site = await open("conversation");
+  const { page } = site;
+  const files = page.getByRole("region", { name: "Files" });
+  const entry = (name: string) => files.getByRole("listitem").filter({ hasText: name });
+  const notes = page.getByRole("region", { name: "Your notes" });
+  const note = async (name: string, line: string, text: string) => {
+    await entry(name).getByRole("button", { name: line, exact: true }).click();
+    await page.keyboard.type(text);
+  };
+  await row(page, "The checkout test").click();
+  await page.getByRole("button", { name: "Files" }).click();
+  for (const name of ["notes.md", "plan.md"]) await entry(name).getByText(name).click();
+  await note("plan.md", "Note on line 1", "Where to?");
+  await note("notes.md", "Note on line 2", "Call it Grace.");
+  await note("notes.md", "Note on line 2 as it was", "Say why.");
+  await note("notes.md", "Note on line 1", "Not this.");
+  await notes.getByRole("button", { name: "Remove the note on /tmp/notes.md, line 1" }).click();
+
+  // They stay while the files are read again, and what was said is looked at.
+  const button = page.getByRole("button", { name: "Files" });
+  await page.getByRole("button", { name: "Read again" }).click();
+  await button.click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  await button.click();
+  expect(await notes.getByRole("listitem").count()).toBe(3);
+  await entry("notes.md").getByText("notes.md").click();
+  expect(
+    await files.getByLabel("Note on /tmp/notes.md, line 2", { exact: true }).inputValue(),
+  ).toBe("Call it Grace.");
+
+  await notes.getByRole("button", { name: "Send 3 notes as one message" }).click();
+  const said = await log(page).getByText("Notes on your files:").innerText();
+  expect(said).toBe(`Notes on your files:
+
+/tmp/notes.md, line 2 as it was:
+> It has no name.
+Say why.
+
+/tmp/notes.md, line 2:
+> Its name is Ada.
+Call it Grace.
+
+/tmp/plan.md, line 1:
+> Set sail.
+Where to?`);
+  await button.click();
+  await entry("plan.md").waitFor();
+  expect(await notes.count()).toBe(0);
+});
+
+test("a long file shows what is near its changes, and then all", async () => {
+  await using site = await open("conversation", { viewport: { width: 390, height: 700 } });
+  const { page, pretend } = site;
+  const lines = Array.from({ length: 5000 }, (_, i) => `line ${i + 1}`);
+  const text = (of: string[]) => ({ text: of.join("\n") });
+  pretend.files = { files: [file("/a", { change: "changed" })], more: false };
+  pretend.contents["/a"] = { was: text(lines), is: text(lines.with(99, "another")) };
+  await page.getByRole("button", { name: /^Tasks/ }).click();
+  await row(page, "The checkout test").click();
+  await page.getByRole("button", { name: "Files" }).click();
+  const files = page.getByRole("region", { name: "Files" });
+  await files.getByText("/a").click();
+  await files.getByText("another").waitFor();
+  expect(
+    await files
+      .getByText(/^line /)
+      .filter({ visible: true })
+      .count(),
+  ).toBe(7);
+  const wide = () => page.evaluate(() => document.documentElement.scrollWidth);
+  expect(await wide()).toBe(390);
+  await files.getByRole("button", { name: "96 lines as before" }).click();
+  await files.getByText("The rest is not shown.").waitFor();
+  await files.getByText("line 2000", { exact: true }).filter({ visible: true }).waitFor();
+  expect(await files.getByText("line 2001", { exact: true }).count()).toBe(0);
 });
 
 test("a task says when its agent has no tools", async () => {

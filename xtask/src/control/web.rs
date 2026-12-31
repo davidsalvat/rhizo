@@ -123,6 +123,26 @@ impl Page {
         Ok((status.unwrap_or_default(), reply))
     }
 
+    /// The files of `task`, once those it began with are read.
+    fn files(&self, task: &Value) -> Result<Value> {
+        let asked = Instant::now();
+        loop {
+            let (status, list) = self.ask("GET", &format!("/files?id={task}"), &Value::Null)?;
+            let list = body(&list)?;
+            let why = list["why"].as_str().unwrap_or_default();
+            if status != 200 {
+                return Err(format!("no files of task {task}: {status} {why}"));
+            }
+            if !why.contains("being read") {
+                return Ok(list);
+            }
+            if asked.elapsed() > CHAT_STEP {
+                return Err(format!("the files task {task} began with are not read"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Does `command`: what it answers.
     fn does(&self, command: &Value) -> Result<Value> {
         match self.ask("POST", "/do", command)? {
@@ -977,11 +997,111 @@ fn a_stop_brings_the_files_back(page: &mut Page) -> Result {
     page.deletes(&task)
 }
 
+/// Spec `web-chat`, "A file changed in a copy": what a copy's agent wrote
+/// again is changed there, with both texts, and nowhere else. The origin's
+/// next message, sent at once, is not part of what the copies began with.
+fn a_copy_changes_its_files(page: &mut Page) -> Result {
+    let first = write("/note", "first");
+    let task = page.does(&json!({ "do": "new", "text": first }))?["task"].clone();
+    page.said(1)?;
+    let texts = [write("/note", "again"), write("/other", "new")];
+    let tries = json!({ "do": "ideas", "task": task, "texts": texts });
+    let ideas = page.does(&tries)?["tasks"].clone();
+    let later = write("/note", "later");
+    page.does(&json!({ "do": "say", "task": task, "text": later }))?;
+    page.said(3)?;
+    let [changed, added, same] = [Some("changed"), Some("added"), None];
+    for (task, note, text, was, other) in [
+        (
+            &ideas[0],
+            changed,
+            "again",
+            json!({ "text": "first" }),
+            None,
+        ),
+        (
+            &ideas[1],
+            same,
+            "first",
+            json!({ "text": "first" }),
+            Some(added),
+        ),
+        (&task, added, "later", Value::Null, None),
+    ] {
+        let list = page.files(task)?;
+        let of = |path: &str| {
+            let files = list["files"].as_array().into_iter().flatten();
+            let mut files = files.filter(|f| f["path"] == path);
+            files.next().cloned()
+        };
+        let found = of("/note").ok_or("no `/note`")?;
+        let at = found["at"].as_str().unwrap_or_default();
+        let (_, both) = page.ask("GET", &format!("/files?id={task}&at={at}"), &Value::Null)?;
+        let others = of("/other").map(|f| f["change"].as_str().map(String::from));
+        if found["change"].as_str() != note
+            || body(&both)? != json!({ "is": { "text": text }, "was": was })
+            || others != other.map(|o| o.map(String::from))
+        {
+            return Err(format!("not {text} in task {task}: {list} {both}"));
+        }
+    }
+    page.deletes(&task)
+}
+
+/// Spec `web-chat`, "A copy answers at once": a copy of a cell with many
+/// files gets its message while they are still read.
+pub(super) fn a_copy_waits_for_no_files(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let files: Vec<String> = (0..900).map(|i| format!("/{i}=x")).collect();
+    let files = files.iter().flat_map(|f| ["--file", f]);
+    let run: Vec<&str> = ["run", "idle", "--detach"]
+        .into_iter()
+        .chain(files)
+        .collect();
+    let cell = super::cell_in(&ok(&run)?)?.to_string();
+    let mut page = Page::open(rhizo, state, &[&cell])?;
+    let task = page.event()?["tasks"][0]["id"].clone();
+    let tries = json!({ "do": "ideas", "task": task, "texts": ["a", "b"] });
+    let ideas = page.does(&tries)?["tasks"].clone();
+    while page.event()?["said"]["kind"] != "you" {}
+    let known = |page: &Page| -> Result<Value> {
+        let (_, list) = page.ask("GET", &format!("/files?id={}", ideas[0]), &Value::Null)?;
+        body(&list)
+    };
+    let asked = Instant::now();
+    let early = known(&page)?;
+    if !early["why"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("being read")
+    {
+        return Err(format!("the copy waited for the files: {}", early["why"]));
+    }
+    let list = page.files(&ideas[0])?;
+    let took = asked.elapsed();
+    crate::report::text(&format!(
+        "[xtask] control: the 900 files of a cell of the page read twice, to keep and to compare \
+         them, in {took:?}"
+    ));
+    let rows = list["files"].as_array().map_or(0, Vec::len);
+    if rows < 900 || !list["why"].is_null() || list.to_string().contains("changed") {
+        return Err(format!("{rows} files, why: {}", list["why"]));
+    }
+    page.deletes(&task)
+}
+
 const FILE: &str = "/one three";
 
 /// What has the fake model write `text` in [`FILE`].
 fn writes(text: &str) -> String {
-    let arguments = json!({ "path": FILE, "content": text });
+    write(FILE, text)
+}
+
+fn write(path: &str, text: &str) -> String {
+    let arguments = json!({ "path": path, "content": text });
     format!(
         "call: {}",
         json!({ "name": "write_file", "arguments": arguments })
@@ -1307,6 +1427,7 @@ pub(super) fn a_page_talks_to_an_agent(
     let before = ps()?;
     let mut page = Page::open(rhizo, state, &["--llm", llm, "--model", "fake"])?;
     a_stop_brings_the_files_back(&mut page)?;
+    a_copy_changes_its_files(&mut page)?;
     let messages = &expected::CHAT_MESSAGES[..2];
     let new = page.does(&json!({ "do": "new", "text": messages[0] }))?;
     let task = &new["task"];

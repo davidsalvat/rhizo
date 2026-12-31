@@ -32,14 +32,14 @@ top of the one before.
 
 ## 5. The local network
 
-- [ ] 5.1 `--lan`, the certificate, the password, the limits of tries, names and sessions (D5, D6). Verify: host tests that public and wildcard addresses and a port cells reach are refused, a public peer gets nothing, plain HTTP gets nothing, the sixth try in a minute is refused even if right, an ended session is refused at its next request and its open stream closed, and that the certificate is the one whose fingerprint was printed, also after a restart.
+- [ ] 5.1 `--lan`, the certificate, the password, the limits of tries, names and sessions (D5, D6). Verify: host tests that a guest's session is refused every command of the table that is not for it, and the end of a session that is here; that the cookie, the token and the name of each address open nothing on the other; that public and wildcard addresses and a port cells reach are refused, a public peer gets nothing, plain HTTP gets nothing, the sixth try in a minute is refused even if right, an ended session is refused at its next request and its open stream closed, and that the certificate is the one whose fingerprint was printed, also after a restart.
 - [ ] 5.2 `docs/security.md`, whole review of sections 2 to 5 before this one merges.
 
 ## 6. The files
 
 - [x] 6.1 The two requests (D8), protocol version 20. Verify: decoding tests; in-kernel tests with links, a pipe, a device, a file that shrinks between parts, 16,384 names, names made and removed between parts, and memory short for a part; a scope without `--save` is refused, and one with it reads nothing through a view of a cell outside it, a volume or `/run/rhizo`; the audit log has them.
-- [ ] 6.2 The files on the page, and what changed since the fork (D8). Verify: the `control` step writes a file, forks, changes it in the copy and sees it changed there and not in the origin; a copy answers while the origin's files are read, and the origin's next message waits for them; the time that takes, for a usual conversation and at the bounds, in the pull request; host tests of the bounds; the browser test with hostile names and contents.
-- [ ] 6.3 Notes on lines, sent as one message (D8). Verify: a Playwright test with notes in two files; the message the agent gets has each path, line and note.
+- [x] 6.2 The files on the page, and what changed since the fork (D8). Verify: the `control` step writes a file, forks, changes it in the copy and sees it changed there and not in the origin; a copy answers while the origin's files are read, and the origin's next message waits for them; the time that takes, for a usual conversation and at the bounds, in the pull request; host tests of the bounds; the browser test with hostile names and contents.
+- [x] 6.3 Notes on lines, sent as one message (D8). Verify: a Playwright test with notes in two files; the message the agent gets has each path, line and note.
 
 ## 7. The guide
 

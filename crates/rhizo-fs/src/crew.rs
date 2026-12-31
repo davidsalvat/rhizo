@@ -405,6 +405,7 @@ impl Mine {
             seen: None,
             sums: Sums {
                 charged: START,
+                names: START,
                 kept: START,
                 sockets: START,
                 pipes: START,
@@ -485,6 +486,7 @@ impl Crew {
         let sums = &mut mine.sums;
         for (sum, was, is) in [
             (&mut sums.charged, was.sums.charged, is.charged),
+            (&mut sums.names, was.sums.names, is.names),
             (&mut sums.kept, was.sums.kept, is.kept),
             (&mut sums.sockets, was.sums.sockets, is.sockets),
             (&mut sums.pipes, was.sums.pipes, is.pipes),
@@ -659,6 +661,23 @@ impl<L: CrewLock> Process<L> {
         };
         child.on(|_| {});
         Ok(child)
+    }
+
+    /// The files of a cell of one process again, as this one is alone in its
+    /// crew; itself if it is not.
+    pub fn alone(self: Box<Self>) -> core::result::Result<Fs, Box<Self>> {
+        // A count of one stays one: nobody else has it to give.
+        if Arc::strong_count(&self.crew) > 1 {
+            return Err(self);
+        }
+        let Self { crew, mut mine } = *self;
+        let mut crew = Arc::into_inner(crew).expect("counted").into_inner();
+        let t = crew.tables();
+        core::mem::swap(&mut t.own, &mut mine.own);
+        t.hold_place(&mut mine.works, None);
+        t.hold_place(&mut mine.runs, None);
+        (t.own.crew, t.own.others, t.own.aside) = (0, false, None);
+        Ok(crew.fs)
     }
 
     /// Closes all the process has open, before it [leaves](Self::leave).

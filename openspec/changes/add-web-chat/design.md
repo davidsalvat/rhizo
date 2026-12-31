@@ -284,7 +284,16 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
 
 ## D5. Getting in, from the local network
 
-`--lan ADDRESS` serves on that address **instead**: one listener, one way in.
+`--lan ADDRESS` serves on that address **besides** 127.0.0.1, and on no other.
+Each has its own way in: 127.0.0.1 the link, as without `--lan`, and the
+network's address TLS and the password.
+
+**Where a session came in is what it is.** One that entered at 127.0.0.1 is
+**here**, and one that entered at the network's address is a **guest**. The
+listener says which, never the visitor's address, `Host` or anything else in a
+request: who opens the network's address on this very computer is a guest too.
+Each listener answers only to its own name, in `Host` and in `Origin`, and what
+opens one, link, password, cookie or token, opens nothing on the other.
 
 - **The address** must be the host's and private: 10/8, 172.16/12, 192.168/16.
   Never "all". Without one, or with another, the message lists those it can be.
@@ -295,6 +304,8 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
 - **TLS always**, 1.2 or 1.3, by `rustls`, already here. The certificate is
   `rhizo web`'s own, for that address, valid a year. It and its key are in the
   state directory, mode 0600, and used again, so a browser is told once.
+  `ring` has no key exchange that a quantum computer would not break: who
+  records the network today could read the conversation the day there is one.
 - **Checking it.** No authority signs it, so the browser warns. The terminal
   prints the certificate's SHA-256; the browser shows it from the warning. Who
   goes on without comparing may be giving the password to somebody in between.
@@ -303,6 +314,16 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
   its digest.
 - **Tries**: 5 a minute from an address and 30 in all, then refused unread. A
   neighbour can use up the 30; those inside notice nothing.
+
+On the network's side `/enter` takes the password alone. A link there, of this
+start too, or no password at all, is a wrong password and counts as one.
+
+**What is written of it.** The audit log and the terminal have each entry (the
+address and the name), each wrong password (the address, never what was typed)
+and each session ended. Those are 30 wrong ones a minute at most; that further
+ones are refused is written once until a try is looked at again, so nobody
+fills the log by trying. A connection from an address outside the ranges is
+closed and only counted, and the count written once a minute at most.
 
 The cookie is then also `Secure` and named `__Host-`, so no plain-HTTP server
 on the same address can set it.
@@ -322,16 +343,32 @@ often used elsewhere, and kept on the disk (scrypt, already here).
 ## D6. Several people
 
 All who enter share the tasks and see each other's messages, with the name
-each typed on entering. All may do everything the page does. The page lists the
-sessions (name, address, since when) and any can be ended. A session ends by
-itself after 12 hours without a request open, which an open page always has,
-and all end with `rhizo web`. The
-terminal prints each entry, refusal and end.
+each typed on entering. That is all of every task, whoever began it: its name,
+its conversation, its cards and its files. It is what sharing a conversation is
+for, and hiding some would promise a wall between people that is not there: any
+of them can have an agent say what it knows.
+
+**A guest administers nothing.** It talks: it begins tasks
+with the model of the arguments, writes in all, stops, tries ideas, goes on
+with one, has a suspended cell go on, and deletes tasks. What makes, grants,
+keeps, answers a card or takes away what is not a task is only for a session
+that is here: `make`, `keep`, `forget`, `answer`, `start-group`,
+`stop-group`, the models, and what only serves those (`choices`, `sheet`,
+`groups`, `rules`, `summary`). One table has every command and who may ask it.
+`/do` takes those for all and `/administer` the others, which it refuses to the
+network before it reads what they are. A command without a row is none, for
+anybody, and a test goes over the table with a guest's session.
+
+The page lists the sessions (name, address, since when). One that is here ends
+any, and a guest ends any guest's, but not one that is here: that would take
+the administration away from the owner. A session ends by itself after 12 hours
+without a request open, which an open page always has, and all end with
+`rhizo web`. The terminal prints each entry, refusal and end.
 
 What this **does not** protect from, said in the guide and `docs/security.md`:
 
 - Whoever enters can read every conversation and its files, delete any task and
-  use up the model's quota.
+  use up the model's quota. They cannot make a cell, nor answer a card.
 - A name is what somebody typed. The audit log says the host did it, not who.
 - Ending a session keeps nobody out who still has the password. Only a new
   start does, as it makes a new one.
@@ -435,12 +472,18 @@ the copies, and for a new conversation when the agent is ready:
 What was there belongs to the task: the copies Stop goes back to (D2) read
 nothing, and after a Stop the task is compared with what it was before.
 
-At most 1,000 files and 16 MiB: past that, or for a branch the page did not
+A cell made from a sheet, or that was there before the page, is not compared:
+nothing says when it began. The files kept for all tasks take 64 MiB at most;
+past that a task is not compared, and says so.
+
+At most 1,000 files, 16 MiB and 10 seconds: past that, or for a branch the page did not
 make, it lists the files and says that it cannot compare. A usual conversation
 has a few small files, one request each and one for each directory. The most is
-256 requests for the 16 MiB, or 1,000 for as many files. Task 6.2 measures how
-long the origin waits, for a usual conversation and at both bounds, and lowers
-the bounds if it is more than a second. Changed text files show their lines side
+1,000 requests for as many files. How long the origin waited, over the emulated
+serial line of a QEMU without KVM, which is the slowest link there is: 2 to 11 ms
+for a usual conversation, 1.3 s for 900 files, 2.1 s for 1.3 MB. The 16 MiB would
+take some 25 s there, so time has a bound of its own: a size says nothing of how
+fast the link is. Over vsock it was not measured. Changed text files show their lines side
 by side; others, that they changed. A note on a line stays in the page until
 all are sent, as one message with each file's path, line and text.
 

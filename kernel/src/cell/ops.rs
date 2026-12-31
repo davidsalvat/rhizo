@@ -118,14 +118,16 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn write_file(&mut self, id: u32, path: &[u8], data: &[u8]) -> bool {
-        let adds = |fs: &Fs| Adds::Files(fs.write_file_cost(path, data.len()));
-        self.change_counted(id, adds, |l| l.fs.write_file(path, data)) == Some(Ok(()))
+        let adds = |t: &Tables| Adds::Files(t.write_file_cost(path, data.len()));
+        self.change_counted(id, adds, |l| l.fs.on(|t| t.write_file(path, data))) == Some(Ok(()))
     }
 
     /// Makes `path` a link to `target` in live cell `id`'s files.
     #[cfg(feature = "ktest")]
     pub fn make_link(&mut self, id: u32, target: &[u8], path: &[u8]) -> bool {
-        let made = self.with_live(id, |l| l.fs.unasked(|t| t.symlink(target, None, path)));
+        let made = self.with_live(id, |l| {
+            l.fs.on(|t| t.unasked(|t| t.symlink(target, None, path)))
+        });
         made == Some(Ok(()))
     }
 
@@ -138,17 +140,17 @@ impl Host {
                 read: true,
                 ..rhizo_fs::OpenFlags::default()
             };
-            let fd = l.fs.unasked(|t| t.open(None, path, flags, 0))?;
+            let fd = l.fs.on(|t| t.unasked(|t| t.open(None, path, flags, 0)))?;
             let mut out = Vec::new();
             let mut buf = [0u8; 256];
             let read = loop {
-                match l.fs.read(fd, &mut buf, Some(out.len() as u64)) {
+                match l.fs.on(|t| t.read(fd, &mut buf, Some(out.len() as u64))) {
                     Ok(0) => break Ok(out),
                     Ok(n) => out.extend_from_slice(&buf[..n]),
                     Err(e) => break Err(e),
                 }
             };
-            l.fs.close(fd)?;
+            l.fs.on(|t| t.close(fd))?;
             read
         })
     }
@@ -168,12 +170,14 @@ impl Host {
             // The bytes wait in the kernel heap, asked for as a cell's own
             // pipe writes: a memory limit has set them aside already.
             Some(data) => change(&mut live, |l| {
-                if l.fs.input_room().is_some_and(|room| data.len() <= room) {
-                    l.fs.make_input_room(data.len())?;
-                }
-                l.fs.push_input(data)
+                l.fs.on(|t| {
+                    if t.input_room().is_some_and(|room| data.len() <= room) {
+                        t.make_input_room(data.len())?;
+                    }
+                    t.push_input(data)
+                })
             }),
-            None => change(&mut live, |l| l.fs.close_input()),
+            None => change(&mut live, |l| l.fs.on(|t| t.close_input())),
         };
         // Filed back from outside the scheduler, its threads waiting on
         // descriptors make their calls again.
@@ -305,7 +309,9 @@ impl Host {
     /// count: its first changes would.
     #[cfg(feature = "ktest")]
     pub fn uncounted_files(&mut self, id: u32) -> Option<u64> {
-        self.with_live(id, |live| live.fs.own_cost().1 + live.fs.uncounted())
+        self.with_live(id, |live| {
+            live.fs.sole().own_cost().1 + live.fs.sole().uncounted()
+        })
     }
 
     /// Frames counted against the memory quota of live cell `id`.

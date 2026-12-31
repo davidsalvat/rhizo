@@ -28,7 +28,7 @@ use rhizo_cell::threads::Wait;
 use rhizo_cell::{Cell, FpState, Registers};
 use rhizo_core::random::{self, Batched, Generator};
 use rhizo_core::smp::MAX_CPUS;
-use rhizo_fs::Fs;
+use rhizo_fs::{Files as _, Fs, Tables};
 use rhizo_hal::{Console, CycleCounter, Tlb};
 use rhizo_mm::paging::{PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};

@@ -1,6 +1,7 @@
 import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
+import { Files } from "./files.tsx";
 import { Groups } from "./groups.tsx";
 import { Family } from "./ideas.tsx";
 import { Logo } from "./logo.tsx";
@@ -166,6 +167,7 @@ function Head({ store, task }: { store: Store; task: Task }) {
   // Who keeps it is where they were, by keyboard too.
   const [asks, setAsks] = useState<"no" | "yes" | "kept">("no");
   const [failed, setFailed] = useState<string>();
+  const { files = false } = store.open(task.id);
   const forget = async () => {
     const why = await store.delete(task.id);
     if (why === undefined) return focusBox();
@@ -178,6 +180,15 @@ function Head({ store, task }: { store: Store; task: Task }) {
         <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold compact:text-[15px]">
           {task.name}
         </h1>
+        {task.id > NEW && (
+          <button
+            className="button shrink-0 text-muted hover:text-text aria-pressed:text-accent"
+            aria-pressed={files}
+            onClick={() => store.setFiles(task.id, !files)}
+          >
+            Files
+          </button>
+        )}
         {task.id > NEW && asks !== "yes" && (
           <button
             className="button flex shrink-0 items-center gap-1.5 text-muted hover:text-text"
@@ -376,7 +387,11 @@ export function App({ store }: { store: Store }) {
                   </p>
                 )}
                 {task.state === "suspended" && <Suspended store={store} task={task} />}
-                <Conversation key={task.id} store={store} task={task} />
+                {store.open(task.id).files ? (
+                  <Files key={task.id} store={store} task={task} />
+                ) : (
+                  <Conversation key={task.id} store={store} task={task} />
+                )}
               </>
             ) : (
               <h1 className="p-4 text-center text-2xl compact:text-xl">

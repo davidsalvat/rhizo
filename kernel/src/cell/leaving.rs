@@ -31,9 +31,9 @@ impl Host {
             let mut templates = Templates::new(alloc::vec![&base], &[]);
             let mut at = Leaving::default();
             loop {
-                match l.fs.next_shared(&mut at, &mut templates) {
+                match l.fs.sole().next_shared(&mut at, &mut templates) {
                     Some(Next::More) => {}
-                    found => return l.fs.is_shared() || found.is_some(),
+                    found => return l.fs.sole().is_shared() || found.is_some(),
                 }
             }
         })
@@ -60,6 +60,10 @@ impl Host {
                 None => Owned::All,
             };
         };
+        if live.fs.one().is_none() {
+            self.requeue(live, wake);
+            return Owned::NoMemory;
+        }
         // What new cells start with is as a template's, which never ends.
         let base = no_files();
         let there = self.templates.iter().map(|(_, fs, _)| fs);
@@ -79,9 +83,9 @@ fn own_files(
     templates: &mut Templates<'_>,
     late: impl Fn() -> bool,
 ) -> Owned {
-    if templates.have_all(&live.fs) {
-        if !live.fs.shares_with(base) {
-            live.fs.inherit();
+    if templates.have_all(live.fs.sole()) {
+        if !live.fs.sole().shares_with(base) {
+            live.fs.sole_mut().inherit();
         }
     } else {
         let done = own_changed(live, base, at, templates, late);
@@ -90,7 +94,7 @@ fn own_files(
         }
     }
     if live.frames.shares_files() {
-        live.frames.part_files(live.fs.blocks_shared());
+        live.frames.part_files(live.fs.sole().blocks_shared());
     }
     Owned::All
 }
@@ -104,18 +108,18 @@ fn own_changed(
     late: impl Fn() -> bool,
 ) -> Owned {
     // Its limit refuses none of what it gets, only the kernel's memory does.
-    if live.fs.is_shared() {
-        let c = live.fs.own_copies();
+    if live.fs.sole().is_shared() {
+        let c = live.fs.sole().own_copies();
         if !image::cell_may_hold(c.bytes, live.frames.copied()) {
             return Owned::NoMemory;
         }
-        live.fs.own();
+        live.fs.sole_mut().own();
         live.frames.bring(c.names);
     }
     // All blocks fit before one is copied. For a cell with a limit they are
     // set aside.
     if !live.frames.shares_files() && *at == Leaving::default() {
-        let blocks = live.fs.blocks_to_copy(templates);
+        let blocks = live.fs.sole().blocks_to_copy(templates);
         let holds = match is_limited(live) {
             true => 0,
             false => live.frames.copied() + blocks,
@@ -124,9 +128,9 @@ fn own_changed(
             return Owned::NoMemory;
         }
     }
-    while let Some(next) = live.fs.next_shared(at, templates) {
+    while let Some(next) = live.fs.sole().next_shared(at, templates) {
         let own = match next {
-            Next::Record => changes::change(live, |l| l.fs.own_record(at)).is_ok(),
+            Next::Record => changes::change(live, |l| l.fs.sole_mut().own_record(at)).is_ok(),
             Next::Block(true) => own_block(live, at),
             Next::Block(false) => take_block(live, at),
             Next::More => true,
@@ -141,16 +145,16 @@ fn own_changed(
     // What it left to templates, or is public. An end that promotes it may
     // come while this CPU holds memory.
     let bits = memory::beside(|| {
-        let bytes = live.fs.held_cost(base);
+        let bytes = live.fs.sole().held_cost(base);
         let (_aside, counted) = changes::hold_live(&live.frames, bytes, changes::hold_own)?;
-        let bits = live.fs.inherit_held(base);
+        let bits = live.fs.sole_mut().inherit_held(base);
         live.frames.credit(counted);
         Some(bits)
     });
     let Some(bits) = bits else {
         return Owned::NoMemory;
     };
-    let names = live.fs.count_inherited(at);
+    let names = live.fs.sole_mut().count_inherited(at);
     live.frames.bring(names + bits);
     Owned::All
 }
@@ -169,7 +173,7 @@ fn take_block(live: &mut Live, at: &Leaving) -> bool {
     if !image::cell_may_hold(BLOCK as u64, holds) {
         return false;
     }
-    live.fs.own_block(at);
+    live.fs.sole_mut().own_block(at);
     live.frames.bring(rhizo_fs::BLOCK_COST);
     true
 }
@@ -188,7 +192,7 @@ fn own_block(live: &mut Live, at: &Leaving) -> bool {
             return false;
         }
         live.frames.set_copied(holds);
-        live.fs.own_block(at);
+        live.fs.sole_mut().own_block(at);
         return true;
     }
     let aside = loop {
@@ -199,7 +203,7 @@ fn own_block(live: &mut Live, at: &Leaving) -> bool {
             Err(false) => return false,
         }
     };
-    let made = live.fs.own_block(at);
+    let made = live.fs.sole_mut().own_block(at);
     match aside {
         true => live.frames.end_file_copy(made),
         false if !made => live.frames.credit(BLOCK as u64),
