@@ -1,7 +1,15 @@
 // What the page knows, and what it does with the server. The components show
 // it and call it; they keep nothing of a conversation themselves.
 
-import { type Event, Outside, Refused, type Said, type Server, type Task } from "./server.ts";
+import {
+  type Event,
+  type More,
+  Outside,
+  Refused,
+  type Said,
+  type Server,
+  type Task,
+} from "./server.ts";
 import { Talk } from "./talk.ts";
 
 /** How the page stands with its server. */
@@ -13,7 +21,17 @@ export type Mode = "comfortable" | "compact";
 export type Mine = { key: number; text: string; n?: number; failed?: string };
 
 /** What is kept of a task here. */
-type Open = { talk: Talk; asked: "no" | "now" | "yes"; mine: Mine[]; draft: string };
+type Open = {
+  talk: Talk;
+  asked: "no" | "now" | "yes";
+  /** What was heard since it was asked for. */
+  meanwhile: Change[];
+  mine: Mine[];
+  draft: string;
+};
+
+/** What happens in a conversation. */
+type Change = { said: Said } | { more: More };
 
 /** The task that is not one yet: an empty box. */
 export const NEW = 0;
@@ -87,7 +105,7 @@ export class Store {
   open(id: number): Open {
     let open = this.opens.get(id);
     if (!open) {
-      open = { talk: new Talk(), asked: "no", mine: [], draft: "" };
+      open = { talk: new Talk(), asked: "no", meanwhile: [], mine: [], draft: "" };
       this.opens.set(id, open);
     }
     return open;
@@ -155,7 +173,7 @@ export class Store {
       const there = new Set(event.tasks.map((t) => t.id));
       for (const id of this.opens.keys()) if (id > NEW && !there.has(id)) this.gone(id);
       // Something may have been said in between.
-      for (const open of this.opens.values()) open.asked = "no";
+      for (const open of this.opens.values()) Object.assign(open, { asked: "no", meanwhile: [] });
       if (this.current === NEW && !this.fresh) this.current = event.tasks[0]?.id ?? NEW;
       void this.ask(this.current);
     } else if ("task" in event) {
@@ -166,7 +184,7 @@ export class Store {
     } else if ("gone" in event) {
       this.gone(event.gone);
     } else {
-      this.hear(event.said);
+      this.hear("said" in event ? event.said.task : event.more.task, event);
     }
     this.look();
     this.heard();
@@ -182,11 +200,13 @@ export class Store {
     void this.ask(this.current);
   }
 
-  private hear(line: Said) {
-    const open = this.open(line.task);
+  private hear(task: number, change: Change) {
+    const open = this.open(task);
     // The server keeps it until it is asked for.
     if (open.asked === "no") return;
-    open.talk.add(line);
+    if (open.asked === "now") open.meanwhile.push(change);
+    if ("said" in change) open.talk.add(change.said);
+    else open.talk.grow(change.more);
     open.mine = open.mine.filter((m) => m.n === undefined || !open.talk.has(m.n));
   }
 
@@ -195,17 +215,21 @@ export class Store {
     const open = this.open(id);
     if (id <= NEW || open.asked !== "no") return;
     open.asked = "now";
+    const meanwhile: Change[] = [];
+    open.meanwhile = meanwhile;
     await this.server.task(id).then(
       (said) => {
-        // What came meanwhile goes on from it; what is older may have a gap.
-        const since = open.talk.lines().filter((l) => l.n > (said.at(-1)?.n ?? 0));
+        // It was asked for again: this may have a gap before what came since.
+        if (open.meanwhile !== meanwhile) return;
+        open.asked = "yes";
+        open.meanwhile = [];
         open.talk = new Talk();
-        for (const line of [...said, ...since]) this.hear(line);
-        if (open.asked === "now") open.asked = "yes";
+        for (const line of said) this.hear(id, { said: line });
+        for (const change of meanwhile) this.hear(id, change);
         this.changed();
       },
       () => {
-        if (open.asked === "now") open.asked = "no";
+        if (open.meanwhile === meanwhile) open.asked = "no";
         setTimeout(() => this.current === id && void this.ask(id), RETRY);
       },
     );

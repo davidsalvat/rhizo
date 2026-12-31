@@ -1,7 +1,7 @@
 // A task's conversation as the page shows it, from the lines the server
 // sends.
 
-import type { Said } from "./server.ts";
+import type { More, Said } from "./server.ts";
 
 /** Most of what was said in a task that the page keeps: less than the server
  * (1 MiB), as a browser takes long to draw so much again at each line. */
@@ -31,10 +31,19 @@ export class Talk {
       this.instead.set(line.was, line.n);
       this.drop(line.was);
     }
+    // A line only grows: the longer is the later.
+    if (line.text.length < (this.said.get(line.n)?.text.length ?? 0)) return;
     this.drop(line.n);
     this.said.set(line.n, line);
     this.size += size(line);
     if (this.size > MOST) this.shrink();
+  }
+
+  /** Takes what goes on a line, or what is not here of it. */
+  grow({ n, at, text }: More): void {
+    const line = this.said.get(n);
+    if (!line || at > line.text.length) return;
+    this.add({ ...line, text: line.text + text.slice(line.text.length - at) });
   }
 
   private drop(n: number) {
@@ -44,12 +53,15 @@ export class Talk {
     this.said.delete(n);
   }
 
-  /** Drops the first lines, more than needed: not for each line again. */
+  /** Drops the first lines, more than needed: not for each line again. What
+   * was thought goes before what was said. */
   private shrink() {
-    this.cut = true;
-    for (const { n } of this.lines()) {
+    const lines = this.lines();
+    const thought = (l: Said) => l.kind === "thought";
+    for (const line of [...lines.filter(thought), ...lines.filter((l) => !thought(l))]) {
       if (this.size <= (MOST / 4) * 3) return;
-      this.drop(n);
+      this.drop(line.n);
+      this.cut ||= !thought(line);
     }
   }
 
@@ -83,6 +95,8 @@ export function blocks(lines: Said[]): Block[] {
     }
     // It waits for the end of an answer, wherever it was written.
     if (line.kind === "waiting") continue;
+    // Not shown yet: `stream-answers`, 1.4.
+    if (line.kind === "thought") continue;
     if (!answer) {
       answer = { n: line.n, steps: [], text: [] };
       all.push({ answer });

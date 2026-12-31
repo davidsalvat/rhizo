@@ -3,8 +3,8 @@
 //! It is told what the kernel says and what is asked, and says which message
 //! to give to which cell: it speaks to nobody itself.
 
-use crate::chat::session::{Event, Heard};
-use crate::{describe, shown_lines};
+use crate::chat::session::{Event, Heard, MAX_LINE};
+use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -21,6 +21,8 @@ const MAX_SAID: usize = 64 << 20;
 const MAX_CHANGES: usize = 4 << 20;
 /// What a line kept takes besides its text.
 const LINE: usize = 64;
+/// The kind of a line of what a model thought before its answer.
+const THOUGHT: &str = "thought";
 
 /// A message for a task's cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +87,36 @@ impl Part {
     }
 }
 
+/// A line of what was said.
+struct Line {
+    n: u64,
+    kind: &'static str,
+    text: String,
+    /// What the browsers get besides.
+    more: Value,
+}
+
+impl Line {
+    /// The line as the browsers get it.
+    fn told(&self, task: u32) -> Value {
+        let mut line = message(task, self.n, self.kind, &self.text);
+        if let (Value::Object(line), Value::Object(more)) = (&mut line, &self.more) {
+            line.extend(more.clone());
+        }
+        line
+    }
+}
+
+/// The line that a cell is printing.
+#[derive(Clone, Copy)]
+struct Going {
+    n: u64,
+    kind: &'static str,
+    len: usize,
+    /// Its length as browsers count it, in UTF-16.
+    units: usize,
+}
+
 struct Task {
     id: u32,
     name: String,
@@ -101,9 +133,13 @@ struct Task {
     ended: bool,
     heard: Heard,
     part: Part,
-    /// What was said, each line as the browsers get it, by number.
-    said: VecDeque<(u64, String)>,
-    /// What `said` takes.
+    going: Option<Going>,
+    /// The last line was a thought.
+    thinking: bool,
+    /// What was said, and apart from it what was thought, by number.
+    said: VecDeque<Line>,
+    thoughts: VecDeque<Line>,
+    /// What both take.
     size: usize,
     /// The first of `said` was dropped.
     cut: bool,
@@ -193,7 +229,10 @@ impl Tasks {
             ended: false,
             heard: Heard::default(),
             part: Part::default(),
+            going: None,
+            thinking: false,
             said: VecDeque::new(),
+            thoughts: VecDeque::new(),
             size: 0,
             cut: false,
             answer: 0,
@@ -328,11 +367,9 @@ impl Tasks {
         let mut free = false;
         while let Some(event) = self.at(id).heard.events.pop_front() {
             match event {
-                Event::Line { text, .. } => {
-                    if let Some((kind, text)) = self.at(id).part.of(&text) {
-                        self.add(id, kind, text, json!({}), now);
-                    }
-                }
+                Event::Said {
+                    thought, text, end, ..
+                } => self.printed(id, thought, &text, end, now),
                 // Any cell can print this line again: it says nothing then.
                 Event::Ready { .. } => {
                     free |= std::mem::take(&mut self.at(id).starting);
@@ -354,6 +391,76 @@ impl Tasks {
             true => self.next(id, now),
             false => None,
         }
+    }
+
+    /// The cell of task `id` printed `text`, which goes on its line if that
+    /// did not end.
+    fn printed(&mut self, id: u32, thought: bool, text: &str, end: bool, now: Instant) {
+        let task = self.at(id);
+        let (kind, text) = match (&task.going, thought) {
+            (Some(going), _) => (going.kind, text),
+            (None, true) => {
+                task.part = Part::Text;
+                (THOUGHT, text)
+            }
+            (None, false) => match task.part.of(text) {
+                Some(is) => is,
+                None => return,
+            },
+        };
+        let text = shown(text.as_bytes());
+        let mut rest = &text[..];
+        loop {
+            let going = self.at(id).going;
+            let room = MAX_LINE - going.map_or(0, |g| g.len);
+            let (fits, later) = rest.split_at(rest.floor_char_boundary(room));
+            match going {
+                Some(going) => self.grow(id, going, fits, now),
+                None => {
+                    let n = self.add(id, kind, fits, json!({}), now);
+                    self.at(id).going = Some(Going {
+                        n,
+                        kind,
+                        len: fits.len(),
+                        units: fits.encode_utf16().count(),
+                    });
+                }
+            }
+            if end || !later.is_empty() {
+                self.at(id).going = None;
+            }
+            if later.is_empty() {
+                return;
+            }
+            rest = later;
+        }
+    }
+
+    /// `text` goes on line `going` of task `id`.
+    fn grow(&mut self, id: u32, going: Going, text: &str, now: Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let Going { n, kind, .. } = going;
+        self.change(&json!({ "more": { "task": id, "n": n, "at": going.units, "text": text } }));
+        let task = self.at(id);
+        task.going = Some(Going {
+            len: going.len + text.len(),
+            units: going.units + text.encode_utf16().count(),
+            ..going
+        });
+        let lines = match kind {
+            THOUGHT => &mut task.thoughts,
+            _ => &mut task.said,
+        };
+        // It may have been dropped already.
+        let Some(line) = lines.iter_mut().rfind(|l| l.n == n) else {
+            return;
+        };
+        line.text += text;
+        task.size += text.len();
+        self.size += text.len();
+        self.fit(id, now);
     }
 
     /// The agent of task `id` is no more: what waited comes back. If it never
@@ -393,38 +500,66 @@ impl Tasks {
 
     /// Adds a line to what was said in task `id`, dropping the oldest where
     /// there is no room; its number.
-    fn add(&mut self, id: u32, kind: &str, text: &str, more: Value, now: Instant) -> u64 {
+    fn add(
+        &mut self,
+        id: u32,
+        kind: &'static str,
+        text: &str,
+        mut more: Value,
+        now: Instant,
+    ) -> u64 {
         self.last += 1;
         let n = self.last;
-        let mut line = message(id, n, kind, text);
-        if let (Value::Object(line), Value::Object(more)) = (&mut line, more) {
-            line.extend(more);
-        }
-        let text = line.to_string();
-        self.change(&json!({ "said": line }));
-        let size = text.len() + LINE;
-        self.size += size;
         let task = self.at(id);
+        // When its thinking began, and when it was over.
+        let thinking = std::mem::replace(&mut task.thinking, kind == THOUGHT);
+        if let (true, Some(since)) = (thinking != task.thinking, task.busy) {
+            more["at_ms"] = (now.duration_since(since).as_millis() as u64).into();
+        }
+        let text = shown_lines(text.as_bytes());
+        let size = text.len() + LINE;
+        let line = Line {
+            n,
+            kind,
+            text,
+            more,
+        };
+        let told = line.told(id);
         task.size += size;
-        task.said.push_back((n, text));
+        match kind {
+            THOUGHT => task.thoughts.push_back(line),
+            _ => task.said.push_back(line),
+        }
+        self.size += size;
+        self.change(&json!({ "said": told }));
+        self.fit(id, now);
+        n
+    }
+
+    /// Drops the oldest until task `id`, and all of them, have their room.
+    fn fit(&mut self, id: u32, now: Instant) {
         while self.at(id).size > MAX_TASK {
             self.drop_first(id, now);
         }
         while self.size > MAX_SAID {
-            let first = |t: &&Task| t.said.front().map_or(u64::MAX, |(n, _)| *n);
+            let front = |lines: &VecDeque<Line>| lines.front().map_or(u64::MAX, |l| l.n);
+            let first = |t: &&Task| front(&t.said).min(front(&t.thoughts));
             let Some(oldest) = self.tasks.iter().min_by_key(first).map(|t| t.id) else {
                 break;
             };
             self.drop_first(oldest, now);
         }
-        n
     }
 
+    /// Drops the oldest thought of task `id`, or without one the first thing
+    /// said.
     fn drop_first(&mut self, id: u32, now: Instant) {
         let task = self.at(id);
-        let size = task.said.pop_front().map_or(0, |(_, t)| t.len() + LINE);
+        let thought = task.thoughts.pop_front();
+        let first = thought.is_none() && !std::mem::replace(&mut task.cut, true);
+        let line = thought.or_else(|| task.said.pop_front());
+        let size = line.map_or(0, |l| l.text.len() + LINE);
         task.size -= size;
-        let first = !std::mem::replace(&mut task.cut, true);
         self.size -= size;
         if first {
             self.tell(id, now);
@@ -454,7 +589,9 @@ impl Tasks {
     pub fn conversation(&self, id: u32) -> Option<String> {
         let task = self.tasks.iter().find(|t| t.id == id)?;
         let waiting = |(n, text): &(u64, String)| message(id, *n, "waiting", text).to_string();
-        let said = task.said.iter().map(|(_, line)| line.clone());
+        let mut said: Vec<&Line> = task.said.iter().chain(&task.thoughts).collect();
+        said.sort_by_key(|line| line.n);
+        let said = said.into_iter().map(|line| line.told(id).to_string());
         let all: Vec<String> = said.chain(task.waiting.iter().map(waiting)).collect();
         Some(format!("{{\"said\":[{}]}}", all.join(",")))
     }
@@ -758,6 +895,133 @@ mod tests {
         );
     }
 
+    /// Makes `lines` go on with the changes after `seen`, as a browser does.
+    fn follow(tasks: &Tasks, seen: u64, lines: &mut Vec<Value>) {
+        for change in tasks.changes(seen).unwrap().lines() {
+            let change: Value = serde_json::from_str(change).unwrap();
+            if change["said"].is_object() {
+                lines.push(change["said"].clone());
+            }
+            let more = &change["more"];
+            if more.is_object() {
+                let line = lines.iter_mut().find(|l| l["n"] == more["n"]).unwrap();
+                let text = line["text"].as_str().unwrap();
+                assert_eq!(more["at"], text.encode_utf16().count());
+                line["text"] = (text.to_string() + more["text"].as_str().unwrap()).into();
+            }
+        }
+    }
+
+    const THINKS: &str = "\x1ethink The \u{1f331} grows.\n\x1ethink \n\x1ethink  So.\n";
+
+    /// Spec `streamed-answers`, "Any cut": what a cell prints makes the same
+    /// conversation in pieces of any size, in the one a browser follows and in
+    /// the one it asks for.
+    #[test]
+    fn an_answer_in_pieces_is_the_same() {
+        let long = "ñ\x1b".repeat(9 << 10);
+        let printed = format!(
+            "{THINKS}Some \u{1f331}\x1b[2J text\r\n\n  indented\n{WRITES}{long}\n\
+             \x1ethink {long}\nlast\n{TURN}"
+        );
+        let said = |size: usize| {
+            let (mut tasks, id, now) = joined();
+            given(tasks.say(id, "hello", now).unwrap().1);
+            let mut followed = Vec::new();
+            for data in printed.as_bytes().chunks(size) {
+                let (seen, data) = (tasks.count(), data.to_vec());
+                tasks.hear(id, Message::Output { cell: 7, data }, now);
+                follow(&tasks, seen, &mut followed);
+            }
+            let whole: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
+            let whole = whole["said"].as_array().unwrap()[1..].to_vec();
+            assert_eq!(followed, whole, "in pieces of {size}");
+            whole
+        };
+        let whole = said(printed.len());
+        let first = |i: usize| (whole[i]["kind"].clone(), whole[i]["text"].clone());
+        assert_eq!(first(0), ("thought".into(), "The \u{1f331} grows.".into()));
+        assert_eq!(first(1), ("thought".into(), "".into()));
+        assert_eq!(
+            first(3),
+            ("text".into(), "Some \u{1f331}\\u{1b}[2J text".into())
+        );
+        for size in [1, 2, 3, 7, 1000] {
+            assert_eq!(said(size), whole);
+        }
+    }
+
+    /// The first words are told before the line ends, with when the thinking
+    /// began and ended.
+    #[test]
+    fn words_are_told_as_they_come() {
+        let (mut tasks, id, start) = joined();
+        given(tasks.say(id, "hello", start).unwrap().1);
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, printed, told) in [
+            (
+                1000,
+                "\x1ethink Let",
+                json!({"said": {"task": 1, "n": 3, "kind": "thought",
+                "text": "Let", "at_ms": 1000}}),
+            ),
+            (
+                2000,
+                " me",
+                json!({"more": {"task": 1, "n": 3, "at": 3, "text": " me"}}),
+            ),
+            (
+                2500,
+                "\n\x1ethink see",
+                json!({"said": {"task": 1, "n": 4, "kind": "thought",
+                "text": "see"}}),
+            ),
+            (
+                3000,
+                "\nTwo",
+                json!({"said": {"task": 1, "n": 5, "kind": "text", "text": "Two",
+                "at_ms": 3000}}),
+            ),
+            (
+                3100,
+                " words",
+                json!({"more": {"task": 1, "n": 5, "at": 3, "text": " words"}}),
+            ),
+        ] {
+            let seen = tasks.count();
+            tasks.hear(id, output(7, printed), at(ms));
+            let change: Value = serde_json::from_str(&tasks.changes(seen).unwrap()).unwrap();
+            assert_eq!(change, told);
+        }
+    }
+
+    /// Spec `streamed-answers`, "Much thinking": it pushes out what was
+    /// thought before, and nothing that was said.
+    #[test]
+    fn thinking_pushes_out_nothing_that_was_said() {
+        let (mut tasks, id, now) = joined();
+        tasks.hear(id, output(7, "said\n"), now);
+        for _ in 0..40 {
+            // Without an end, as well.
+            tasks.hear(
+                id,
+                output(7, &format!("\x1ethink {}", "x".repeat(50_000))),
+                now,
+            );
+            tasks.hear(id, output(7, &"y".repeat(50_000)), now);
+            tasks.hear(id, output(7, "\n"), now);
+            assert!(tasks.at(id).size <= MAX_TASK);
+        }
+        let shown = shown(&tasks, id);
+        assert_eq!(shown[0], ("text".into(), "said".into()));
+        assert!(shown.len() > 10 && !tasks.at(id).cut);
+        let held = |l: &VecDeque<Line>| l.iter().map(|l| l.text.len() + LINE).sum::<usize>();
+        let all = tasks.size;
+        let task = tasks.at(id);
+        assert_eq!(task.size, held(&task.said) + held(&task.thoughts));
+        assert_eq!(all, task.size);
+    }
+
     /// The oldest lines go first, of the task and of all, and the page is
     /// told.
     #[test]
@@ -907,7 +1171,9 @@ mod tests {
                       after one try.\nI put the order in a queue instead.\n";
         r.prints(1500, 1, 7, answer);
         r.prints(0, 1, 7, TURN);
-        r.prints(2000, 1, 7, &format!("Ten of ten pass.\n{TURN}"));
+        r.prints(2000, 1, 7, "Ten");
+        r.prints(20, 1, 7, " of ten");
+        r.prints(20, 1, 7, &format!(" pass.\n{TURN}"));
         r.does(500, |t, now| {
             let give = t.say(1, "Write it down for the team.", now).unwrap().1;
             t.refused(&given(give), "not running: the cell is suspended", now);

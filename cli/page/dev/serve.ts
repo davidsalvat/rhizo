@@ -44,7 +44,11 @@ export class Pretend {
     if ("tasks" in event) this.tasks = new Map(event.tasks.map((t) => [t.id, t]));
     else if ("gone" in event) this.tasks.delete(event.gone);
     else if ("task" in event) this.tasks.set(event.task.id, event.task);
-    else {
+    else if ("more" in event) {
+      const { n, at, text } = event.more;
+      const grown = (s: Said) => ({ ...s, text: s.text.slice(0, at) + text });
+      this.said = this.said.map((s) => (s.n === n ? grown(s) : s));
+    } else {
       const { said } = event;
       this.n = Math.max(this.n, said.n);
       this.said = [...this.said.filter((s) => s.n !== said.was), said];
@@ -81,7 +85,14 @@ export class Pretend {
     this.says(task, "you", text, { was });
     this.stands(task, { state: "working", busy_ms: 0 });
     await Bun.sleep(this.slow);
-    this.says(task, "text", "This is a pretend answer: there is no agent.");
+    const [first, ...words] = "This is a pretend answer: there is no agent.".split(/(?= )/);
+    let at = first!.length;
+    const n = this.says(task, "text", first!);
+    for (const word of words) {
+      await Bun.sleep(this.slow / 20);
+      this.tell({ more: { task, n, at, text: word } });
+      at += word.length;
+    }
     await Bun.sleep(this.slow);
     const [agent_ns, model_ns] = [2.02e9, 2e9];
     const answer = this.says(task, "turn", "", { total_ns: 2.05e9, model_ns, agent_ns });
