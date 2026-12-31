@@ -149,7 +149,7 @@ fn a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host() {
         (json!({"program": "python", "memory": "lots"}), "`memory`"),
         (
             json!({"program": "python", "network": "a.example"}),
-            "`network`",
+            "PROTO:CIDR:PORTS",
         ),
         (json!({"program": "a\nb"}), "no program"),
     ] {
