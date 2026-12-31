@@ -758,7 +758,7 @@ mod tests {
             assert_eq!(all(&vm), all(&whole), "request {left} refused");
             vm.whole(agent);
         }
-        let mut vm = whole.clone();
+        let mut vm = whole;
         vm.left = Some(9);
         assert!(fork(&mut vm, agent, 2).is_ok(), "it takes 9 requests");
     }
