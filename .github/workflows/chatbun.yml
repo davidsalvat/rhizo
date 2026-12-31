@@ -18,7 +18,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: |
-          cp -R probe/tools "$RUNNER_TEMP/tools"; read -r c e < probe/chatbun
+          cp -R probe/tools "$RUNNER_TEMP/tools"; cp probe/opt "$RUNNER_TEMP/opt"; read -r c e < probe/chatbun
           git config user.name probe; git config user.email probe@localhost
           git checkout --quiet "$c"; git merge-base --is-ancestor "$e" HEAD || git merge --quiet --no-edit "$e"
           git log --oneline -3
@@ -27,7 +27,7 @@ jobs:
           qemu: qemu-system-x86
       - run: |
           sudo chmod 666 /dev/kvm; grep -m1 "model name" /proc/cpuinfo > host.txt
-          cargo build -p rhizo-cli
+          cargo build -p rhizo-cli $(for c in $(cat $RUNNER_TEMP/opt); do echo "--config profile.dev.package.$c.opt-level=3"; done)
           bash "$RUNNER_TEMP/tools/go.sh" "$PWD/target/debug/rhizo" 2>&1 | tee times.txt
       - uses: actions/upload-artifact@v4
         if: always()
