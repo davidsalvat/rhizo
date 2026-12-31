@@ -912,17 +912,20 @@ impl Approved {
         self.model.is_some()
     }
 
-    /// Makes it, once: its number.
-    pub fn make(&self, dir: &Dir) -> Result<u32, String> {
+    /// Makes it, once: its number, and an agent's path at the model gate with
+    /// the name of its model.
+    pub fn make(&self, dir: &Dir) -> Result<(u32, Option<(String, String)>), String> {
         let mut run = self.run.clone();
+        let mut way = None;
         if let Some(model) = &self.model {
             let client = Client::connect(dir)?;
-            let way = gate::open(&client, &model.server, &model.name)?;
-            run.args = vec![way.url, model.name.clone(), "no-tools".into()];
+            let gate = gate::open(&client, &model.server, &model.name)?;
+            run.args = vec![gate.url, model.name.clone(), "no-tools".into()];
+            way = Some((gate.path, model.name.clone()));
         }
         let cell = crate::cmd_run(dir, &run)?;
         unused::note(dir, cell, self.times)?;
-        Ok(cell)
+        Ok((cell, way))
     }
 }
 

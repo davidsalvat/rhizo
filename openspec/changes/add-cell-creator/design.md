@@ -48,7 +48,7 @@ ends = "24h"
 
 [model]
 name = "qwen2.5:7b"
-tokens = 200000
+server = "http://127.0.0.1:11434"
 
 [[file]]
 from = "/home/me/sales.csv"
@@ -74,7 +74,13 @@ version = "1.0.0"
 - **Bounds**: 16 KiB, 4 skills, 32 files. The files go to the kernel in the
   request that makes the cell, which has 1 MiB, so they hold 960 KiB together
   until larger ones can be written in parts (2.2).
-- **A key comes with what does it.** `[model]` is refused until 2.1, so no sheet says something that nothing holds.
+- **A key comes with what does it**, so no sheet says something that nothing holds.
+  A limit of tokens (`tokens`) is refused until the model gate counts them.
+- **As built (2.3): `[model]` makes the cell an agent to talk to**, the static one of
+  `rhizo chat --tools none`, with 32 MiB if `memory` is left out. It reaches its
+  model through the gate and nothing else. It has no tools yet, so `program`,
+  `image`, `args`, `network` and `[[file]]` are refused beside it, as they would do
+  nothing. The example above shows every key, not a sheet that is taken.
 
 `children` over 0 needs the `spawn` right, which no request of the host gives to
 a cell it starts. Until then a sheet that asks for children is refused, saying so.
@@ -145,7 +151,10 @@ skills = ["csv", "report"]
 What is left out is a sheet's own default for each, and 512 MiB, 1 CPU, 24 hours
 of CPU, 4 cells, no network, program, image or skill for all. The names of images and
 skills become digests before the owner sees the rules, so another version of one is
-outside them. A line for the model comes with `[model]` (2.1).
+outside them. A model is listed with its server, as
+`models = ["qwen2.5:7b http://127.0.0.1:11434"]`. One whose server is not on this
+computer is always asked, since what is said to it leaves. A group that starts with
+no model gets none later: what its cells reach is a total, as its network.
 
 A resolved sheet is **within** the rules when each of its lines is. Then the cell
 is made, with a record in the audit log. If not, there is a card with only the
@@ -220,8 +229,7 @@ one falls back to when the model does not manage.
 
 The agent of `rhizo chat` with one tool, `propose(sheet)`. No other tool, no files,
 no network but its model. It gets the list of programs and images by name, and
-later of models and skills: both are for a cell with a model (`[model]`), which a
-sheet does not have yet. It never gives a digest: `rhizo` resolves names.
+later of models and skills, for the agents that a sheet can have (`[model]`). It never gives a digest: `rhizo` resolves names.
 
 The tool is a line that its cell prints, `\x1epropose` and the sheet in JSON, and
 the line that `rhizo` writes back. `rhizo` looks up a name of its only in the lists
@@ -268,8 +276,8 @@ nothing new is made. **Considered: the gate**, which is always there. It reads w
 cells send and holds keys; making cells must not be in the same process.
 
 **The summary** of a group since its start: cells made and ended, the answers to
-its cards, and the memory and CPU time of the cells there now; tokens come with
-`[model]`, and checks passed and failed with 5.1. From the audit log and `stats`,
+its cards, and the memory and CPU time of the cells there now; tokens come once the
+model gate counts them, and checks passed and failed with 5.1. From the audit log and `stats`,
 not from what an agent says. What cells that ended used is in neither, so the
 summary says that its figures are of those there.
 

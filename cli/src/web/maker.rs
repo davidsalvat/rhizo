@@ -236,16 +236,15 @@ pub fn proposal(dir: &Dir, python: bool, written: &str) -> (Value, Option<String
     (sheet, why)
 }
 
-/// What the form offers; `agent` is the server and the name of the model that
-/// new tasks have.
-pub fn choices(dir: &Dir, agent: Option<(&str, &str)>) -> Value {
+/// What the form offers, `models` among it.
+fn choices(dir: &Dir, models: &[Value]) -> Value {
     let skills = Skill::all()
         .map(|s| json!({ "name": s.name, "description": s.description, "asks": s.asks() }));
     json!({
         "images": image::pulled(dir),
         "skills": skills.collect::<Vec<_>>(),
         "groups": group::names(dir),
-        "models": agent.iter().map(|(at, name)| json!({ "name": name, "server": at })).collect::<Vec<_>>(),
+        "models": models,
     })
 }
 
@@ -280,12 +279,16 @@ pub fn card(dir: &Dir, asked: &Value) -> Result<Value, String> {
 
 impl Work {
     pub(super) fn choices(&self) -> Value {
-        // One way to write a server, which rules compare.
         let agent = self.agent.as_ref();
-        choices(
-            &self.dir,
-            agent.map(|(llm, model, _)| (llm.trim_end_matches('/'), &model[..])),
-        )
+        // A sheet has no way to say a path of its server's.
+        let agent = agent.filter(|(models, _)| models.server.path("").is_empty());
+        let models = agent.map(|(models, _)| {
+            // One way to write a server, which rules compare.
+            let server = format!("http://{}", models.server.address());
+            let one = |name| json!({ "name": name, "server": server });
+            models.names().into_iter().map(one).collect::<Vec<_>>()
+        });
+        choices(&self.dir, &models.unwrap_or_default())
     }
 
     /// A task for what `text` says: its agent asks and proposes, and makes
@@ -436,10 +439,13 @@ impl Work {
             .board
             .with(|t| t.make(&name, approved.talks(), Instant::now()))?;
         self.listen(id, move |work, client| {
-            let cell = approved.make(&work.dir)?;
-            let there = (work.board).with(|t| match approved.talks() {
-                true => t.started(id, cell, true, Instant::now()),
-                false => t.is_made(id, cell, Instant::now()),
+            let (cell, way) = approved.make(&work.dir)?;
+            let there = (work.board).with(|t| match way {
+                Some((path, model)) => {
+                    t.model(id, &model, Instant::now());
+                    t.started(id, cell, &path, true, Instant::now())
+                }
+                None => t.is_made(id, cell, Instant::now()),
             });
             match there {
                 true => client.send(&Request::Output(cell)).map(drop),

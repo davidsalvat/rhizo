@@ -70,7 +70,7 @@ fn a_sheet_gives_what_it_says() {
 #[test]
 fn a_line_that_is_not_known_or_past_a_bound_is_refused() {
     assert_eq!(why("volume = \"x\""), "line 4: `volume` is not known");
-    assert_eq!(why("[model]"), "line 4: `[model]` is not known");
+    assert_eq!(why("[models]"), "line 4: `[models]` is not known");
     assert!(why("children = 1").contains("cannot have children yet"));
     assert!(Sheet::parse(&format!("{LEAST}children = 0")).is_ok());
     assert_eq!(

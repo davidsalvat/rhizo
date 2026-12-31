@@ -319,7 +319,11 @@ impl Tasks {
     /// an error while one of the first is answering.
     pub fn users(&self, model: &str) -> Result<Vec<Value>, String> {
         let mut users = Vec::new();
-        for task in self.tasks.iter().filter(|t| !t.ended && !t.made) {
+        for task in self
+            .tasks
+            .iter()
+            .filter(|t| !t.ended && (!t.made || t.talks))
+        {
             let known = task.model.as_deref();
             // How Ollama lists a name without a tag.
             let is = |m: &str| m == model || model.strip_suffix(":latest") == Some(m);

@@ -169,8 +169,8 @@ fn main() -> ExitCode {
                 check,
             } => match sheet::approved(&dir, &file, group.as_deref(), code.as_deref(), check)? {
                 Some(cell) => {
-                    let id = cell.make(&dir)?;
-                    if cell.talks() {
+                    let (id, way) = cell.make(&dir)?;
+                    if way.is_some() {
                         println!("talk to it: `rhizo chat {id}`");
                     }
                     Ok(())

@@ -8,7 +8,7 @@ import type { Store } from "./store.ts";
 /** How long the form rests before its card is asked for, in milliseconds. */
 export const REST = 300;
 
-const NONE: Choices = { images: [], skills: [], groups: [] };
+const NONE: Choices = { images: [], skills: [], groups: [], models: [] };
 
 /** What is left out, as the server has it. */
 const LIMITS = [
@@ -183,7 +183,7 @@ export function Maker({ store }: { store: Store }) {
   useEffect(() => {
     setCard(undefined);
     setWhy("");
-    if (!sheet.program && !sheet.image) return;
+    if (!sheet.program && !sheet.image && !sheet.model) return;
     let over = false;
     const timer = setTimeout(() => {
       store.server.card(clean(sheet), group).then(
@@ -239,29 +239,55 @@ export function Maker({ store }: { store: Store }) {
         }}
       >
         <div className="space-y-4 compact:space-y-3">
-          <Field name="Program" note="One that Rhizo brings, such as python.">
-            {text("program", { disabled: sheet.image !== "", placeholder: "python" })}
-          </Field>
-          <Field name="Or image" note="Pulled with `rhizo image pull`, or the path of a file.">
-            {text("image", {
-              disabled: sheet.program !== "",
-              placeholder: "oven/bun:1.5.0-distroless",
-              list: "images",
-            })}
-            <datalist id="images">
-              {choices.images.map((name) => (
-                <option key={name} value={name} />
-              ))}
-            </datalist>
-          </Field>
-          <Field name="Arguments" note="One in each line.">
-            <textarea
-              className={`${FIELD} field-sizing-content max-h-60 min-h-16 font-mono text-sm`}
-              value={sheet.args.join("\n")}
-              spellCheck={false}
-              onChange={(e) => set({ args: e.target.value ? e.target.value.split("\n") : [] })}
-            />
-          </Field>
+          {choices.models.length > 0 && (
+            <Field
+              name="An agent to talk to"
+              note="It has a model and skills. It has no tools yet: it can only talk."
+            >
+              <select
+                className={FIELD}
+                value={sheet.model?.name ?? ""}
+                onChange={(e) => {
+                  const model = choices.models.find((m) => m.name === e.target.value);
+                  // What an agent has no use for would be refused.
+                  const none = { program: "", image: "", args: [], network: "", files: [] };
+                  set(model ? { ...none, model } : { model });
+                }}
+              >
+                <option value="">no: a program</option>
+                {choices.models.map(({ name }) => (
+                  <option key={name}>{name}</option>
+                ))}
+              </select>
+            </Field>
+          )}
+          {!sheet.model && (
+            <>
+              <Field name="Program" note="One that Rhizo brings, such as python.">
+                {text("program", { disabled: sheet.image !== "", placeholder: "python" })}
+              </Field>
+              <Field name="Or image" note="Pulled with `rhizo image pull`, or the path of a file.">
+                {text("image", {
+                  disabled: sheet.program !== "",
+                  placeholder: "oven/bun:1.5.0-distroless",
+                  list: "images",
+                })}
+                <datalist id="images">
+                  {choices.images.map((name) => (
+                    <option key={name} value={name} />
+                  ))}
+                </datalist>
+              </Field>
+              <Field name="Arguments" note="One in each line.">
+                <textarea
+                  className={`${FIELD} field-sizing-content max-h-60 min-h-16 font-mono text-sm`}
+                  value={sheet.args.join("\n")}
+                  spellCheck={false}
+                  onChange={(e) => set({ args: e.target.value ? e.target.value.split("\n") : [] })}
+                />
+              </Field>
+            </>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <Field name="Name">{text("name")}</Field>
             <Field name="What it is for">{text("purpose")}</Field>
@@ -270,48 +296,54 @@ export function Maker({ store }: { store: Store }) {
                 <input
                   className={FIELD}
                   value={sheet[key]}
-                  placeholder={least}
+                  placeholder={sheet.model && key === "memory" ? "32M" : least}
                   autoComplete="off"
                   onChange={(e) => set({ [key]: e.target.value })}
                 />
               </Field>
             ))}
           </div>
-          <Field name="Network" note="none, full, or addresses such as tcp:1.2.3.4:443.">
-            {text("network", { placeholder: "none" })}
-          </Field>
-          <fieldset>
-            <legend className="text-sm font-medium">Files of yours</legend>
-            {sheet.files.map((file, i) => {
-              const put = (change: object) =>
-                set({ files: sheet.files.map((f, at) => (at === i ? { ...f, ...change } : f)) });
-              return (
-                <div key={i} className="mb-1.5 flex gap-1.5">
-                  <input
-                    className={FIELD}
-                    value={file.from}
-                    aria-label={`File ${i + 1}, on this computer`}
-                    placeholder="/home/me/data.csv"
-                    onChange={(e) => put({ from: e.target.value })}
-                  />
-                  <input
-                    className={FIELD}
-                    value={file.at}
-                    aria-label={`File ${i + 1}, in the cell`}
-                    placeholder="/data.csv"
-                    onChange={(e) => put({ at: e.target.value })}
-                  />
-                </div>
-              );
-            })}
-            <button
-              type="button"
-              className="button"
-              onClick={() => set({ files: [...sheet.files, { from: "", at: "" }] })}
-            >
-              Add a copy of a file
-            </button>
-          </fieldset>
+          {!sheet.model && (
+            <>
+              <Field name="Network" note="none, full, or addresses such as tcp:1.2.3.4:443.">
+                {text("network", { placeholder: "none" })}
+              </Field>
+              <fieldset>
+                <legend className="text-sm font-medium">Files of yours</legend>
+                {sheet.files.map((file, i) => {
+                  const put = (change: object) =>
+                    set({
+                      files: sheet.files.map((f, at) => (at === i ? { ...f, ...change } : f)),
+                    });
+                  return (
+                    <div key={i} className="mb-1.5 flex gap-1.5">
+                      <input
+                        className={FIELD}
+                        value={file.from}
+                        aria-label={`File ${i + 1}, on this computer`}
+                        placeholder="/home/me/data.csv"
+                        onChange={(e) => put({ from: e.target.value })}
+                      />
+                      <input
+                        className={FIELD}
+                        value={file.at}
+                        aria-label={`File ${i + 1}, in the cell`}
+                        placeholder="/data.csv"
+                        onChange={(e) => put({ at: e.target.value })}
+                      />
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => set({ files: [...sheet.files, { from: "", at: "" }] })}
+                >
+                  Add a copy of a file
+                </button>
+              </fieldset>
+            </>
+          )}
           {choices.skills.length > 0 && (
             <fieldset>
               <legend className="text-sm font-medium">Skills</legend>
