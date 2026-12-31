@@ -113,8 +113,11 @@ pub struct Host {
     /// shapes the scheduler, kept here so that a tree change on round
     /// robin tests one field, no lock.
     pub(super) by_weight: bool,
-    /// Whether a root has an exclusive CPU set.
-    pub(super) with_sets: bool,
+    /// Whether the scheduler has the cells' shares: unless all that shapes
+    /// it is exclusive CPU sets.
+    pub(super) shares: bool,
+    /// The domains with an exclusive CPU set, the root that has it, and it.
+    pub(super) sets: Vec<(u32, u32, u64)>,
     /// When to compute again the shares an end found no memory for, and how
     /// long that is after the last try.
     pub(super) late: Option<(u64, u64)>,
@@ -130,6 +133,9 @@ pub struct Host {
     /// How often that was (in-kernel tests).
     #[cfg(feature = "ktest")]
     pub(super) learnt: u32,
+    /// How often it learnt the whole tree for any reason (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub(super) learnt_whole: u32,
     /// Cells that may enter before the scheduler's queues need more room:
     /// this many at least.
     pub(super) room_left: usize,
@@ -301,13 +307,16 @@ impl Host {
             looks_after: false,
             bundling: false,
             by_weight: false,
-            with_sets: false,
+            shares: false,
+            sets: Vec::new(),
             late: None,
             paid: 0,
             even_at: None,
             learnt_in: 0,
             #[cfg(feature = "ktest")]
             learnt: 0,
+            #[cfg(feature = "ktest")]
+            learnt_whole: 0,
             room_left: 0,
             until: None,
             tree: TreeCell::new(),

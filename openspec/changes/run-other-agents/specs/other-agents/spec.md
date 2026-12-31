@@ -23,16 +23,22 @@ record, argument or environment variable SHALL hold any part of it.
 
 #### Scenario: Looking for the token
 - **WHEN** a pretend program signs in and keeps a known token
-- **THEN** the token is in that task's volume and in no answer of the page, log, audit record, argument or environment variable
+- **THEN** the token is in that program's volume and in no answer of the page, log, audit record, argument or environment variable
 
-### Requirement: The sign-in stays with its task
-The program's own directory SHALL be on a volume that only its task holds. A
-copy, a template and a saved file SHALL NOT hold that volume's contents nor a
-grant on it. A save while a message is being answered SHALL be refused.
+### Requirement: One sign-in for the tasks of a program
+A program's sign-in SHALL be on one volume, which every task of that program
+holds and no other cell does. A task's conversation and settings SHALL be its
+own, and no other task SHALL read them. A template and a saved file SHALL NOT
+hold the volume's contents. A save while a message is being answered SHALL be
+refused.
+
+#### Scenario: Signed in once
+- **WHEN** a person signs in to a program once and then begins two tasks of it
+- **THEN** both answer without signing in, and neither reads the other's conversation or settings
 
 #### Scenario: Copy
 - **WHEN** a signed-in task is copied
-- **THEN** the copy has the task's files, cannot read the first one's sign-in or conversations, and says that it is not signed in
+- **THEN** the copy has the task's files and conversation, and answers without signing in again
 
 #### Scenario: Asleep and awake
 - **WHEN** a signed-in task sleeps, the VM restarts and the task is woken

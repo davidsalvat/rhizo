@@ -160,6 +160,10 @@ fn build_interpreter(tarball: &Path) -> Result<PathBuf> {
         return Ok(python);
     }
     check_sha256(tarball)?;
+    report::text(&format!(
+        "[xtask] building CPython {VERSION} from its source: some minutes, once (its log: {})",
+        dir.join("make.log").display()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut tar = Command::new("tar");

@@ -2055,6 +2055,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 ok(&["kill", &cell])?;
             }
         }
+        web::a_page_tries_ideas(rhizo, &state, &llm, &ok)
+            .map_err(|e| fail(&e, "several ideas at once"))?;
         web::a_page_makes_a_cell(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell made on the page"))?;
         sheets::written(&files, &llm, &ok, &rhizo_run)
