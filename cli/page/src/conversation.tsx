@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Unsent } from "./box.tsx";
+import { Formatted } from "./formatted.tsx";
 import type { Said, Task } from "./server.ts";
 import type { Store } from "./store.ts";
 import { type Answer, blocks, time } from "./talk.ts";
@@ -19,30 +20,46 @@ function Turn({ who, children }: { who: "You" | "Agent"; children: ReactNode }) 
   const mine = who === "You";
   return (
     <div
-      className={`mb-6 compact:mb-2 compact:flex compact:max-w-none compact:gap-2 compact:bg-bg compact:p-0 ${
+      className={`mb-6 compact:mb-2 compact:flex compact:max-w-none compact:gap-3 compact:rounded-md compact:px-2 compact:py-1 ${
         mine
-          ? "ml-auto w-fit max-w-[85%] rounded-lg bg-hover px-3.5 py-2 compact:ml-0 compact:w-auto"
+          ? "ml-auto w-fit max-w-[85%] rounded-lg bg-hover px-3.5 py-2 compact:ml-0 compact:w-auto compact:rounded-l-none compact:border-l-3 compact:border-accent compact:pl-[5px]"
           : ""
       }`}
     >
-      <span className="hidden w-11 shrink-0 text-xs/[1.6] text-muted compact:block">{who}</span>
+      <span
+        className={`hidden w-11 shrink-0 text-sm/[1.6] compact:block ${mine ? "font-semibold text-accent" : "text-muted"}`}
+      >
+        {who}
+      </span>
       <div className="min-w-0 flex-1">{children}</div>
     </div>
   );
 }
 
-function Text({ children }: { children: string }) {
-  return <p className="wrap-anywhere whitespace-pre-wrap">{children}</p>;
-}
-
 function You({ text, children }: { text: string; children?: ReactNode }) {
   return (
     <Turn who="You">
-      <div className="compact:font-semibold">
-        <Text>{text}</Text>
-      </div>
+      <p className="wrap-anywhere whitespace-pre-wrap">{text}</p>
       {children}
     </Turn>
+  );
+}
+
+/** Turns when what it folds is open. */
+function Fold() {
+  return (
+    <svg
+      className="size-3.5 transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m6 3.5 4.5 4.5L6 12.5" />
+    </svg>
   );
 }
 
@@ -53,15 +70,16 @@ function Steps({ answer }: { answer: Answer }) {
   const { total_ns: total = 0, model_ns: model = 0 } = end ?? {};
   const did = steps.length ? `${steps.length} ${steps.length === 1 ? "step" : "steps"}` : "";
   return (
-    <details className="mb-1 text-sm text-muted compact:mb-0 compact:text-xs">
-      <summary className="-mx-1 w-fit cursor-pointer px-1 hover:text-text">
+    <details className="group mb-2 text-sm text-muted compact:mb-1">
+      <summary className="-mx-1 flex w-fit cursor-pointer items-center gap-1 px-1 hover:text-text">
+        <Fold />
         {[end && `Worked ${time(total)}`, did].filter(Boolean).join(" · ")}
       </summary>
       {steps.map((step, i) => (
         // They are only added to.
         <pre
           key={i}
-          className="my-1 max-h-80 overflow-auto rounded bg-panel px-3 py-2 font-mono text-xs/[1.5] text-text"
+          className="my-1 max-h-80 overflow-auto rounded bg-panel px-3 py-2 font-mono text-[13px]/[1.5] text-text"
         >
           {[step.tool, ...step.args.map((l) => `  ${l}`), ...step.result].join("\n")}
         </pre>
@@ -83,7 +101,7 @@ function Live({ store, task, step }: { store: Store; task: Task; step: string })
     return () => clearInterval(timer);
   }, []);
   return (
-    <p className="flex items-center gap-2 text-sm text-muted compact:text-xs">
+    <p className="flex items-center gap-2 text-sm text-muted">
       <Mark is="working" />
       {step}
       <time className="tabular-nums">{Math.floor(store.busy(task.id) / 1000)} s</time>
@@ -104,6 +122,9 @@ function Shape() {
 
 export function Conversation({ store, task }: { store: Store; task: Task }) {
   const { talk, asked, mine } = store.open(task.id);
+  const view = useRef<HTMLDivElement>(null);
+  // What is sent is seen, wherever one was reading. An answer moves nobody.
+  useEffect(() => void view.current?.scrollTo(0, 0), [store.sent]);
   const lines = talk.lines();
   if (asked !== "yes" && !lines.length && !mine.length)
     return (
@@ -124,20 +145,20 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       return (
         <Turn key={block.answer.n} who="Agent">
           <Steps answer={block.answer} />
-          <Text>{block.answer.text.join("\n").trim()}</Text>
+          <Formatted text={block.answer.text.join("\n").trim()} />
         </Turn>
       );
     const { line } = block;
     if (line.kind === "end")
       return (
-        <p key={line.n} className="mb-6 text-sm text-muted compact:text-xs">
+        <p key={line.n} className="mb-6 text-sm text-muted">
           Its agent has ended: {line.text}.
         </p>
       );
     return (
       <You key={line.n} text={line.text}>
         {line.kind === "waiting" && begun && (
-          <p className="text-sm text-muted compact:text-xs">Waits for the answer before it</p>
+          <p className="text-sm text-muted">Waits for the answer before it</p>
         )}
         {line.kind === "unsent" && <Unsent why={line.why ?? ""} again={again(line)} />}
       </You>
@@ -146,12 +167,13 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   return (
     // Backwards, so that it stays at its end while it grows.
     <div
+      ref={view}
       className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"
       tabIndex={0}
       role="log"
       aria-label="Conversation"
     >
-      <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-none compact:px-3 compact:py-1">
+      <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
         {(task.cut || talk.cut) && (
           <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
         )}
