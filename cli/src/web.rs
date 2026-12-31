@@ -4,10 +4,13 @@
 //! everything a stranger can make it hold is bounded.
 
 mod confirm;
+#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
 mod door;
 mod files;
 pub(crate) mod http;
 mod kept;
+#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
+mod lan;
 mod maker;
 mod models;
 mod tasks;
@@ -331,7 +334,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 
     /// Lets in, by the name `host`, who has the link's `secret`.
     fn enter(&self, host: &str, secret: &str) -> Reply {
-        match self.door.enter(host, secret, true, Instant::now()) {
+        match self.door.enter(host, secret, Instant::now()) {
             Ok(Some(keys)) => {
                 let token = json!({ "token": keys.token }).to_string();
                 let cookie = format!(

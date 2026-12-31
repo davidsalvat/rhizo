@@ -100,8 +100,12 @@ impl Site {
     fn session_from(&self, here: bool) -> String {
         let door = &self.server.door;
         let host = &self.server.hosts[0];
-        let keys = door.enter(host, &door.link().unwrap(), here, Instant::now());
-        let keys = keys.unwrap().unwrap();
+        let guest = door::Guest {
+            name: "Ana".into(),
+            address: Ipv4Addr::new(192, 168, 1, 9),
+        };
+        let keys = door.begin(host, (!here).then_some(guest), Instant::now());
+        let keys = keys.unwrap();
         format!(
             "Cookie: {}={}\r\nX-Rhizo-Token: {}\r\n",
             self.server.cookie, keys.cookie, keys.token
@@ -520,14 +524,7 @@ fn a_slow_reader_is_cut_off() {
 fn sessions_are_bounded() {
     let door = Door::default();
     let now = Instant::now();
-    let enter = |after| {
-        door.enter(
-            "h",
-            &door.link().unwrap(),
-            true,
-            now + Duration::from_secs(after),
-        )
-    };
+    let enter = |after| door.enter("h", &door.link().unwrap(), now + Duration::from_secs(after));
     let visit =
         |keys: &door::Keys| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
     let keys: Vec<_> = (0..door::MAX_SESSIONS as u64)
@@ -549,7 +546,7 @@ fn an_unused_session_ends() {
     let door = Door::default();
     let now = Instant::now();
     let keys = door
-        .enter("h", &door.link().unwrap(), true, now)
+        .enter("h", &door.link().unwrap(), now)
         .unwrap()
         .unwrap();
     let visit = |now| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);

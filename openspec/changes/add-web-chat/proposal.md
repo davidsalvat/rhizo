@@ -20,8 +20,9 @@ same local network. Nothing of it may be reached from the internet.
 - **Two modes**, comfortable and compact, of the same parts and colours.
 - **This computer only by default** (127.0.0.1), entered by a link that works
   once.
-- **The local network only with `--lan ADDRESS`**, a private address, always
-  with TLS and a password.
+- **The local network only with `--lan ADDRESS`**, a private address besides
+  127.0.0.1, always with TLS and a password. Who comes in there talks, and
+  administers nothing.
 - **One conversation logic**: what `rhizo chat` does moves out of its terminal
   code, and both use it. `rhizo chat` prints what it printed.
 - **Two read-only requests in the control protocol**: a cell's files listed,
