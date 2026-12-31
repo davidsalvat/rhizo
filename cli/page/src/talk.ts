@@ -1,7 +1,7 @@
 // A task's conversation as the page shows it, from the lines the server
 // sends.
 
-import type { Said } from "./server.ts";
+import type { More, Said } from "./server.ts";
 
 /** Most of what was said in a task that the page keeps: less than the server
  * (1 MiB), as a browser takes long to draw so much again at each line. */
@@ -31,10 +31,19 @@ export class Talk {
       this.instead.set(line.was, line.n);
       this.drop(line.was);
     }
+    // A line only grows: the longer is the later.
+    if (line.text.length < (this.said.get(line.n)?.text.length ?? 0)) return;
     this.drop(line.n);
     this.said.set(line.n, line);
     this.size += size(line);
     if (this.size > MOST) this.shrink();
+  }
+
+  /** Takes what goes on a line, or what is not here of it. */
+  grow({ n, at, text }: More): void {
+    const line = this.said.get(n);
+    if (!line || at > line.text.length) return;
+    this.add({ ...line, text: line.text + text.slice(line.text.length - at) });
   }
 
   private drop(n: number) {
@@ -44,12 +53,15 @@ export class Talk {
     this.said.delete(n);
   }
 
-  /** Drops the first lines, more than needed: not for each line again. */
+  /** Drops the first lines, more than needed: not for each line again. What
+   * was thought goes before what was said. */
   private shrink() {
-    this.cut = true;
-    for (const { n } of this.lines()) {
+    const lines = this.lines();
+    const thought = (l: Said) => l.kind === "thought";
+    for (const line of [...lines.filter(thought), ...lines.filter((l) => !thought(l))]) {
       if (this.size <= (MOST / 4) * 3) return;
-      this.drop(n);
+      this.drop(line.n);
+      this.cut ||= !thought(line);
     }
   }
 
@@ -66,8 +78,14 @@ export class Talk {
 /** A tool the agent used, as the agent printed it. */
 export type Step = { tool: string; args: string[]; result: string[] };
 
-/** What an agent said and did after a message. */
-export type Answer = { n: number; steps: Step[]; text: string[]; end?: Said };
+/** What a model wrote before it answered, and when it began and ended, in
+ * milliseconds after the message. */
+export type Thought = { thought: string[]; from?: number; to?: number };
+
+/** What an agent said and did after a message, in the order it came. */
+export type Answer = { n: number; parts: Part[]; end?: Said };
+
+export type Part = Thought | { text: string[] } | { steps: Step[] } | { proposed: Said };
 
 export type Block = { line: Said } | { answer: Answer };
 
@@ -84,15 +102,29 @@ export function blocks(lines: Said[]): Block[] {
     // It waits for the end of an answer, wherever it was written.
     if (line.kind === "waiting") continue;
     if (!answer) {
-      answer = { n: line.n, steps: [], text: [] };
+      answer = { n: line.n, parts: [] };
       all.push({ answer });
     }
-    const step = answer.steps.at(-1);
-    if (line.kind === "tool") answer.steps.push({ tool: line.text, args: [], result: [] });
-    else if (line.kind === "args") step?.args.push(line.text);
+    const { parts } = answer;
+    const last = parts.at(-1);
+    if (line.kind === "thought") {
+      if (last && "thought" in last) last.thought.push(line.text);
+      else parts.push({ thought: [line.text], from: line.at_ms });
+      continue;
+    }
+    if (last && "thought" in last) last.to = line.at_ms;
+    const steps = last && "steps" in last ? last.steps : [];
+    const step = steps.at(-1);
+    if (line.kind === "tool") {
+      if (!step) parts.push({ steps });
+      steps.push({ tool: line.text, args: [], result: [] });
+    } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);
-    else if (line.kind === "text") answer.text.push(line.text);
-    else {
+    else if (line.kind === "sheet") parts.push({ proposed: line });
+    else if (line.kind === "text") {
+      if (last && "text" in last) last.text.push(line.text);
+      else parts.push({ text: [line.text] });
+    } else {
       answer.end = line;
       answer = null;
     }
