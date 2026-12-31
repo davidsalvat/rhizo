@@ -234,6 +234,14 @@ export function axis(
   return { from: Math.min(from, at[0]!), to: Math.max(to, at.at(-1)!), at: [...new Set(at)] };
 }
 
+/** The axes at the left and at the right. If one has its 0 so has the other: a
+ * line would seem to grow more than the one beside it. */
+export function axes(left: number[], zero: boolean, right: number[], parts: number) {
+  const both = [axis(left, zero, parts), axis(right, false, parts)] as const;
+  if (!both.some((a) => a.at.includes(0))) return both;
+  return [axis(left, true, parts), axis(right, true, parts)] as const;
+}
+
 /** `value` as it is read: in full, or by its powers of ten if that is long. */
 export function shown(value: number): string {
   const size = Math.abs(value);

@@ -33,6 +33,7 @@ A fenced block `chart` with JSON:
   the reader has the three ways a press away, whatever the model wrote. Where the
   largest series is 20 times the smallest or more, one of them would be
   flat: such lines have two axes from the start, and the legend says which is at the right.
+  If one axis has its 0 so has the other, or a line seems to grow more than it does.
 - `color` is one of seven names. Red is only for who asks for it, as it is near orange.
 - Years and dates are as far apart as they are, not at equal steps.
 - Bounds: 6 series, 31 rows of a map, or 3 of points, as any two of those can come together and
