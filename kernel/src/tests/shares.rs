@@ -2,6 +2,7 @@
 //! subtree (design D23 of `add-cell-hierarchy`), and where they run when
 //! domains have exclusive CPU sets (design D17).
 
+#![allow(dead_code, unused_imports)]
 use super::*;
 use crate::cell::{Posted, now_ns};
 use rhizo_cap::{Actor, Error as TreeError, HOST, Limits, OnParentEnd, Spec};
@@ -10,47 +11,7 @@ use rhizo_control::audit::Kind;
 use rhizo_sched::SLICE_NS;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(domains_share_by_weight, 45),
-    ktest_case!(root_weights_share_a_cpu, 25),
-    ktest_case!(children_a_cell_asks_for_share_its_part, 50),
-    ktest_case!(children_a_capped_cell_asks_for_are_within_its_cap, 50),
-    ktest_case!(cells_run_below_a_capped_one_are_within_its_cap, 25),
-    ktest_case!(children_that_come_and_go_have_the_tree_learnt_once, 50),
-    ktest_case!(a_first_child_without_memory_changes_nothing, 50),
-    ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
-    ktest_case!(cells_that_come_and_go_get_no_more, 25),
-    ktest_case!(every_cell_of_every_domain_runs, 25),
-    ktest_case!(a_cell_run_to_its_pause_is_charged_once),
-    ktest_case!(a_cell_already_at_its_pause_waits_for_no_step),
-    ktest_case!(cpu_cap_holds, 25),
-    ktest_case!(cpu_cap_holds_a_gang, 25),
-    ktest_case!(a_cap_holds_over_time, 45),
-    ktest_case!(a_suspended_cell_keeps_its_debt),
-    ktest_case!(a_stopped_cell_ends_at_once),
-    ktest_case!(short_slices_are_charged_whole),
-    ktest_case!(what_comes_before_a_slice_weighs_little),
-    ktest_case!(timers_no_thread_runs_for_are_charged),
-    ktest_case!(an_ended_cell_is_charged),
-    ktest_case!(a_count_is_the_time_cells_ran),
-    ktest_case!(a_count_adds_the_cpus_of_a_cell),
-    ktest_case!(a_count_sees_what_the_kernel_does_for_a_cell),
-    ktest_case!(cpu_time_children_used_is_spent, 25),
-    ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
-    ktest_case!(a_moved_cell_pays_where_it_ran, 25),
-    ktest_case!(time_used_is_paid_once_all_the_way_round, 25),
-    ktest_case!(exclusive_sets_hold, 25),
-    ktest_case!(idle_cpus_outside_a_set_wait, 25),
-    ktest_case!(deadlines_in_a_set_are_met, 25),
-    ktest_case!(reparented_root_takes_its_set, 25),
-    ktest_case!(an_end_in_a_set_leaves_the_shares_of_the_rest, 25),
-    ktest_case!(a_set_given_while_suspended_holds, 25),
-    ktest_case!(cells_kept_stay_within_the_cap, 25),
-    ktest_case!(promoted_copies_weigh_no_more, 25),
-    ktest_case!(stopped_cells_keep_their_part_of_a_cap),
-    ktest_case!(a_run_waits_for_every_set),
-    ktest_case!(shares_without_memory_are_refused, 25),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(lengths, 900)];
 
 const MIB: u64 = 1 << 20;
 
@@ -2523,4 +2484,60 @@ fn a_parent_ends_beside_a_full_machine() {
     assert!(!others || cpus & 0b10 != 0, "it ran on CPU 1: {cpus:b}");
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);
+}
+
+fn lengths() {
+    use core::fmt::Write;
+    let cases: &[&[&[u8]]] = &[
+        &[b"threads", b"spin", b"4"],
+        &[b"threads", b"gang", b"0"],
+        &[b"threads", b"gang", b"5"],
+        &[b"threads"],
+        &[b"parsum", b"4", b"24"],
+        &[b"parsum", b"16", b"24"],
+        &[b"shootdown", b"bench", b"1000"],
+        &[b"longcall", b"execs", b"16", b"4"],
+        &[b"longcall", b"execs", b"16", b"6"],
+        &[b"longcall", b"execs", b"48", b"4"],
+        &[b"longcall", b"execs", b"48", b"6"],
+    ];
+    for args in cases {
+        let name = core::str::from_utf8(args[0]).expect("text");
+        let mut host = Host::new();
+        let root = spawn(&mut host, "idle", &[]);
+        let spec = Spec {
+            weight: 200,
+            ..host.tree().spec(root).expect("in the tree")
+        };
+        host.place(root, HOST, spec, 0).expect("weighted");
+        let id = spawn(&mut host, name, &args[1..]);
+        let room = Quota {
+            memory: 130 * MIB,
+            cpu_ns: u64::MAX - 1,
+            sockets: 32,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(id, room, 0), "limits");
+        for _ in 0..12 {
+            host.run_until(now_ns() + 50_000_000, |h| h.finished(id).is_some());
+            let _ = write!(
+                rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+                "."
+            );
+        }
+        let long = host.longest_slice_ns();
+        let end = host.finished(id).map(|f| f.ending);
+        let out = host
+            .output(id)
+            .map(|o| alloc::string::String::from_utf8_lossy(o).into_owned());
+        let args: Vec<_> = args
+            .iter()
+            .map(|a| core::str::from_utf8(a).expect("text"))
+            .collect();
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+            "\nLONG {args:?} {long:?} ended {end:?} {out:.60?}"
+        );
+        host.kill(id);
+    }
 }

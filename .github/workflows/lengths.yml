@@ -1,0 +1,28 @@
+name: lengths
+on:
+  push:
+    branches: [probe-lengths]
+permissions:
+  contents: read
+jobs:
+  times:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [ktest, ktest-smp]
+    env:
+      RHIZO_NODE_OFF: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "false"
+      - shell: bash {0}
+        run: |
+          cargo xtask --arch x86_64 test --only ${{ matrix.part }} --accel icount > log.txt 2>&1
+          grep -a 'PANIC\|^error' -A7 log.txt | head -60 | sed "s/^/RESULT /"
+          grep -a 'LONG' log.txt | tr -d '\r' | sed "s/^/RESULT /"
+          tail -5 log.txt | cut -c1-200

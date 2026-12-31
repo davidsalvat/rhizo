@@ -305,11 +305,60 @@ fn pending(len: usize) {
     sleep_ns(u64::MAX / 2);
 }
 
+/// Writes a program with a segment of `len` bytes and permissions `prot`,
+/// and becomes it: it exits at once with 0.
+fn execs(len: usize, prot: u32) {
+    static mut PAGES: [u8; 1 << 20] = [7; 1 << 20];
+    let fd = ok(
+        nr::OPENAT,
+        [AT_FDCWD, PATH.as_ptr() as usize, 0o102, 0o700, 0, 0],
+    );
+    let mut head = [0u8; 4096];
+    head[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    head[16..24].copy_from_slice(&[2, 0, 62, 0, 1, 0, 0, 0]);
+    head[24..32].copy_from_slice(&0x400800u64.to_le_bytes());
+    head[32..40].copy_from_slice(&64u64.to_le_bytes());
+    head[52..58].copy_from_slice(&[64, 0, 56, 0, 2, 0]);
+    let mut segment = |at: usize, flags: u32, from: u64, to: u64, len: u64| {
+        head[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        head[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+        for (i, v) in [from, to, to, len, len, 4096].iter().enumerate() {
+            head[at + 8 + 8 * i..at + 16 + 8 * i].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    segment(64, 5, 0, 0x400000, 4096);
+    segment(120, prot, 4096, 0x1000_0000, len as u64);
+    head[0x800..0x809].copy_from_slice(&[0xb8, 231, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05]);
+    ok(nr::WRITE, [fd, head.as_ptr() as usize, 4096, 0, 0, 0]);
+    let from = (&raw const PAGES) as usize;
+    for _ in (0..len).step_by(1 << 20) {
+        ok(nr::WRITE, [fd, from, 1 << 20, 0, 0, 0]);
+    }
+    ok(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    let argv = [PATH.as_ptr() as usize, 0];
+    print(b"ready\n");
+    syscall(
+        59,
+        [
+            PATH.as_ptr() as usize,
+            argv.as_ptr() as usize,
+            (&raw const argv[1]) as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    check(false, "exec");
+}
+
 fn main() -> i32 {
     let kind = arg(1).unwrap_or_default();
     if kind == b"print" {
         print_long(count(2), count(3));
         return 0;
+    }
+    if kind == b"execs" {
+        execs(count(2) << 20, count(3) as u32);
     }
     if kind == b"pending" {
         pending(count(2) << 20);
