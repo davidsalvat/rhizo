@@ -7,6 +7,7 @@ import { Family } from "./ideas.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker, reason } from "./maker.tsx";
 import { Change, Little } from "./models.tsx";
+import { Enter, People } from "./people.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -121,20 +122,33 @@ function Side({ store }: { store: Store }) {
         <Fresh store={store} />
       </div>
       <div className="mx-2.5 mb-1 flex gap-1.5 max-md:mt-2.5 compact:mx-1.5">
-        <button
-          className="button flex-1"
-          aria-current={store.view === "cell"}
-          onClick={() => store.show("cell")}
-        >
-          New cell
-        </button>
-        <button
-          className="button flex-1"
-          aria-current={store.view === "groups"}
-          onClick={() => store.show("groups")}
-        >
-          Groups
-        </button>
+        {!store.server.guest && (
+          <>
+            <button
+              className="button flex-1"
+              aria-current={store.view === "cell"}
+              onClick={() => store.show("cell")}
+            >
+              New cell
+            </button>
+            <button
+              className="button flex-1"
+              aria-current={store.view === "groups"}
+              onClick={() => store.show("groups")}
+            >
+              Groups
+            </button>
+          </>
+        )}
+        {store.shared && (
+          <button
+            className="button flex-1"
+            aria-current={store.view === "people"}
+            onClick={() => store.show("people")}
+          >
+            People
+          </button>
+        )}
       </div>
       <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
         {rows.map((task) => (
@@ -349,8 +363,9 @@ export function App({ store }: { store: Store }) {
         role="status"
         className="bg-panel px-4 text-center text-sm not-empty:border-b not-empty:border-line not-empty:py-2"
       >
-        {SAID[store.link]}
+        {store.link === "outside" && store.server.guest ? "" : SAID[store.link]}
       </p>
+      {store.link === "outside" && store.server.guest && <Enter store={store} />}
       {!blank && (
         <div className="flex min-h-0 flex-1 max-md:flex-col">
           <Bar store={store} />
@@ -364,6 +379,8 @@ export function App({ store }: { store: Store }) {
               <Maker store={store} />
             ) : store.view === "groups" ? (
               <Groups store={store} />
+            ) : store.view === "people" ? (
+              <People store={store} />
             ) : task ? (
               <>
                 <Head key={`head ${task.id}`} store={store} task={task} />
