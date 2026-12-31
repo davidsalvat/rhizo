@@ -209,9 +209,7 @@ impl Words {
             if !end && line.len() < session::MAX_LINE {
                 return String::new();
             }
-            let line = self.lines.remove(&cell).unwrap_or_default();
-            let line = screen::line(Some(&format!("[cell {cell}]")), &line, self.terminal);
-            return format!("{}{line}\n", self.fresh_line());
+            return self.held(cell);
         }
         // All of it would push the conversation away.
         if thought {
@@ -229,6 +227,22 @@ impl Words {
             shown.push('\n');
         }
         shown
+    }
+
+    /// The line of another branch, whole or not.
+    fn held(&mut self, cell: u32) -> String {
+        let line = self.lines.remove(&cell).unwrap_or_default();
+        let line = screen::line(Some(&format!("[cell {cell}]")), &line, self.terminal);
+        format!("{}{line}\n", self.fresh_line())
+    }
+
+    /// What to write before saying that `cell` ended: the line it was within
+    /// has no end.
+    fn ended(&mut self, cell: u32) -> String {
+        match self.lines.contains_key(&cell) {
+            true => self.held(cell),
+            false => self.fresh_line().into(),
+        }
     }
 
     /// What ends the line the current branch is within, for another's.
@@ -312,7 +326,7 @@ impl<'a> Chat<'a> {
                     let _ = out.flush();
                 }
                 Event::Ended { cell, state } => {
-                    print!("{}", self.words.fresh_line());
+                    print!("{}", self.words.ended(*cell));
                     say(&format!("cell {cell} {}", describe(*state)));
                     if *cell == self.current {
                         return Ok(None);
@@ -509,7 +523,11 @@ mod tests {
         assert_eq!(words.fresh_line(), "");
         words.of(2, false, false, "half ", false);
         assert_eq!(words.of(2, true, false, "a line", false), "half a line");
-        assert_eq!(words.fresh_line(), "\n");
+        words.of(3, false, false, "cut", false);
+        assert_eq!(words.ended(3), "\n[cell 3] cut\n");
+        assert_eq!(words.ended(3), "");
+        words.of(2, true, false, "more", false);
+        assert_eq!(words.ended(4), "\n");
         let without_end = words.of(3, false, false, &"x".repeat(70_000), false);
         assert!(without_end.len() > 70_000 && words.lines.is_empty());
     }

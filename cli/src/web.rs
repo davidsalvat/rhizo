@@ -422,17 +422,21 @@ impl Work {
 
     /// Ends the agent of task `id`, and forgets it.
     fn delete(&self, id: u32) -> Result<Value, String> {
-        if let Some(cell) = self.board.with(|t| t.cell(id)) {
-            let ended = Client::connect(&self.dir).and_then(|mut c| c.call(&Request::Kill(cell)));
-            // Somebody may have ended it from a terminal.
-            if let Err(why) = ended
-                && !why.starts_with(Error::NoCell.as_str())
-            {
-                return Err(why);
-            }
-        }
-        self.board.with(|t| t.delete(id));
+        let ended = self.board.with(|t| t.cell(id));
+        ended.map_or(Ok(()), |cell| self.kill(cell))?;
+        // One that started meanwhile has no task any more.
+        let left = self.board.with(|t| t.delete(id));
+        let left = left.filter(|_| ended.is_none());
+        left.map_or(Ok(()), |cell| self.kill(cell))?;
         Ok(json!({}))
+    }
+
+    fn kill(&self, cell: u32) -> Result<(), String> {
+        match Client::connect(&self.dir)?.call(&Request::Kill(cell)) {
+            // Somebody may have ended it from a terminal.
+            Err(why) if !why.starts_with(Error::NoCell.as_str()) => Err(why),
+            _ => Ok(()),
+        }
     }
 
     fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
