@@ -228,6 +228,44 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
     Ok(())
 }
 
+/// Spec `cell-creator`, "What is approved is what is made": a cell made from
+/// the page's form shows what it prints, and one whose sheet is not the one
+/// of the card is not made.
+pub(super) fn a_page_makes_a_cell(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let mut asked = json!({ "sheet": { "program": "hello", "memory": "16M" } });
+    asked["do"] = "sheet".into();
+    let card = page.does(&asked)?;
+    let has = |name: &str, text: &str| {
+        let mut rows = card["rows"].as_array().into_iter().flatten();
+        rows.any(|r| r[0] == name && r[1] == text)
+    };
+    if !has("memory", "16 MiB") || !has("network", "none") || !has("sockets", "16") {
+        return Err(format!("the card is not of the sheet: {card}"));
+    }
+    asked["do"] = "make".into();
+    asked["code"] = card["code"].clone();
+    asked["sheet"]["memory"] = "17M".into();
+    let (status, reply) = page.ask("POST", "/do", &asked)?;
+    if status != 409 {
+        return Err(format!("made another sheet than the card's: {reply}"));
+    }
+    asked["sheet"]["memory"] = "16M".into();
+    let task = page.does(&asked)?["task"].clone();
+    loop {
+        let event = page.event()?;
+        if event["task"]["id"] == task && event["task"]["state"] == "ended" {
+            break;
+        }
+    }
+    let (_, said) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+    match said.contains("hello from a cell") && said.contains("exited 0") {
+        true => Ok(()),
+        false => Err(format!("not what the cell printed: {said}")),
+    }
+}
+
 /// Spec `streamed-answers`, "A slow model": the page is told of the first words
 /// and of the thinking while the model's server still holds the last word.
 pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str) -> Result {
@@ -317,6 +355,8 @@ pub(super) fn a_page_in_a_full_vm(
         return Err(format!("`rhizo chat` does not say why: {chat_said}"));
     }
     page.does(&json!({ "do": "delete", "task": first }))?;
+    // Its cell's end is told before that, and is not of the second.
+    while page.event()?["gone"] != first {}
     page.does(&json!({ "do": "start", "task": second }))?;
     let got = printed(&page.said(1)?);
     if !got.starts_with("> Two\n") || !got.contains("No tools: message 1.") {

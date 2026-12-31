@@ -1,6 +1,7 @@
 //! The conversation: what the user types, the model's answers and its
 //! tool calls.
 
+use crate::far::Far;
 use crate::http::{BODY, Failure, too_long};
 use crate::json::{self, Json};
 use crate::model::Model;
@@ -17,7 +18,8 @@ const SEARCHED: usize = 16 << 20;
 /// Most bytes of a failure that are shown.
 const SHOWN: usize = 300;
 
-/// What `\x1eready`, `\x1eturn` and `\x1ethink` start with, by which `rhizo` knows them.
+/// What `\x1eready`, `\x1eturn`, [`THINK`] and [`LOST`] start with, by which
+/// `rhizo` knows them.
 const MARK: u8 = 0x1e;
 /// What a line of the model's thinking starts with.
 const THINK: &[u8] = b"\x1ethink ";
@@ -25,19 +27,26 @@ const THINK: &[u8] = b"\x1ethink ";
 /// The host's fake model (`xtask/src/fake_api.rs`) knows the agent by
 /// "inside an isolated Rhizo cell".
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
+/// The same with the tools' cell.
+const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help, then answer briefly.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
 /// With skills and no other tool.
 const SKILLED: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Answer from what you know and what was said, briefly.";
 
-/// Answers each line of `input` until its end, the model told of `offered`
-/// and of `skills`;
+/// The tools' cell behind the channel of this number is of no use any more:
+/// `rhizo` ends it and gives another.
+const LOST: &str = "\x1etools lost ";
+
+/// Answers each line of `input` until its end, the model told of `offered`,
+/// which run in `far` if there is one, and of `skills`;
 /// an error is one of `out`.
 pub fn run(
     model: Model,
     name: &[u8],
     offered: &[Tool],
+    far: Option<Far>,
     skills: Skills,
     mut input: impl BufRead,
     mut out: impl Write,
@@ -45,6 +54,7 @@ pub fn run(
     let mut system = match (offered, skills.is_empty()) {
         ([], true) => BARE,
         ([], false) => SKILLED,
+        _ if far.is_some() => BUN,
         _ => SYSTEM,
     }
     .to_vec();
@@ -56,7 +66,7 @@ pub fn run(
     let mut agent = Agent {
         model,
         offered,
-        tools: Tools::with(skills),
+        tools: Tools::with(skills, far),
         talk: Talk::new(name, &system),
     };
     out.write_all(b"\x1eready\n")?;
@@ -372,6 +382,9 @@ impl Agent {
         }
         show(out, &[b"  [tool] ->"])?;
         indented(out, &result)?;
+        if let Some(channel) = self.tools.take_lost() {
+            writeln!(out, "{LOST}{channel}")?;
+        }
         Ok(self.talk.add(false, |m| {
             m.extend(b"{\"role\": \"tool\", \"tool_call_id\": ");
             match call.get("id") {
