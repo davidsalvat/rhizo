@@ -554,6 +554,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         reports("after `rhizo up`")?;
         images::check(&files, (rhizo, &state), &rhizo_run)
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
+        sheets::check(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");
@@ -1323,8 +1325,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         for root in roots {
             ok(&["kill", &root.to_string()])?;
         }
-        sheets::check(&files, &ok, &rhizo_run)
-            .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
         usage::cells_use(rhizo, &state, &ok)
             .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
         usage::copies_use(&ok)

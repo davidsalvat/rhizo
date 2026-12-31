@@ -63,7 +63,7 @@ pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: R
         "its memory",
         &said()?,
     )?;
-    let trail = ok(&["audit", "tail", "-n", "200"])?;
+    let trail = ok(&["audit", "tail"])?;
     must(
         trail.contains(&new),
         "the audit log has the approval",
@@ -92,7 +92,7 @@ pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: R
     )?;
     let id = cell_in(&ok(&["create", &path, &code()?])?)?.to_string();
     loop {
-        let trail = ok(&["audit", "tail", "-n", "200"])?;
+        let trail = ok(&["audit", "tail"])?;
         let ended = |l: &str| l.contains("expired") && l.contains(&format!("kill cell {id},"));
         if trail.lines().any(ended) {
             break;
