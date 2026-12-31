@@ -380,9 +380,9 @@ impl Sys {
     /// a descriptor that is `gone` among its arguments `a`. `poll` and `select` are not
     /// here: they move no bytes and take no event, and their answer is true
     /// of the file the number names when they give it.
-    pub(super) fn uses(self, a: [u64; 6], gone: impl Fn(u32) -> bool) -> bool {
+    pub(super) fn uses(self, a: [u64; 6], mut gone: impl FnMut(u32) -> bool) -> bool {
         use Sys::*;
-        let named = |i: usize| gone(a[i] as u32);
+        let mut named = |i: usize| gone(a[i] as u32);
         match self {
             Read | Readv | Pread | Write | Writev | Pwrite | Accept | Accept4 | Connect
             | Sendto | Sendmsg | Recvfrom | Recvmsg | EpollWait | EpollPwait | Getdents64

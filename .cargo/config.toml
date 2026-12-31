@@ -10,6 +10,16 @@ rustflags = ["-C", "relocation-model=static"]
 # The kernel is loaded at a fixed physical address by the hypervisor.
 rustflags = ["-C", "relocation-model=static"]
 
+# The chat agent (`cells/chat`): static, at a fixed address, linked without a
+# C compiler.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes", "-C", "strip=symbols"]
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "relocation-model=static", "-C", "link-self-contained=yes", "-C", "strip=symbols"]
+
 [env]
 # Property tests explore the same cases on every machine (reproducible
 # failures). Override with PROPTEST_RNG_SEED=<n>; the weekly job uses random

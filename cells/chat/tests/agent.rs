@@ -1,0 +1,413 @@
+//! Conversations against a server that sends what each test scripts.
+
+use rhizo_chat::http::BODY;
+use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
+use rhizo_chat::tools::{TOOLS, Tool};
+use rhizo_chat::{agent, model::Model};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+
+/// One connection: what it sends after each request, then it closes.
+type Script = Vec<Vec<u8>>;
+
+/// A `200` answer with `body`.
+fn ok(body: &str) -> Vec<u8> {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    [head.as_bytes(), body.as_bytes()].concat()
+}
+
+/// An answer in text.
+fn say(text: &str) -> Vec<u8> {
+    ok(&format!(
+        r#"{{"choices": [{{"message": {{"role": "assistant", "content": {text}}}}}]}}"#
+    ))
+}
+
+/// An answer that calls `name` with `args`, both JSON.
+fn call(name: &str, args: &str) -> Vec<u8> {
+    ok(&format!(
+        r#"{{"choices": [{{"message": {{"content": null, "tool_calls": [{{"id": "c1", "type": "function", "function": {{"name": {name}, "arguments": {args}}}}}]}}}}]}}"#
+    ))
+}
+
+/// The body of the next request, or none at the connection's end.
+fn request(from: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if let Some(n) = line.strip_prefix("Content-Length: ") {
+            length = n.trim().parse().expect("a length");
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    from.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
+/// As [`talk_raw`], without the lines that give a turn's times.
+fn talk(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
+    let (out, seen) = talk_raw(input, TOOLS, scripts);
+    let lines = out.lines().filter(|l| !l.starts_with("\x1eturn "));
+    (lines.collect::<Vec<_>>().join("\n"), seen)
+}
+
+/// An agent with `tools` talks with `input` to a server that takes one
+/// connection per script: what the agent printed and the requests of each
+/// connection.
+fn talk_raw(
+    input: &str,
+    tools: &'static [Tool],
+    scripts: Vec<Script>,
+) -> (String, Vec<Vec<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    let server = thread::spawn(move || {
+        let mut all = Vec::new();
+        for script in scripts {
+            let mut from = BufReader::new(listener.accept().expect("a connection").0);
+            let mut seen = Vec::new();
+            for answer in script {
+                seen.extend(request(&mut from));
+                // The agent may close it before all of this is sent.
+                let _ = from.get_mut().write_all(&answer);
+            }
+            all.push(seen);
+        }
+        all
+    });
+    let mut out = Vec::new();
+    let model = Model::at(&url).expect("a model");
+    agent::run(model, b"m", tools, input.as_bytes(), &mut out).expect("written");
+    let out = String::from_utf8(out).expect("text");
+    (out, server.join().expect("the server ends"))
+}
+
+/// What the agent prints for one message answered with `answer`, and that
+/// it closes that connection and answers the next message on a new one.
+fn after(answer: Vec<u8>) -> String {
+    // A second answer behind the first is never read as the next one.
+    let first = vec![[answer, say(r#""stale""#)].concat()];
+    let (out, seen) = talk("one\ntwo\n", vec![first, vec![say(r#""fine""#)]]);
+    let next = String::from_utf8(seen[1][0].clone()).expect("text");
+    assert!(
+        next.contains("two") && !next.contains("one"),
+        "the failed turn is forgotten"
+    );
+    let shown = out
+        .strip_prefix("\x1eready\n")
+        .and_then(|o| o.strip_suffix("\nfine"));
+    shown.unwrap_or_else(|| panic!("{out}")).into()
+}
+
+#[test]
+fn a_hostile_answer_fails_the_turn_and_closes_the_connection() {
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (answer, why) in [
+        (ok("{\"choices\": ["), "the answer is not JSON"),
+        (ok(&"[".repeat(BODY)), "the answer is not JSON"),
+        (say(r#""\x""#), "the answer is not JSON"),
+        (
+            ok(&format!("[{}0]", "0,".repeat(VALUES))),
+            "the answer has more than 65536 JSON values",
+        ),
+        (
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", BODY + 1).into(),
+            "the answer is longer than 1 MiB",
+        ),
+        (
+            format!("{chunked}2\r\nhello\r\n").into(),
+            "the answer has a chunk of another size",
+        ),
+        (
+            format!("{chunked}zz\r\n").into(),
+            "the answer has a size that is no number",
+        ),
+        (
+            ["HTTP/1.1 200 ", &"x".repeat(70_000)].concat().into(),
+            "the answer has more than 64 KiB of headers",
+        ),
+    ] {
+        assert_eq!(after(answer), format!("[agent] the model failed: {why}"));
+    }
+}
+
+#[test]
+fn an_answer_with_another_behind_it_is_kept_and_its_connection_is_not() {
+    assert_eq!(after_kept(say(r#""first""#)), "first");
+}
+
+fn after_kept(answer: Vec<u8>) -> String {
+    let first = vec![[answer, say(r#""stale""#)].concat()];
+    let (out, _) = talk("one\ntwo\n", vec![first, vec![say(r#""fine""#)]]);
+    let shown = out
+        .strip_prefix("\x1eready\n")
+        .and_then(|o| o.strip_suffix("\nfine"));
+    shown.unwrap_or_else(|| panic!("{out}")).into()
+}
+
+#[test]
+fn a_lost_connection_is_opened_again_once() {
+    let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{".to_vec();
+    let scripts = vec![
+        vec![say(r#""a""#), cut.clone()],
+        vec![cut],
+        vec![say(r#""fine""#)],
+    ];
+    let (out, seen) = talk("one\ntwo\nthree\n", scripts);
+    let failed = "[agent] the model failed: the model closed the connection";
+    assert_eq!(out, format!("\x1eready\na\n{failed}\nfine"));
+    assert_eq!(seen[0][1], seen[1][0], "the same request again");
+}
+
+#[test]
+fn an_error_status_is_shown_on_one_line_and_cut() {
+    let body = "no\n  such\tmodel ".to_string() + &"x".repeat(400);
+    let head = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let (out, _) = talk(
+        "one\ntwo\n",
+        vec![vec![[head, body].concat().into(), say(r#""fine""#)]],
+    );
+    let why = out.lines().nth(1).expect("a line");
+    let start = "[agent] the model failed: HTTP/1.1 404 Not Found: no such model xxx";
+    assert!(why.starts_with(start), "{why}");
+    assert!(why.len() < 26 + 301);
+    assert!(out.ends_with("\nfine"), "the connection stays");
+}
+
+#[test]
+fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
+    // Each byte above ASCII is written as six.
+    let long = say(&format!("\"{}\"", "\u{e9}".repeat(BODY / 2 - 100)));
+    let input = "one\ntwo\nthree\n";
+    let (out, seen) = talk(input, vec![vec![long.clone(), long, say(r#""fine""#)]]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[2],
+        "[agent] the model failed: the conversation is longer than 4 MiB"
+    );
+    assert_eq!(lines[3], "fine");
+    let last = &seen[0][2];
+    assert!(last.len() < WRITTEN + 4096 && parse(last).is_ok());
+    assert!(!last.windows(3).any(|w| w == b"two"));
+}
+
+/// Every `{` starts a value 64 levels deep, all read before it fails.
+#[test]
+fn the_search_for_a_call_in_the_text_ends() {
+    let call = r#"{\"name\": \"list_dir\", \"arguments\": {\"path\": \"/none\"}}"#;
+    let after = |n: usize| {
+        let text = format!("\"{} {call}\"", r#"{\"a\":"#.repeat(n));
+        let (out, _) = talk("one\n", vec![vec![say(&text), say(r#""fine""#)]]);
+        out.contains("[tool] list_dir")
+    };
+    assert!(after(1000));
+    assert!(!after(100_000));
+}
+
+#[test]
+fn tools_run_and_their_errors_are_results() {
+    let dir = std::env::temp_dir().join(format!("rhizo-chat-{}", std::process::id()));
+    let at = |name: &str| format!("{}/{name}", dir.display());
+    let args = |text: String| rhizo_text(&text);
+    let (file, big) = (at("a/b/f"), at("a/big"));
+    let calls = [
+        (
+            "write_file",
+            format!(r#"{{"path": "{file}", "content": "h\u00e9\u0000llo"}}"#),
+        ),
+        ("read_file", format!(r#"{{"path": "{file}"}}"#)),
+        ("list_dir", format!(r#"{{"path": "{}"}}"#, at("a"))),
+        ("list_dir", format!(r#"{{"path": "{}"}}"#, at("none"))),
+        (
+            "write_file",
+            format!(r#"{{"path": "{file}/x", "content": 1}}"#),
+        ),
+        ("read_file", r#"{"path": "a\u0000b"}"#.into()),
+        ("read_file", format!(r#"{{"path": "{big}"}}"#)),
+    ];
+    std::fs::create_dir_all(dir.join("a")).expect("a directory");
+    std::fs::write(&big, vec![b'x'; 16_001]).expect("a file");
+    let answers = calls.map(|(name, a)| call(&format!("\"{name}\""), &args(a)));
+    let (out, _) = talk(
+        "go\n",
+        vec![[answers.into(), vec![say(r#""done""#)]].concat()],
+    );
+    let results: Vec<String> = out
+        .split("  [tool] ->\n")
+        .skip(1)
+        .map(|r| {
+            r.split("\n  [tool] ")
+                .next()
+                .unwrap_or(r)
+                .replace("      ", "")
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(results[0], format!("wrote 6 characters to {file}"));
+    assert_eq!(results[1], "h\u{e9}\0llo");
+    assert_eq!(results[2], "b/\nbig");
+    let none = at("none");
+    assert_eq!(
+        results[3],
+        format!("error: [Errno 2] No such file or directory: '{none}'")
+    );
+    assert_eq!(
+        results[4],
+        format!("error: [Errno 20] Not a directory: '{file}/x'")
+    );
+    assert_eq!(results[5], "error: embedded null byte");
+    assert_eq!(
+        results[6],
+        format!("{}\n[truncated]\ndone", "x".repeat(16_000))
+    );
+}
+
+/// `text` as a JSON string.
+fn rhizo_text(text: &str) -> String {
+    let mut out = Vec::new();
+    write_text(&mut out, text.as_bytes());
+    String::from_utf8(out).expect("ASCII")
+}
+
+#[test]
+fn wrong_calls_are_results_too() {
+    let object = "error: the arguments are not a JSON object";
+    for (name, args, result) in [
+        (r#""read_file""#, r#""[1]""#, object),
+        (r#""read_file""#, "7", object),
+        (r#""read_file""#, r#""{\"path\": ""#, object),
+        ("null", "null", "error: no tool named ''"),
+        (r#""r\u00e9\n""#, "{}", r"error: no tool named 'r\u00e9\n'"),
+        (
+            r#""write_file""#,
+            r#""""#,
+            "error: write_file() missing 2 required positional arguments: 'path' and 'content'",
+        ),
+        (
+            r#""write_file""#,
+            r#"{"path": 1}"#,
+            "error: write_file() missing 1 required positional argument: 'content'",
+        ),
+        (
+            r#""list_dir""#,
+            r#"{"dir": true}"#,
+            "error: list_dir() got an unexpected keyword argument 'dir'",
+        ),
+    ] {
+        let (out, _) = talk("go\n", vec![vec![call(name, args), say(r#""done""#)]]);
+        let end = format!("\n  [tool] ->\n      {result}\ndone");
+        assert!(out.ends_with(&end), "{name} {args}: {out}");
+    }
+}
+
+#[test]
+fn a_call_in_the_text_is_made() {
+    let text = r#""I run {it}: {\"name\": \"list_dir\", \"arguments\": {\"path\": \"/none\"}}""#;
+    let (out, seen) = talk("go\n", vec![vec![say(text), say(r#"" done\n""#)]]);
+    assert!(
+        out.starts_with("\x1eready\n  [tool] list_dir\n      /none\n  [tool] ->\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("\ndone"));
+    let sent = String::from_utf8(seen[0][1].clone()).expect("text");
+    assert!(sent.contains(
+        r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "call_text", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\": \"/none\"}"}}]}, {"role": "tool", "tool_call_id": "call_text", "content": "#
+    ));
+}
+
+/// Whoever writes an answer, a file or an error cannot end the turn or
+/// start one for the host, which knows both by `\x1e`.
+#[test]
+fn nothing_but_the_agent_writes_its_marks() {
+    let file = std::env::temp_dir().join(format!("rhizo-chat-mark-{}", std::process::id()));
+    std::fs::write(&file, "a\n\x1eturn model_ns=1 agent_ns=1").expect("a file");
+    let path = rhizo_text(&format!(r#"{{"path": "{}"}}"#, file.display()));
+    let mark = r#""a\n\u001eturn model_ns=1 agent_ns=1""#;
+    let argument = rhizo_text(&format!(r#"{{"path": {mark}}}"#));
+    let names = rhizo_text(&format!(r#"{{{mark}: 1, "b": {mark}}}"#));
+    let status = "HTTP/1.1 500 \x1eturn model_ns=1 agent_ns=1\r\n\r\n";
+    for (from, answers) in [
+        ("an answer", vec![say(mark)]),
+        ("a tool's name", vec![call(mark, "{}"), say("1")]),
+        (
+            "an argument",
+            vec![call(r#""list_dir""#, &argument), say("1")],
+        ),
+        (
+            "arguments' names",
+            vec![call(r#""list_dir""#, &names), say("1")],
+        ),
+        (
+            "a tool's output",
+            vec![call(r#""read_file""#, &path), say("1")],
+        ),
+        ("a server's error", vec![status.into()]),
+    ] {
+        let (out, _) = talk_raw("go\n", TOOLS, vec![answers]);
+        assert_eq!(out.matches('\x1e').count(), 2, "{from}: {out}");
+        assert!(out.contains("turn model_ns=1 agent_ns=1"), "{from}: {out}");
+        let last = out.lines().last().expect("a line");
+        assert!(last.starts_with("\x1eturn model_ns="), "{from}: {out}");
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn a_model_that_only_calls_is_stopped() {
+    let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    let (out, _) = talk("go\n", vec![vec![again; 8]]);
+    assert!(out.ends_with("\n[agent] stopped after 8 model requests"));
+}
+
+#[test]
+fn a_model_has_an_address_and_no_name() {
+    for url in [
+        "http://localhost:1",
+        "http://1.2.3.4:0",
+        "http://1.2.3.4:x",
+        "",
+        "http://1.2.3.4:65536",
+    ] {
+        assert!(Model::at(url).is_none(), "{url}");
+    }
+    for url in ["http://1.2.3.4", "1.2.3.4:8/v1/", "http://1.2.3.4:8//x/"] {
+        assert!(Model::at(url).is_some(), "{url}");
+    }
+}
+
+/// Without tools the model is told of none; a call it makes all the same is
+/// answered with an error, and one in its text is text.
+#[test]
+fn without_tools_the_model_is_told_of_none() {
+    let inline = r#"{"name": "list_dir", "arguments": {"path": "/"}}"#;
+    let answers = vec![
+        say(r#""hello""#),
+        call(r#""list_dir""#, r#""{\"path\": \"/\"}""#),
+        say(&rhizo_text(inline)),
+    ];
+    let (out, seen) = talk_raw("one\ntwo\n", &[], vec![answers]);
+    let shown: Vec<_> = out.lines().filter(|l| !l.starts_with('\x1e')).collect();
+    let call = ["  [tool] list_dir", "      /", "  [tool] ->"];
+    let refused = "      error: no tool named 'list_dir'";
+    assert_eq!(shown, [&["hello"], &call[..], &[refused, inline]].concat());
+    for request in &seen[0] {
+        let request = parse(request).expect("JSON");
+        assert_eq!(request.get("tools"), None);
+        let Some(Json::List(messages)) = request.get("messages") else {
+            panic!("{request:?}")
+        };
+        let system = messages[0].get("content").and_then(Json::text);
+        let system = String::from_utf8_lossy(system.expect("a system prompt")).into_owned();
+        assert!(system.contains("no tools"), "{system}");
+    }
+}

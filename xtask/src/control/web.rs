@@ -180,6 +180,18 @@ fn unended(said: &[Value], holds: &str) -> Result {
     }
 }
 
+/// `rhizo web --tools none` starts the agent without tools.
+pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    page.does(&json!({ "do": "new", "text": "One" }))?;
+    let got = printed(&page.said(1)?);
+    match got.contains("No tools: message 1.") {
+        true => Ok(()),
+        false => Err(format!("not an agent without tools: {got}")),
+    }
+}
+
 /// A conversation through the page's server (spec `web-chat`, "A page for
 /// conversations"): the recorded messages answered as in the terminal, a
 /// message sent in a turn given at its end, a model whose words look like a
