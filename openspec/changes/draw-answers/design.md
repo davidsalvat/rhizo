@@ -56,6 +56,15 @@ messages, notes). Models know this language by heart, and a form of our own
 would be written worse by small ones. The page reads that part, lays it out in
 layers and draws it. Bounds: 60 nodes, 120 arrows, 16 KiB. `click`, `style`, `%%{init}`
 and links are read past and do nothing. What is outside the part is shown as code.
+
+A group is laid out by itself and then takes its place as one box, so nothing
+of another is within it. An arrow that leaves a group has a way of its own out of
+it: drawn behind a box it would seem to come from there. Arrows go along or across and turn
+in corners. Those that leave one side of a node have one line as far as they can,
+and so those that come to one; two others are kept apart (in 4 of 1,200 drawings at random, all with many arrows, two touch for 8 pixels). An arrow to its own node
+is a line of that node's text. From left to right is turned from the top down
+where it would be too wide; `RL` and `BT` are drawn as `LR` and `TB`, with the
+arrows as they are.
 Of what Mermaid's own code does nothing is copied.
 
 ## D5. Figures
@@ -66,13 +75,25 @@ learned and not five. What each type adds:
 
 | `type` | It explains | Besides | Drawn as |
 |---|---|---|---|
-| `steps` | how one gets there | `result` of a step | a numbered path, with what each step gives at its side |
+| `steps` | what was done, or how one gets there | `result` of a step | a closed path with what each step gave at its side; the last stands out |
+| `guide` | what the user is to do by hand | `run` (to type), `check` (how to know that it went well) | the step they are at stands out; what to type has a button that copies it; a press on a number says it is done |
 | `options` | which to choose | `good`, `bad` (lists), `best` | cards side by side, the chosen one marked |
 | `change` | what is different | `before`, `after` | two columns with an arrow, what changed marked |
 | `time` | when, and how long | `from`, `to` | a line with its spans to scale |
 | `parts` | what a thing is made of | `items` within an item | boxes within boxes, two levels |
 
+What was done and what is to be done are two things, and no reader should have to
+find out which one they see. What is copied from a guide is what it shows, to the
+letter, and the page runs nothing. Which steps are done is known to the open page
+only.
+
+The eye goes where there is contrast, so there is little of it: one colour, for
+what decides or what comes out (the last result, the step one is at, the best
+option, the choices and the end of a flow). The rest is grey or plain. Lines are
+straight, with corners.
+
 Bounds: 12 items (6 options, 24 parts in all), names of 60 letters, texts of 200,
+1,000 for `run`,
 16 KiB. A text may have code, bold and formulas, as a line of an answer may; the one
 backslash that models write in a formula is taken as it is meant. What is
 not within them is shown as code. `time` takes dates (`2026-12-31`, with a time or

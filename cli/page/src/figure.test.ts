@@ -7,6 +7,7 @@ test("each figure is read as it was written", () => {
   const item = { name: "One", text: "What it is" };
   const all = [
     { type: "steps", items: [{ ...item, result: "4" }] },
+    { type: "guide", items: [{ ...item, run: "cd a\nls", check: "It says b" }] },
     { type: "options", items: [{ ...item, good: ["fast"], bad: ["large"], best: true }] },
     { type: "change", items: [{ ...item, before: "3 s", after: "1 s" }] },
     { type: "parts", items: [{ ...item, items: [item] }] },
@@ -91,6 +92,8 @@ test("what is no figure within the bounds is none", () => {
     ["steps", ["a".repeat(61)]],
     ["steps", [{ name: "a", text: "a".repeat(201) }]],
     ["steps", [{ name: "a", result: { of: 1 } }]],
+    ["guide", [{ name: "a", run: "a".repeat(1001) }]],
+    ["guide", [{ name: "a", run: ["ls"] }]],
     ["options", many(7)],
     ["options", [{ name: "a", good: [["b"]] }]],
     ["change", ["a"]],
@@ -117,7 +120,9 @@ test("any JSON is a figure within the bounds or none", () => {
   let seed = 7;
   const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
   const pick = <T>(of: T[]) => of[next(of.length)]!;
-  const keys = "name text result good bad best before after from to items title".split(" ");
+  const keys = "name text result run check good bad best before after from to items title".split(
+    " ",
+  );
   const value = (deep: number): unknown =>
     pick<() => unknown>([
       () => pick(["a", "", "2026-02-30", "2026-02-03", "b".repeat(61), "c".repeat(201)]),
