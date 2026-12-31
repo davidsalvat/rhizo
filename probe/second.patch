@@ -1,0 +1,15 @@
+diff --git a/kernel/src/cell/asks.rs b/kernel/src/cell/asks.rs
+index 742ad4b..24e4122 100644
+--- a/kernel/src/cell/asks.rs
++++ b/kernel/src/cell/asks.rs
+@@ -413,6 +413,10 @@ impl Host {
+             #[cfg(feature = "ktest")]
+             LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
+             served += 1;
++            if self.others {
++                let wake = self.shared.with(super::sched::left_by_host);
++                super::sched::wake_cpus(wake);
++            }
+             #[cfg(feature = "ktest")]
+             {
+                 let (idle, ready) = self.shared.with(|s| (s.idle, s.sched.runnable()));

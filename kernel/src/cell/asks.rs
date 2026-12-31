@@ -85,6 +85,29 @@ impl Look {
 #[cfg(feature = "ktest")]
 static LAST: crate::sync::Global<Look> = crate::sync::Global::new(Look::NONE);
 
+/// Of the cell `TIMES[0]`: when and where its last slice before the request
+/// was read ended, when the request was read, the answer written, the work
+/// done, and when and where the cell ran next; the idle CPUs and the ready
+/// cells when it was read.
+#[cfg(feature = "ktest")]
+pub static TIMES: [core::sync::atomic::AtomicU64; 10] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 10];
+
+#[cfg(feature = "ktest")]
+pub(super) fn time(id: u32, what: usize, cpu: usize) {
+    let get = |i: usize| TIMES[i].load(Ordering::Relaxed);
+    let set = |i: usize, v: u64| TIMES[i].store(v, Ordering::Relaxed);
+    if get(0) != u64::from(id) {
+        return;
+    }
+    match what {
+        1 if get(3) == 0 => (set(1, now_ns()), set(2, cpu as u64)),
+        3 | 4 | 5 => (set(what, now_ns()), ()),
+        6 if get(3) != 0 && get(6) == 0 => (set(6, now_ns()), set(7, cpu as u64)),
+        _ => return,
+    };
+}
+
 /// The last look at requests, if there was one since the last call.
 #[cfg(feature = "ktest")]
 pub fn last_look() -> Look {
@@ -390,7 +413,20 @@ impl Host {
             #[cfg(feature = "ktest")]
             LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
             served += 1;
-            let ((), now) = self.costing(asked.cell, |h| h.serve(&asked));
+            #[cfg(feature = "ktest")]
+            {
+                let (idle, ready) = self.shared.with(|s| (s.idle, s.sched.runnable()));
+                TIMES[8].store(idle.into(), Ordering::Relaxed);
+                TIMES[9].store(ready as u64, Ordering::Relaxed);
+                time(asked.cell, 3, 0);
+            }
+            let ((), now) = self.costing(asked.cell, |h| {
+                h.serve(&asked);
+                #[cfg(feature = "ktest")]
+                time(asked.cell, 4, 0);
+            });
+            #[cfg(feature = "ktest")]
+            time(asked.cell, 5, 0);
             full = ends(served, now);
         }
         if full {

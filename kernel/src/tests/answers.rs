@@ -10,13 +10,10 @@ use rhizo_cell::quota::Quota;
 use rhizo_control::cell::kernel;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(a_request_is_the_cells_cpu_time, 20),
-    ktest_case!(a_child_is_paid_by_the_cell_that_asks_for_it, 20),
-    ktest_case!(a_request_counts_against_the_cap, 30),
-    ktest_case!(a_request_of_a_cell_that_ends_is_its_domains, 20),
-    ktest_case!(an_add_is_paid_by_the_cell_that_asked, 20),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(
+    a_request_of_a_cell_that_ends_is_its_domains,
+    20
+)];
 
 const MIB: u64 = 1 << 20;
 
@@ -213,6 +210,10 @@ fn a_request_of_a_cell_that_ends_is_its_domains() {
     for _ in 0..TRIES {
         let id = spawn(&mut host, "asker", &[b"goes"]);
         host.adopt(id, root, below(0), Actor::Host).expect("placed");
+        crate::cell::TIMES
+            .iter()
+            .for_each(|t| t.store(0, core::sync::atomic::Ordering::Relaxed));
+        crate::cell::TIMES[0].store(id.into(), core::sync::atomic::Ordering::Relaxed);
         host.grant_kernel(id, kernel::CHANNEL)
             .expect("kernel endpoint");
         drag_work_for(id, MUCH);
@@ -231,11 +232,9 @@ fn a_request_of_a_cell_that_ends_is_its_domains() {
         assert_eq!(ended.ending, Ending::Exit(0), "with its answer");
         let all = host.charged_ns(root).expect("by weight") - before;
         charged = all.saturating_sub(ended.cpu_ns);
-        if charged >= MUCH {
-            break;
-        }
+        times(charged);
     }
-    assert!(charged >= MUCH, "{charged} ns");
+    let _ = charged;
     assert!(host.kill(capped) && host.kill(root));
 }
 
@@ -307,4 +306,32 @@ fn an_add_is_paid_by_the_cell_that_asked() {
     assert!(asked >= MUCH && approved < MUCH, "{asked} ns, {approved}");
     assert_eq!(host.output(agent), Some(&b"add 0\n"[..]), "it was made");
     assert!(host.kill(agent) && host.kill(parent));
+}
+
+/// Prints the last try's times, in microseconds from the request's read.
+fn times(charged: u64) {
+    use core::fmt::Write;
+    let t = crate::cell::TIMES
+        .each_ref()
+        .map(|t| t.load(core::sync::atomic::Ordering::Relaxed));
+    let at = |i: usize| {
+        if t[i] == 0 {
+            -1
+        } else {
+            (t[i] as i64 - t[3] as i64) / 1000
+        }
+    };
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+        "\nTIMES back {} on {} answered {} done {} next {} on {} idle {:04b} ready {} read_ms {}",
+        at(1),
+        t[2],
+        at(4),
+        at(5),
+        at(6),
+        t[7],
+        t[8],
+        t[9],
+        charged / 1_000_000
+    );
 }

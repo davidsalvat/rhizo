@@ -306,6 +306,8 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[cpu] = live.cell.id;
+            #[cfg(feature = "ktest")]
+            super::asks::time(live.cell.id, 6, cpu);
             start_slice(cpu, now);
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
@@ -604,6 +606,8 @@ pub(super) fn wait(wake: Option<u64>) {
 /// idle CPU that has something to do because of it: another runnable cell
 /// to take, or the boot CPU to see a cell end or the last one stop.
 pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>, how: Back) {
+    #[cfg(feature = "ktest")]
+    super::asks::time(live.cell.id, 1, cpu);
     let _p = cost::scope(Part::Sched);
     let _timed = prof::Timed::new(Count::SchedCycles);
     // The cell back, and whether it is filed (else requeued).
