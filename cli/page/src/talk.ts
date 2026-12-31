@@ -54,10 +54,10 @@ export class Talk {
   }
 
   /** Drops the first lines, more than needed: not for each line again. What
-   * was thought goes before what was said. */
+   * was thought, and a review, goes before what was said. */
   private shrink() {
     const lines = this.lines();
-    const thought = (l: Said) => l.kind === "thought";
+    const thought = (l: Said) => l.kind === "thought" || l.kind === "review";
     for (const line of [...lines.filter(thought), ...lines.filter((l) => !thought(l))]) {
       if (this.size <= (MOST / 4) * 3) return;
       this.drop(line.n);
@@ -82,8 +82,12 @@ export type Step = { tool: string; args: string[]; result: string[] };
  * milliseconds after the message. */
 export type Thought = { thought: string[]; from?: number; to?: number };
 
-/** What it did before it said something: each thought and step in its order. */
-export type Work = { work: (Thought | Step)[] };
+/** What it said of its own work so far, when the agent asked it to doubt it. */
+export type Review = { review: string[] };
+
+/** What it did before it said something: each thought, step and review in
+ * its order. */
+export type Work = { work: (Thought | Step | Review)[] };
 
 /** What an agent said and did after a message, in the order it came. */
 export type Answer = { n: number; parts: Part[]; asked?: Said; end?: Said };
@@ -159,13 +163,18 @@ export function blocks(lines: Said[]): Block[] {
     const at = work.at(-1);
     if (at && "thought" in at && line.kind !== "thought") at.to = line.at_ms;
     const step = at && "tool" in at ? at : undefined;
-    if (line.kind === "thought" || line.kind === "tool") {
+    if (line.kind === "thought" || line.kind === "tool" || line.kind === "review") {
+      if (at && "review" in at && line.kind === "review") {
+        at.review.push(line.text);
+        continue;
+      }
       if (at && "thought" in at && line.kind === "thought") {
         at.thought.push(line.text);
         continue;
       }
       if (!at) parts.push({ work });
       if (line.kind === "tool") work.push({ tool: line.text, args: [], result: [] });
+      else if (line.kind === "review") work.push({ review: [line.text] });
       else work.push({ thought: [line.text], from: line.at_ms });
     } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);

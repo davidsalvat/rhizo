@@ -150,6 +150,7 @@ export type Said = {
     | "unsent"
     | "stopped"
     | "thought"
+    | "review"
     | "text"
     | "tool"
     | "args"
