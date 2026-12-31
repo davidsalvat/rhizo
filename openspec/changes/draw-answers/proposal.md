@@ -18,9 +18,12 @@ explained, so not everything is a chart.
 - Diagrams of boxes and arrows, from the part of Mermaid's language that models
   write most.
 - Pictures that a task's own tools made, shown in the answer.
+- An icon before a name where it helps to know what the thing is.
+- Drawings that move where what they explain does: the way through a diagram, and
+  how things go from place to place.
 - Whatever is not understood is shown as the code it is.
 
-Not here: maps, 3D, animation, and pages that a model writes and the browser
+Not here: maps, 3D, video files, and pages that a model writes and the browser
 runs.
 
 ## Impact
