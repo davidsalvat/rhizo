@@ -5,6 +5,7 @@
 
 mod door;
 pub(crate) mod http;
+mod maker;
 mod tasks;
 
 use crate::chat::session::Session;
@@ -369,6 +370,9 @@ impl Work {
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
                     (Some("say" | "start" | "delete"), None) => return Reply::status(404),
+                    (Some("choices"), _) => Ok(maker::choices(&self.dir)),
+                    (Some("sheet"), _) => maker::card(&self.dir, command),
+                    (Some("make"), _) => self.make(command),
                     _ => return Reply::status(400),
                 }
             }

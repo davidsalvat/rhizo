@@ -13,7 +13,7 @@ there is works.
 
 ## 2. The card and the form
 
-- [ ] 2.1 The card and the form (D7). Verify: host tests that a network session gets 403 and that an answer with another digest makes nothing; the browser test with a hostile cell puts marks, markup and characters that reorder text in the purpose and in the agent's words, and the card's figures stay those of the sheet.
+- [x] 2.1 The card and the form (D7), for the sessions there are: all of this computer. That a network session gets 403 is checked with the task that brings them (5.x of `add-web-chat`). Verify: a host test that an answer with another digest makes nothing; the browser test with a hostile cell puts marks, markup and characters that reorder text in the purpose and in the agent's words, and the card's figures stay those of the sheet.
 - [ ] 2.2 Files over 1 MiB, in parts. Tell the coordinator before starting: a protocol version. Verify: decoding tests; an in-kernel test of a cell that ends between parts and of no memory for one.
 
 ## 3. By talking
