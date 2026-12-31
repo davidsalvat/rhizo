@@ -170,6 +170,7 @@ pub use publish::*;
 use sched::*;
 #[cfg(feature = "control")]
 pub use services::Captured;
+pub use services::set_time;
 use services::*;
 #[cfg(feature = "ktest")]
 pub use services::{CALL_TURN_NS, PROMISES, captured, print_said};
