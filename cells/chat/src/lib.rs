@@ -9,6 +9,9 @@
 //! with its arguments and result indented below, `\x1eready` once it reads
 //! its input and `\x1eturn model_ns=M agent_ns=A` after each answer.
 //!
+//! With skills in `/skills` it also tells the model of them ([`skills`]),
+//! which `agent_chat.py` does not.
+//!
 //! What the model's server sends is not trusted: [`http`] and [`json`]
 //! read it within bounds, and past one the turn fails and the conversation
 //! goes on.
@@ -20,4 +23,5 @@ pub mod errors;
 pub mod http;
 pub mod json;
 pub mod model;
+pub mod skills;
 pub mod tools;

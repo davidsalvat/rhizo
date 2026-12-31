@@ -45,7 +45,8 @@ rhizo-hal = { path = "../crates/rhizo-hal", features = ["testing"] }
 libc = "0.2"
 # The audit log's JSON lines (design D18 of `add-cell-hierarchy`): already
 # in the workspace through xtask (MIT OR Apache-2.0).
-serde_json = "1"
+# `raw_value`: the model gate passes texts on as they came, read once.
+serde_json = { version = "1", features = ["raw_value"] }
 # Module signatures (design D4 and D4a of `add-cell-modules`): minisign's
 # Ed25519 over the BLAKE2b-512 of a module file, signed (`rhizo keys`) and
 # verified on the host only, never in the kernel. `ed25519-dalek` is BSD-3-Clause (with

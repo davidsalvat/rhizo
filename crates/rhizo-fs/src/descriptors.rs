@@ -152,7 +152,7 @@ impl Tables {
             self.free_desc(d);
             match target {
                 Target::Inode(ino) => self.maybe_free(ino),
-                Target::Socket(h) => self.released.push(h),
+                Target::Socket(h) => self.own.released.push(h),
                 Target::Console | Target::View(_) | Target::Revoked => {}
                 Target::Pipe(..) | Target::Event(_) | Target::Epoll(_) | Target::Handle(_) => {
                     self.drop_end(target);

@@ -187,6 +187,18 @@ pub(super) fn check(files: &Path, (tool, state): (&Path, &Path), rhizo: &Rhizo<'
         (1, 8) | (2, 7) => Ok(()),
         _ => Err(format!("one or two `--yes`, nine starts, not `{log}`")),
     }?;
+    // A sheet with it is a question of its own, and no other follows.
+    let sheet = files.join("image.toml");
+    let text = "rhizo-cell = 1\nname = \"greeter\"\nimage = \"image.tar\"\nargs = [\"/bin/greet\", \"a\"]\n";
+    fs::write(&sheet, text).map_err(|e| e.to_string())?;
+    let sheet = sheet.to_string_lossy();
+    let (_, card) = rhizo(&["create", &sheet, "--check"])?;
+    let (made, out) = rhizo(&["create", &sheet, &super::sheets::code_in(&card)?])?;
+    let cell = super::cell_in(&out)?.to_string();
+    let (_, said) = rhizo(&["attach", &cell])?;
+    if !made || !said.contains("2 arguments, first /bin/greet") {
+        return Err(format!("a sheet with an image: `{out}`, then `{said}`"));
+    }
     // What the policy allows is in reach also while a budget for the network
     // holds it back.
     let dns = |egress: &str| -> Result<bool> {

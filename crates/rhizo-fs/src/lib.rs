@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+mod aside;
 mod codec;
 mod content;
 mod copies;
@@ -24,6 +25,7 @@ mod counted;
 mod crew;
 mod descriptors;
 mod dev;
+mod edges;
 mod io;
 mod leaving;
 mod links;
@@ -44,6 +46,7 @@ use core::ops::Bound;
 use counted::{Account, Content, Sum};
 use rhizo_hal::index;
 
+use aside::{Aside, empty_block};
 pub use codec::Base;
 pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
@@ -102,9 +105,11 @@ const PLACE_COST: u64 = 128;
 /// The most a description's place in a directory counts.
 pub const PLACE_MAX: u64 = PLACE_COST + NAME_MAX as u64;
 /// Kernel memory a descriptor watched by an `epoll` instance takes, counted
-/// against the cell's memory ([`Tables::charged`]): its entry, twice, as a
-/// list that grew may have room for as many again.
-pub const INTEREST_COST: u64 = 2 * core::mem::size_of::<io::Interest>() as u64;
+/// against the cell's memory ([`Tables::charged`]): its entry, and that it was
+/// reported (module `edges`), twice, as a list that grew may have room for as
+/// many again.
+pub const INTEREST_COST: u64 =
+    2 * (core::mem::size_of::<io::Interest>() + core::mem::size_of::<edges::Entry>()) as u64;
 const ROOT: Ino = 0;
 
 /// A place in a directory being read ([`Fs::dir_place`]): its offset, and
@@ -238,14 +243,27 @@ fn leave_record(record: Arc<Inode>, account: Account) -> u64 {
     }
 }
 
-/// `block` to change, a copy of it if others hold it; `copied` counts one
-/// more if they still do then.
+/// A block for a change to use, if it was set aside, and the one the change
+/// copied, which others held ([`Tables::changed_block`]).
+#[derive(Debug, Default)]
+struct Changing {
+    spare: Option<Shared>,
+    old: Option<Shared>,
+}
+
+/// `block` to change, a copy of it if others hold it.
 #[inline]
-fn to_change<'a>(block: &'a mut Shared, copied: &mut u64) -> &'a mut Block {
+fn to_change<'a>(block: &'a mut Shared, changing: &mut Changing) -> &'a mut Block {
     if held_elsewhere(block) {
-        let copy = Arc::new(Content::clone(block));
-        let old = core::mem::replace(block, copy);
-        *copied += u64::from(leave(old));
+        let copy = match changing.spare.take() {
+            Some(mut spare) => {
+                let content = Arc::get_mut(&mut spare).expect("held by nobody else");
+                content.copy_from(block);
+                spare
+            }
+            None => Arc::new(Content::clone(block)),
+        };
+        changing.old = Some(core::mem::replace(block, copy));
     }
     let content: &mut Content = Arc::make_mut(block);
     content
@@ -503,8 +521,9 @@ impl File {
 
     /// Cuts the block list to at most `len` slots, ending at a block, and
     /// gives back the memory of the rest; returns what went, and how many of
-    /// the blocks `account` counts other files hold.
-    fn cut(&mut self, len: usize, account: Account) -> (Sum, u64) {
+    /// the blocks `account` counts other files hold, of those that do not go
+    /// to `aside`.
+    fn cut(&mut self, len: usize, account: Account, aside: &mut Option<Box<Aside>>) -> (Sum, u64) {
         let (mut sum, mut kept) = (Sum::default(), 0);
         while let Some(last) = self.blocks.last() {
             if last.is_some() && self.blocks.len() <= len {
@@ -513,9 +532,12 @@ impl File {
             match self.blocks.pop().flatten() {
                 Some(b) if b.account() == account => {
                     sum.blocks += 1;
-                    kept += u64::from(leave(b));
+                    kept += u64::from(Aside::block(aside, b));
                 }
-                Some(_) => sum.apart += 1,
+                Some(b) => {
+                    sum.apart += 1;
+                    Aside::block(aside, b);
+                }
                 None => sum.holes += 1,
             }
         }
@@ -718,6 +740,15 @@ struct Own {
     copies: Copies,
     /// The parts of it other cells hold, and the bytes of each.
     sharing: Vec<(copies::Held, u64)>,
+    /// Socket handles whose last description closed, for the kernel to
+    /// release ([`Tables::take_released`]); empty between system calls.
+    released: Vec<u32>,
+    /// Grants of `/run/rhizo` entries the cell unlinked, with their labels,
+    /// for the kernel to drop ([`Tables::take_dropped`]); empty between
+    /// system calls.
+    dropped: Vec<(u32, Vec<u8>)>,
+    /// In a process of a crew, what its lock is not held for.
+    aside: Option<Box<Aside>>,
 }
 
 /// The tables of a file system: inodes, open descriptions, descriptors,
@@ -758,9 +789,6 @@ pub struct Tables {
     interests: u64,
     /// Pipes, event counters and `epoll` instances.
     objects: Vec<Option<Arc<io::Object>>>,
-    /// Socket handles whose last description closed, for the kernel to
-    /// release ([`Tables::take_released`]); empty between system calls.
-    released: Vec<u32>,
     /// Sockets (open socket descriptions) the cell may hold.
     socket_limit: usize,
     /// The pipe whose write end the host holds, outside the descriptors:
@@ -769,10 +797,6 @@ pub struct Tables {
     /// The directory `/run/rhizo`, once the kernel made it
     /// ([`Tables::rhizo_dir`]).
     rhizo: Option<Ino>,
-    /// Grants of `/run/rhizo` entries the cell unlinked, with their labels,
-    /// for the kernel to drop ([`Tables::take_dropped`]); empty between
-    /// system calls.
-    dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
     /// In a volume's tables, which hold what every cell has open there,
@@ -832,6 +856,9 @@ impl Tables {
                 room: u64::MAX,
                 copies: Copies::NONE,
                 sharing: Vec::new(),
+                released: Vec::new(),
+                dropped: Vec::new(),
+                aside: None,
             },
             inodes: vec![Some(Arc::new(root))],
             full: 0,
@@ -853,11 +880,9 @@ impl Tables {
             pipes: 0,
             interests: 0,
             objects: Vec::new(),
-            released: Vec::new(),
             socket_limit: SOCKETS_DEFAULT,
             input: None,
             rhizo: None,
-            dropped: Vec::new(),
             kept_sockets: 0,
             opened: None,
             views: None,
