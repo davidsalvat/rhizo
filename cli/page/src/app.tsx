@@ -2,6 +2,7 @@ import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore 
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Logo } from "./logo.tsx";
+import { Maker } from "./maker.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -14,7 +15,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
   const news = store.news(task);
   const is = news ? "news" : task.state === "working" ? "working" : "";
   const said = { news: ", new answer", working: ", working", "": "" }[is];
-  const current = store.current === task.id;
+  const current = store.current === task.id && !store.maker.shown;
   return (
     <li>
       <button
@@ -112,6 +113,13 @@ function Side({ store }: { store: Store }) {
         <Logo />
         <Fresh store={store} />
       </div>
+      <button
+        className="button mx-2.5 mb-1 max-md:mt-2.5 compact:mx-1.5"
+        aria-current={store.maker.shown}
+        onClick={() => store.setMaker({ shown: true })}
+      >
+        New cell
+      </button>
       <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
         {store.tasks.map((task) => (
           <Row key={task.id} store={store} task={task} stop={task === stop} />
@@ -296,15 +304,22 @@ export function App({ store }: { store: Store }) {
           <Side store={store} />
           <main
             className={`flex min-h-0 min-w-0 flex-1 flex-col ${store.list ? "max-md:hidden" : ""} ${
-              task ? "" : "justify-center compact:justify-end"
+              task || store.maker.shown ? "" : "justify-center compact:justify-end"
             }`}
           >
-            {task ? (
+            {store.maker.shown ? (
+              <Maker store={store} />
+            ) : task ? (
               <>
                 <Head key={`head ${task.id}`} store={store} task={task} />
                 {task.bare && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.
+                  </p>
+                )}
+                {task.made && (
+                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
+                    What this cell prints. Nothing is written to it.
                   </p>
                 )}
                 <Conversation key={task.id} store={store} task={task} />
@@ -314,7 +329,9 @@ export function App({ store }: { store: Store }) {
                 {store.fresh ? "What should we do?" : "There is no task."}
               </h1>
             )}
-            {(task || store.fresh) && <Box store={store} task={task} />}
+            {!store.maker.shown && !task?.made && (task || store.fresh) && (
+              <Box store={store} task={task} />
+            )}
           </main>
         </div>
       )}

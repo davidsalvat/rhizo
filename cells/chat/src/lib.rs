@@ -9,6 +9,8 @@
 //! with its arguments and result indented below, `\x1eready` once it reads
 //! its input and `\x1eturn model_ns=M agent_ns=A` after each answer.
 //!
+//! With `--tools bun` its tools run in another cell ([`far`]).
+//!
 //! With skills in `/skills` it also tells the model of them ([`skills`]),
 //! which `agent_chat.py` does not.
 //!
@@ -20,6 +22,7 @@
 
 pub mod agent;
 pub mod errors;
+pub mod far;
 pub mod http;
 pub mod json;
 pub mod model;

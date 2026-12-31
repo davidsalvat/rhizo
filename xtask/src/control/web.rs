@@ -228,6 +228,48 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
     Ok(())
 }
 
+/// Spec `cell-creator`, "What is approved is what is made": a cell made from
+/// the page's form shows what it prints, and one whose sheet is not the one
+/// of the card is not made.
+pub(super) fn a_page_makes_a_cell(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let mut asked = json!({ "sheet": { "program": "hello", "memory": "16M" } });
+    asked["do"] = "sheet".into();
+    let card = page.does(&asked)?;
+    let has = |name: &str, text: &str| {
+        let mut rows = card["rows"].as_array().into_iter().flatten();
+        rows.any(|r| r[0] == name && r[1] == text)
+    };
+    if !has("memory", "16 MiB") || !has("network", "none") || !has("sockets", "16") {
+        return Err(format!("the card is not of the sheet: {card}"));
+    }
+    asked["do"] = "make".into();
+    asked["code"] = card["code"].clone();
+    asked["sheet"]["memory"] = "17M".into();
+    let (status, reply) = page.ask("POST", "/do", &asked)?;
+    if status != 409 {
+        return Err(format!("made another sheet than the card's: {reply}"));
+    }
+    asked["sheet"]["memory"] = "16M".into();
+    let task = page.does(&asked)?["task"].clone();
+    let mut said = String::new();
+    loop {
+        let event = page.event()?;
+        if event["said"]["task"] == task {
+            said += event["said"]["text"].as_str().unwrap_or_default();
+            said += "\n";
+        }
+        if event["task"]["id"] == task && event["task"]["state"] == "ended" {
+            break;
+        }
+    }
+    match said.contains("hello from a cell") && said.contains("exited 0") {
+        true => Ok(()),
+        false => Err(format!("not what the cell printed: {said}")),
+    }
+}
+
 /// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
 /// a second task says why it has none and keeps its message, `rhizo chat`
 /// says the same, and once the first is deleted the message is answered.
@@ -280,6 +322,8 @@ pub(super) fn a_page_in_a_full_vm(
         return Err(format!("`rhizo chat` does not say why: {chat_said}"));
     }
     page.does(&json!({ "do": "delete", "task": first }))?;
+    // Its cell's end is told before that, and is not of the second.
+    while page.event()?["gone"] != first {}
     page.does(&json!({ "do": "start", "task": second }))?;
     let got = printed(&page.said(1)?);
     if !got.starts_with("> Two\n") || !got.contains("No tools: message 1.") {
