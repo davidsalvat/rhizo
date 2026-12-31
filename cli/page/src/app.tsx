@@ -2,14 +2,17 @@ import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore 
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Files } from "./files.tsx";
+import { Short } from "./formatted.tsx";
 import { Groups } from "./groups.tsx";
 import { Family } from "./ideas.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker, reason } from "./maker.tsx";
 import { Change, Little } from "./models.tsx";
 import { Enter, People } from "./people.tsx";
+import { beginning } from "./marks.ts";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
+import { last } from "./talk.ts";
 
 /** The green bar of the task one is in. */
 const HERE =
@@ -21,10 +24,17 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
   const is = news ? "news" : task.state === "working" || task.writing ? "working" : "";
   const said = { news: ", new answer", working: ", working", "": "" }[is];
   const current = store.current === task.id && store.view === "task";
+  // What it says is often all there is to read.
+  const reads = news && task.state === "idle" && store.mode === "comfortable";
+  useEffect(() => {
+    if (reads) void store.ask(task.id);
+  }, [store, reads, task.id, task.answer]);
+  const text = reads ? last(store.open(task.id).talk.lines()) : undefined;
+  const first = text && beginning(text);
   return (
     <li>
       <button
-        className={`relative flex h-9 w-full items-center gap-2 rounded pr-2 ${task.of ? "pl-6" : "pl-2"} text-left text-sm hover:bg-hover compact:h-7.5 ${
+        className={`relative flex min-h-9 w-full items-center gap-2 rounded pr-2 ${task.of ? "pl-6" : "pl-2"} text-left text-sm hover:bg-hover compact:min-h-7.5 ${
           current ? `bg-hover font-semibold ${HERE}` : news ? "font-semibold" : "text-muted"
         }`}
         aria-current={current}
@@ -38,13 +48,20 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         onFocus={() => void store.ask(task.id)}
       >
         <Mark is={is} />
-        <span className="truncate">{task.name}</span>
-        <span className="sr-only">
-          {task.of && ", an idea"}
-          {said}
-          {task.state === "ended" && ", ended"}
-          {task.state === "suspended" && ", suspended"}
-          {task.state === "unstarted" && ", not started"}
+        <span className="min-w-0">
+          <span className="block truncate">{task.name}</span>
+          <span className="sr-only">
+            {task.of && ", an idea"}
+            {said}
+            {task.state === "ended" && ", ended"}
+            {task.state === "suspended" && ", suspended"}
+            {task.state === "unstarted" && ", not started"}
+          </span>
+          {first && (
+            <span className="mb-1.5 line-clamp-2 font-normal wrap-anywhere text-muted">
+              <Short text={first} />
+            </span>
+          )}
         </span>
       </button>
     </li>

@@ -413,6 +413,8 @@ test("a slow conversation has a shape, and what is sent shows at once", async ()
   const { page, pretend } = at;
   let arrive = () => {};
   pretend.held = new Promise((next) => (arrive = next));
+  // One with news was asked for already.
+  await page.reload();
   await row(page, "The checkout test").click();
   await page.getByRole("status", { name: "Loading" }).waitFor();
   arrive();
@@ -1508,4 +1510,32 @@ test("an answer that repeated itself is folded, and the one after it is not", as
   expect(await zeros.isVisible()).toBe(false);
   await log(page).getByText("An answer that was stopped · 4,096 characters").click();
   expect(await zeros.isVisible()).toBe(true);
+});
+
+test("a task that ended meanwhile says its outcome in the list", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const other = row(page, /^Look for a race/);
+  const say = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 2, n, kind, text } });
+  say(900, "you", "Is there one?");
+  say(901, "text", "There is **no race**: <b>one</b> lock covers both.");
+  say(902, "text", "");
+  say(903, "text", "The detail of it.");
+  say(904, "turn", "");
+  pretend.tell({ task: { ...pretend.task(2), state: "idle", busy_ms: null, answer: 904 } });
+  await other.getByText("There is no race: <b>one</b> lock covers both.").waitFor();
+  expect(await other.getByText("The detail of it.").count()).toBe(0);
+
+  // The compact mode has a line for each task.
+  await page.getByRole("button", { name: "Compact" }).click();
+  await expect.poll(() => other.getByText("There is").count()).toBe(0);
+  expect((await other.boundingBox())!.height).toBe(30);
+  await page.getByRole("button", { name: "Comfortable" }).click();
+  await other.getByText("There is no race").waitFor();
+
+  // Once it was seen, its name is enough.
+  await other.click();
+  await expect.poll(() => other.getByText("There is").count()).toBe(0);
 });

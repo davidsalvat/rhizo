@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { outcome } from "./marks.ts";
+import { beginning, outcome } from "./marks.ts";
 
 const LONG = "More of it. ".repeat(30).trim();
 
@@ -31,4 +31,11 @@ test("what is still written may yet be long", () => {
   expect(outcome("Done.\n\nThat", true)).toEqual(["Done.", "That"]);
   expect(outcome("Done.\n\n", true)).toBeUndefined();
   expect(outcome("Done.", true)).toBeUndefined();
+});
+
+test("a short answer is its own beginning", () => {
+  expect(beginning("Done.\nAll pass.")).toBe("Done.\nAll pass.");
+  expect(beginning("Done.\n\nMore")).toBe("Done.");
+  for (const none of ["", "# Title", "```\ncode\n```", "a".repeat(401)])
+    expect(beginning(none)).toBeUndefined();
 });

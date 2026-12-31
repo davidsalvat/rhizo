@@ -200,11 +200,17 @@ const REST = 200;
  * if that can be folded: the paragraph is short text, and the rest is long, or
  * may yet be while it is `written`. */
 export function outcome(text: string, written: boolean): [string, string] | undefined {
-  const [first, ...more] = text.split(/\n[^\S\n]*\n/);
-  const rest = more.join("\n\n").trim();
-  if (!rest || (rest.length <= REST && !written)) return undefined;
+  const first = beginning(text);
+  const rest = text.slice(first?.length).trim();
+  if (!first || !rest || (rest.length <= REST && !written)) return undefined;
+  return [first, rest];
+}
+
+/** The first paragraph of `text`, if it is short text. */
+export function beginning(text: string): string | undefined {
+  const [first] = text.split(/\n[^\S\n]*\n/, 1);
   const all = first!.length <= FIRST ? blocks(first!) : [];
-  return all.length === 1 && all[0]!.kind === "text" ? [first!, rest] : undefined;
+  return all.length === 1 && all[0]!.kind === "text" ? first : undefined;
 }
 
 type Open = { mark: string; of: Inline[] };

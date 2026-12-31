@@ -206,6 +206,13 @@ export function blocks(lines: Said[]): Block[] {
   return [...all, ...lines.filter((l) => l.kind === "waiting").map((line) => ({ line }))];
 }
 
+/** What the last answer that ended said last, if it was not given up. */
+export function last(lines: Said[]): string | undefined {
+  const block = blocks(lines).findLast((b) => "answer" in b && b.answer.end?.kind === "turn");
+  const said = block && "answer" in block && block.answer.parts.findLast((p) => "text" in p);
+  return said && !said.stopped ? said.text.join("\n").trim() : undefined;
+}
+
 /** A time for people. */
 export function time(ns: number): string {
   if (ns < 1e6) return `${Math.round(ns / 1e3)} µs`;
