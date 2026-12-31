@@ -18,9 +18,9 @@
 
 ## 3. The same for Python
 
-- [ ] 3.1 Its design and requirements in this change, approved before any code
-- [ ] 3.2 The server (D11 to D13): snippets, files, the stop, random numbers of copies; verify its tests on Linux with the image's Python version
-- [ ] 3.3 The agent's `run_python` over the channel; verify `cargo test -p rhizo-chat`
+- [x] 3.1 Its design and requirements in this change, approved before any code
+- [x] 3.2 The server (D11 to D13): snippets, files, the stop, random numbers of copies; verify its tests on Linux with the image's Python version
+- [x] 3.3 The agent's `run_python` over the channel; verify `cargo test -p rhizo-chat`
 - [ ] 3.4 `--tools python` (D10, D14): one record per language, the label, settling; verify `cargo test -p rhizo-cli`, with each step refused for both languages
-- [ ] 3.5 `cargo xtask test --only control` on a kernel without CPython: variables, files and a snippet after `/fork`, a resume and an endless loop, both languages in one VM, and random numbers that differ, `ssl.RAND_bytes` among them
+- [ ] 3.5 `cargo xtask test --only control` on a kernel without CPython: variables, files and a snippet after `/fork`, a resume and an endless loop, both languages in one VM, and random numbers that differ, `ssl.RAND_bytes` among them. Also what 3.2 could not show: a snippet that turns the timer off ends at 20 s with a new cell, and `ctypes`, `sqlite3`, `ssl` and `zoneinfo` answer after the server removed the files
 - [ ] 3.6 Times on machines with KVM as in 2.6, in this design before 3.4 lands; `docs/demo.md`, its commands verified

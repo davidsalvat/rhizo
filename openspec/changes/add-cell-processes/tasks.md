@@ -3,7 +3,7 @@
 Each task is one small pull request. The steps are those of design D13, with what
 each waits for. Hotspots: `kernel/src/cell/snapshot.rs` in 8.2,
 `bench/baseline.json` in 9.2 and `docs/security.md` in 9.3; `host.rs` and
-`sched.rs` do not change, and `slice.rs` gets one arm in 1.3, after `charge-slices-whole`. Snapshot format 24 and control protocol 20 are reserved
+`sched.rs` do not change, and `slice.rs` gets one arm in 1.3, after `charge-slices-whole`. Snapshot format 24 and control protocol 21 are reserved
 for this change. Every task that touches code all cells run shows, with
 `cargo xtask bench --icount-only`, no gated count worse on either architecture.
 
@@ -55,7 +55,9 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 6. Processes in the kernel (after 1 to 5)
 
-- [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs. The crew's own numbers with it (design D8): the in-kernel `a_crew_numbers_its_processes` (a lead is 1 and stays so when it is moved, promoted, resumed and copied; a cell without `--procs` reads what it reads today) and the host test `numbers_do_not_wrap` (`EAGAIN` after 2^31 - 1); the change of `linux-abi`'s "Identifiers per domain" goes in this change's delta
+- [ ] 6.1 `fork` and `clone` of processes, `Wait::Reply`, one network, `getppid`, the flag checks of D2's table (design D2, D3, D5, D6); verify the in-kernel `fork_copies_one_thread`, `fork_without_procs_is_enosys`, `fork_is_not_interrupted`, `a_crew_shares_files_and_offsets`, `a_crew_shares_its_grants` and `a_crew_holds_its_limit`, on both architectures and 4 CPUs. The crew's own numbers with it (design D8): the in-kernel `a_crew_numbers_its_processes` (a lead is 1 and stays so when it is moved, promoted, resumed and copied; a cell without `--procs` reads what it reads today) and the host test `numbers_do_not_wrap` (`EAGAIN` after 2^31 - 1); the change of `linux-abi`'s "Identifiers per domain" goes in this change's delta In these steps:
+  - [x] 6.1a (done on x86_64; AArch64 is frozen, #867) What a call asks for, and the thread that waits for it: the flags of D2, `Wait::Reply`, the answer, and the copy as a process of one thread. No cell may make one yet, so every such call is `ENOSYS` as before. Verify `cargo test -p rhizo-abi process` and `signals_end_no_fork`
+  - [ ] 6.1b The host makes it: the queue, the copy entered under the lead in mode `crew`, its files as a process of the crew's (`rhizo-fs`), its account, the numbers of D8, `getppid`; with the conditions below
 
   **Condition:** a lead that was parked, or suspended and resumed, counts for itself; its next process makes the account again, also when pages of the lead are still to be restored. `start_crew` refuses then, so the process waits until they are, or is refused, and never runs uncounted: the in-kernel `a_resumed_lead_makes_its_account_again`, parked and resumed at once and lazily, with the sums of `a_lead_and_its_limits` after it.
 
@@ -75,7 +77,7 @@ for this change. Every task that touches code all cells run shows, with
 
 ## 7. The host
 
-- [ ] 7.1 Control protocol 20, `rhizo run --procs` with its defaults and its refusal of `unlimited`, `ps --tree`, `EBUSY` for one process and, until 8.2, for a crew with processes, Ctrl-C to the group (design D9, D11); verify `cargo test -p rhizo-control procs`, `cargo test -p rhizo-cli procs`, and the `control` step running a shell with a child
+- [ ] 7.1 Control protocol 21, `rhizo run --procs` with its defaults and its refusal of `unlimited`, `ps --tree`, `EBUSY` for one process and, until 8.2, for a crew with processes, Ctrl-C to the group (design D9, D11); verify `cargo test -p rhizo-control procs`, `cargo test -p rhizo-cli procs`, and the `control` step running a shell with a child
 
 ## 8. Snapshots (after 7 and the marks of `tree-in-parts`)
 
