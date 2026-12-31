@@ -1843,6 +1843,8 @@ fn a_page_asks_for_more_than_a_terminal() {
     let (_, seen) = talk_raw(input, TOOLS, script());
     let last = String::from_utf8_lossy(&seen[0][2]);
     assert!(!last.contains("[explain]") && !last.contains("chart"));
+    assert!(last.contains("in the language of the user's last message"));
+    assert!(last.contains("the latest version of something"));
     let (out, seen) = talk_on_page(input, script());
     assert!(out.contains("It is 5.\n\x1eexplain How\n\x1ereply Now 6\n"));
     let last = String::from_utf8_lossy(&seen[0][2]);
@@ -1850,10 +1852,14 @@ fn a_page_asks_for_more_than_a_terminal() {
         last.contains("```chart")
             && last.contains("```figure")
             && last.contains("```mermaid")
+            && last.contains("never boxes joined by arrows")
             && last.contains("[reply]")
     );
     assert!(last.contains(r#""It is 5.""#), "{last}");
     assert!(!last.contains("Now 6"));
+    // The language goes with each message, last of what does.
+    assert_eq!(last.matches("in the language of their message").count(), 3);
+    assert!(last.contains(r#""one\n\n[not from the user: write all of"#));
     // Of a quick message, and of no other.
     assert_eq!(last.matches("[explain]").count(), 1);
     let two = &last[last.find(r#""two"#).expect("it")..last.find(r#""three"#).expect("it")];

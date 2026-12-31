@@ -624,6 +624,14 @@ test("a diagram is drawn, and turns where it has no room", async () => {
   await log(page)
     .getByRole("img", { name: "Sequence. You to Page: A message. Page to You: Its answer" })
     .waitFor();
+  // A chain is in one row where it has room, however it was written.
+  await page.setViewportSize({ width: 1000, height: 800 });
+  mermaid(1004, "flowchart TD\nX[In] --> Y[Through] --> Z[Out]");
+  const chain = log(page).getByRole("img", { name: "Diagram. In to Through. Through to Out" });
+  const high = async () => (await chain.boundingBox())!.height;
+  expect(await high()).toBeLessThan(60);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await chain.waitFor();
   // What is not read is its code.
   mermaid(1003, "gantt\ntitle A plan");
   await log(page).getByText("title A plan").waitFor();
@@ -763,6 +771,62 @@ test("an answer in slides is read as its reader wants", async () => {
   pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: `x\n${other}` } });
   await log(page).getByRole("heading", { name: "And another" }).waitFor();
   expect(await log(page).getByRole("tab").count()).toBe(0);
+});
+
+test("nothing that has room has a bar to scroll", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const block = (kind: string, of: unknown) =>
+    `\`\`\`${kind}\n${typeof of === "string" ? of : JSON.stringify(of)}\n\`\`\`\n`;
+  const items = ["Primero", "Segundo"].map((name) => ({ name, text: "Un paso que se explica" }));
+  const slides = [
+    [
+      "Resumen",
+      block("mermaid", "flowchart TD\nA[Teoría de cuerdas] --> B[Predicciones y pruebas]"),
+    ],
+    ["Concepto básico", block("figure", { type: "steps", title: "Pasos", items })],
+    [
+      "Vibraciones y partículas",
+      block("chart", { type: "bar", x: ["a", "b"], series: [{ name: "n", y: [1, 2] }] }),
+    ],
+    ["Dimensiones adicionales", "| Una | Otra |\n|---|---|\n| 1 | 2 |\n\n$$x^2 + \\frac{1}{2}$$\n"],
+    ["Predicciones y pruebas", block("mermaid", "sequenceDiagram\nAna->>Luis: hola")],
+  ];
+  const text = `Listo.\n\n${slides.map(([name, of]) => `[slide] ${name}\n${of}Un texto.\n`).join("")}`;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const tabs = log(page).getByRole("tab");
+  await expect.poll(() => tabs.count()).toBe(5);
+  /** What scrolls although all but a margin of it fits. */
+  const bars = () =>
+    log(page).evaluate((e) =>
+      [...e.querySelectorAll("*")]
+        .filter((e) => {
+          const { overflowX, overflowY, scrollbarWidth } = getComputedStyle(e);
+          const over = [
+            /auto|scroll/.test(overflowX) && e.scrollWidth - e.clientWidth,
+            /auto|scroll/.test(overflowY) && e.scrollHeight - e.clientHeight,
+          ];
+          return scrollbarWidth !== "none" && over.some((by) => by && by <= 24);
+        })
+        .map((e) => `${e.tagName} ${e.className} ${e.scrollWidth}/${e.clientWidth}`),
+    );
+  for (const width of [1440, 1100, 1010, 900, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (let i = 0; i < 5; i++) {
+      await tabs.nth(i).click();
+      await page.waitForTimeout(50);
+      expect(await bars(), `${width} wide, slide ${i + 1}`).toEqual([]);
+    }
+    // Their names have one line, with no bar under it, and stay in sight.
+    const names = log(page).getByRole("tablist");
+    expect(
+      await names.evaluate((e: HTMLElement) => e.offsetHeight - e.clientHeight),
+    ).toBeLessThanOrEqual(1);
+    if (width > 390)
+      expect(await names.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(0);
+  }
 });
 
 test("a picture that the task made is seen, and no other is asked for", async () => {
