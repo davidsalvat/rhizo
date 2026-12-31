@@ -102,6 +102,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          edge of another, a closed pipe listed: one more each at most\n\
          edge for two threads: 1\n\
          edge of another: one more at most\n\
+         edges of a socket: idle 10, a byte 10, another 10, the other end 10, room 10, \n\
          listening on 127.0.0.1: a port\n\
          connect: started\n\
          epoll: 1 ready, data 42\n\
