@@ -391,12 +391,29 @@ impl Host {
             late || served == SERVED_MAX
         };
         let mut full = false;
-        while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
-            // Ready cells do not wait for this work (change
-            // `pass-on-ready-cells`).
-            if self.others {
-                super::sched::wake_cpus(self.shared.with(super::sched::left_by_host));
+        while !full {
+            // A process and a request in turn: neither waits for all of the
+            // other's.
+            if procs::any_asked() {
+                self.pass_on();
+                self.settle();
+                if let Some(_cell) = self.serve_fork() {
+                    #[cfg(feature = "ktest")]
+                    LAST.with(|l| (l.cells[served], l.served) = (_cell, served + 1));
+                    served += 1;
+                    full = ends(served, now_ns());
+                }
+                if full {
+                    break;
+                }
             }
+            let Some(asked) = self.with_handles(|net, _, _| take(net)) else {
+                if procs::any_asked() {
+                    continue;
+                }
+                break;
+            };
+            self.pass_on();
             self.settle();
             #[cfg(feature = "ktest")]
             LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
@@ -409,6 +426,14 @@ impl Host {
         }
         if turns {
             self.serve_turns();
+        }
+    }
+
+    /// Ready cells do not wait for what the host does next for one (change
+    /// `pass-on-ready-cells`).
+    fn pass_on(&self) {
+        if self.others {
+            super::sched::wake_cpus(self.shared.with(super::sched::left_by_host));
         }
     }
 

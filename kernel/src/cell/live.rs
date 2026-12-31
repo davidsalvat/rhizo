@@ -62,10 +62,7 @@ pub(super) struct Live {
     /// it needs no lock ([`shares`](Self::shares)) for them.
     pub(super) shares_public: bool,
     pub(super) echo: bool,
-    /// Its generator: none until it first asks for random bytes, never in a
-    /// snapshot, and never shared with a fork (design D2 of
-    /// `add-crypto-random`).
-    pub(super) random: Option<Generator>,
+    pub(super) rare: Rare,
     /// A socket it waited on changed since its last system call, for the
     /// workloads' count of wake-ups that found nothing ([`prof`]).
     pub(super) io_woken: bool,

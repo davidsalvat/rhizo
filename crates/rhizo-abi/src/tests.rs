@@ -53,8 +53,9 @@ impl Services for FakeServices {
     fn makes_processes(&mut self) -> bool {
         self.forks.is_some()
     }
-    fn fork(&mut self, tid: u32, fork: Fork) {
+    fn fork(&mut self, _: u32, tid: u32, fork: Fork) -> bool {
         self.forks.as_mut().expect("it may").push((tid, fork));
+        true
     }
     fn log(&mut self, message: core::fmt::Arguments<'_>) {
         self.log.push_str(&format!("{message}\n"));

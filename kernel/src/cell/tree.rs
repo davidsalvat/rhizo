@@ -185,6 +185,45 @@ impl Host {
         }
     }
 
+    /// Enters cell `id`, not yet run, as a process that live cell `by`, a lead
+    /// or a process of `crew`, asked for (design D1 of `add-cell-processes`).
+    /// It counts nothing of its own.
+    pub(super) fn enter_process(&mut self, id: u32, by: u32, crew: &Crew) -> Result<(), u16> {
+        let lead = self.tree.get().party(by);
+        let ended = crew.with(|c| c.iter().filter(|p| p.end.is_some()).count());
+        let used = Limits {
+            cells: ended as u32,
+            ..Limits::ZERO
+        };
+        let errno = |e| match e {
+            TreeError::NoMemory => asks::ENOMEM,
+            _ => asks::EAGAIN,
+        };
+        let ready = self.ready(1, false, move |h| Joins {
+            to: h.joining(lead, 1),
+            plain: false,
+            own: h.left(lead, used),
+            within: true,
+            ..Joins::ROOT
+        });
+        let ready = ready.map_err(errno)?;
+        let entered = self.tree_mut(|t| t.add_process(id, by, &|_| used));
+        entered.map_err(errno)?;
+        self.reshare(ready, [Told::Placed(id)].into_iter());
+        Ok(())
+    }
+
+    /// Takes process `id`, just [entered](Self::enter_process) and never run,
+    /// out of the tree again.
+    pub(super) fn leave_process(&mut self, id: u32) {
+        let lead = self.tree.get().party(id);
+        let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
+        if self.by_weight {
+            self.end_told((id, lead), (HOST, HOST), &Ended::default());
+            self.reshare_ended();
+        }
+    }
+
     /// Gives `parent` back, in one step, what is set aside for `child`, which
     /// the tree does not have.
     pub(super) fn take_back(&mut self, child: &Live, parent: u32) {
@@ -479,6 +518,17 @@ impl Host {
         let Some(pid) = pid else {
             return 0; // its promotion's walk numbers it, then syncs it
         };
+        // Of a lead and its processes the crew has the numbers (design D8 of
+        // `add-cell-processes`).
+        let pid = match n.procs() {
+            false => pid,
+            true if n.mode() == rhizo_cap::Mode::Crew => {
+                // Its limits are its lead's.
+                self.with_live(id, |live| live.cell.domain = domain);
+                return 0;
+            }
+            true => LEAD,
+        };
         let budget = budget / FRAME_SIZE;
         let held = tree.module_rooms(id).div_ceil(FRAME_SIZE);
         let apply = |cell: &mut Cell| {
@@ -537,6 +587,7 @@ impl Host {
                 }
                 if !bundling
                     && live.cell.domain != domain
+                    && live.rare.crew.is_none()
                     && let Some(s) = live.cell.signals.as_deref_mut()
                 {
                     signals::moved(s, &[(live.cell.pid, pid)]);

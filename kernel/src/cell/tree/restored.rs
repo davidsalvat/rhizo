@@ -76,7 +76,11 @@ impl Host {
                 n
             })
         {
-            (cell.pid, cell.domain) = (pid.get(), domain);
+            // A lead's is its crew's.
+            if !self.tree.get().has_procs(id) {
+                cell.pid = pid.get();
+            }
+            cell.domain = domain;
             if let Some(s) = self.suspended.last().filter(|s| s.resized) {
                 cell.cpu_ns = s.cpu_ns; // less, if it was moved
                 let q = &mut cell.quota;

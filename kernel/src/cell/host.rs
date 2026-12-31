@@ -69,6 +69,9 @@ pub(super) struct Suspended {
     pub(super) uncounted: Option<Box<rhizo_fs::Uncounted>>,
     /// The sockets it holds.
     pub(super) sockets: u32,
+    /// The records of its crew, of which it is the only one, if it may have
+    /// processes.
+    pub(super) crew: Option<alloc::sync::Arc<Crew>>,
     /// Its limits changed since: the snapshot has the old ones.
     pub(super) resized: bool,
 }
@@ -696,6 +699,22 @@ impl Host {
         if fs.limits() != limits {
             fs.set_limits(limits.0, limits.1);
         }
+        let limit = cell.quota.frames();
+        let frames = || Meter::new(used, limit);
+        self.live_of(cell, output, echo, || CellFiles::One(fs), frames)
+    }
+
+    /// [`new_live`](Self::new_live), with the files and the meter
+    /// these make, in its record at once.
+    #[inline(always)]
+    pub(super) fn live_of(
+        &mut self,
+        cell: Cell,
+        output: bool,
+        echo: bool,
+        fs: impl FnOnce() -> CellFiles,
+        frames: impl FnOnce() -> Meter,
+    ) -> Box<Live> {
         let tag = if self.untagged {
             None
         } else {
@@ -704,7 +723,6 @@ impl Host {
         if tag.is_none() {
             prof::add(Count::Untagged, 1);
         }
-        let frames = Meter::new(used, cell.quota.frames());
         Box::new(Live {
             cell,
             tag: tag.unwrap_or(0),
@@ -715,10 +733,10 @@ impl Host {
             abi: Abi::new(user::ABI),
             output: output.then(Captured::default),
             echo,
-            random: None,
+            rare: Rare::default(),
             demand: OnDemand::default(),
-            frames,
-            fs: CellFiles::One(fs),
+            frames: frames(),
+            fs: fs(),
             deadlines: Vec::new(),
             io_woken: false,
             host_wake: false,

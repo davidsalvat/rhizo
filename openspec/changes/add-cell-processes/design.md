@@ -410,7 +410,12 @@ Files come after the sockets because a call that has used a socket keeps the
 sockets' lock until it ends and may then change its files (`accept`, a handle
 received). So nothing may take the sockets' lock while it holds the files': sockets
 whose last descriptor closed, and processes to wake, are handed on after it is let
-go. The rules of this one:
+go. Nor may it take the scheduler's, under which input is put in the files of the cell
+it is for (`Stdin`). None does: a piece is code of `rhizo-fs`, which knows of no CPU,
+clock or scheduler, or a closure of the kernel that asks it. It reports nothing and
+sets no timer, and whom to wake it only writes down (`Crew::woken`), for `wake_others`
+once the lock is let go. The kernel of the in-kernel tests looks at every lock it
+takes, and panics at either of the two under this one. The rules of this one:
 
 - **Nothing is charged while it is held, nothing waits for room, and no file block is
   allocated**, so nobody waits in it for what a limit set aside (#399). An operation

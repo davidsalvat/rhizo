@@ -74,6 +74,7 @@ mod pages;
 mod park;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 mod pause;
+mod procs;
 mod publish;
 mod saves;
 mod sched;
@@ -166,6 +167,7 @@ pub use pages::*;
 pub use park::look_from_here;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
+use procs::*;
 pub use publish::*;
 use sched::*;
 #[cfg(feature = "control")]

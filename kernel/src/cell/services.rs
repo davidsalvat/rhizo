@@ -85,7 +85,7 @@ pub fn captured(bytes: &[u8]) -> Vec<u8> {
     KernelServices {
         capture: Some(&mut capture),
         echo: false,
-        random: &mut None,
+        rare: &mut Rare::default(),
         fp_in_cpu: false,
         waited: false,
     }
@@ -111,7 +111,7 @@ pub fn print_said(
     let mut services = KernelServices {
         capture: Some(&mut capture),
         echo: false,
-        random: &mut None,
+        rare: &mut Rare::default(),
         fp_in_cpu: false,
         waited: false,
     };
@@ -142,8 +142,7 @@ pub fn set_time(ms: Option<u64>) {
 pub(super) struct KernelServices<'a> {
     pub(super) capture: Option<&'a mut Captured>,
     pub(super) echo: bool,
-    /// The cell's generator, split off the kernel's on first use.
-    pub(super) random: &'a mut Option<Generator>,
+    pub(super) rare: &'a mut Rare,
     /// The calling thread's FP/SIMD state is in the CPU's registers.
     pub(super) fp_in_cpu: bool,
     /// The call said what it prints, and waited for room if it had to: it
@@ -259,6 +258,14 @@ impl Services for KernelServices<'_> {
         }
     }
 
+    fn makes_processes(&mut self) -> bool {
+        self.rare.crew.is_some()
+    }
+
+    fn fork(&mut self, cell: u32, tid: u32, fork: rhizo_abi::Fork) -> bool {
+        (self.rare.crew.as_ref()).is_some_and(|crew| procs::ask(crew, cell, tid, fork))
+    }
+
     fn return_page(&mut self) -> Option<u64> {
         signals::return_page()
     }
@@ -277,7 +284,9 @@ impl Services for KernelServices<'_> {
     }
 
     fn random(&mut self, out: &mut [u8]) {
-        self.random
+        // Split off the kernel's on first use.
+        self.rare
+            .random
             .get_or_insert_with(|| RANDOM.with(Batched::split))
             .fill(out);
     }

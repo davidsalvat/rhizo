@@ -90,14 +90,26 @@ pub(crate) fn clone_process(cell: &Cell, services: &mut impl Services, args: Clo
     }
 }
 
+/// Writes `number` where a [`Fork`] asked for it in its parent, or in the
+/// process. As on Linux, a bad address undoes nothing.
+pub fn put_number<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    at: Option<u64>,
+    number: u32,
+) {
+    if let Some(at) = at {
+        let _ = cx.write(at, &number.to_le_bytes());
+    }
+}
+
 /// The calling thread asks the host for `fork`, and waits ([`Wait::Reply`]).
 pub(crate) fn ask(cell: &Cell, services: &mut impl Services, fork: Fork) -> i64 {
-    match services.makes_processes() {
-        true => {
-            services.fork(cell.threads.current().tid, fork);
-            REPLY
-        }
-        false => -ENOSYS,
+    if !services.makes_processes() {
+        return -ENOSYS;
+    }
+    match services.fork(cell.id, cell.threads.current().tid, fork) {
+        true => REPLY,
+        false => -ENOMEM,
     }
 }
 

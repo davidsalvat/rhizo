@@ -21,7 +21,7 @@ pub(super) fn syscall(
     let mut services = KernelServices {
         capture: live.output.as_mut(),
         echo: live.echo,
-        random: &mut live.random,
+        rare: &mut live.rare,
         fp_in_cpu,
         waited: false,
     };
@@ -53,7 +53,11 @@ pub(super) fn syscall(
         }
         let outcome = match &mut live.fs {
             CellFiles::One(fs) => call_on!(fs),
-            CellFiles::Crew(process) => apart(|| call_on!(&mut **process)),
+            CellFiles::Crew(process) => apart(|| {
+                let outcome = call_on!(&mut **process);
+                wake_others(process, services.rare.crew.as_ref());
+                outcome
+            }),
         };
         let waits = |cell: &Cell| matches!(cell.threads.current().wait, Wait::Io { .. });
         if let Some(state) = sockets.0.as_mut() {
@@ -474,7 +478,7 @@ pub(super) fn run_slice(
                     let mut services = KernelServices {
                         capture: live.output.as_mut(),
                         echo: live.echo,
-                        random: &mut live.random,
+                        rare: &mut live.rare,
                         fp_in_cpu: false,
                         waited: false,
                     };
@@ -541,7 +545,7 @@ pub(super) fn out_of_cpu(live: &mut Live) {
     let mut services = KernelServices {
         capture: live.output.as_mut(),
         echo: live.echo,
-        random: &mut live.random,
+        rare: &mut live.rare,
         fp_in_cpu: false,
         waited: false,
     };
