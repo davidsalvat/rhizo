@@ -69,7 +69,9 @@ function Whole({ of }: { of: Diagram }) {
       const row = of.across || isChain(of) ? flowAt(of, true, measure) : undefined;
       const fits = row && row.w * (of.across ? LEAST : 1) + 2 * EDGE <= room;
       const at = fits ? row : flowAt(of, false, measure);
-      const way = wayOf(at, followed(of));
+      // A chain whose arrows say nothing has no way to show: a movement would
+      // only say that each leads to the next.
+      const way = wayOf(at, isChain(of) ? [] : followed(of));
       setDrawn(
         <Moved
           {...at}

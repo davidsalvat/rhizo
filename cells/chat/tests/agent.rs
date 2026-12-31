@@ -1853,6 +1853,7 @@ fn a_page_asks_for_more_than_a_terminal() {
             && last.contains("```figure")
             && last.contains("```mermaid")
             && last.contains("never boxes joined by arrows")
+            && last.contains("whose arrows each say what they do")
             && last.contains("If they speak of a drawing of yours")
             && last.contains("[reply]")
     );
@@ -1861,6 +1862,15 @@ fn a_page_asks_for_more_than_a_terminal() {
     // The language goes with each message, last of what does.
     assert_eq!(last.matches("in the language of their message").count(), 3);
     assert!(last.contains(r#""one\n\n[not from the user: write all of"#));
+    // Nor is what a few sentences say drawn, and a model knows no day.
+    assert_eq!(last.matches("with no title, drawing or slide").count(), 3);
+    let date = std::process::Command::new("date")
+        .args(["-u", "+Today is %F."])
+        .output();
+    let date = String::from_utf8(date.expect("date").stdout).expect("text");
+    assert_eq!(last.matches(date.trim()).count(), 3, "{date}{last}");
+    assert!(last.contains("the text alone") && last.contains("are quoted only if"));
+    assert!(last.contains("at the step and over the time") && last.contains("you misread it"));
     // Of a quick message, and of no other.
     assert_eq!(last.matches("[explain]").count(), 1);
     let two = &last[last.find(r#""two"#).expect("it")..last.find(r#""three"#).expect("it")];

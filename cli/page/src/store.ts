@@ -118,6 +118,8 @@ export class Store {
   models?: Models;
   /** The model chosen for new tasks, if not that of the arguments. */
   model?: string;
+  /** Which page the server gave out when it was first heard: this one. */
+  private page?: string;
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -129,6 +131,8 @@ export class Store {
     readonly server: Server,
     private kept: Kept,
     private visible: () => boolean = () => true,
+    /** Loads the page again. */
+    private renew: () => void = () => {},
   ) {
     this.mode = kept.getItem("mode") === "compact" ? "compact" : "comfortable";
     this.model = kept.getItem("model") || undefined;
@@ -248,6 +252,10 @@ export class Store {
     this.link = "inside";
     const now = Date.now();
     if ("tasks" in event) {
+      // Another `rhizo web` answers, whose page is not this one.
+      const page = event.page ?? "";
+      if (this.page !== undefined && this.page !== page) return this.renew();
+      this.page = page;
       this.tasks = event.tasks;
       this.fresh = event.fresh;
       this.shared = event.shared ?? false;

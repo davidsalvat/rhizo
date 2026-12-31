@@ -224,7 +224,7 @@ export type More = { task: number; n: number; at: number; text: string };
 
 /** A line of `GET /events`: how all stands, first, then each change. */
 export type Event =
-  | { tasks: Task[]; fresh: boolean; shared?: boolean }
+  | { tasks: Task[]; fresh: boolean; shared?: boolean; page?: string }
   | { task: Task }
   | { gone: number }
   | { said: Said }

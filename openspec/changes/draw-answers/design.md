@@ -39,7 +39,7 @@ A fenced block `chart` with JSON:
 - Bounds: 6 series, 31 rows of a map, or 3 of points, as any two of those can come together and
   no more colours can be told apart by everybody; 200 values each, 16 KiB. Bars
   start at 0. `null` is a missing value. Another that is no finite number, lists of different lengths, or an unknown type make it no chart:
-  it is shown as code. A key the page does not know is ignored.
+  its JSON is folded (3.16). A key the page does not know is ignored.
 - Colours by the order of the series, from a palette checked for colour
   blindness in both themes; a legend with two or more; the value on hover, touch
   and keyboard; bars lie down when their names have no room below them; a button that shows the same as a table. The table is what a
@@ -145,7 +145,7 @@ Bounds: 12 items (6 options, 24 parts in all), names of 60 letters, texts of 200
 1,000 for `run`,
 16 KiB. A text may have code, bold and formulas, as a line of an answer may; the one
 backslash that models write in a formula is taken as it is meant. What is
-not within them is shown as code. `time` takes dates (`2026-12-31`, with a time or
+not within them has its JSON folded. `time` takes dates (`2026-12-31`, with a time or
 not) or plain numbers, all of one kind. On a phone each lies down in one column.
 How things connect is a diagram's (D4).
 

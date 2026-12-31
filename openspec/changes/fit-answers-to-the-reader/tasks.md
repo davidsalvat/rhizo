@@ -5,6 +5,7 @@
 - [x] 1.1 Outcome first in the instructions, and the sentence of each level with its message (D1, D2). Verify: the agent's tests: what the model reads at each level, that the talk before it is the same bytes, and that an unknown level is refused.
 - [x] 1.2 The line of a correction (D4). Verify: the agent's tests: a first line that comes in pieces, one in the middle of an answer that stays text, one that is too long, and one with control characters.
 - [x] 1.4 That what may have changed was not looked up is said (requirement "What the model cannot know"). Verify: the agent's tests of what the model reads.
+- [x] 1.5 What was asked (requirement of that name), from six answers that the owner sent: a greeting, a quotation, a century of figures, a joke, an explanation and a sum of ages. Verify: the agent's tests of what the model reads; what a model makes of it is seen in 4.1.
 - [x] 1.3 The language of the user in all of an answer, titles, slides and drawings too: in the instructions, and after each message of the page, as a small model mixed two languages. Verify: the agent's tests of what the model reads.
 
 ## 2. The page
@@ -16,7 +17,7 @@
 
 ## 3. The terminal
 
-- [ ] 3.1 `/level quick|normal|detailed` in `rhizo chat`, for what is typed after it, and the correction as a line of its own. Verify: the `control` step.
+- [x] 3.1 `/level quick|normal|detailed` in `rhizo chat`, for what is typed after it, and the correction as a line of its own. Verify: the `control` step.
 
 ## 3b. What comes next
 

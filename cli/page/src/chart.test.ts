@@ -122,14 +122,15 @@ test("numbers are short where there is little room", () => {
   expect(shown(3e-9)).toBe("3E-9");
 });
 
-test("one that cannot be drawn is code, and one that is coming says so", async () => {
+test("one that cannot be drawn is folded, and one that is coming says so", async () => {
   const { Formatted } = await import("./formatted.tsx");
   const html = (text: string, going = false) =>
     renderToStaticMarkup(Formatted.type({ text, going }));
   const text = `\`\`\`chart\n${JSON.stringify(bars)}`;
   expect(html(`${text}\n\`\`\``)).toContain("<figure");
-  expect(html("```chart\n{}\n```")).toContain("<pre");
-  expect(html(`\`\`\`json\n${JSON.stringify(bars)}\n\`\`\``)).toContain("<pre");
+  expect(html("```chart\n{}\n```")).toMatch(/<details(?! open).*could not read.*<pre/s);
+  expect(html(`\`\`\`json\n${JSON.stringify(bars)}\n\`\`\``)).toContain("<figure");
+  expect(html('```json\n{"a": 1}\n```')).toContain("<pre");
   // It never ended, but it is all there.
   expect(html(text)).toContain("<figure");
   expect(html(text.slice(0, -5))).toContain("<pre");

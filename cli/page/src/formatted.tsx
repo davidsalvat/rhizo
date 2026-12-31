@@ -6,6 +6,7 @@ import { Drawn, Formula } from "./formula.tsx";
 import { Picture } from "./picture.tsx";
 import * as ties from "./ties.tsx";
 import { DRAWN } from "./tied.ts";
+import { charted, worth } from "./worth.ts";
 import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
 
 /** How deep lists and quotes go, one in the other. What is deeper is shown as
@@ -81,10 +82,18 @@ function Part({ block, deep, going }: Shown) {
       const code = <pre className={CODE}>{block.text}</pre>;
       if (!DRAWN.includes(block.of)) return code;
       if (block.open && going) return <Drawing />;
+      const unread = (
+        <details className="text-sm text-muted">
+          <summary className="cursor-pointer hover:text-text">
+            A drawing that the page could not read
+          </summary>
+          <div className="mt-1">{code}</div>
+        </details>
+      );
       return (
         <ties.Drawn>
-          {block.of === "chart" && <Charted text={block.text} otherwise={code} />}
-          {block.of === "figure" && <Figured text={block.text} otherwise={code} say={say} />}
+          {block.of === "chart" && <Charted text={block.text} otherwise={unread} />}
+          {block.of === "figure" && <Figured text={block.text} otherwise={unread} say={say} />}
           {block.of === "mermaid" && <Diagrammed text={block.text} otherwise={code} />}
         </ties.Drawn>
       );
@@ -168,7 +177,7 @@ export const Formatted = memo(function Formatted({
   going?: boolean;
 }) {
   if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
-  const all = blocks(text);
+  const all = worth(charted(blocks(text), going));
   const parts = all.map((block, i) => (
     <Same key={i} block={block} deep={deep} going={going && i === all.length - 1} />
   ));

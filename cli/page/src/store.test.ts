@@ -111,3 +111,18 @@ test("a message told of before the server answers is there once", async () => {
   expect(shown()).toEqual(["hello", "again", "it may not have arrived"]);
   store.end();
 });
+
+test("a page that another server answers is loaded again, and one that comes back is not", async () => {
+  const server = new ByHand();
+  let renewed = 0;
+  const kept = { getItem: () => null, setItem: () => {} };
+  const store = new Store(server, kept, undefined, () => void renewed++);
+  void store.run("");
+  const all = (page: string): Event => ({ tasks: [], fresh: true, page });
+  await server.tell(all("a"));
+  await server.tell(all("a"));
+  expect(renewed).toBe(0);
+  await server.tell(all("b"));
+  expect(renewed).toBe(1);
+  store.end();
+});

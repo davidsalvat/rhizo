@@ -1741,7 +1741,7 @@ impl Tasks {
     /// All the tasks, and how many changes there were up to them.
     pub fn whole(&self, now: Instant) -> (String, u64) {
         let tasks: Vec<Value> = self.tasks.iter().map(|t| t.summary(now)).collect();
-        let mut whole = json!({ "tasks": tasks, "fresh": self.fresh });
+        let mut whole = json!({ "tasks": tasks, "fresh": self.fresh, "page": super::version() });
         if self.shared {
             whole["shared"] = true.into();
         }
