@@ -1377,5 +1377,21 @@ pub(super) fn a_page_talks_to_an_agent(
     let mut page = Page::open(rhizo, state, &words)?;
     page.does(&json!({ "do": "new", "text": STRANGE }))?;
     unended(&page.said(1)?, "=\n")?;
-    agents(2)
+    agents(2)?;
+    drop(page);
+    // Of 8 requests one is a review, and the last an answer.
+    let words = ["--llm", llm, "--model", "fake", "--steps", "8"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    page.does(&json!({ "do": "new", "text": hostnet::CALLING }))?;
+    let said = page.said(1)?;
+    let of = |kind: &str| {
+        said.iter()
+            .filter(|s| s["kind"] == kind)
+            .collect::<Vec<_>>()
+    };
+    let reviews = of("review");
+    if of("tool").len() != 6 || reviews.len() != 1 || reviews[0]["text"] != hostnet::REVIEWED {
+        return Err(format!("not 6 calls and a review: {}", printed(&said)));
+    }
+    agents(3)
 }

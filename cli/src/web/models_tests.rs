@@ -360,6 +360,7 @@ fn work(name: &str) -> (Dir, Arc<Work>) {
             models(server(names).0, "/nowhere"),
             crate::args::Agent::Bare,
         )),
+        steps: None,
         starting: Mutex::default(),
         sweeping: Mutex::default(),
         confirm: Default::default(),
