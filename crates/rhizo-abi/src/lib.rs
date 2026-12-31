@@ -364,6 +364,7 @@ impl Abi {
         A: Frames,
         S: Kernel<F, M, A>,
     {
+        cx.fs.begins();
         let outcome = self.call(cell, cx);
         end_turns(cell, cx.fs);
         outcome
@@ -825,6 +826,7 @@ impl Abi {
                 return outcome;
             }
             cell.regs_mut().pc -= self.arch.syscall_len();
+            cx.fs.waits();
             cell.threads.block(Wait::Io { until: cx.deadline });
             return Outcome::Block;
         }
