@@ -2513,7 +2513,8 @@ test("what is selected is explained under its paragraph, and nothing above moves
   await under("Spring").getByRole("button", { name: "Pin" }).waitFor();
   expect(await before("Spring")).toBe("It uses Spring Boot with its Actuator.");
   expect(await top()).toBe(was);
-  expect(await box.count()).toBe(0);
+  // The box goes once the server has answered, which may come after.
+  await expect.poll(() => box.count()).toBe(0);
   // The conversation knows nothing of it.
   expect(await log(page).getByText("Of what you answered").count()).toBe(0);
   // It folds, and the same words show the same one.

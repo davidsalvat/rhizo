@@ -66,13 +66,10 @@ macro_rules! font {
 /// What tells this page from that of another `rhizo`: one that is still open
 /// in a browser goes on with its own code when a new server answers it, until
 /// it is told of another here (`Store.take`).
-fn version() -> &'static str {
-    static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION.get_or_init(|| {
-        let mut all = std::hash::DefaultHasher::new();
-        PAGE.hash(&mut all);
-        format!("{:016x}", all.finish())
-    })
+fn version() -> String {
+    let mut all = std::hash::DefaultHasher::new();
+    PAGE.hash(&mut all);
+    format!("{:016x}", all.finish())
 }
 
 /// The page, as `cli/page/build.ts` built it.
@@ -1310,6 +1307,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         .map(|ip| network(dir, SocketAddrV4::new(ip, web.port)));
     let network = network.transpose()?;
     let board = Arc::new(Board::default());
+    board.with(|t| t.page = Some(version()));
     let mut work = Work {
         dir: dir.clone(),
         board: Arc::clone(&board),
