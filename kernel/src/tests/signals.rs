@@ -425,7 +425,10 @@ const SENT: &str = "kill 2: 0 errno 0\nkill 42: -1 errno 3\n";
 fn signal_between_cells() {
     let mut host = Host::new();
     let (sender, target) = sender_and_target(&mut host);
-    host.run(|h| h.finished(target).is_some());
+    // Either may be the first to print.
+    host.run(|h| {
+        h.finished(target).is_some() && h.output(sender).is_some_and(|o| o.len() >= SENT.len())
+    });
     assert_eq!(host.output(sender), Some(SENT.as_bytes()));
     assert!(host.kill(sender));
     let out = "ready\nSIGTERM from 1 uid 0 code 0\nkill parent: -1 errno 3\n";
