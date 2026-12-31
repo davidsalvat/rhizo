@@ -84,6 +84,7 @@ fn only_the_card_that_was_seen_is_made() {
         dir: dir.clone(),
         board: Arc::new(Board::default()),
         agent: None,
+        steps: None,
         starting: Mutex::default(),
         sweeping: Mutex::default(),
         confirm: Default::default(),

@@ -3,7 +3,7 @@
 //! It is told what the kernel says and what is asked, and says which message
 //! to give to which cell: it speaks to nobody itself.
 
-use crate::chat::session::{Event, Heard, MAX_LINE};
+use crate::chat::session::{Event, Heard, Kind, MAX_LINE};
 use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ const MAX_CHANGES: usize = 4 << 20;
 const LINE: usize = 64;
 /// The kind of a line of what a model thought before its answer.
 const THOUGHT: &str = "thought";
+/// That of a line of its review of its own work.
+const REVIEW: &str = "review";
 
 /// A message for a task's cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +188,8 @@ struct Task {
     going: Option<Going>,
     /// The last line was a thought.
     thinking: bool,
-    /// What was said, and apart from it what was thought, by number.
+    /// What was said, and apart from it what was thought and the reviews, by
+    /// number.
     said: VecDeque<Line>,
     thoughts: VecDeque<Line>,
     /// What both take.
@@ -1083,8 +1086,8 @@ impl Tasks {
         while let Some(event) = self.at(id).heard.events.pop_front() {
             match event {
                 Event::Said {
-                    thought, text, end, ..
-                } => self.printed(id, thought, &text, end, now),
+                    kind, text, end, ..
+                } => self.printed(id, kind, &text, end, now),
                 Event::Proposed { sheet, .. } => {
                     if let Some(designer) = &mut self.at(id).designer {
                         designer.proposed = Some(sheet);
@@ -1123,21 +1126,22 @@ impl Tasks {
     /// Shows `text` on task `id`, a line of its own.
     pub fn note(&mut self, id: u32, text: &str, now: Instant) {
         if self.find(id).is_some() {
-            self.printed(id, false, text, true, now);
+            self.printed(id, Kind::Said, text, true, now);
         }
     }
 
     /// The cell of task `id` printed `text`, which goes on its line if that
     /// did not end.
-    fn printed(&mut self, id: u32, thought: bool, text: &str, end: bool, now: Instant) {
+    fn printed(&mut self, id: u32, of: Kind, text: &str, end: bool, now: Instant) {
         let task = self.at(id);
-        let (kind, text) = match (&task.going, thought) {
+        let (kind, text) = match (&task.going, of) {
             (Some(going), _) => (going.kind, text),
-            (None, true) => {
+            (None, Kind::Thought | Kind::Review) => {
                 task.part = Part::Text;
-                (THOUGHT, text)
+                let review = of == Kind::Review;
+                (if review { REVIEW } else { THOUGHT }, text)
             }
-            (None, false) => match task.part.of(text) {
+            (None, _) => match task.part.of(text) {
                 Some(is) => is,
                 None => return,
             },
@@ -1184,7 +1188,7 @@ impl Tasks {
             ..going
         });
         let lines = match kind {
-            THOUGHT => &mut task.thoughts,
+            THOUGHT | REVIEW => &mut task.thoughts,
             _ => &mut task.said,
         };
         // It may have been dropped already.
@@ -1291,7 +1295,7 @@ impl Tasks {
         let told = line.told(id);
         task.size += size;
         match kind {
-            THOUGHT => task.thoughts.push_back(line),
+            THOUGHT | REVIEW => task.thoughts.push_back(line),
             _ => task.said.push_back(line),
         }
         self.size += size;
@@ -1315,7 +1319,7 @@ impl Tasks {
         }
     }
 
-    /// Drops the oldest thought of task `id`, or without one the first thing
+    /// Drops the oldest thought or review of task `id`, or without one the first thing
     /// said.
     fn drop_first(&mut self, id: u32, now: Instant) {
         let task = self.at(id);
@@ -2105,7 +2109,7 @@ mod tests {
         }
     }
 
-    const THINKS: &str = "\x1ethink The \u{1f331} grows.\n\x1ethink \n\x1ethink  So.\n";
+    const THINKS: &str = "\x1ethink The \u{1f331} grows.\n\x1ethink \n\x1ethink  So.\n\x1ereview Why?\n\x1ereview \n";
 
     /// Spec `streamed-answers`, "Any cut": what a cell prints makes the same
     /// conversation in pieces of any size, in the one a browser follows and in
@@ -2135,8 +2139,10 @@ mod tests {
         let first = |i: usize| (whole[i]["kind"].clone(), whole[i]["text"].clone());
         assert_eq!(first(0), ("thought".into(), "The \u{1f331} grows.".into()));
         assert_eq!(first(1), ("thought".into(), "".into()));
+        assert_eq!(first(3), ("review".into(), "Why?".into()));
+        assert_eq!(first(4), ("review".into(), "".into()));
         assert_eq!(
-            first(3),
+            first(5),
             ("text".into(), "Some \u{1f331}\\u{1b}[2J text".into())
         );
         for size in [1, 2, 3, 7, 1000] {
@@ -2179,6 +2185,22 @@ mod tests {
                 3100,
                 " words",
                 json!({"more": {"task": 1, "n": 5, "at": 3, "text": " words"}}),
+            ),
+            (
+                4000,
+                "\n\x1ereview Is it",
+                json!({"said": {"task": 1, "n": 6, "kind": "review", "text": "Is it"}}),
+            ),
+            (
+                4100,
+                " so?",
+                json!({"more": {"task": 1, "n": 6, "at": 5, "text": " so?"}}),
+            ),
+            (
+                4200,
+                "\n\x1ethink No",
+                json!({"said": {"task": 1, "n": 7, "kind": "thought", "text": "No",
+                "at_ms": 4200}}),
             ),
         ] {
             let seen = tasks.count();
