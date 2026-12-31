@@ -11,6 +11,14 @@ test("the outcome is a short first paragraph with much after it", () => {
   expect(outcome(`${"a".repeat(400)}\n\n${LONG}`, false)).toBeDefined();
 });
 
+test("slides come after the outcome, and are not cut", () => {
+  const slides = `[slide] How\n${LONG}\n\n**[slide] Why**\n${LONG}`;
+  for (const between of ["\n", "\n\n"])
+    expect(outcome(`Done.${between}${slides}`, false)).toEqual(["Done.", slides]);
+  expect(outcome(slides, false)).toBeUndefined();
+  expect(outcome(slides, true)).toBeUndefined();
+});
+
 test("an answer without that form is whole", () => {
   for (const text of [
     "",

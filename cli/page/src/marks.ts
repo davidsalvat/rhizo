@@ -209,9 +209,13 @@ export function outcome(text: string, written: boolean): [string, string] | unde
   return [first, rest];
 }
 
-/** The first paragraph of `text`, if it is short text. */
+/** Where a paragraph ends: a blank line, or one that begins a slide. */
+const PARTED = /\n[^\S\n]*\n|\n(?=[ #*]*\[slide\])/i;
+
+/** The first paragraph of `text`, if it is short text and in no slide. */
 export function beginning(text: string): string | undefined {
-  const [first] = text.split(/\n[^\S\n]*\n/, 1);
+  if (/^[ #*]*\[slide\]/i.test(text)) return undefined;
+  const [first] = text.split(PARTED, 1);
   const all = first!.length <= FIRST ? blocks(first!) : [];
   return all.length === 1 && all[0]!.kind === "text" ? first : undefined;
 }
