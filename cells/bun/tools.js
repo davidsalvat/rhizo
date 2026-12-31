@@ -260,7 +260,8 @@ export async function answer(message) {
 
 /** The newest channel of the host's, once there is one after `last`. */
 async function channelAfter(last) {
-  for (;;) {
+  let looks = 0;
+  for (let seen; ; ) {
     let names = [];
     try {
       names = fs.readdirSync(`${RHIZO}/chan`);
@@ -272,7 +273,11 @@ async function channelAfter(last) {
       for (const n of numbers) if (n && n < newest) fs.unlinkSync(`${RHIZO}/chan/tools-${n}`);
       return newest;
     }
-    await Bun.sleep(20);
+    // Often just after a copy, whose channel is on its way; then seldom.
+    const now = generation();
+    looks = now === seen ? looks + 1 : 0;
+    seen = now;
+    await Bun.sleep(looks < 50 ? 1 : 20);
   }
 }
 
