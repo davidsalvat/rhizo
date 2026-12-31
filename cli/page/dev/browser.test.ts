@@ -1698,6 +1698,7 @@ test("a message goes with the level, and an answer can be asked for shorter or l
   const button = (name: string) => log(page).getByRole("button", { name });
   await page.getByLabel("Length of answers").selectOption("quick");
   expect(await asked(() => send(page, "Is it done?"))).toEqual(["Is it done?", "quick"]);
+  await log(page).getByText("a pretend answer").waitFor();
   await button("More detail").waitFor();
 
   // Its detail is there: nobody is asked for it.
@@ -1719,8 +1720,9 @@ test("a message goes with the level, and an answer can be asked for shorter or l
     "The same in two sentences",
     "quick",
   ]);
-  await row(page, /checkout test/).waitFor();
-  await expect.poll(() => button("More detail").count()).toBe(1);
+  // The last answer has none while this one comes, and this is short.
+  await expect.poll(() => button("Shorter").count()).toBe(0);
+  await button("More detail").waitFor();
   expect(await button("Shorter").count()).toBe(0);
   expect(await asked(() => button("More detail").click())).toEqual([
     "The same with its detail",
