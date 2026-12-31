@@ -33,6 +33,12 @@ impl Tables {
         let target = (self.descs[usize::from(e.desc)].as_ref()).map(|d| d.target);
         e.events & EPOLLET != 0 && matches!(target, Some(Target::Pipe(..) | Target::Event(_)))
     }
+
+    /// What was noted as reported reached no process of a crew: all is reported
+    /// again, and who waits looks again.
+    pub fn tell_edges_again(&mut self) {
+        self.changes += 1;
+    }
 }
 
 impl Fs {
