@@ -1,0 +1,69 @@
+# fitted-answers
+
+## ADDED Requirements
+
+### Requirement: Outcome first
+The instructions of the static chat agent SHALL ask the model to begin an
+answer with a short paragraph that gives its outcome and can be read alone.
+
+#### Scenario: A question with a long answer
+- **WHEN** a chat begins
+- **THEN** its first request asks for the outcome before the detail
+
+### Requirement: Level of detail of a message
+A message to a chat agent SHALL carry a level: quick, normal or detailed. The
+agent SHALL tell the model what the level asks for with that message only, and
+the user's words SHALL be shown without it. Another level SHALL be refused.
+
+#### Scenario: In a hurry
+- **WHEN** a user sends a message at the quick level
+- **THEN** the model is asked for the outcome alone, and what it read before stays the same
+
+### Requirement: Folded detail
+At the quick level the page SHALL keep folded what follows the first paragraph
+of an answer, saying how much it is, and SHALL NOT fold by itself what was shown. An answer without a short first
+paragraph SHALL be shown whole.
+
+#### Scenario: A model that ignores the form
+- **WHEN** an answer has one long paragraph
+- **THEN** it is shown whole at every level
+
+### Requirement: What no level hides
+The page SHALL show at every level, outside what is folded, corrections, the
+agent's own lines, and cards that wait for an answer.
+
+#### Scenario: An answer that was cut
+- **WHEN** the agent stops an answer at the quick level
+- **THEN** the line that says so is shown without unfolding anything
+
+### Requirement: Corrections
+When a model marks a correction of an earlier answer, the page SHALL show what
+was wrong and what is right over the new answer, in words and not by colour
+alone, and SHALL mark the answer before it, whose text stays.
+
+#### Scenario: A wrong figure
+- **WHEN** an answer begins with the mark of a correction
+- **THEN** the page shows both figures over it, and the answer before it says that it was corrected and links to it
+
+### Requirement: What to explain
+At the quick level the page SHALL offer below an answer up to three things to
+explain, written by the model with that answer. An explanation SHALL be made in
+a copy of the task's cell, SHALL be shown apart from the thread, and SHALL be
+given to the task's agent only if the user pins it.
+
+#### Scenario: How it got there
+- **WHEN** the user presses an option and then writes another message
+- **THEN** the explanation is shown under its answer, and the task's agent is not told of it
+
+#### Scenario: Pinned
+- **WHEN** the user pins the explanation before writing
+- **THEN** it goes with that message, marked as something the user read
+
+### Requirement: What to say next
+The page SHALL show in an empty message box the reply that the model suggests.
+Tab SHALL write it there and SHALL NOT send it. The page SHALL NOT suggest a
+reply in a task where a card waits for an answer.
+
+#### Scenario: Two presses
+- **WHEN** a suggestion is shown and the user presses Tab, then Enter
+- **THEN** the first writes it and the second sends it

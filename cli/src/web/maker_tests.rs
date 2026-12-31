@@ -89,6 +89,7 @@ fn only_the_card_that_was_seen_is_made() {
         sweeping: Mutex::default(),
         confirm: Default::default(),
         python: std::sync::OnceLock::new(),
+        doors: Vec::new(),
     });
     let sheet = json!({"program": "python", "files": [{"from": file, "at": "/data"}]});
     let code = card(&dir, &json!({ "sheet": sheet })).unwrap()["code"].clone();

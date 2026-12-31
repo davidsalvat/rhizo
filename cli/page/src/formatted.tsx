@@ -1,4 +1,7 @@
 import { memo, type ReactNode } from "react";
+import { Charted, Drawing } from "./chart.tsx";
+import { Diagrammed } from "./diagram.tsx";
+import { Figured } from "./figure.tsx";
 import { Drawn, Formula } from "./formula.tsx";
 import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
 
@@ -31,6 +34,11 @@ function show(parts: Inline[]): ReactNode[] {
   });
 }
 
+/** The blocks that are drawn. */
+const DRAWN = ["chart", "figure", "mermaid"];
+
+const say = (text: string) => show(inline(text));
+
 const CODE =
   "overflow-x-auto rounded-md bg-panel px-3 py-2 font-mono text-[13px]/[1.5] font-normal text-text";
 
@@ -51,7 +59,9 @@ export const Thoughts = memo(function Thoughts({ text }: { text: string }) {
   );
 });
 
-function Part({ block, deep }: { block: Block; deep: number }) {
+type Shown = { block: Block; deep: number; going: boolean };
+
+function Part({ block, deep, going }: Shown) {
   switch (block.kind) {
     case "text":
       return <p className="whitespace-pre-wrap">{show(inline(block.text))}</p>;
@@ -61,8 +71,14 @@ function Part({ block, deep }: { block: Block; deep: number }) {
           {show(inline(block.text))}
         </h3>
       );
-    case "code":
-      return <pre className={CODE}>{block.text}</pre>;
+    case "code": {
+      const code = <pre className={CODE}>{block.text}</pre>;
+      if (!DRAWN.includes(block.of)) return code;
+      if (block.open && going) return <Drawing />;
+      if (block.of === "chart") return <Charted text={block.text} otherwise={code} />;
+      if (block.of === "figure") return <Figured text={block.text} otherwise={code} say={say} />;
+      return <Diagrammed text={block.text} otherwise={code} />;
+    }
     case "math":
       return <Formula tex={block.tex} display source={block.source} />;
     case "rule":
@@ -125,22 +141,27 @@ function Part({ block, deep }: { block: Block; deep: number }) {
 
 /** Read and drawn again only when its own text changes, not at each line that
  * an answer grows by. */
-const Same = memo(Part, (a, b) => a.block.source === b.block.source && a.deep === b.deep);
+const Same = memo(
+  Part,
+  (a, b) => a.block.source === b.block.source && a.deep === b.deep && a.going === b.going,
+);
 
 /** A model's text with its marks shown: elements of the page's own and text,
- * whatever it says. */
+ * whatever it says. More of it comes while it is `going`. */
 export const Formatted = memo(function Formatted({
   text,
   deep = 0,
+  going = false,
 }: {
   text: string;
   deep?: number;
+  going?: boolean;
 }) {
   if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
   const parts = (
     <div className={`wrap-anywhere ${deep ? "space-y-1" : "space-y-3 compact:space-y-2"}`}>
-      {blocks(text).map((block, i) => (
-        <Same key={i} block={block} deep={deep} />
+      {blocks(text).map((block, i, all) => (
+        <Same key={i} block={block} deep={deep} going={going && i === all.length - 1} />
       ))}
     </div>
   );

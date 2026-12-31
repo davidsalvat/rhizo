@@ -93,7 +93,15 @@ fn talk_into(
     scripts: Vec<Script>,
     out: impl Write,
 ) -> Vec<Vec<Vec<u8>>> {
-    talk_of(("m", STEPS, false), input, tools, far, skills, scripts, out)
+    talk_of(
+        ("m", STEPS, false, false),
+        input,
+        tools,
+        far,
+        skills,
+        scripts,
+        out,
+    )
 }
 
 /// Whether the agent asks for a review of its way.
@@ -101,11 +109,20 @@ fn is_review(request: &[u8]) -> bool {
     String::from_utf8_lossy(request).contains("as a senior colleague")
 }
 
-/// As [`talk_into`], with the model `name`. A review the agent asks for is
+/// As [`talk_raw`], on a page.
+fn talk_on_page(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
+    let mut out = Vec::new();
+    let how = ("m", STEPS, false, true);
+    let skills = Skills::default();
+    let seen = talk_of(how, input, TOOLS, None, skills, scripts, &mut out);
+    (String::from_utf8(out).expect("text"), seen)
+}
+
+/// As [`talk_into`], with the model `name`, on a `page` or not. A review the agent asks for is
 /// in its script if `reviews`; else it gets none, and is not among what was
 /// seen.
 fn talk_of(
-    (name, steps, reviews): (&str, u32, bool),
+    (name, steps, reviews, page): (&str, u32, bool, bool),
     input: &str,
     tools: &[Tool],
     far: Option<Far>,
@@ -137,7 +154,7 @@ fn talk_of(
     let model = Model::at(&url).expect("a model");
     agent::run(
         model,
-        (name.as_bytes(), steps),
+        (name.as_bytes(), steps, page),
         tools,
         far,
         skills,
@@ -156,7 +173,7 @@ fn after(answer: Vec<u8>) -> String {
     let (out, seen) = talk("one\ntwo\n", vec![first, vec![say(r#""fine""#)]]);
     let next = String::from_utf8(seen[1][0].clone()).expect("text");
     assert!(
-        next.contains("two") && !next.contains("one"),
+        next.contains(r#""two"#) && !next.contains(r#""one"#),
         "the failed turn is forgotten"
     );
     let shown = out
@@ -248,6 +265,16 @@ fn stream(deltas: &[String], finish: &str) -> Vec<u8> {
     (all + &event("[DONE]") + "0\r\n\r\n").into()
 }
 
+/// `n` letters, `a` or `b`, that never go round.
+fn mixed(n: usize, [a, b]: [char; 2]) -> String {
+    let mut seed = 1_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        if seed >> 30 & 1 == 0 { a } else { b }
+    };
+    (0..n).map(|_| next()).collect()
+}
+
 /// `text` in pieces of `size` characters, each as member `name`.
 fn pieces(name: &str, text: &str, size: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
@@ -293,7 +320,7 @@ fn words_are_shown_as_they_come() {
         let model = Model::at(&url).expect("a model");
         agent::run(
             model,
-            (b"m", STEPS),
+            (b"m", STEPS, false),
             TOOLS,
             None,
             Skills::default(),
@@ -452,7 +479,9 @@ fn what_ends_an_answer_in_pieces_is_said() {
     let begins = &begins[..begins.trim_end().rfind("\r\n").expect("a chunk") + 2];
     let part = r#""tool_calls": [{"index": 0, "function": {"arguments": "th\": 1}"}}]"#;
     let failed = "Some words\n[agent] the model failed:";
-    let long = pieces("reasoning", &"x".repeat(BODY), 64 << 10);
+    let long = pieces("reasoning", &mixed(BODY, ['x', 'y']), 64 << 10);
+    let calls = LIST.replace("/none", &"x".repeat(64 << 10));
+    let calls = vec![calls; 1 + (BODY >> 16)];
     for (answer, said) in [
         (
             stream(&words, "length"),
@@ -477,6 +506,10 @@ fn what_ends_an_answer_in_pieces_is_said() {
         ),
         (
             stream(&[words.clone(), long].concat(), "stop"),
+            "\n[agent] the answer was too long and was stopped".into(),
+        ),
+        (
+            stream(&calls, "tool_calls"),
             "[agent] the model failed: the answer is longer than 1 MiB".into(),
         ),
         (
@@ -496,9 +529,12 @@ fn what_ends_an_answer_in_pieces_is_said() {
             "(no answer)".into(),
         ),
     ] {
-        let keeps = said.contains("limit") || said.contains("no answer");
+        let empty = said.contains("no answer");
+        let keeps = said.contains("limit") || empty;
         let fine = say(r#""fine""#);
         let scripts = match keeps {
+            // An empty one is asked for once more.
+            true if empty => vec![vec![answer.clone(), answer, fine]],
             true => vec![vec![answer, fine]],
             false => vec![vec![answer], vec![fine]],
         };
@@ -532,7 +568,10 @@ fn an_error_status_is_shown_on_one_line_and_cut() {
 #[test]
 fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
     // Each byte above ASCII is written as six.
-    let long = say(&format!("\"{}\"", "\u{e9}".repeat(BODY / 2 - 100)));
+    let long = say(&format!(
+        "\"{}\"",
+        mixed(BODY / 2 - 100, ['\u{e9}', '\u{e8}'])
+    ));
     let input = "one\ntwo\nthree\n";
     let (out, seen) = talk(input, vec![vec![long.clone(), long, say(r#""fine""#)]]);
     let lines: Vec<&str> = out.lines().collect();
@@ -545,7 +584,7 @@ fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
     assert_eq!(lines[4], "fine");
     let last = &seen[0][2];
     assert!(last.len() < WRITTEN + 4096 && parse(last).is_ok());
-    assert!(!last.windows(3).any(|w| w == b"two"));
+    assert!(!last.windows(4).any(|w| w == b"\"two"));
 }
 
 /// Calls that do not fit are left out, and an answer comes of what was there.
@@ -793,7 +832,7 @@ fn it_makes_as_many_requests_as_it_is_told() {
     let skills = Skills::default();
     let scripts = vec![vec![again.clone(), again.clone(), again, say(r#""done""#)]];
     let seen = talk_of(
-        ("m", 4, false),
+        ("m", 4, false, false),
         "go\n",
         TOOLS,
         None,
@@ -1008,7 +1047,7 @@ fn reviewed_talk(script: Script) -> (String, Vec<Vec<Vec<u8>>>) {
     let mut out = Vec::new();
     let none = Skills::default();
     let seen = talk_of(
-        ("m", STEPS, true),
+        ("m", STEPS, true, false),
         "task\n",
         TOOLS,
         None,
@@ -1097,6 +1136,140 @@ fn a_review_of_no_use_is_left_out() {
     }
 }
 
+/// Spec `workloads`, "Answers that do not end": in its text or its thinking,
+/// with a short piece or a long one, it is stopped long before the server
+/// ends it, and asked for once more.
+#[test]
+fn an_answer_that_goes_round_is_stopped_and_asked_for_again() {
+    let paragraph = "Let me produce the final answer. But maybe they want it whole? ".repeat(12);
+    for piece in [r"000\,", "0", "\u{e9}\u{20ac}", &paragraph] {
+        for part in ["content", "reasoning"] {
+            let begins = format!("It is 1.844 {}", piece.repeat(200_000 / piece.len()));
+            let round = stream(&pieces(part, &begins, 7), "stop");
+            let (out, seen) = talk(
+                "one\ntwo\n",
+                vec![vec![round], vec![say(r#""short""#), say(r#""fine""#)]],
+            );
+            let note = "\n[agent] the answer repeated itself and was stopped\nshort\nfine";
+            assert!(out.ends_with(note), "{piece}: {}", out.len());
+            // What came of it is about four times the piece, and 5 KiB more.
+            assert!(out.len() < 14 << 10, "{piece}: {}", out.len());
+            let again = String::from_utf8_lossy(&seen[1][0]).into_owned();
+            assert!(again.contains("without end") && !again.contains("1.844"));
+        }
+    }
+}
+
+/// Spec `workloads`, "Answers that are none": the server's own word that it
+/// stopped one that repeats, whole or in pieces, and an empty one, are asked
+/// for once more, both together once in a message.
+#[test]
+fn an_answer_that_is_none_is_asked_for_again() {
+    let why = r#"{"error": {"message": "prediction aborted, token repeat limit reached"}}"#;
+    let whole = || {
+        let head = format!("HTTP/1.1 500 No\r\nContent-Length: {}\r\n\r\n", why.len());
+        [head.as_bytes(), why.as_bytes()].concat()
+    };
+    let pieces = || {
+        let begins = String::from_utf8(stream(&pieces("content", "Some words", 4), "stop"));
+        let begins = begins.expect("text");
+        let end = begins.find("\"delta\": {}").expect("its end");
+        let end = begins[..end].rfind("data:").expect("an event");
+        let begins = &begins[..begins[..end].trim_end().rfind("\r\n").expect("a chunk") + 2];
+        [begins, &event(why)].concat().into_bytes()
+    };
+    let empty = || stream(&[], "stop");
+    let fine = || say(r#""fine""#);
+    let asked = |scripts: Vec<Script>, told: &str| {
+        let (out, seen) = talk("one\n", scripts);
+        let again = String::from_utf8_lossy(seen.iter().flatten().last().expect("asked"));
+        assert!(again.contains(told), "{again}");
+        out
+    };
+    let stopped = "[agent] the answer repeated itself and was stopped\nfine";
+    let out = asked(vec![vec![whole(), fine()]], "without end");
+    assert!(out.ends_with(stopped), "{out}");
+    // Its connection is not used again.
+    let out = asked(vec![vec![pieces()], vec![fine()]], "without end");
+    assert!(out.ends_with(&format!("Some words\n{stopped}")), "{out}");
+    let out = asked(vec![vec![empty(), fine()]], "was empty");
+    assert!(out.ends_with("fine") && !out.contains("no answer"), "{out}");
+    let (out, _) = talk("one\ntwo\n", vec![vec![empty(), whole(), fine()]]);
+    assert!(
+        out.contains("model failed") && out.ends_with("fine"),
+        "{out}"
+    );
+}
+
+/// Spec `workloads`, "The agent's notes stay in the turn": after a tool's
+/// result a note is a part of it, and a turn taken back takes the note along.
+#[test]
+fn a_note_goes_with_the_last_result() {
+    let script = vec![look(0, 1), stream(&[], "stop"), say(r#""done""#)];
+    let (out, seen) = talk_raw(
+        "a\nb\n",
+        TOOLS,
+        vec![[script, vec![say(r#""more""#)]].concat()],
+    );
+    assert!(out.contains("done"), "{out}");
+    let roles = |r: &[u8]| {
+        let request = parse(r).expect("JSON");
+        let Some(Json::List(all)) = request.get("messages") else {
+            panic!("no messages")
+        };
+        let role = |m: &Json| m.get("role").and_then(Json::text).map(<[u8]>::to_vec);
+        let of: Vec<_> = all.iter().filter_map(role).collect();
+        let last = all
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(Json::text);
+        (
+            of.iter().filter(|r| *r == b"user").count(),
+            last.map(<[u8]>::to_vec),
+        )
+    };
+    let (users, last) = roles(&seen[0][2]);
+    let last = String::from_utf8(last.expect("text")).expect("text");
+    assert_eq!(users, 1);
+    assert!(
+        last.contains("\n\n[not from the user: your last message was empty"),
+        "{last}"
+    );
+}
+
+/// The second time it is the answer, without what repeats.
+#[test]
+fn an_answer_that_goes_round_again_is_left() {
+    let round = || {
+        stream(
+            &pieces("content", &format!("It is {}", "0".repeat(90_000)), 9),
+            "stop",
+        )
+    };
+    let scripts = vec![vec![round()], vec![round()], vec![say(r#""fine""#)]];
+    let (out, seen) = talk("one\ntwo\n", scripts);
+    assert_eq!(out.matches("repeated itself").count(), 2);
+    assert!(out.ends_with("\nfine"));
+    let next = &seen[2][0];
+    let text = String::from_utf8_lossy(next);
+    assert!(text.contains("It is 0") && !text.contains(&"0".repeat(2 << 10)));
+    assert!(parse(next).is_ok());
+}
+
+/// Long lists, tables and code repeat a lot and do not go round.
+#[test]
+fn an_answer_with_much_alike_is_whole() {
+    let rows: String = (0..2000)
+        .map(|n| format!("| {n} | 0 | 0 | 0 |\n"))
+        .collect();
+    let zeros = format!("{}\nand then\n{}", "0".repeat(3000), "0".repeat(3000));
+    for text in [rows, zeros] {
+        let answer = stream(&pieces("content", &text, 11), "stop");
+        let (out, _) = talk("one\n", vec![vec![answer]]);
+        assert!(out.ends_with(text.trim_end()), "{}", out.len());
+    }
+}
+
 /// A model with a tools' cell is told how to work in the words for its kind,
 /// then where its tools are, and no more than a small context holds.
 #[test]
@@ -1105,7 +1278,7 @@ fn a_model_gets_the_instructions_for_its_name() {
         let far = Far::on(Box::new(|_| None), Duration::ZERO, Duration::ZERO);
         let script = vec![vec![say(r#""x""#)]];
         let seen = talk_of(
-            (name, STEPS, false),
+            (name, STEPS, false, false),
             "one\n",
             BUN,
             Some(far),
@@ -1123,6 +1296,10 @@ fn a_model_gets_the_instructions_for_its_name() {
         assert!(told.contains("JavaScript snippets"), "{told}");
         assert!(told.len() <= 3 << 10, "{} bytes", told.len());
     }
+    let (_, seen) = talk_on_page("one\n", vec![vec![say(r#""x""#)]]);
+    let (_, plain) = talk_raw("one\n", TOOLS, vec![vec![say(r#""x""#)]]);
+    let more = seen[0][0].len() - plain[0][0].len();
+    assert!(more <= 8 << 8, "a page adds {more} bytes");
 }
 
 /// The model is told what each skill is for, and gets the instructions when
@@ -1538,4 +1715,147 @@ fn checks_and_a_program_are_given_the_same_way() {
         assert!(seen[0].contains("It adds.") && !seen[0].contains("propose"));
         assert!(seen[1].contains("no tool named") && seen[2].contains("error: no"));
     }
+}
+
+/// Spec `fitted-answers`: a message at a level is read with what that asks
+/// for, and what was said before stays the same to the byte.
+#[test]
+fn a_level_goes_with_its_message() {
+    let input = "one\n\x1equick two\n\x1edetailed three\n\x1eloud four\n\x1equick \nfive\n";
+    let script = (0..4).map(|_| say(r#""x""#)).collect();
+    let (out, seen) = talk_raw(input, &[], vec![script]);
+    let last = |n: usize| {
+        let text = String::from_utf8_lossy(&seen[0][n]).into_owned();
+        text[text.rfind(r#"{"role": "user""#).expect("a message")..].to_string()
+    };
+    assert_eq!(
+        seen[0].len(),
+        4,
+        "a level that is none and no words ask nothing"
+    );
+    let first = String::from_utf8_lossy(&seen[0][0]);
+    assert!(first.contains("Begin an answer with its outcome"));
+    assert!(last(0).contains(r#""one"}"#), "{}", last(0));
+    assert!(last(1).contains(r#""two\n\n[not from the user: they are in a hurry."#));
+    assert!(last(2).contains(r#""three\n\n[not from the user: they want the detail."#));
+    assert!(last(3).contains(r#""five"}"#), "{}", last(3));
+    let end = seen[0][0]
+        .windows(2)
+        .rposition(|w| w == b"}]")
+        .expect("its end");
+    assert_eq!(seen[0][0][..end], seen[0][1][..end]);
+    assert_eq!(out.matches("no such level").count(), 1, "{out}");
+    assert_eq!(
+        out.matches("\x1eturn ").count(),
+        6,
+        "each ends its turn: {out}"
+    );
+}
+
+/// The first line of an answer that corrects an earlier one is given apart,
+/// however it comes; another line, and one too long, is text.
+#[test]
+fn a_correction_is_a_line_of_its_own() {
+    let long = "x".repeat(400);
+    for (answer, shown) in [
+        (
+            "[correction] 4 -> 5\nIt is 5.",
+            "\x1ecorrection 4 -> 5\nIt is 5.\n",
+        ),
+        (
+            "\n[correction]  4 -> 5 \n\n It is 5.",
+            "\x1ecorrection 4 -> 5\nIt is 5.\n",
+        ),
+        ("[correction] 4 -> 5", "\x1ecorrection 4 -> 5\n"),
+        ("[correction] a\u{1e}b\nc", "\x1ecorrection ab\nc\n"),
+        ("[correction] ", "[correction]\n"),
+        ("[corrected] 4", "[corrected] 4\n"),
+        (
+            "It is 5.\n[correction] 4 -> 5",
+            "It is 5.\n[correction] 4 -> 5\n",
+        ),
+        (
+            &format!("[correction] {long}\nc"),
+            &format!("[correction] {long}\nc\n"),
+        ),
+    ] {
+        for size in [1, 5, 1000] {
+            let answer = stream(&pieces("content", answer, size), "stop");
+            let (out, _) = talk_raw("one\n", TOOLS, vec![vec![answer]]);
+            assert!(
+                out.contains(&format!("\x1eready\n{shown}\x1eturn ")),
+                "{size}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Spec `fitted-answers`, "What to explain" and "What to say next": the lines
+/// that end an answer are given apart, however they come, and those that are
+/// not at its end, too long or too many are not.
+#[test]
+fn what_may_come_next_ends_an_answer() {
+    let long = "x".repeat(61);
+    for (answer, shown) in [
+        (
+            "It is 5.\n\n[explain] C\u{f3}mo sale\n[explain]  Another way \n\n[reply] Now 6",
+            "It is 5.\n\x1eexplain C\u{f3}mo sale\n\x1eexplain Another way\n\x1ereply Now 6\n",
+        ),
+        (
+            "a\n[reply] b\n[explain] c\n",
+            "a\n\x1eexplain c\n\x1ereply b\n",
+        ),
+        ("a\n\n[explain] b\nc", "a\n\n[explain] b\nc\n"),
+        ("a [reply] b", "a [reply] b\n"),
+        ("a\n[repl", "a\n[repl\n"),
+        ("a\n[reply]", "a\n[reply]\n"),
+        ("[reply] b", "[reply] b\n"),
+        (
+            "a\n[explain] 1\n[explain] 2\n[explain] 3\n[explain] 4\n[reply] 1\n[reply] 2",
+            "a\n\x1eexplain 1\n\x1eexplain 2\n\x1eexplain 3\n\x1ereply 1\n",
+        ),
+        (&format!("a\n[explain] {long}\n[explain] b\t\u{7}c"), "a\n"),
+        (
+            "[correction] 4 -> 5\nIt is 5.\n[reply] b",
+            "\x1ecorrection 4 -> 5\nIt is 5.\n\x1ereply b\n",
+        ),
+    ] {
+        for size in [1, 5, 1000] {
+            let answer = stream(&pieces("content", answer, size), "stop");
+            let (out, _) = talk_raw("one\n", TOOLS, vec![vec![answer]]);
+            assert!(
+                out.contains(&format!("\x1eready\n{shown}\x1eturn ")),
+                "{size}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Only on a page does the model read of them, and of charts, and never what
+/// it wrote of them itself.
+#[test]
+fn a_page_asks_for_more_than_a_terminal() {
+    let input = "one\n\x1equick two\n\x1edetailed three\n";
+    let script = || {
+        let first = say(r#""It is 5.\n\n[explain] How\n[reply] Now 6""#);
+        vec![vec![first, say(r#""x""#), say(r#""x""#)]]
+    };
+    let (_, seen) = talk_raw(input, TOOLS, script());
+    let last = String::from_utf8_lossy(&seen[0][2]);
+    assert!(!last.contains("[explain]") && !last.contains("chart"));
+    let (out, seen) = talk_on_page(input, script());
+    assert!(out.contains("It is 5.\n\x1eexplain How\n\x1ereply Now 6\n"));
+    let last = String::from_utf8_lossy(&seen[0][2]);
+    assert!(
+        last.contains("```chart")
+            && last.contains("```figure")
+            && last.contains("```mermaid")
+            && last.contains("[reply]")
+    );
+    assert!(last.contains(r#""It is 5.""#), "{last}");
+    assert!(!last.contains("Now 6"));
+    // Of a quick message, and of no other.
+    assert_eq!(last.matches("[explain]").count(), 1);
+    let two = &last[last.find(r#""two"#).expect("it")..last.find(r#""three"#).expect("it")];
+    assert!(two.contains("[explain]"));
 }

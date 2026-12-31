@@ -7,17 +7,31 @@ use std::sync::mpsc::{Receiver, channel};
 
 const FILES: &[File] = &[("/", "text/html", b"<title>the page</title>")];
 
+/// A command, for anybody inside.
+const STOP: &str = r#"{"do":"stop"}"#;
+
 struct Site {
     server: Arc<Server<Box<Inside>>>,
     at: SocketAddrV4,
     /// What got inside.
     asked: Receiver<Asked>,
+    /// What was written down of a network, if it is on one, and its password.
+    network: Option<(Receiver<Value>, String)>,
 }
 
 type Inside = dyn Fn(Asked) -> Reply + Send + Sync;
 
 /// A server whose inside tells what it is asked, then answers by `inside`.
 fn site_with(limit: Duration, inside: impl Fn() -> Reply + Send + Sync + 'static) -> Site {
+    site_on(None, limit, inside)
+}
+
+/// The same on a network, which has the addresses that `has` tells.
+fn site_on(
+    has: Option<fn(Ipv4Addr) -> bool>,
+    limit: Duration,
+    inside: impl Fn() -> Reply + Send + Sync + 'static,
+) -> Site {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
     let (tell, asked) = channel();
@@ -25,10 +39,38 @@ fn site_with(limit: Duration, inside: impl Fn() -> Reply + Send + Sync + 'static
         let _ = tell.send(asked);
         inside()
     });
-    let server = Arc::new(Server::new(at, FILES, limit, inside));
+    let (network, told) = match has.map(network_of) {
+        Some((network, told)) => (Some(network), Some(told)),
+        None => (None, None),
+    };
+    let server = Arc::new(Server::new(at, FILES, limit, network, inside));
     let serving = Arc::clone(&server);
     std::thread::spawn(move || serving.serve(&listener));
-    Site { server, at, asked }
+    let network = told;
+    Site {
+        server,
+        at,
+        asked,
+        network,
+    }
+}
+
+fn network_of(has: fn(Ipv4Addr) -> bool) -> (Network, (Receiver<Value>, String)) {
+    let (password, shown) = lan::Password::new().unwrap();
+    let (write, written) = channel();
+    let network = Network {
+        has,
+        tls: wire::tests::config(),
+        password,
+        record: Box::new(move |of| write.send(of.clone()).map_err(|e| e.to_string())),
+    };
+    (network, (written, shown))
+}
+
+/// A site on a network, whose addresses are those tests connect from.
+fn network(limit: Duration) -> Site {
+    let inside = || Reply::whole(200, "text/plain", &b"inside"[..]);
+    site_on(Some(|ip| ip.is_loopback()), limit, inside)
 }
 
 fn site() -> Site {
@@ -45,18 +87,26 @@ impl Site {
 
     /// What comes back for `request`, all of it.
     fn raw(&self, request: &[u8]) -> String {
-        let mut stream = self.connect();
-        let _ = stream.write_all(request);
-        let mut reply = Vec::new();
-        let _ = stream.read_to_end(&mut reply);
+        fn both(mut stream: impl Read + Write, request: &[u8]) -> Vec<u8> {
+            let mut reply = Vec::new();
+            let _ = stream.write_all(request);
+            let _ = stream.read_to_end(&mut reply);
+            reply
+        }
+        let stream = self.connect();
+        let reply = match self.network {
+            Some(_) => both(wire::tests::client(stream), request),
+            None => both(stream, request),
+        };
         String::from_utf8(reply).unwrap()
     }
 
     /// A request with the right `Host` and `Origin`, and these `headers`.
     fn request(&self, line: &str, headers: &str, body: &str) -> String {
         let at = self.at;
+        let scheme = self.network.as_ref().map_or("http", |_| "https");
         format!(
-            "{line} HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\nContent-Length: {}\r\n\
+            "{line} HTTP/1.1\r\nHost: {at}\r\nOrigin: {scheme}://{at}\r\nContent-Length: {}\r\n\
              {headers}\r\n{body}",
             body.len()
         )
@@ -66,8 +116,20 @@ impl Site {
         self.raw(self.request(line, headers, body).as_bytes())
     }
 
+    /// The command that got inside.
+    fn did(&self) -> Value {
+        match self.asked.recv().unwrap() {
+            Asked::Do(command, _) => command,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn enter(&self, secret: &str) -> String {
-        let body = json!({ "secret": secret }).to_string();
+        self.enter_as("Ana", secret)
+    }
+
+    fn enter_as(&self, name: &str, secret: &str) -> String {
+        let body = json!({ "secret": secret, "name": name }).to_string();
         self.ask("POST /enter", "", &body)
     }
 
@@ -172,8 +234,8 @@ fn a_request_needs_both_secrets_of_one_session() {
     let reply = site.ask("GET /task?id=1", &both, "");
     assert!(reply.ends_with("\r\n\r\ninside"), "{reply}");
     assert_eq!(site.asked.recv().unwrap(), Asked::Task("id=1".into()));
-    site.ask("POST /do", &both, r#"{"stop":3}"#);
-    assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({"stop": 3})));
+    site.ask("POST /do", &both, STOP);
+    assert_eq!(site.did(), json!({ "do": "stop" }));
     // One that another server of this address set does not get in the way.
     let more = both.replace("Cookie: ", &format!("Cookie: rhizo-{}=x; ", site.at.port()));
     assert_eq!(status(&site.ask("GET /events", &more, "")), 200);
@@ -186,7 +248,7 @@ fn another_host_or_origin_is_refused() {
     let site = site();
     let (cookie, token) = site.session();
     let (at, port) = (site.at.to_string(), site.at.port());
-    let good = site.request("POST /do", &format!("{cookie}{token}"), "{}");
+    let good = site.request("POST /do", &format!("{cookie}{token}"), STOP);
     let host = format!("Host: {at}\r\n");
     let refused = |request: &str| {
         assert_eq!(status(&site.raw(request.as_bytes())), 403, "{request}");
@@ -250,7 +312,7 @@ fn a_session_is_by_the_name_it_began_with() {
     let by_address = site.session();
     for ((cookie, token), name) in [(by_name, true), (by_address, false)] {
         for line in ["GET /events", "POST /do"] {
-            let request = site.request(line, &format!("{cookie}{token}"), "{}");
+            let request = site.request(line, &format!("{cookie}{token}"), STOP);
             let (own, other) = match name {
                 true => (named(request.clone()), request),
                 false => (request.clone(), named(request)),
@@ -265,7 +327,7 @@ fn a_session_is_by_the_name_it_began_with() {
 
 /// Spec `web-models`, "From the network": a session that did not begin on
 /// this computer administers nothing, and what it sends is not read. It does
-/// the rest.
+/// the rest. Every command has a row, and one without is none.
 #[test]
 fn only_this_computer_administers() {
     let site = site();
@@ -279,13 +341,33 @@ fn only_this_computer_administers() {
         assert_eq!(status(&site.raw(request.as_bytes())), 403, "{length}");
     }
     assert!(site.asked.try_recv().is_err(), "something got inside");
-    assert_eq!(status(&site.ask("POST /do", &network, "{}")), 200);
-    assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({})));
+    for (name, who) in commands::COMMANDS {
+        let command = json!({ "do": name });
+        for (keys, may) in [(&network, *who == Who::All), (&here, true)] {
+            let (right, wrong) = match who {
+                Who::All => ("POST /do", "POST /administer"),
+                Who::Here => ("POST /administer", "POST /do"),
+            };
+            let text = command.to_string();
+            assert_eq!(status(&site.ask(wrong, keys, &text)), 403, "{name}");
+            assert!(site.asked.try_recv().is_err(), "{name} got inside");
+            let got = status(&site.ask(right, keys, &text));
+            assert_eq!(got, if may { 200 } else { 403 }, "{name}");
+            if may {
+                assert_eq!(site.did(), command);
+            }
+        }
+    }
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+    let none = r#"{"do":"administer"}"#;
+    for (path, keys) in [("POST /do", &network), ("POST /do", &here), (line, &here)] {
+        assert_eq!(status(&site.ask(path, keys, none)), 400);
+    }
 
     assert_eq!(status(&site.ask(line, &here, command)), 200);
     let models = json!({ "do": "models" });
     let session = || match site.asked.recv().unwrap() {
-        Asked::Administer(command, session) if command == models => session,
+        Asked::Do(command, by) if command == models => by.session,
         other => panic!("{other:?}"),
     };
     let first = session();
@@ -296,6 +378,28 @@ fn only_this_computer_administers() {
         assert_eq!(session() == first, same);
     }
     assert_eq!(status(&site.ask("GET /administer", &here, "")), 405);
+}
+
+/// The page asks each command where the table has it, and there is no other.
+#[test]
+fn the_page_asks_by_the_table() {
+    let page = include_str!("../../page/src/server.ts");
+    let asked = page.split("{ do: \"").collect::<Vec<_>>();
+    let mut there: Vec<_> = (asked.windows(2))
+        .map(|two| {
+            let call = two[0].rsplit("this.").next().unwrap();
+            let who = match call.starts_with("administer") {
+                true => Who::Here,
+                false => Who::All,
+            };
+            (two[1].split('"').next().unwrap(), who)
+        })
+        .collect();
+    let mut table = commands::COMMANDS.to_vec();
+    there.sort_by_key(|(name, _)| *name);
+    there.dedup();
+    table.sort_by_key(|(name, _)| *name);
+    assert_eq!(there, table);
 }
 
 /// The link is by name only where Windows needs it so.
@@ -413,14 +517,17 @@ fn long_requests_are_refused() {
     let long = &long.as_bytes()[..http::MAX_HEAD];
     assert_eq!(status(&site.raw(long)), 431);
 
-    let body = |len: usize| format!("\"{}\"", "x".repeat(len - 2));
+    let body = |len: usize| {
+        let start = r#"{"do":"stop","text":""#;
+        format!("{start}{}\"}}", "x".repeat(len - start.len() - 2))
+    };
     let reply = site.ask("POST /do", &both, &body(http::MAX_BODY));
     assert_eq!(status(&reply), 200);
     let long = site.request("POST /do", &both, &body(http::MAX_BODY + 1));
     let (head, _) = long.split_once("\r\n\r\n").unwrap();
     let reply = site.raw(format!("{head}\r\n\r\n").as_bytes());
     assert_eq!(status(&reply), 413);
-    for bad in ["", "{", "nonsense"] {
+    for bad in ["", "{", "nonsense", "{}", r#"{"do":1}"#] {
         assert_eq!(status(&site.ask("POST /do", &both, bad)), 400, "{bad}");
     }
 }
@@ -449,7 +556,7 @@ fn silent_strangers_take_nobodys_place() {
 fn a_request_has_its_time() {
     let limit = Duration::from_millis(100);
     let site = site_with(limit, || Reply::status(200));
-    let half = site.request("POST /do", &site.session_at_the_door(), "{}");
+    let half = site.request("POST /do", &site.session_at_the_door(), STOP);
     let half = half.strip_suffix('}').unwrap();
     for sent in ["", "GET / HT", half] {
         let start = Instant::now();
@@ -793,6 +900,35 @@ fn a_hostile_cell_only_shows_text() {
             r"$\text{a}$",
             "<img\u{a0}src=x\u{a0}onerror=alert(16)>".into(),
         ),
+        // A long name makes the bars lie down in both.
+        (
+            format!(
+                "```chart\n{{\"type\":\"bar\",\"title\":\"<img src={evil}/k>\",\"x\":[\"<script>alert(17)</script>\",\"b\",\"c\",\"d\"],\"series\":[{{\"name\":\"</svg><b onclick=alert(18)>\",\"y\":[1,2,3,4],\"onload\":\"alert(19)\"}}],\"__proto__\":{{\"a\":1}}}}\n```"
+            ),
+            "```chart\n{\"type\":\"bar\",\"title\":\"a\",\"x\":[\"a name as long as that one\",\"b\",\"c\",\"d\"],\"series\":[{\"name\":\"e\",\"y\":[1,2,3,4]}]}\n```",
+            format!("<img src={evil}/k>"),
+        ),
+        (
+            format!(
+                "```figure\n{{\"type\":\"options\",\"title\":\"<iframe src={evil}/l>\",\"items\":[{{\"name\":\"[a]({evil}/m)\",\"good\":\"<script>alert(20)</script>\",\"best\":true}}]}}\n```"
+            ),
+            "```figure\n{\"type\":\"options\",\"title\":\"a\",\"items\":[{\"name\":\"[a](b)\",\"good\":\"c\",\"best\":true}]}\n```",
+            "<script>alert(20)</script>".into(),
+        ),
+        (
+            format!(
+                "```figure\n{{\"type\":\"guide\",\"title\":\"<img src={evil}/p>\",\"items\":[{{\"name\":\"[a]({evil}/q)\",\"run\":\"<script>alert(23)</script>\",\"check\":\"<b onclick=alert(24)>\"}}]}}\n```"
+            ),
+            "```figure\n{\"type\":\"guide\",\"title\":\"a\",\"items\":[{\"name\":\"[a](b)\",\"run\":\"c\",\"check\":\"d\"}]}\n```",
+            "<script>alert(23)</script>".into(),
+        ),
+        (
+            format!(
+                "```mermaid\nflowchart TD\nA[<img src={evil}/n>] -->|<script>alert(21)</script>| B\nclick A \"javascript:alert(22)\"\nstyle A fill:url({evil}/o)\n```"
+            ),
+            "```mermaid\nflowchart TD\nA[some of-two-lines-as-the-other-one] -->|b| B\n```",
+            "<script>alert(21)</script>".into(),
+        ),
     ];
     let board = Arc::new(Board::default());
     let now = Instant::now();
@@ -848,7 +984,7 @@ fn a_hostile_cell_only_shows_text() {
     let of = Arc::clone(&board);
     let inside = move |asked: Asked| match asked {
         Asked::Events => Reply::Lines(Box::new(Arc::clone(&of).events())),
-        Asked::Do(command) => {
+        Asked::Do(command, _) => {
             let text = command["text"].as_str().unwrap();
             let id = command["task"].as_u64().unwrap() as u32;
             let (n, _) = of.with(|t| t.say(id, text, Instant::now())).unwrap();
@@ -875,9 +1011,8 @@ fn a_hostile_cell_only_shows_text() {
             };
             json_reply(200, shown.to_string())
         }
-        Asked::Administer(..) => Reply::status(404),
     };
-    let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
+    let server = Arc::new(Server::new(at, PAGE, LIMIT, None, inside));
     let link = format!("http://{at}/#{}", server.door.link().unwrap());
     std::thread::spawn(move || server.serve(&listener));
 
@@ -906,4 +1041,203 @@ fn a_hostile_cell_only_shows_text() {
     messages.extend(said.try_iter());
     assert_eq!(messages, ["print without end", "are you there?"]);
     assert!(beside.accept().is_err(), "something was asked of {evil}");
+}
+
+/// Spec `web-chat`, "Limited tries" and "The local network only when asked":
+/// who has the password comes in, with keys that go over TLS only, and what
+/// is tried is written down, but no word that was typed.
+#[test]
+fn a_network_is_entered_with_the_password() {
+    let site = network(LIMIT);
+    let (written, password) = site.network.as_ref().unwrap();
+    let next = || written.try_recv().unwrap();
+    let from = "127.0.0.1";
+    for no_name in ["", " ", &"x".repeat(33)] {
+        assert_eq!(status(&site.enter_as(no_name, password)), 400);
+    }
+    assert!(written.try_recv().is_err());
+
+    let reply = site.enter_as(" Ana\u{202e}", password);
+    assert_eq!(status(&reply), 200, "{reply}");
+    let port = site.at.port();
+    let set = reply.split("Set-Cookie: ").nth(1).unwrap();
+    assert!(set.starts_with(&format!("__Host-rhizo-{port}=")), "{set}");
+    let attributes = "; Path=/; HttpOnly; SameSite=Strict; Secure\r\n";
+    assert!(set.contains(attributes), "{set}");
+    let name = r"Ana\u{202e}";
+    let entered = json!({ "kind": "web-enter", "address": from, "name": name });
+    assert_eq!(next(), entered);
+    let (cookie, token) = Site::keys(&reply);
+    let inside = format!("{cookie}{token}");
+    assert_eq!(status(&site.ask("POST /do", &inside, STOP)), 200);
+    let Asked::Do(_, by) = site.asked.recv().unwrap() else {
+        panic!("another request")
+    };
+    assert_eq!((by.here, by.name.as_deref()), (false, Some(name)));
+
+    // A link is no password.
+    let link = site.server.door.link().unwrap();
+    for wrong in [&link, "", "0", "1", "2"] {
+        assert_eq!(status(&site.enter(wrong)), 403);
+        assert_eq!(
+            next(),
+            json!({ "kind": "web-wrong-password", "address": from })
+        );
+    }
+    for first in [true, false] {
+        assert_eq!(status(&site.enter(password)), 429);
+        let refused = json!({ "kind": "web-tries-refused", "address": from });
+        assert_eq!(written.try_recv().ok(), first.then_some(refused));
+    }
+    assert_eq!(status(&site.ask("GET /events", &inside, "")), 200);
+}
+
+/// Nobody comes in that is not written down.
+#[test]
+fn an_entry_that_cannot_be_written_is_none() {
+    let mut site = network(LIMIT);
+    let (written, password) = site.network.take().unwrap();
+    drop(written);
+    site.network = Some((channel().1, String::new()));
+    assert_eq!(status(&site.enter(&password)), 503);
+    assert!(site.server.door.list(Instant::now()).is_empty());
+}
+
+/// Spec `web-chat`, "Keys of the other side": what opens this computer's
+/// address opens nothing on the network's, nor the other way round.
+#[test]
+fn each_address_has_its_own_keys() {
+    let sites = [site(), network(LIMIT)];
+    let keys = sites
+        .each_ref()
+        .map(|site| site.session_from(site.network.is_none()));
+    for (at, to) in [(0, 1), (1, 0)] {
+        let (site, other) = (&sites[at], &sites[to]);
+        let (own, theirs) = (&keys[at], &keys[to]);
+        // By the name that this one looks for, too.
+        let renamed = theirs.replace(&other.server.cookie, &site.server.cookie);
+        let half = |a: &str, b: &str| {
+            let (cookie, _) = a.split_once("X-").unwrap();
+            let (_, token) = b.split_once("X-").unwrap();
+            format!("{cookie}X-{token}")
+        };
+        for keys in [theirs, &renamed, &half(own, theirs), &half(&renamed, own)] {
+            for line in ["GET /events", "POST /do", "POST /administer"] {
+                assert_eq!(status(&site.ask(line, keys, STOP)), 403, "{line} {keys}");
+            }
+        }
+        let good = site.request("POST /do", own, STOP);
+        let schemes = ["http://", "https://"];
+        let (host, origin) = (
+            |at| format!("Host: {at}\r\n"),
+            |s, at| format!("Origin: {s}{at}"),
+        );
+        for (from, to) in [
+            (host(site.at), host(other.at)),
+            (origin(schemes[at], site.at), origin(schemes[to], other.at)),
+            (origin(schemes[at], site.at), origin(schemes[to], site.at)),
+        ] {
+            assert!(good.contains(&from));
+            let bad = good.replace(&from, &to);
+            assert_eq!(status(&site.raw(bad.as_bytes())), 403, "{bad}");
+        }
+        assert!(site.asked.try_recv().is_err(), "something got inside");
+        assert_eq!(status(&site.raw(good.as_bytes())), 200);
+    }
+    // Nor is the network's server `localhost`.
+    let site = &sites[1];
+    let request = site.request("GET /", "", "");
+    let named = request.replace(&site.at.to_string(), &by_name(site.at));
+    assert_eq!(status(&site.raw(named.as_bytes())), 403);
+}
+
+/// Spec `web-chat`, "A session ended": what it has open ends, and its next
+/// request is refused.
+#[test]
+fn a_stream_ends_with_its_session() {
+    for (has, here) in [
+        (None, true),
+        (Some((|_| true) as fn(Ipv4Addr) -> bool), false),
+    ] {
+        let (tell, begun) = channel();
+        let site = site_on(has, LIMIT, move || {
+            tell.send(()).unwrap();
+            Reply::Lines(Box::new(std::iter::repeat_with(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                "{}".into()
+            })))
+        });
+        let keys = site.session_from(here);
+        let door = Arc::clone(&site.server.door);
+        let request = site.request("GET /events", &keys, "");
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                begun.recv().unwrap();
+                let id = door.list(Instant::now())[0].id.clone();
+                assert!(door.end(&id, true).is_some());
+            });
+            // It never ends by itself: with its session on, this would hang.
+            assert_eq!(status(&site.raw(request.as_bytes())), 200);
+        });
+        assert_eq!(status(&site.raw(request.as_bytes())), 403);
+    }
+}
+
+/// Handshakes that never end take nobody's place, on the network or on this
+/// computer, and are closed in their time.
+#[test]
+fn silent_handshakes_hold_up_nobody() {
+    let limit = Duration::from_secs(2);
+    let (site, here) = (network(limit), site());
+    let start = Instant::now();
+    let mut silent: Vec<_> = (0..MAX_STRANGERS + 8)
+        .map(|i| {
+            let mut stream = site.connect();
+            // Some have begun one.
+            if i % 2 == 0 {
+                stream.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
+            }
+            stream
+        })
+        .collect();
+    let keys = site.session_from(false);
+    for _ in 0..4 {
+        assert_eq!(status(&here.ask("GET /", "", "")), 200);
+        assert_eq!(status(&site.ask("GET /events", &keys, "")), 200);
+    }
+    for stream in &mut silent {
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        // Closed, with or without a reset.
+        assert_eq!(stream.read(&mut [0]).unwrap_or(0), 0);
+    }
+    assert!(start.elapsed() >= limit);
+    assert!(lock(&site.server.open).strangers.is_empty());
+}
+
+/// Spec `web-chat`, "A router that forwards the port": closed with nothing
+/// sent, and written down once.
+#[test]
+fn nobody_from_outside_is_answered() {
+    let site = site_on(Some(lan::local), LIMIT, || Reply::status(200));
+    for _ in 0..3 {
+        let mut stream = site.connect();
+        let _ = stream.write_all(b"GET / HTTP/1.1\r\n\r\n");
+        let mut got = Vec::new();
+        let _ = stream.read_to_end(&mut got);
+        assert!(got.is_empty(), "{got:?}");
+    }
+    let (written, _) = site.network.as_ref().unwrap();
+    let outside = json!({ "kind": "web-outside", "connections": 1 });
+    assert_eq!(written.recv().unwrap(), outside);
+    assert!(written.try_recv().is_err());
+
+    // Those that come while it is not written are counted the next time.
+    let (write, written) = channel();
+    let record = move |of: &Value| write.send(of.clone()).map_err(|e| e.to_string());
+    let (mut outside, start) = (Outside::default(), Instant::now());
+    for after in [0, 1, 59, 60, 61] {
+        outside.one_more(start + Duration::from_secs(after), &record);
+    }
+    let counts = written.try_iter().map(|of| of["connections"].as_u64());
+    assert_eq!(counts.collect::<Vec<_>>(), [Some(1), Some(3)]);
 }

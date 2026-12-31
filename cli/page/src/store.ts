@@ -22,7 +22,14 @@ export type Link = "waiting" | "inside" | "lost" | "outside";
 export type Mode = "comfortable" | "compact";
 
 /** A message drawn before the server has said that it has it. */
-export type Mine = { key: number; text: string; n?: number; failed?: string };
+export type Mine = {
+  key: number;
+  text: string;
+  n?: number;
+  failed?: string;
+  /** The server has told of one like it, and not answered yet: that one shows. */
+  told?: boolean;
+};
 
 /** What is kept of a task here. */
 type Open = {
@@ -78,6 +85,10 @@ export class Store {
   tasks: Task[] = [];
   /** Whether new tasks can be started. */
   fresh = false;
+  /** Whether others come in from a local network. */
+  shared = false;
+  /** The name this browser came in with. */
+  name: string;
   current = NEW;
   mode: Mode;
   /** When the list was last told, for the time a task has worked. */
@@ -94,7 +105,7 @@ export class Store {
   /** Whether a narrow page shows its tasks, in the place of one of them. */
   list = false;
   /** What the page shows. */
-  view: "task" | "cell" | "groups" = "task";
+  view: "task" | "cell" | "groups" | "people" = "task";
   /** The form of a new cell. */
   maker = { sheet: BLANK, group: "" };
   /** What models there are, once this browser asked and may choose. */
@@ -115,6 +126,7 @@ export class Store {
   ) {
     this.mode = kept.getItem("mode") === "compact" ? "compact" : "comfortable";
     this.model = kept.getItem("model") || undefined;
+    this.name = kept.getItem("name") ?? "";
     this.seen = JSON.parse(kept.getItem("seen") ?? "{}") as Record<number, number>;
   }
 
@@ -146,17 +158,43 @@ export class Store {
     return open;
   }
 
+  /** Nothing was seen of the tasks there are. */
+  private entered() {
+    this.seen = {};
+    this.kept.setItem("seen", "{}");
+  }
+
+  /** Comes in from a local network as `name`: why not, if so. */
+  async enter(name: string, password: string): Promise<string | undefined> {
+    try {
+      await this.server.enter(password, name);
+    } catch (e) {
+      if (e instanceof Outside) return "That is not the password.";
+      return e instanceof Refused ? e.message : "The server does not answer.";
+    }
+    this.name = name;
+    this.kept.setItem("name", name);
+    this.entered();
+    void this.run("");
+  }
+
+  /** Who wrote a message, by the name it came with. */
+  who(by?: string): string {
+    if (!this.server.guest) return by ?? "You";
+    return by === this.name ? "You" : (by ?? "Owner");
+  }
+
   /** Hears the server until `end`, entering with the `secret` of a link
    * first if there is one. */
   async run(secret: string): Promise<void> {
-    let left = secret;
+    // A link is of the server's computer: on a network it is a wrong password.
+    let left = this.server.guest ? "" : secret;
     while (!this.over.signal.aborted) {
       const stream = new AbortController();
       try {
         if (left) {
           await this.server.enter(left);
-          this.seen = {};
-          this.kept.setItem("seen", "{}");
+          this.entered();
         }
         left = "";
         this.wake = () => this.visible() || stream.abort();
@@ -204,6 +242,7 @@ export class Store {
     if ("tasks" in event) {
       this.tasks = event.tasks;
       this.fresh = event.fresh;
+      this.shared = event.shared ?? false;
       for (const task of event.tasks) this.since.set(task.id, now - (task.busy_ms ?? 0));
       const there = new Set(event.tasks.map((t) => t.id));
       for (const id of this.opens.keys()) if (id > NEW && !there.has(id)) this.gone(id);
@@ -240,8 +279,13 @@ export class Store {
     // The server keeps it until it is asked for.
     if (open.asked === "no") return;
     if (open.asked === "now") open.meanwhile.push(change);
-    if ("said" in change) open.talk.add(change.said);
-    else open.talk.grow(change.more);
+    if ("said" in change) {
+      const { kind, text } = change.said;
+      const like = (m: Mine) => !m.told && !m.n && !m.failed && m.text === text;
+      const mine = kind === "waiting" ? open.mine.find(like) : undefined;
+      if (mine) mine.told = true;
+      open.talk.add(change.said);
+    } else open.talk.grow(change.more);
     open.mine = open.mine.filter((m) => m.n === undefined || !open.talk.has(m.n));
   }
 
@@ -282,6 +326,7 @@ export class Store {
 
   /** Asks what models there are, for who may choose one. */
   async askModels(): Promise<void> {
+    if (this.server.guest) return;
     const models = await this.server.models().catch(() => undefined);
     if (!models) return;
     this.models = models;
@@ -577,9 +622,9 @@ export class Store {
     if (id < NEW) return;
     try {
       const n = await this.server.say(id, text);
-      change(mine, open.talk.has(n) ? [] : [{ ...mine, n }]);
+      change(mine, open.talk.has(n) ? [] : [{ ...mine, n, told: false }]);
     } catch (e) {
-      change(mine, [{ ...mine, failed: why(e) }]);
+      change(mine, [{ ...mine, failed: why(e), told: false }]);
     }
   }
 }

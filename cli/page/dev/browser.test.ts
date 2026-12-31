@@ -376,6 +376,159 @@ test("a formula is drawn once it has ended", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a chart is drawn, and its values are read in three ways", async () => {
+  await using at = await open("conversation", {
+    viewport: { width: 390, height: 800 },
+    hasTouch: true,
+  });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "Tasks" }).click();
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const x = Array.from({ length: 40 }, (_, i) => `The month with number ${i}`);
+  const y = x.map((_, i) => i * 100);
+  const chart = (type: string) =>
+    JSON.stringify({
+      type,
+      title: `A ${type}`,
+      unit: "ms",
+      x,
+      series: [
+        { name: "One", y },
+        { name: "<b>Two</b>", y },
+      ],
+    });
+  const text = (n: number, text: string) =>
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+  for (const [i, type] of ["bar", "line", "point"].entries()) {
+    text(1001 + i, `\n\`\`\`chart\n${chart(type)}\n\`\`\``);
+    const plot = log(page).getByRole("img", { name: `A ${type}` });
+    await plot.waitFor();
+    // By the keyboard, from either end.
+    const read = log(page).getByText("The month with number 39");
+    await plot.press("ArrowLeft");
+    await read.last().waitFor();
+    await log(page).getByText("3,900 ms").last().waitFor();
+    await plot.press("Escape");
+    await expect.poll(() => log(page).getByText("3,900 ms").count()).toBe(0);
+    // By a finger, which leaves it there.
+    await plot.scrollIntoViewIfNeeded();
+    const { x: left, y: top } = (await plot.boundingBox())!;
+    await page.touchscreen.tap(left + 200, top + 100);
+    await log(page)
+      .getByText(/^[\d,]+ ms$/)
+      .first()
+      .waitFor();
+    // As a table, which has all.
+    const buttons = log(page).getByRole("button", { name: "Table" });
+    await buttons.last().click();
+    expect(await log(page).getByRole("row").count()).toBe(41);
+    await log(page).getByRole("button", { name: "Chart" }).click();
+  }
+  // What a cell says is text here too, and nothing is wider than the page.
+  expect(await log(page).locator("b").count()).toBe(0);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
+test("figures are drawn, one for each thing to explain", async () => {
+  await using at = await open("conversation", { viewport: { width: 390, height: 800 } });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "Tasks" }).click();
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const figure = async (n: number, type: string, items: object[]) => {
+    const block = JSON.stringify({ type, title: `Some ${type}`, items });
+    const text = `\n\`\`\`figure\n${block}\n\`\`\``;
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+    const drawn = log(page)
+      .getByRole("figure")
+      .filter({ hasText: `Some ${type}` });
+    await drawn.waitFor();
+    return drawn;
+  };
+  const name = "<b>A</b> `code`";
+  const steps = await figure(1001, "steps", [{ name, result: "4" }, { name: "Then" }]);
+  expect(await steps.getByRole("listitem").allInnerTexts()).toEqual([
+    "1\n<b>A</b> code\n4",
+    "2\nThen",
+  ]);
+  const guide = await figure(1006, "guide", [
+    { name, run: "cd a\nls <b>", check: "It says b" },
+    { name: "Then" },
+  ]);
+  const now = guide.locator("[aria-current=step]");
+  expect(await now.innerText()).toContain("ls <b>");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await guide.getByRole("button", { name: "Copy" }).click();
+  await guide.getByRole("button", { name: "Copied" }).waitFor();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("cd a\nls <b>");
+  await guide.getByRole("button", { name: "Step 1 done" }).click();
+  expect(await now.innerText()).toContain("Then");
+  await guide.getByRole("button", { name: "Step 1 done" }).click();
+  expect(await now.innerText()).toContain("ls <b>");
+  const options = await figure(1002, "options", [
+    { name: "Large", bad: "slow" },
+    { name: "Small", good: ["fast"], best: true },
+  ]);
+  const best = options
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("img", { name: "Best" }) });
+  expect(await best.getByRole("img", { name: "For" }).count()).toBe(1);
+  expect(await best.getByRole("img", { name: "Against" }).count()).toBe(0);
+  const change = await figure(1003, "change", [
+    { name: "Start", before: "9 s", after: "3 s" },
+    { name: "Size", before: "2 MB", after: "2 MB" },
+  ]);
+  expect(await change.innerText()).toMatch(/Before:\s+9 s[^]*After:\s+3 s[^]*= 2 MB/);
+  const time = await figure(1004, "time", [
+    { name: "Half", from: 0, to: 5 },
+    { name: "End", from: 10 },
+  ]);
+  const [line, half, end] = await Promise.all(
+    ["line", "rect", "circle"].map((of) => time.locator(of).first().boundingBox()),
+  );
+  expect(half!.width / line!.width).toBeCloseTo(0.5, 1);
+  expect(end!.x + end!.width).toBeCloseTo(line!.x + line!.width, -1);
+  const parts = await figure(1005, "parts", [{ name: "Cell", items: ["Memory", "Files"] }]);
+  expect(await parts.getByRole("listitem").count()).toBe(3);
+  expect(await log(page).locator("b").count()).toBe(0);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
+test("a diagram is drawn, and turns where it has no room", async () => {
+  await using at = await open("conversation", { viewport: { width: 1000, height: 800 } });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const mermaid = (n: number, text: string) =>
+    pretend.tell({ said: { task: 1, n, kind: "text", text: `\n\`\`\`mermaid\n${text}\n\`\`\`` } });
+  mermaid(
+    1001,
+    "flowchart LR\nA[<b>One</b>] -->|then| B[A second step] --> C[The third] --> D[Last]",
+  );
+  const drawn = log(page).getByRole("img", {
+    name: "Diagram. <b>One</b> to A second step: then. A second step to The third. The third to Last",
+  });
+  const across = (await drawn.boundingBox())!;
+  expect(across.width).toBeGreaterThan(across.height);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect
+    .poll(async () => {
+      const { width, height } = (await drawn.boundingBox())!;
+      return width < height;
+    })
+    .toBe(true);
+  mermaid(1002, "sequenceDiagram\nYou->>Page: A message\nPage-->>You: Its answer");
+  await log(page)
+    .getByRole("img", { name: "Sequence. You to Page: A message. Page to You: Its answer" })
+    .waitFor();
+  // What is not read is its code.
+  mermaid(1003, "gantt\ntitle A plan");
+  await log(page).getByText("title A plan").waitFor();
+  expect(await log(page).locator("b").count()).toBe(0);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;
@@ -1386,4 +1539,62 @@ test("a loaded model is unloaded, after a second word if a task uses it", async 
   await models(page).getByRole("button", { name: "Unload all the same" }).click();
   await models(page).getByText("loaded:").waitFor({ state: "detached" });
   expect(pretend.models!.models[0]!.loaded).toBeNull();
+});
+
+test("one comes in from a network with a name, talks, and administers nothing", async () => {
+  const pretend = new Pretend();
+  pretend.slow = 0;
+  await pretend.play((await recording("conversation")).map((step) => ({ ...step, after: 0 })));
+  const since_ms = Date.now();
+  pretend.sessions = [
+    { id: "own", you: false, name: null, address: null, since_ms },
+    { id: "eve", you: false, name: "Eve", address: "192.168.1.7", since_ms },
+  ];
+  const site = pretend.serve(0, true);
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(4000);
+  try {
+    // A link is of the other side: it is not tried here.
+    await page.goto(`${site.url}#pretend`);
+    const comes = async (name: string, password: string) => {
+      await page.getByLabel("Your name").fill(name);
+      await page.getByLabel("Password").fill(password);
+      await page.getByRole("button", { name: "Come in" }).click();
+    };
+    await comes("Ana", "wrong");
+    await page.getByRole("alert").getByText("That is not the password.").waitFor();
+    pretend.tired = true;
+    await comes("Ana", "pretend");
+    await page.getByRole("alert").getByText("Wait a minute").waitFor();
+    pretend.tired = false;
+    await comes("Ana", "pretend");
+
+    await row(page, "The checkout test").click();
+    await log(page).getByText("Ten of ten pass.").waitFor();
+    for (const name of ["New cell", "Groups"])
+      expect(await page.getByRole("button", { name }).count()).toBe(0);
+    // What the owner wrote and what this one does are told apart.
+    expect(await log(page).getByText("Owner", { exact: true }).count()).toBeGreaterThan(0);
+    await send(page, "Mine");
+    await log(page).getByText("a pretend answer").waitFor();
+    pretend.tell({ said: { task: 1, n: 900, kind: "you", text: "Hers", by: "Eve <b>" } });
+    await log(page).getByRole("paragraph").getByText("Eve <b>", { exact: true }).waitFor();
+    expect(await log(page).getByText("Ana", { exact: true }).count()).toBe(0);
+
+    await page.getByRole("button", { name: "People" }).click();
+    const list = page.getByRole("list", { name: "Sessions" });
+    await expect.poll(() => list.getByRole("listitem").count()).toBe(3);
+    await list.getByRole("button", { name: "End the session of Eve" }).click();
+    await expect.poll(() => list.getByRole("listitem").count()).toBe(2);
+    // The owner's has no button.
+    expect(await list.getByRole("button").count()).toBe(1);
+    await list.getByRole("button", { name: "Leave" }).click();
+    await page.reload();
+    await page.getByRole("heading", { name: "Come in" }).waitFor();
+    expect(await page.getByLabel("Your name").inputValue()).toBe("Ana");
+  } finally {
+    await context.close();
+    await site.stop(true);
+  }
 });
