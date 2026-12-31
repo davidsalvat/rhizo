@@ -82,13 +82,25 @@ export type Step = { tool: string; args: string[]; result: string[] };
  * milliseconds after the message. */
 export type Thought = { thought: string[]; from?: number; to?: number };
 
+/** What it did before it said something: each thought and step in its order. */
+export type Work = { work: (Thought | Step)[] };
+
 /** What an agent said and did after a message, in the order it came. */
 export type Answer = { n: number; parts: Part[]; end?: Said };
 
 /** How a program is written: line by line, and in the end its checks and it. */
 export type Written = { written: string[]; checks: string; program: string };
 
-export type Part = Thought | { text: string[] } | { steps: Step[] } | { proposed: Said } | Written;
+/** `notice`: what the agent itself says of how it answered. */
+export type Part = Work | { text: string[] } | { notice: string } | { proposed: Said } | Written;
+
+/** What the agent prints when a model gave no answer, or not all of it. */
+const NOTICE = /^\[agent\] (?=the model failed: |stopped after |the answer reached )/;
+
+/** Whether a step ended in an error, as the agent's tools say it. */
+export function failed(step: Step): boolean {
+  return /^(error: |Traceback \()/.test(step.result[0] ?? "");
+}
 
 export type Block = { line: Said } | { answer: Answer };
 
@@ -103,7 +115,8 @@ export function blocks(lines: Said[]): Block[] {
       continue;
     }
     if (line.kind === "stopped") {
-      const last = answer?.parts.at(-1);
+      const part = answer?.parts.at(-1);
+      const last = part && "work" in part ? part.work.at(-1) : undefined;
       if (last && "thought" in last) last.to = line.at_ms;
       if (answer) answer.end = line;
       answer = null;
@@ -118,17 +131,18 @@ export function blocks(lines: Said[]): Block[] {
     }
     const { parts } = answer;
     const last = parts.at(-1);
-    if (line.kind === "thought") {
-      if (last && "thought" in last) last.thought.push(line.text);
-      else parts.push({ thought: [line.text], from: line.at_ms });
-      continue;
-    }
-    if (last && "thought" in last) last.to = line.at_ms;
-    const steps = last && "steps" in last ? last.steps : [];
-    const step = steps.at(-1);
-    if (line.kind === "tool") {
-      if (!step) parts.push({ steps });
-      steps.push({ tool: line.text, args: [], result: [] });
+    const work = last && "work" in last ? last.work : [];
+    const at = work.at(-1);
+    if (at && "thought" in at && line.kind !== "thought") at.to = line.at_ms;
+    const step = at && "tool" in at ? at : undefined;
+    if (line.kind === "thought" || line.kind === "tool") {
+      if (at && "thought" in at && line.kind === "thought") {
+        at.thought.push(line.text);
+        continue;
+      }
+      if (!at) parts.push({ work });
+      if (line.kind === "tool") work.push({ tool: line.text, args: [], result: [] });
+      else work.push({ thought: [line.text], from: line.at_ms });
     } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);
     else if (line.kind === "sheet") parts.push({ proposed: line });
@@ -139,6 +153,8 @@ export function blocks(lines: Said[]): Block[] {
       if (line.kind === "writing") part.written.push(line.text);
       else if (line.kind === "checks") part.checks = line.text;
       else part.program = line.text;
+    } else if (line.kind === "text" && NOTICE.test(line.text)) {
+      parts.push({ notice: line.text.replace(NOTICE, "") });
     } else if (line.kind === "text") {
       if (last && "text" in last) last.text.push(line.text);
       else parts.push({ text: [line.text] });
