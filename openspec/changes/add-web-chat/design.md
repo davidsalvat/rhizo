@@ -295,6 +295,8 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
 - **TLS always**, 1.2 or 1.3, by `rustls`, already here. The certificate is
   `rhizo web`'s own, for that address, valid a year. It and its key are in the
   state directory, mode 0600, and used again, so a browser is told once.
+  `ring` has no key exchange that a quantum computer would not break: who
+  records the network today could read the conversation the day there is one.
 - **Checking it.** No authority signs it, so the browser warns. The terminal
   prints the certificate's SHA-256; the browser shows it from the warning. Who
   goes on without comparing may be giving the password to somebody in between.
@@ -303,6 +305,17 @@ lets cells reach, on 127.0.0.1 and with `--lan` alike.
   its digest.
 - **Tries**: 5 a minute from an address and 30 in all, then refused unread. A
   neighbour can use up the 30; those inside notice nothing.
+
+With `--lan` there is no link: `rhizo web` makes none, and `/enter` takes the
+password alone. A link of an earlier start, or no password at all, is a wrong
+password and counts as one.
+
+**What is written of it.** The audit log and the terminal have each entry (the
+address and the name), each wrong password (the address, never what was typed)
+and each session ended. Those are 30 wrong ones a minute at most; that further
+ones are refused is written once until a try is looked at again, so nobody
+fills the log by trying. A connection from an address outside the ranges is
+closed and only counted, and the count written once a minute at most.
 
 The cookie is then also `Secure` and named `__Host-`, so no plain-HTTP server
 on the same address can set it.
@@ -322,7 +335,26 @@ often used elsewhere, and kept on the disk (scrypt, already here).
 ## D6. Several people
 
 All who enter share the tasks and see each other's messages, with the name
-each typed on entering. All may do everything the page does. The page lists the
+each typed on entering. That is all of every task, whoever began it: its name,
+its conversation, its cards and its files. It is what sharing a conversation is
+for, and hiding some would promise a wall between people that is not there: any
+of them can have an agent say what it knows.
+
+**A session from the network administers nothing.** It talks: it begins tasks
+with the model of the arguments, writes in all, stops, tries ideas, goes on
+with one, has a suspended cell go on, and deletes tasks. What makes, grants,
+keeps, answers a card or takes away what is not a task is only for a session
+that began on this computer: `make`, `keep`, `forget`, `answer`, `start-group`,
+`stop-group`, the models, and what only serves those (`choices`, `sheet`,
+`groups`, `rules`, `summary`). One table has every command and who may ask it.
+`/do` takes those for all and `/administer` the others, which it refuses to the
+network before it reads what they are. A command without a row is none, for
+anybody, and a test goes over the table with a session from the network.
+
+With `--lan` nobody is on this computer for the page, its owner included: who
+wants to make cells or choose models starts `rhizo web` without it.
+
+The page lists the
 sessions (name, address, since when) and any can be ended. A session ends by
 itself after 12 hours without a request open, which an open page always has,
 and all end with `rhizo web`. The
@@ -331,7 +363,7 @@ terminal prints each entry, refusal and end.
 What this **does not** protect from, said in the guide and `docs/security.md`:
 
 - Whoever enters can read every conversation and its files, delete any task and
-  use up the model's quota.
+  use up the model's quota. They cannot make a cell, nor answer a card.
 - A name is what somebody typed. The audit log says the host did it, not who.
 - Ending a session keeps nobody out who still has the password. Only a new
   start does, as it makes a new one.

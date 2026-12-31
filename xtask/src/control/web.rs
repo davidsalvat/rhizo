@@ -139,7 +139,7 @@ impl Page {
             if asked.elapsed() > CHAT_STEP {
                 return Err(format!("the files task {task} began with are not read"));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -1071,6 +1071,7 @@ pub(super) fn a_copy_waits_for_no_files(
         let (_, list) = page.ask("GET", &format!("/files?id={}", ideas[0]), &Value::Null)?;
         body(&list)
     };
+    let asked = Instant::now();
     let early = known(&page)?;
     if !early["why"]
         .as_str()
@@ -1080,6 +1081,10 @@ pub(super) fn a_copy_waits_for_no_files(
         return Err(format!("the copy waited for the files: {}", early["why"]));
     }
     let list = page.files(&ideas[0])?;
+    let took = asked.elapsed();
+    crate::report::text(&format!(
+        "[xtask] control: the 900 files of a cell of the page read in {took:?}"
+    ));
     let rows = list["files"].as_array().map_or(0, Vec::len);
     if rows < 900 || !list["why"].is_null() || list.to_string().contains("changed") {
         return Err(format!("{rows} files, why: {}", list["why"]));

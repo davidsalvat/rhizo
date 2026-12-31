@@ -294,7 +294,8 @@ without effect on the sessions there are.
 
 ### Requirement: Sessions shared and ended
 All sessions SHALL see the same tasks and messages, each message with the
-name its sender gave, and have the same rights. The page SHALL list the
+name its sender gave. One from the local network SHALL administer nothing: it
+SHALL NOT make, grant, keep or answer anything, nor choose a model. The page SHALL list the
 sessions, and any SHALL be ended from it: its next request is refused and its
 stream closed. A session SHALL end after 12 hours without a page open, and all
 with `rhizo web`.
@@ -302,6 +303,10 @@ with `rhizo web`.
 #### Scenario: Two people
 - **WHEN** two people are inside and one sends a message
 - **THEN** both see it with the sender's name, and both see the answer
+
+#### Scenario: From the network
+- **WHEN** a session from the local network sends any command that makes, grants, keeps or answers
+- **THEN** it is refused, before what it asks is read, and nothing is done
 
 #### Scenario: A session ended
 - **WHEN** one session ends another

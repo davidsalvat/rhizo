@@ -96,6 +96,8 @@ fn kept(bytes: &[u8], at: Ipv4Addr, now: SystemTime) -> Option<Certificate> {
 fn ready(certificate: Vec<u8>, key: Vec<u8>) -> Result<Certificate, String> {
     let digest = Sha256::digest(&certificate);
     let pairs: Vec<_> = digest.iter().map(|b| format!("{b:02X}")).collect();
+    // As `rhizo proxy` does, and what that means here is in the design.
+    #[allow(deprecated, reason = "ring has no post-quantum key exchange")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -248,6 +250,47 @@ mod tests {
             assert_ne!(made(Ipv4Addr::new(10, 0, 0, 1), now), third, "{broken}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A browser that trusts it finds the address it went to in it, and no
+    /// other.
+    #[test]
+    fn a_certificate_is_for_its_address() {
+        let path = std::env::temp_dir().join(format!("rhizo-lan-at-{}", std::process::id()));
+        // Made and then read from the file.
+        for _ in 0..2 {
+            let server = certificate(&path, AT, SystemTime::now()).unwrap();
+            let of: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let digits = of["certificate"].as_str().unwrap();
+            let bytes: Vec<u8> = (0..digits.len() / 2)
+                .map(|i| u8::from_str_radix(&digits[2 * i..][..2], 16).unwrap())
+                .collect();
+            for (at, is) in [(AT, true), (Ipv4Addr::new(192, 168, 1, 6), false)] {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(bytes.clone().into()).unwrap();
+                let provider = Arc::clone(server.config.crypto_provider());
+                let client = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let name = std::net::IpAddr::from(at).into();
+                let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+                let mut to = rustls::ServerConnection::new(Arc::clone(&server.config)).unwrap();
+                let mut took = Ok(());
+                while took.is_ok() && (client.is_handshaking() || to.is_handshaking()) {
+                    let (mut there, mut back) = (Vec::new(), Vec::new());
+                    client.write_tls(&mut there).unwrap();
+                    to.read_tls(&mut &there[..]).unwrap();
+                    to.process_new_packets().unwrap();
+                    to.write_tls(&mut back).unwrap();
+                    client.read_tls(&mut &back[..]).unwrap();
+                    took = client.process_new_packets().map(drop);
+                }
+                assert_eq!(took.is_ok(), is, "{at}: {took:?}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Spec `web-chat`, "Guessing".
