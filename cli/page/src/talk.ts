@@ -94,7 +94,7 @@ export function blocks(lines: Said[]): Block[] {
   const all: Block[] = [];
   let answer: Answer | null = null;
   for (const line of lines) {
-    if (line.kind === "you" || line.kind === "unsent" || line.kind === "end") {
+    if (["you", "unsent", "model", "end"].includes(line.kind)) {
       answer = null;
       all.push({ line });
       continue;

@@ -2040,6 +2040,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         web::words_come_as_they_are_sent(rhizo, &state, &llm)
             .and_then(|()| chat::words_come_as_they_are_sent(rhizo, &state, &llm))
             .map_err(|e| fail(&e, "the first words before the last is sent"))?;
+        web::two_models_at_once(rhizo, &state, &llm, &|| ok(&["ps"]), &|| {
+            ok(&["audit", "tail"])
+        })
+        .map_err(|e| fail(&e, "a model for each task, and another in its place"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;
@@ -2051,6 +2055,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
         web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
             .map_err(|e| fail(&e, "a group on the page"))?;
+        web::a_page_suspends_what_nobody_uses(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a cell that nobody uses"))?;
         web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a page in a full VM"))?;
         // The agent, against the host's fake model.

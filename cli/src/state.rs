@@ -69,6 +69,12 @@ impl Dir {
     pub fn gate_port(&self) -> PathBuf {
         self.0.join("gate.port")
     }
+    /// The VM's cells that are suspended when nobody uses them
+    /// (`crate::sheet::unused`).
+    pub fn sheets(&self) -> PathBuf {
+        self.0.join("sheets")
+    }
+
     /// The model gate's socket, for the commands that start agents: beside
     /// that of control, as a VM nobody asks for a model leaves no `gate/`.
     pub fn gate_socket(&self) -> PathBuf {
@@ -90,6 +96,7 @@ impl Dir {
             self.ports(),
             self.socket(),
             self.gate_socket(),
+            self.sheets(),
             self.kernel(),
             self.log(),
             self.broker_key(),
@@ -97,6 +104,8 @@ impl Dir {
         ] {
             let _ = fs::remove_file(file);
         }
+        // The lock of who makes the warm Bun.
+        let _ = fs::remove_dir_all(self.0.join("tools-warm"));
     }
 }
 
@@ -272,12 +281,15 @@ mod tests {
             dir.console(),
             dir.log(),
             dir.kernel(),
+            dir.sheets(),
         ] {
             fs::write(file, b"x").unwrap();
         }
         let audit = crate::audit::dir(&dir.0);
         fs::create_dir_all(&audit).unwrap();
         fs::write(audit.join("audit-000000.jsonl"), b"x").unwrap();
+        fs::create_dir(dir.0.join("tools-warm")).unwrap();
+        fs::write(dir.0.join("tools-warm/lock"), b"").unwrap();
         dir.clean();
         let mut left: Vec<_> = fs::read_dir(&dir.0)
             .unwrap()

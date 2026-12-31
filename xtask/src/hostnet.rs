@@ -568,6 +568,10 @@ fn stream_pieces(to: &mut TcpStream, pieces: &[Option<String>]) -> std::io::Resu
 /// A message with this gets [`SLOW_ANSWER`] in pieces, whose last word waits
 /// for [`go_on`].
 pub const SLOWLY: &str = "Answer slowly";
+/// A message with this gets the name of the model it was sent to.
+pub const WHICH: &str = "Which model are you?";
+/// The names of the fake server's models, beside what else it answers there.
+const NAMES: &str = r#""data": [{"id": "fake"}, {"id": "other"}], "#;
 pub const SLOW_ANSWER: &str = "One two three.";
 const HELD: &str = "three.";
 
@@ -629,8 +633,12 @@ fn model_answer(request: &[u8], served: u32) -> String {
     }
     let hash = fnv(&request[head..]);
     let (n, seed, id) = (500 + hash % 500, (hash >> 20) % 1000, hash as u32);
+    let names = match request.starts_with(b"GET /v1/models ") {
+        true => NAMES,
+        false => "",
+    };
     format!(
-        "{{\"object\": \"chat.completion\", \"model\": \"rhizo-fake\", \"choices\": [{{\
+        "{{{names}\"object\": \"chat.completion\", \"model\": \"rhizo-fake\", \"choices\": [{{\
          \"index\": 0, \"finish_reason\": \"tool_calls\", \"message\": {{\"role\": \"assistant\", \
          \"content\": null, \"tool_calls\": [{{\"id\": \"call_{id:08x}\", \"type\": \"function\", \
          \"function\": {{\"name\": \"compute\", \
@@ -661,6 +669,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// `stream-answers`).
 /// Two more get what ends a turn only when the agent prints it (change
 /// `add-web-chat`), in an answer and in the names of a tool and its argument.
+/// One that asks [`WHICH`] gets the name of the model asked for, and the
+/// number of the user's messages so far (change `add-web-models`).
 /// One that begins with `js: ` is answered with a call to `run_js` with the
 /// rest as its code, and one without tools gets the number of the user's
 /// messages so far (change `add-chat-tools`).
@@ -677,6 +687,11 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let code = code.flatten();
     let message = match last["role"].as_str() {
         _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
+        _ if asked(WHICH) => {
+            let n = said.iter().filter(|m| m["role"] == "user").count();
+            let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
+            format!(r#""content": {}"#, Value::from(answer))
+        }
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
