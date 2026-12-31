@@ -71,6 +71,8 @@ pub(super) struct Walks {
 #[derive(Debug, Clone, Copy)]
 struct Promoted {
     top: u32,
+    /// Who pays for its move: whoever pays for the end that promoted it.
+    by: Actor,
     /// The cell that ended, in whose table its cells stop.
     from: u32,
     /// Its handles passed the exposure check.
@@ -84,11 +86,23 @@ struct Promoted {
 #[derive(Debug)]
 struct Open {
     walk: Walk,
+    /// Who pays for its parts (design D3 of `count-ends`).
+    by: Actor,
     /// The live cells left to end, at most; those counted so far while it
     /// counts.
     left: usize,
     stage: Stage,
     unkept: Unkept,
+}
+
+impl Open {
+    /// Whether it goes over promoted cells.
+    fn moves(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Moving | Stage::Returning | Stage::Removing
+        )
+    }
 }
 
 /// Whom a walk over a cell that ended does not promote, though their policy
@@ -178,7 +192,12 @@ impl Walks {
         self.open.clear();
         self.promoted.clear();
         let dead = core::mem::take(&mut self.dead).into_iter();
-        let dead = dead.map(|(id, (cpu_ns, aside))| End { id, cpu_ns, aside });
+        let dead = dead.map(|(id, (cpu_ns, aside))| End {
+            id,
+            freed: 0,
+            cpu_ns,
+            aside,
+        });
         dead.chain(core::mem::take(&mut self.waiting))
             .chain(core::mem::take(&mut self.counting))
     }
@@ -230,8 +249,9 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn ends_later(&mut self, end: &End) -> bool {
-        let End { id, cpu_ns, aside } = *end;
-        let end = End { id, cpu_ns, aside };
+        // What it took to free is paid for now.
+        let end = End { freed: 0, ..*end };
+        let id = end.id;
         if let Some(top) = self.tree.get().closing_top(id) {
             // Were its node dead, it could go with a promoted cell, whose
             // walk ends nothing.
@@ -283,9 +303,11 @@ impl Host {
     /// Seals the top of `walk`, for whose record there is room, and opens
     /// it.
     fn open(&mut self, walk: Walk) -> Result<(), TreeError> {
+        let by = self.payer(walk.top());
         self.tree_mut(|t| t.seal(walk.top()))?;
         self.walks.open.push(Open {
             walk,
+            by,
             left: 0,
             stage: Stage::Counting,
             unkept: Unkept::Noted(Kept::new()),
@@ -313,12 +335,17 @@ impl Host {
             let there = &mut self.walks.open[at];
             let same = Open {
                 walk: there.walk.clone(),
+                by: there.by,
                 left: there.left,
                 stage: there.stage,
                 unkept: Unkept::All,
             };
             let mut open = core::mem::replace(there, same);
-            if !self.walk_on(&mut open, start, &mut ended) {
+            let by = match (open.moves(), self.walks.promoted.front()) {
+                (true, Some(next)) => next.by,
+                _ => open.by,
+            };
+            if !self.at_cost_of(by, |h| h.walk_on(&mut open, start, &mut ended)) {
                 self.walks.open[at] = open;
                 self.walks.turn = at + 1;
                 break;
@@ -477,6 +504,7 @@ impl Host {
             }
             self.walks.promoted.push_back(Promoted {
                 top: p,
+                by: open.by,
                 from: top,
                 admitted,
                 told: false,
@@ -485,13 +513,12 @@ impl Host {
         }
         ended.unfit.reverse();
         open.unkept = Unkept::Unfit(ended.unfit);
-        let moves =
-            |w: &Open| matches!(w.stage, Stage::Moving | Stage::Returning | Stage::Removing);
-        if !self.walks.open.iter().any(moves)
+        if !self.walks.open.iter().any(Open::moves)
             && let Some(first) = self.walks.promoted.front()
         {
             self.walks.open.push(Open {
                 walk: Walk::new(self.tree.get(), first.top, Kind::Suspend).expect("promoted"),
+                by: first.by,
                 left: 0,
                 stage: Stage::Moving,
                 unkept: Unkept::All,
@@ -681,6 +708,7 @@ impl Host {
             // No cell behind it: the walk goes on all the same.
             self.ends.push(End {
                 id,
+                freed: 0,
                 cpu_ns: 0,
                 aside: 0,
             });
@@ -696,7 +724,12 @@ impl Host {
     /// one, network, handles, signals and place in `suspended`.
     fn remove_dead(&mut self, id: u32) {
         let (cpu_ns, aside) = self.walks.dead.remove(&id).unwrap_or_default();
-        self.ends.push(End { id, cpu_ns, aside });
+        self.ends.push(End {
+            id,
+            freed: 0,
+            cpu_ns,
+            aside,
+        });
         self.settle();
     }
 
