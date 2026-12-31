@@ -120,7 +120,7 @@ impl Dir {
         ] {
             let _ = fs::remove_file(file);
         }
-        // The locks of who makes the warm Bun, and of who changes tools.
+        // The locks of who makes the warm tools, and of who changes tools.
         for locks in ["tools-warm", "tools"] {
             let _ = fs::remove_dir_all(self.0.join(locks));
         }

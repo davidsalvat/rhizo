@@ -57,7 +57,8 @@ returns. A snippet that does not end SHALL be stopped after 10 s, and the model 
 
 ### Requirement: Snippets of Python in a tools' cell
 The tools' cell SHALL run a Python snippet in the state the last one left and
-answer with what it printed and the value of its last expression. A snippet
+answer with what it printed and the value of its last expression, or the one
+it returns outside any function. A snippet
 that does not end SHALL be stopped after 10 s with the state kept, or, where
 it cannot be interrupted, with its cell after 20 s; the
 model SHALL be told what was lost.

@@ -93,6 +93,27 @@ What a conversation may hold does not grow. When a round of calls would pass its
 - **A review may send good work astray.** It is told not to decide, and the comparison counts tasks that were right without it and wrong with it.
 - **Text of a tool's result reaches the review** as it reaches the model already. It gives the agent no right it does not have: its cell and its limits are the same.
 
-## D7. Order
+## D7. Answers that do not end
+
+The owner's model (gpt-oss 20b, a changed one) wrote `000\,` without end in place of a number of 27 digits. D3 sees calls, not text, and the only bound was 1 MiB for an answer: a long time of a card.
+
+- **Going round** is that the last 4 KiB of the text, or of the thinking, are one piece at least four times: a piece of 1 KiB at most. It is looked at after each KiB. That is some 1,000 tokens after it began, a few seconds. Nothing is guessed from how alike the words are: a table whose rows differ in a number is not stopped, and a loop that counts is only stopped by the next bound.
+- **What is done.** The connection closes, by which the model's server stops too. The user reads that it was stopped, and the model is asked once more, with the reason and without what it wrote, which could lead it into the same again. It is one of the message's requests. If the second goes round too, it stays as the answer, without its last 4 KiB.
+- **128 KiB** of text and thinking is the most of an answer that comes in pieces, some 30,000 tokens. What came is the answer. It is not sent to the server as `max_tokens`: some refuse a number larger than their context.
+- A user who asks for 5,000 equal letters does not get them in an answer.
+
+**Reasoning in the answer.** The same model wrote its reasoning as its answer after a call. Nothing in what comes from its server tells where the answer begins, so the agent does not guess. The instructions ask to keep it apart, and to say what was rounded, left out or taken for granted. Whether that helps is for 4.1.
+
+## D8. Answers that are none, and notes inside the turn
+
+What other agents do was read in their code on 31 December (OpenCode, Codex, Gemini CLI, Qwen Code, Cline, Roo Code, Goose, Aider). Taken from it:
+
+- **One more try, for one more reason each.** Ollama itself ends an answer in which one token comes more than 100 times in a row, with the error "token repeat limit reached". The agent took it for a server that failed and gave up the turn, before D7 could act. It now counts as going round. An empty answer, which was shown as "(no answer)", is asked for once more too. They share one try a message with D7, so a model that never answers costs one request more, not several.
+- **The agent's notes go at the end of the last tool's result**, not in a message of their own in the user's place: the call to try again, the round, the lack of room, the review and its question. For gpt-oss, Ollama's template gives back only the thinking after the last message of the user, so each note took from the model what it had thought in the turn. One author measured the same with vLLM: with a note as the user's, 27 of 30 contexts that failed told the calls instead of making them; at the end of the result, 12 of 30. After no result, as at the start of a turn, the note stays a message. A result can imitate a note, so a note grants nothing: it only asks the model to go on.
+- **What the server has read already** stays as it was up to the last result, which it reads again with the note.
+
+Not taken: a test of how alike sentences are, or another model as judge of loops. Qwen Code took all of that out, as it ended turns that were going well. No penalty for repeating, which harms digits and code. Whether the notes and the sampling values its maker gives for gpt-oss help here is for 4.1, one at a time.
+
+## D9. Order
 
 1. D1 and D2 can begin now. 2. D3. 3. D4 and D5 after Stop with Bun's tools. 4. The comparison, before which no figure of these is given.
