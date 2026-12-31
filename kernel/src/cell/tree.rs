@@ -115,7 +115,8 @@ impl Host {
         }
         let used = self.usage(parent);
         let by = Actor::Cell(parent);
-        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let capped = self.tree.get().cap_below(parent, spec.cpu_max);
+        let capped = usize::from(capped != u32::MAX);
         // A cell with a child shares by weight.
         let ready = self.ready(1, false, move |h| Joins {
             to: h.joining(parent, 1),

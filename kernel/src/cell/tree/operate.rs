@@ -117,7 +117,8 @@ impl Host {
             };
         }
         let plain = parent == HOST && crate::cell::shares::plain_root(&spec);
-        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let capped = self.tree.get().cap_below(parent, spec.cpu_max);
+        let capped = usize::from(capped != u32::MAX);
         let set = spec.cpus != 0;
         let ready = move |h: &mut Self, used| {
             h.ready(0, plain, move |h| Joins {

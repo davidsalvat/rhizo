@@ -229,7 +229,7 @@ pub struct Spec {
     /// CPU weight, from [`WEIGHT_MIN`] to [`WEIGHT_MAX`] (design D23).
     pub weight: u16,
     /// CPU cap for the whole subtree in thousandths of a CPU (`u32::MAX`:
-    /// none), at most the parent's (design D23).
+    /// the parent's, or none for a root), at most the parent's (design D23).
     pub cpu_max: u32,
     /// An exclusive CPU set, one bit per CPU, roots only (design D17; 0:
     /// none).
@@ -1631,6 +1631,15 @@ impl Tree {
         self.insert_child(id, parent, spec, Actor::Host, usage, number, false)
     }
 
+    /// The CPU cap of a child of `parent` that asks for `cpu_max`: its
+    /// parent's if it names none (`u32::MAX`).
+    pub fn cap_below(&self, parent: u32, cpu_max: u32) -> u32 {
+        match self.get(parent) {
+            Some(p) if cpu_max == u32::MAX => self.standing(p).cpu_max,
+            _ => cpu_max,
+        }
+    }
+
     /// [`add_child_unlike`](Self::add_child_unlike), as a module child or
     /// not.
     #[allow(clippy::too_many_arguments, reason = "the callers above name them")]
@@ -1652,10 +1661,11 @@ impl Tree {
         if spec.cpus != 0 {
             return Err(Error::Invalid); // exclusive sets go to roots
         }
+        let cpu_max = self.cap_below(parent, spec.cpu_max);
         let ceiling = spec.ceiling.as_ref().unwrap_or(&spec.egress);
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
-            || spec.cpu_max > p.cpu_max
+            || cpu_max > p.cpu_max
             || (spec.procs && !self.may_give_procs(by))
             || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
@@ -1680,6 +1690,7 @@ impl Tree {
         let spec = Spec {
             egress: spec.egress.opened_by(p.egress())?,
             ceiling: Some(ceiling),
+            cpu_max,
             ..spec
         };
         let mut node = self.made(id, parent, domain, spec)?;

@@ -14,6 +14,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(domains_share_by_weight, 45),
     ktest_case!(root_weights_share_a_cpu, 25),
     ktest_case!(children_a_cell_asks_for_share_its_part, 50),
+    ktest_case!(children_a_capped_cell_asks_for_are_within_its_cap, 50),
+    ktest_case!(cells_run_below_a_capped_one_are_within_its_cap, 25),
     ktest_case!(children_that_come_and_go_have_the_tree_learnt_once, 50),
     ktest_case!(a_first_child_without_memory_changes_nothing, 50),
     ktest_case!(a_sleeper_wakes_as_soon_by_weight, 25),
@@ -194,7 +196,7 @@ pub(super) fn domains_share_by_weight() {
 
 /// A cell that asks for `n` children that spin, as mode `busy` of the
 /// `asker` cell does, once it has them; and what was frozen for it.
-fn busy_family(host: &mut Host, kind: &[u8], n: u8) -> (u32, Option<u32>) {
+fn busy_family(host: &mut Host, kind: &[u8], n: u8, cpu_max: u32) -> (u32, Option<u32>) {
     use super::modules::{TWO, entry};
     use rhizo_cap::modules::{Approver, Budget, Policy};
     use rhizo_control::cell::kernel;
@@ -214,6 +216,11 @@ fn busy_family(host: &mut Host, kind: &[u8], n: u8) -> (u32, Option<u32>) {
         ..Quota::DEFAULT
     };
     assert!(host.set_limits(id, budget, 8), "a budget for children");
+    let spec = Spec {
+        cpu_max,
+        ..host.tree().spec(id).expect("in the tree")
+    };
+    host.place(id, HOST, spec, 0).expect("capped");
     host.grant_kernel(id, kernel::ALL).expect("kernel endpoint");
     let frozen = matches!(kind, b"template" | b"module").then(|| {
         let spin = spawn(host, "spin", &[]);
@@ -266,7 +273,7 @@ fn children_a_cell_asks_for_share_its_part() {
     ];
     for (kind, n) in families {
         let mut host = Host::new();
-        let (id, frozen) = busy_family(&mut host, kind, n);
+        let (id, frozen) = busy_family(&mut host, kind, n, u32::MAX);
         assert!(host.shares_by_weight(), "with children");
         let name = core::str::from_utf8(kind).expect("text");
         let cpus = crate::smp::count();
@@ -297,6 +304,84 @@ fn children_a_cell_asks_for_share_its_part() {
             assert!(host.drop_template(spin));
         }
     }
+}
+
+/// Spec `cell-hierarchy`, "CPU caps per subtree": a capped cell gets the
+/// children it asks for, of each kind, and all of them together with it stay
+/// within its cap.
+fn children_a_capped_cell_asks_for_are_within_its_cap() {
+    const CAP: u32 = 250;
+    for kind in [&b"copy"[..], b"program", b"template", b"module"] {
+        let mut host = Host::new();
+        let (id, frozen) = busy_family(&mut host, kind, 2, CAP);
+        let name = core::str::from_utf8(kind).expect("text");
+        for n in host.tree().children(id) {
+            let max = host.tree().spec(n).expect("a child").cpu_max;
+            assert_eq!(max, CAP, "{name}");
+        }
+        keeps_to_its_cap(&mut host, id, CAP, name);
+        host.kill_tree(id, Actor::Host).expect("ended");
+        if let Some(spin) = frozen.filter(|_| kind == b"template") {
+            assert!(host.drop_template(spin));
+        }
+    }
+}
+
+/// The domain of root `id`, capped at `cpu_max` and spinning, gets for two
+/// seconds no more than that.
+fn keeps_to_its_cap(host: &mut Host, id: u32, cpu_max: u32, name: &str) {
+    let before = host.charged_ns(id).expect("shared by weight");
+    let t0 = now_ns();
+    host.run_until(t0 + 2_000_000_000, |_| false);
+    let wall = now_ns() - t0;
+    let used = host.charged_ns(id).expect("shared by weight") - before;
+    // A period more that the run is in, and a slice past the cap on each CPU.
+    let longest = host.longest_slice_ns().expect("shared");
+    let most = (wall + 100_000_000) * u64::from(cpu_max) / 1000
+        + crate::smp::count() as u64 * longest.max(SLICE_NS);
+    assert!(used > 0 && used <= most, "{name}: {used} of {most}");
+}
+
+/// The same requirement for cells the operator runs below a capped one
+/// without a cap: a child, a grandchild, and one with a cap of its own.
+fn cells_run_below_a_capped_one_are_within_its_cap() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 8);
+    let spec = Spec {
+        cpu_max: 250,
+        ..host.tree().spec(root).expect("in the tree")
+    };
+    host.place(root, HOST, spec, 0).expect("capped");
+    let none = u32::MAX;
+    let below = spinner_under(&mut host, root, child(4, 1 << 40, 1, none));
+    let last = spinner_under(&mut host, below, child(1, 1 << 38, 0, none));
+    let own = spinner_under(&mut host, root, child(1, 1 << 38, 0, 100));
+    let cap = |host: &Host, id| host.tree().spec(id).expect("a child").cpu_max;
+    let caps = [below, last, own].map(|c| cap(&host, c));
+    assert_eq!(caps, [250, 250, 100]);
+    // A copy has its source's own cap.
+    let twin = host.fork(own, 1).expect("a copy")[0];
+    assert_eq!(cap(&host, twin), 100, "a copy");
+    // One loaded from a file, saved without a cap, has its new parent's.
+    let saved = spawn(&mut host, "spin", &[]);
+    let snapshot = host.suspend(saved).expect("suspended");
+    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+    let file = Snapshot::from_bytes(bytes, arch::user::MACHINE, crate::arch::mem::crc32c)
+        .expect("a snapshot");
+    assert_eq!(file.tree().spec.cpu_max, none, "saved without");
+    let loaded = host
+        .resume(file, Resume::Eager, false, false)
+        .unwrap_or_else(|_| panic!("not loaded"));
+    let spec = child(1, 1 << 38, 0, none);
+    host.place(loaded, root, spec, 0).expect("placed");
+    assert_eq!(cap(&host, loaded), 250, "from a file");
+    let wide = spawn(&mut host, "idle", &[]);
+    let refused = host.adopt(wide, root, child(1, 1 << 38, 0, 251), Actor::Host);
+    assert_eq!(refused, Err(TreeError::Denied), "a wider cap");
+    assert!(host.kill(wide));
+    keeps_to_its_cap(&mut host, root, 250, "run");
+    host.kill_tree(root, Actor::Host).expect("ended");
 }
 
 /// An `asker` that asks for a child each time the host wakes it, asleep.
