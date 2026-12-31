@@ -12,7 +12,8 @@ export type Inline =
 
 /** What is in an item or a quote is read when it is shown. */
 type Part =
-  | { kind: "text" | "code" | "heading" | "quote"; text: string }
+  | { kind: "text" | "code" | "quote"; text: string }
+  | { kind: "heading"; level: number; text: string }
   | { kind: "rule" }
   | { kind: "list"; first?: number; items: string[] }
   | { kind: "table"; rows: string[][] };
@@ -21,7 +22,7 @@ type Part =
 export type Block = Part & { source: string };
 
 const FENCE = /^ {0,3}(```+|~~~+)([^`]*)$/;
-const HEADING = /^#{1,6} +(.*)$/;
+const HEADING = /^(#{1,6}) +(.*)$/;
 const RULE = /^(?:-{3,}|\*{3,}|_{3,})$/;
 const ITEM = /^( *)([-*+]|\d{1,9}[.)]) +(?=\S)/;
 const DASHES = /^:?-+:?$/;
@@ -32,7 +33,8 @@ function cells(line: string): string[] {
     .replace(/^\|/, "")
     .split(/(?<!\\)\|/);
   if (row.length > 1 && !row.at(-1)!.trim()) row.pop();
-  return row.map((cell) => cell.trim());
+  // A row is one line, so models write a line's end in it as this tag.
+  return row.map((cell) => cell.trim().replaceAll(/<br ?\/?>/gi, "\n"));
 }
 
 const isTable = (line: string, next = "") =>
@@ -89,7 +91,7 @@ export function blocks(text: string): Block[] {
     const heading = HEADING.exec(line);
     if (heading) {
       at++;
-      return { kind: "heading", text: heading[1]! };
+      return { kind: "heading", level: heading[1]!.length, text: heading[2]! };
     }
     if (RULE.test(line.trim())) {
       at++;

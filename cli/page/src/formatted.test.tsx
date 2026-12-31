@@ -31,6 +31,7 @@ test("the other parts of a text", () => {
   expect(shown("```\nls")).toBe("<pre>ls</pre>");
   const cells = (tag: string, ...of: string[]) =>
     `<tr>${of.map((o) => `<${tag}>${o}</${tag}>`).join("")}</tr>`;
+  expect(shown("a|b\n-|-\n1<br>2|<br/ >")).toContain("<td>1\n2</td><td>&lt;br/ &gt;</td>");
   expect(shown("| a | b |\n|---|:-:|\n| 1 | `2` | 3 |\nend")).toBe(
     `<div><table><thead>${cells("th", "a", "b")}</thead><tbody>${cells("td", "1", "<code>2</code>")}</tbody></table></div>${p("end")}`,
   );

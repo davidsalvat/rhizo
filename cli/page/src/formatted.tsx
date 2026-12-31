@@ -34,7 +34,11 @@ function Part({ block, deep }: { block: Block; deep: number }) {
     case "text":
       return <p className="whitespace-pre-wrap">{show(inline(block.text))}</p>;
     case "heading":
-      return <h3 className="pt-1 font-semibold">{show(inline(block.text))}</h3>;
+      return (
+        <h3 className={`font-semibold ${block.level < 3 ? "pt-3 text-lg" : "pt-1"}`}>
+          {show(inline(block.text))}
+        </h3>
+      );
     case "code":
       return (
         <pre className="overflow-x-auto rounded-md bg-panel px-3 py-2 font-mono text-[13px]/[1.5]">
@@ -68,7 +72,7 @@ function Part({ block, deep }: { block: Block; deep: number }) {
     }
     case "table": {
       const [head, ...rows] = block.rows;
-      const cell = "border-b border-line py-1 pr-4 text-left align-top";
+      const cell = "border-b border-line py-1.5 pr-5 text-left align-top whitespace-pre-line";
       return (
         <div className="overflow-x-auto">
           <table>
@@ -83,7 +87,7 @@ function Part({ block, deep }: { block: Block; deep: number }) {
             </thead>
             <tbody>
               {rows.map((row, i) => (
-                <tr key={i}>
+                <tr key={i} className="last:*:border-0">
                   {row.slice(0, head!.length).map((text, i) => (
                     <td key={i} className={cell}>
                       {show(inline(text))}

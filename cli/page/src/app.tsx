@@ -5,6 +5,10 @@ import { Logo } from "./logo.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
+/** The green bar of the task one is in. */
+const HERE =
+  "before:absolute before:inset-y-1.5 before:left-0 before:w-0.75 before:rounded-full before:bg-accent";
+
 /** A task. The list is one `stop` of the Tab key, and arrows move in it. */
 function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean }) {
   const news = store.news(task);
@@ -15,7 +19,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
     <li>
       <button
         className={`relative flex h-9 w-full items-center gap-2 rounded px-2 text-left text-sm hover:bg-hover compact:h-7.5 ${
-          current ? "bg-hover font-semibold" : news ? "font-semibold" : "text-muted"
+          current ? `bg-hover font-semibold ${HERE}` : news ? "font-semibold" : "text-muted"
         }`}
         aria-current={current}
         tabIndex={stop ? 0 : -1}
@@ -27,7 +31,6 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         onPointerEnter={() => void store.ask(task.id)}
         onFocus={() => void store.ask(task.id)}
       >
-        {current && <i className="absolute inset-y-1.5 left-0 w-0.75 rounded-full bg-accent" />}
         <Mark is={is} />
         <span className="truncate">{task.name}</span>
         <span className="sr-only">

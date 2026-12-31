@@ -272,7 +272,8 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
   owner used the page with a real model, whose answers are full of them, and
   asked. The page reads them itself (`cli/page/src/marks.ts`) into elements of
   its own, with no class or attribute taken from the text but the number a list
-  starts with. It knows no HTML and no images. **A link cannot be pressed**: it
+  starts with. It knows no HTML, but for a `<br>` in a table's cell, and no
+  images. **A link cannot be pressed**: it
   is its text and then its address, always seen, and kept apart so that text
   from right to left does not reorder it. Reading takes time in proportion to
   the text, whatever it is; lists and quotes go eight deep, and are text from

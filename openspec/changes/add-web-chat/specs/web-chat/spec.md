@@ -238,8 +238,8 @@ wherever one was reading; an answer that arrives SHALL NOT move what one reads.
 
 ### Requirement: What a cell says is text
 What a cell, a model or a person writes, file names and contents included,
-SHALL be shown as text: no tag in it SHALL become an element of the page,
-and it SHALL run nothing and cause no request. Control characters and those that reorder text SHALL be
+SHALL be shown as text: no tag in it SHALL become an element, and it SHALL
+run nothing and cause no request. Control characters and those that reorder text SHALL be
 written out. The page SHALL load nothing from elsewhere, be shown inside no
 other page, and have a content policy that refuses inline script and markup
 made from strings. It SHALL hold the last 256 KiB of a task at most, and say
