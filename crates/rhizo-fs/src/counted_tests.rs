@@ -51,13 +51,9 @@ impl Model {
     }
 
     fn uncount(&mut self) {
-        for slot in (self.files.iter_mut().chain([&mut self.open]))
-            .flatten()
-            .flatten()
-        {
-            if let Some(b) = slot {
-                b.counted = false;
-            }
+        let files = self.files.iter_mut().chain([&mut self.open]);
+        for b in files.flatten().flatten().flatten() {
+            b.counted = false;
         }
         self.gaps = self.holes();
     }
