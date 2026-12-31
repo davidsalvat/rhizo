@@ -708,7 +708,7 @@ impl Host {
             named
         });
         // Then the export grows by the volumes, and is exported again.
-        let volumes: u64 = named.iter().map(|(_, v)| v.charged()).sum();
+        let volumes: u64 = named.iter().map(|(_, v)| v.holds()).sum();
         let aside = hold(held + 2 * volumes).ok_or(NoMemory)?;
         for (at, volume) in named {
             let Some((path, _, false)) = points.get(at) else {

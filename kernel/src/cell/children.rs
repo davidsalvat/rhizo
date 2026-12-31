@@ -167,10 +167,7 @@ impl Host {
             let whose = self.needs_of(Actor::Cell(by));
             let list = self.public_frames_for(child, t, whose);
             let mut public = list.ok_or(ENOMEM)?;
-            let copied = self.at_cost_of(Actor::Cell(by), |_| {
-                unshare_live(child, &mut CopyRoom::default(), &mut public)
-            });
-            if !copied {
+            if !unshare_live(child, &mut CopyRoom::default(), &mut public) {
                 return Err(ENOMEM);
             }
             if let Some(t) = template {
@@ -264,7 +261,7 @@ impl Host {
         let own = parent.frames.limit();
         let limited = own < Quota::NONE.frames();
         if limited {
-            let blocks = blocks_counted(&parent);
+            let blocks = parent.fs.blocks();
             if blocks > parent.frames.left().min(limit / FRAME_SIZE) {
                 self.requeue(parent, wake);
                 return Err(ENOMEM);
@@ -295,6 +292,9 @@ impl Host {
             // Without memory for its files it gets none, and ends below.
             let files = hold_for_copies(&parent.fs, false, 1, limited).map(|_held| {
                 let mut files = parent.fs.clone();
+                if used.shares_files() {
+                    files.count_as_source();
+                }
                 files.set_program(path);
                 fork_files(files, id)
             });
@@ -443,18 +443,6 @@ impl Host {
         self.leave_child(child);
         Self::discard(child);
     }
-}
-
-/// The file blocks `live` counts, by its heap: what else it counts there is
-/// known, so it is not taken for blocks. A part of one counts as one.
-fn blocks_counted(live: &Live) -> u64 {
-    let fs = &live.fs;
-    let names = fs.names().saturating_sub(fs.uncounted());
-    let other = live.frames.queues() + fs.own_bytes() + fs.lent() + names;
-    // Each with its slot in its file's list.
-    let counted = live.frames.heap().saturating_sub(other);
-    let blocks = counted.div_ceil(FRAME_SIZE + rhizo_fs::SLOT_COST);
-    blocks.min(fs.blocks())
 }
 
 /// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes

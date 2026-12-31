@@ -548,6 +548,50 @@ fn flood() -> i32 {
     }
 }
 
+/// Mode `goes`: asks for a channel and ends once the answer is there.
+fn goes() -> i32 {
+    let k = open_kernel();
+    send(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+    while read_now(k, &mut [0; 256]) < 0 {}
+    0
+}
+
+/// Mode `each-wake`: each time it is woken, asks for a channel and prints
+/// `answered` once it has it.
+fn each_wake() -> i32 {
+    let k = kernel_now();
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let (e, ..) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+        line(b"answered", e);
+    }
+}
+
+/// Mode `tells`: each time it is woken, sends a word on its channel `peer`
+/// and asks for a channel at once.
+fn tells() -> i32 {
+    let k = kernel_now();
+    let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        check(write(peer, b"word") == 4, "send a word");
+        check(
+            ask(k, CHANNEL, &SEND.to_le_bytes(), &[]).0 == 0,
+            "a channel",
+        );
+    }
+}
+
+/// Mode `told`: prints `told` for each word that comes on its channel `peer`.
+fn told() -> i32 {
+    let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
+    let mut word = [0u8; 4];
+    while syscall(nr::READ, [peer, word.as_mut_ptr() as usize, 4, 0, 0, 0]) == 4 {
+        print(b"told\n");
+    }
+    0
+}
+
 fn denied() -> i32 {
     let k = open_kernel();
     let (e, _, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
@@ -2043,6 +2087,10 @@ fn main() -> i32 {
         Some(b"basics") => basics(),
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
+        Some(b"goes") => goes(),
+        Some(b"each-wake") => each_wake(),
+        Some(b"tells") => tells(),
+        Some(b"told") => told(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
         Some(b"retry") => retry(),

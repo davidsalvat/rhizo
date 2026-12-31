@@ -45,34 +45,74 @@ pub(super) fn follow(net: &mut Net, tree: &mut Tree) {
     }
 }
 
+/// The cell for which the kernel's work takes longer, and by how many
+/// nanoseconds (in-kernel tests).
+#[cfg(feature = "ktest")]
+static DRAG: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Each work the kernel does at the cost of cell `id` takes `ns` longer.
+#[cfg(feature = "ktest")]
+pub fn drag_work_for(id: u32, ns: u64) {
+    DRAG[0].store(id.into(), Ordering::Relaxed);
+    DRAG[1].store(ns, Ordering::Relaxed);
+}
+
+#[cfg(feature = "ktest")]
+fn drag(id: u32) {
+    if DRAG[0].load(Ordering::Relaxed) == u64::from(id) {
+        let until = now_ns() + DRAG[1].load(Ordering::Relaxed);
+        while now_ns() < until {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 impl Host {
     /// Moving bytes, or pages, for live cell `id` took this CPU `ns`: its CPU
     /// time, as a slice's is, against its limit from its next slice on.
     /// Between runs. Only a cell with a limit is looked for among those ready.
+    #[cfg(any(feature = "ktest", feature = "control"))]
     pub fn charge_moved(&mut self, id: u32, ns: u64) {
-        if self.own_quota(id).1 != u64::MAX {
+        self.charge_at(id, ns, now_ns());
+    }
+
+    /// [`charge_moved`](Self::charge_moved) at `now`.
+    fn charge_at(&mut self, id: u32, ns: u64, now: u64) {
+        let node = self.tree.get().get(id);
+        if node.is_some_and(|n| n.limits().cpu_ns != u64::MAX) {
             // Past its limit, its next slice ends it.
             let _ = self.with_live(id, |live| live.cell.charge_cpu(ns));
         }
         let cpu = crate::arch::cpu::index();
         self.locked(|s| {
             if s.sched.takes_slices() {
-                s.sched.charge(cpu, id, ns, now_ns());
+                s.sched.charge_work(cpu, id, ns, now);
             }
         });
     }
 
     /// Runs `op`, the host's work for `by`, who asked for it and pays with its
     /// CPU time, whatever comes of it; nobody does if the host did (design D6
-    /// of `count-inherited-memory`).
+    /// of `count-inherited-memory`). Work for another inside it is that one's
+    /// alone.
     pub(super) fn at_cost_of<T>(&mut self, by: Actor, op: impl FnOnce(&mut Self) -> T) -> T {
         let Actor::Cell(by) = by else {
             return op(self);
         };
-        let from = now_ns();
+        self.costing(by, op).0
+    }
+
+    /// [`at_cost_of`](Self::at_cost_of) cell `by`, and when `op` was done.
+    pub(super) fn costing<T>(&mut self, by: u32, op: impl FnOnce(&mut Self) -> T) -> (T, u64) {
+        let (from, before) = (now_ns(), core::mem::take(&mut self.paid));
         let done = op(self);
-        self.charge_moved(by, now_ns() - from);
-        done
+        #[cfg(feature = "ktest")]
+        drag(by);
+        let now = now_ns();
+        let took = now - from;
+        self.charge_at(by, took.saturating_sub(self.paid), now);
+        self.paid = before + took;
+        (done, now)
     }
 
     /// Sets cell `id`'s own network budget (`Some(None)`: none, it shares

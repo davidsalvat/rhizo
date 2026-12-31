@@ -15,13 +15,9 @@ each one, what there is works.
 
 ## 2. Hosted models by key
 
+Not begun until somebody asks for it.
+
 - [ ] 2.1 Keys and providers (D8). Verify: host tests against a pretend HTTPS provider of the file's mode, of an error that quotes the key, a redirect, a certificate of nobody and a list without end.
 - [ ] 2.2 The gate to a provider, the acceptance (D9) and the limit (D10). Verify: host tests of the limit with six copies at once, with an answer that never comes and one that counts nothing, and of a task not accepted; the `control` step looks for a known key in the page's answers, the logs, the audit log, the arguments and a snapshot, and finds it only in its file and at the provider.
 - [ ] 2.3 The page of both, and the guide: what leaves the computer, what the limit does not hold, a key only for this, with a limit at the provider. `docs/security.md`: the gate, the keys and who administers. Verify: Playwright tests of the acceptance, the count and the limit reached; `cargo xtask check`.
 - [ ] 2.4 Tried by the owner with a key. Verify: a conversation with a tool call and the count beside what the provider shows, with two providers.
-
-## 3. A ChatGPT plan
-
-- [ ] 3.1 Tried first, by hand and outside the repository, by the owner: whether the browser of their Windows comes back to 127.0.0.1 in WSL2, and whether one question with a function is answered. Verify: the result in this design. If it cannot be, this section ends here.
-- [ ] 3.2 The sign-in, its file, its renewal and signing out (D11). Verify: host tests against a pretend OpenAI: another `state`, another `nonce`, a bad signature, permission not given, two renewals at once, and a stop between the renewal and the file.
-- [ ] 3.3 The gate to the Responses API, and the page. Verify: host tests that a conversation with tool calls goes and comes back whole, and of a plan used up; the owner's own conversation, in the pull request.

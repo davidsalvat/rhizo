@@ -94,8 +94,9 @@ impl Tables {
 
     /// The most a write at byte `at` of file `fd`, within one block, adds
     /// to what the files hold ([`charged`](Self::charged)): nothing in a
-    /// block it has, else a block and the slots its list grows by. And whether
-    /// others hold the block, which the write then copies.
+    /// block it counts, all of one it has and does not, else a block and the
+    /// slots its list grows by. And whether others hold one it counts, which
+    /// the write then copies.
     pub fn write_cost(&self, fd: Fd, at: u64) -> (u64, bool) {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
@@ -110,7 +111,9 @@ impl Tables {
         let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
         let more = match self.file_of(fd) {
             Ok((ino, file, _)) => match index::get(&file.blocks, b) {
-                Some(Some(block)) => return (0, self.others_hold(ino, block)),
+                Some(Some(block)) => return self.change_cost(ino, block),
+                // If no hole it counts is left, its slot counts now.
+                Some(None) if self.holes == 0 => BLOCK_COST,
                 Some(None) => BLOCK as u64,
                 None => BLOCK as u64 + (b + 1 - file.blocks.len()) as u64 * SLOT_COST,
             },
@@ -125,23 +128,36 @@ impl Tables {
         Arc::strong_count(self.record(ino)) > 1 || held_elsewhere(block)
     }
 
-    /// Whether [`truncate`](Self::truncate) of `fd` to `size` copies a block
-    /// other files hold, to clear its end.
-    pub fn truncate_copies(&self, fd: Fd, size: u64) -> bool {
+    /// As [`write_cost`](Self::write_cost), of [`truncate`](Self::truncate)
+    /// of `fd` to `size`, which clears the end of the last block it leaves.
+    pub fn truncate_cost(&self, fd: Fd, size: u64) -> (u64, bool) {
+        const NOTHING: (u64, bool) = (0, false);
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
-            return file.read(|t, fd| t.disk().is_none() && t.truncate_copies(fd, size));
+            return file.read(|t, fd| match t.disk() {
+                Some(_) => NOTHING,
+                None => t.truncate_cost(fd, size),
+            });
         }
         let Ok((ino, file, _)) = self.file_of(fd) else {
-            return false;
+            return NOTHING;
         };
         let (b, keep) = ((size / BLOCK as u64) as usize, size as usize % BLOCK);
         match index::get(&file.blocks, b) {
-            Some(Some(block)) if keep != 0 => {
-                block[keep..].iter().any(|&b| b != 0) && self.others_hold(ino, block)
+            Some(Some(block)) if keep != 0 && block[keep..].iter().any(|&b| b != 0) => {
+                self.change_cost(ino, block)
             }
-            _ => false,
+            _ => NOTHING,
+        }
+    }
+
+    /// What a change of `block`, of inode `ino`, adds, and whether it copies.
+    #[inline(always)]
+    fn change_cost(&self, ino: Ino, block: &Shared) -> (u64, bool) {
+        match block.account() == self.account {
+            true => (0, self.others_hold(ino, block)),
+            false => (BLOCK_COST, false),
         }
     }
 
@@ -159,6 +175,7 @@ impl Tables {
             return self.write_through(fd, at, len, fill);
         }
         let (ino, file, _) = self.file_of(fd)?;
+        let account = self.account;
         let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
         let n = (BLOCK - off).min(len);
         let end = at
@@ -169,10 +186,11 @@ impl Tables {
             return Ok(Some(0));
         }
         let new = index::get(&file.blocks, b).is_none_or(Option::is_none);
-        if new && self.used >= DATA_MAX / BLOCK as u64 {
+        if new && self.used + self.apart >= DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
         self.may_grow(ino, b)?;
+        let mut changing = self.changing();
         let Node::File(file) = &mut self.inode_mut(ino).node else {
             return Err(Error::IsDir);
         };
@@ -181,25 +199,35 @@ impl Tables {
             file.blocks.resize(b + 1, None);
         }
         let slot = index::get_mut(&mut file.blocks, b).expect("resized to hold it");
-        let block = slot.get_or_insert_with(|| Arc::new(Box::new([0; BLOCK])));
-        let mut copied = 0;
-        if !fill(&mut to_change(block, &mut copied)[off..off + n]) {
+        let block = slot.get_or_insert_with(|| changing.fresh(account));
+        let mut taken = 0;
+        if block.account() != account {
+            counted::take_over(block, account, &mut changing);
+            taken = 1; // written or not
+        }
+        let filled = fill(&mut to_change(block, &mut changing)[off..off + n]);
+        if new || taken > 0 {
+            file.count_by(account);
+        }
+        if !filled {
             if new {
                 // Nothing was written: no block, and no block list past the end.
-                file.blocks[b] = None;
-                file.cut(slots);
+                changing.spare = file.blocks[b].take();
+                file.cut(slots, account, &mut None);
             }
-            self.copied += copied;
+            self.changed_block(changing);
+            self.take_blocks(taken);
             return Ok(None);
         }
         file.size = file.size.max(end);
         file.public = false;
-        self.copied += copied;
+        self.changed_block(changing);
+        self.take_blocks(taken);
         if new {
             self.used += 1;
             // The block fills a hole, or ends the list after new ones.
             self.holes += (b + 1).max(slots) as u64 - slots as u64;
-            self.holes -= 1;
+            self.drop_holes(1);
         }
         Ok(Some(n))
     }
@@ -289,10 +317,9 @@ impl Tables {
     /// `ftruncate`.
     pub fn truncate(&mut self, fd: Fd, size: u64) -> Result<()> {
         if self.views.is_some()
-            && let Some(file) = self.through(fd)?
+            && let Some((file, own)) = self.file_to_write(fd)?
         {
-            self.may_write(fd, file)?;
-            let done = file.change(self.own.room, |t, fd| match t.disk() {
+            let done = file.change(own, |t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
             });
@@ -306,12 +333,16 @@ impl Tables {
             return Err(Error::TooBig);
         }
         self.may_change(&[ino])?;
+        let account = self.account;
+        let mut changing = self.changing();
+        let mut aside = self.own.aside.take();
         let Node::File(file) = &mut self.inode_mut(ino).node else {
+            self.own.aside = aside;
             return Err(Error::IsDir);
         };
         let blocks = (size as usize).div_ceil(BLOCK);
-        let (dropped, holes, kept) = file.cut(blocks);
-        let mut copied = 0;
+        let (gone, kept) = file.cut(blocks, account, &mut aside);
+        let mut taken = 0;
         // Bytes past the new end of its last block must read as zero later.
         let keep = size as usize % BLOCK;
         if keep != 0
@@ -319,14 +350,22 @@ impl Tables {
             && let Some(last) = &mut file.blocks[blocks - 1]
             && last[keep..].iter().any(|&b| b != 0)
         {
-            to_change(last, &mut copied)[keep..].fill(0);
+            if last.account() != account {
+                counted::take_over(last, account, &mut changing);
+                taken = 1;
+            }
+            to_change(last, &mut changing)[keep..].fill(0);
+            if taken > 0 {
+                file.count_by(account);
+            }
         }
         file.size = size;
         file.public = false;
-        self.used -= dropped;
-        self.holes -= holes;
+        self.let_go(gone);
+        self.take_blocks(taken);
         self.kept += kept;
-        self.copied += copied;
+        self.own.aside = aside;
+        self.changed_block(changing);
         Ok(())
     }
 
@@ -493,11 +532,13 @@ impl Tables {
         if let Some(ino) = old
             && let Node::File(file) = &self.inode(ino).node
         {
-            let (kept, holes) = file.held();
+            let kept = file.held(self.account);
             let own = |b: &&Shared| !self.others_hold(ino, b);
             let alone = file.blocks.iter().flatten().filter(own).count() as u64;
-            let slots = (kept + holes) * SLOT_COST;
-            (held, freed) = (kept * block + slots, alone * block + slots);
+            let slots = (kept.blocks + kept.apart + kept.holes) * SLOT_COST;
+            held = kept.blocks * BLOCK_COST;
+            held += kept.holes.min(self.holes) * SLOT_COST;
+            freed = alone * block + slots;
         }
         let new = names + blocks * (block + SLOT_COST);
         (new.saturating_sub(freed), new.saturating_sub(held))
@@ -532,6 +573,6 @@ impl Tables {
     /// Bytes of file data this cell holds, blocks it shares with a fork
     /// included (what [`DATA_MAX`] limits).
     pub fn data_bytes(&self) -> u64 {
-        self.used * BLOCK as u64
+        (self.used + self.apart) * BLOCK as u64
     }
 }
