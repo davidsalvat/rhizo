@@ -2,6 +2,7 @@
 
 use super::*;
 use rhizo_cell::quota::Quota;
+use rhizo_control::{Body, Error, FileInfo, FileKind, MAX_READ};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -18,6 +19,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(calls_on_links_stay_in_a_shared_directory),
     ktest_case!(locks_are_as_on_linux),
     ktest_case!(locks_go_with_a_cells_files),
+    ktest_case!(the_host_reads_a_cells_own_files),
+    ktest_case!(many_names_are_listed_in_parts),
+    ktest_case!(files_are_read_with_little_memory),
 ];
 
 /// A real program using files through glibc prints what it prints on Linux,
@@ -243,4 +247,126 @@ fn file_data_takes_its_own_size() {
     assert!(used >= 16 << 20, "the file is held: {used} bytes");
     assert!(used < 17 << 20, "{used} bytes for 16 MiB of file data");
     host.run(|_| false);
+}
+
+/// The bytes of a file that is read, and its size.
+fn bytes_of(host: &mut Host, id: u32, path: &[u8], at: u64) -> Result<(u64, Vec<u8>), Error> {
+    match host.bytes_of(id, path, at, MAX_READ) {
+        Ok(Body::File { size, data }) => Ok((size, data)),
+        Ok(other) => panic!("bytes, not {other:?}"),
+        Err((error, _)) => Err(error),
+    }
+}
+
+/// A part of the names of directory `path` after `after`, and whether there
+/// are others.
+fn names_of(
+    host: &mut Host,
+    id: u32,
+    path: &[u8],
+    after: &[u8],
+) -> Result<(Vec<FileInfo>, bool), Error> {
+    match host.names_of(id, path, after) {
+        Ok(Body::Files { rows, more }) => Ok((rows, more)),
+        Ok(other) => panic!("names, not {other:?}"),
+        Err((error, _)) => Err(error),
+    }
+}
+
+/// Spec `control-plane`, "The files of a cell, read by the host" and "Only
+/// the cell's own files": what a cell wrote, in two parts, one after the
+/// file shrank; no link, device or directory of the kernel's.
+fn the_host_reads_a_cells_own_files() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    let data: Vec<u8> = (0..100 << 10).map(|i| (i % 251) as u8).collect();
+    assert!(host.write_file(id, b"/work", &data));
+    assert!(host.make_link(id, b"/work", b"/link"));
+    let size = data.len() as u64;
+    let first = bytes_of(&mut host, id, b"/work", 0).expect("a part");
+    assert!(first == (size, data[..MAX_READ].to_vec()));
+    let rest = bytes_of(&mut host, id, b"/work", MAX_READ as u64).expect("a part");
+    assert!(rest == (size, data[MAX_READ..].to_vec()));
+    assert!(host.write_file(id, b"/work", b"short"));
+    let gone = bytes_of(&mut host, id, b"/work", MAX_READ as u64);
+    assert_eq!(gone, Ok((5, Vec::new())));
+
+    // A view of a file of another cell's is named, and not entered.
+    let other = spawn(&mut host, "idle", &[]);
+    assert!(host.write_file(other, b"/work/theirs", b"secret"));
+    let view = host.share_view(other, b"/work", 1 << 20).expect("shared");
+    host.grant_view(view, id, b"/view", false, b"view")
+        .expect("granted");
+    let (rows, more) = names_of(&mut host, id, b"/", b"").expect("names");
+    let kind = |name: &[u8]| rows.iter().find(|r| r.name == name).map(|r| r.kind);
+    assert!(!more);
+    assert_eq!(kind(b"work"), Some(FileKind::File(5)));
+    assert_eq!(kind(b"link"), Some(FileKind::Link));
+    assert_eq!(kind(b"view"), Some(FileKind::Mount));
+    for path in [
+        &b"/link"[..],
+        b"/view/theirs",
+        b"/dev/zero",
+        b"/run/rhizo/generation",
+        b"/",
+    ] {
+        assert_eq!(bytes_of(&mut host, id, path, 0), Err(Error::Failed));
+    }
+    assert_eq!(names_of(&mut host, id, b"/view", b""), Err(Error::Failed));
+    assert!(host.kill(id) && host.kill(other));
+    let ended = bytes_of(&mut host, id, b"/work", 0);
+    assert_eq!(ended, Err(Error::NotRunning));
+}
+
+/// Spec `control-plane`, "Listing files that change": a directory with as
+/// many names as a cell can nearly have, each once though others are made
+/// between the parts.
+fn many_names_are_listed_in_parts() {
+    const NAMES: usize = rhizo_fs::INODES_MAX - 200;
+    let mut files = rhizo_fs::Fs::new();
+    for n in 0..NAMES {
+        files
+            .put_file(alloc::format!("/{n:05}").as_bytes(), b"")
+            .expect("put");
+    }
+    let mut host = Host::new();
+    let image = crate::cell::test_image("idle");
+    let id = host
+        .spawn_with_files(image, &[b"idle"], files, true, true)
+        .expect("a cell");
+    let (mut all, mut parts) = (Vec::<Vec<u8>>::new(), 0);
+    loop {
+        let after = all.last().cloned().unwrap_or_default();
+        let (rows, more) = names_of(&mut host, id, b"/", &after).expect("names");
+        assert!(!rows.is_empty() || !more, "it goes on");
+        all.extend(rows.into_iter().map(|r| r.name));
+        parts += 1;
+        // One before what was given, one after it.
+        for name in [alloc::format!("/!{parts}"), alloc::format!("/~{parts}")] {
+            assert!(host.write_file(id, name.as_bytes(), b""));
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(parts > 1 && all.is_sorted_by(|a, b| a < b));
+    let ours = all.iter().filter(|n| n[0].is_ascii_digit()).count();
+    assert_eq!(ours, NAMES);
+    assert!(host.kill(id));
+}
+
+/// Spec `control-plane`, "Files when memory is short": refused with none
+/// left, and as before once there is some.
+fn files_are_read_with_little_memory() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    assert!(host.write_file(id, b"/a", b"some bytes"));
+    let refused = super::collusion::short_of_memory(|| {
+        let read = bytes_of(&mut host, id, b"/a", 0).map(|_| ());
+        (read, names_of(&mut host, id, b"/", b"").map(|_| ()))
+    });
+    assert_eq!(refused, (Err(Error::NoMemory), Err(Error::NoMemory)));
+    let read = bytes_of(&mut host, id, b"/a", 0);
+    assert_eq!(read, Ok((10, b"some bytes".to_vec())));
+    assert!(host.kill(id));
 }

@@ -92,6 +92,37 @@ impl KernelFrames {
     }
 }
 
+/// The sockets, locked before a crew's files and never while they are held.
+#[derive(Default)]
+struct Net {
+    net: rhizo_net::Net,
+    /// What happens as a call asks for them.
+    first: Option<Box<dyn FnMut()>>,
+}
+
+impl Sockets for Net {
+    fn net(&mut self) -> &mut rhizo_net::Net {
+        assert!(!LOCKED.get(), "sockets asked for under a lock");
+        if let Some(mut first) = self.first.take() {
+            first();
+        }
+        &mut self.net
+    }
+}
+
+impl core::ops::Deref for Net {
+    type Target = rhizo_net::Net;
+    fn deref(&self) -> &rhizo_net::Net {
+        &self.net
+    }
+}
+
+impl core::ops::DerefMut for Net {
+    fn deref_mut(&mut self) -> &mut rhizo_net::Net {
+        &mut self.net
+    }
+}
+
 type Member = rhizo_fs::Process<Crew>;
 /// What a call of a [`Machine`] is given, its files `T`.
 type Given<'a, F, T> = Context<
@@ -100,7 +131,7 @@ type Given<'a, F, T> = Context<
     FakePhysicalMemory,
     RecordingTlb,
     CountingFrames,
-    (Quiet, rhizo_net::Net, Ranges, PageCache, T),
+    (Quiet, Net, Ranges, PageCache, T),
 >;
 
 /// The lock of a crew's files.
@@ -179,7 +210,7 @@ struct Machine<F> {
     fs: rhizo_fs::Fs,
     /// In place of `fs`, once the cell is a [crew](Self::becomes_a_crew).
     process: Option<rhizo_fs::Process<Crew>>,
-    net: rhizo_net::Net,
+    net: Net,
     pages: PageCache,
     /// Keeps write-or-execute ranges; never backs a page (the frames
     /// here are counted).
@@ -287,7 +318,7 @@ impl<F: EntryFormat> Machine<F> {
             },
             fs,
             process: None,
-            net: rhizo_net::Net::new(),
+            net: Net::default(),
             pages: PageCache::new(),
             pager: Ranges::default(),
             kernel: kernel_frames,
