@@ -93,6 +93,17 @@ What a conversation may hold does not grow. When a round of calls would pass its
 - **A review may send good work astray.** It is told not to decide, and the comparison counts tasks that were right without it and wrong with it.
 - **Text of a tool's result reaches the review** as it reaches the model already. It gives the agent no right it does not have: its cell and its limits are the same.
 
-## D7. Order
+## D7. Answers that do not end
+
+The owner's model (gpt-oss 20b, a changed one) wrote `000\,` without end in place of a number of 27 digits. D3 sees calls, not text, and the only bound was 1 MiB for an answer: a long time of a card.
+
+- **Going round** is that the last 4 KiB of the text, or of the thinking, are one piece at least four times: a piece of 1 KiB at most. It is looked at after each KiB. That is some 1,000 tokens after it began, a few seconds. Nothing is guessed from how alike the words are: a table whose rows differ in a number is not stopped, and a loop that counts is only stopped by the next bound.
+- **What is done.** The connection closes, by which the model's server stops too. The user reads that it was stopped, and the model is asked once more, with the reason and without what it wrote, which could lead it into the same again. It is one of the message's requests. If the second goes round too, it stays as the answer, without its last 4 KiB.
+- **128 KiB** of text and thinking is the most of an answer that comes in pieces, some 30,000 tokens. What came is the answer. It is not sent to the server as `max_tokens`: some refuse a number larger than their context.
+- A user who asks for 5,000 equal letters does not get them in an answer.
+
+**Reasoning in the answer.** The same model wrote its reasoning as its answer after a call. Nothing in what comes from its server tells where the answer begins, so the agent does not guess. The instructions ask to keep it apart, and to say what was rounded, left out or taken for granted. Whether that helps is for 4.1.
+
+## D8. Order
 
 1. D1 and D2 can begin now. 2. D3. 3. D4 and D5 after Stop with Bun's tools. 4. The comparison, before which no figure of these is given.
