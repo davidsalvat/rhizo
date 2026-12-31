@@ -7,6 +7,9 @@ use std::sync::mpsc::{Receiver, channel};
 
 const FILES: &[File] = &[("/", "text/html", b"<title>the page</title>")];
 
+/// A command, for anybody inside.
+const STOP: &str = r#"{"do":"stop"}"#;
+
 struct Site {
     server: Arc<Server<Box<Inside>>>,
     at: SocketAddrV4,
@@ -64,6 +67,14 @@ impl Site {
 
     fn ask(&self, line: &str, headers: &str, body: &str) -> String {
         self.raw(self.request(line, headers, body).as_bytes())
+    }
+
+    /// The command that got inside.
+    fn did(&self) -> Value {
+        match self.asked.recv().unwrap() {
+            Asked::Do(command, _) => command,
+            other => panic!("{other:?}"),
+        }
     }
 
     fn enter(&self, secret: &str) -> String {
@@ -172,8 +183,8 @@ fn a_request_needs_both_secrets_of_one_session() {
     let reply = site.ask("GET /task?id=1", &both, "");
     assert!(reply.ends_with("\r\n\r\ninside"), "{reply}");
     assert_eq!(site.asked.recv().unwrap(), Asked::Task("id=1".into()));
-    site.ask("POST /do", &both, r#"{"stop":3}"#);
-    assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({"stop": 3})));
+    site.ask("POST /do", &both, STOP);
+    assert_eq!(site.did(), json!({ "do": "stop" }));
     // One that another server of this address set does not get in the way.
     let more = both.replace("Cookie: ", &format!("Cookie: rhizo-{}=x; ", site.at.port()));
     assert_eq!(status(&site.ask("GET /events", &more, "")), 200);
@@ -186,7 +197,7 @@ fn another_host_or_origin_is_refused() {
     let site = site();
     let (cookie, token) = site.session();
     let (at, port) = (site.at.to_string(), site.at.port());
-    let good = site.request("POST /do", &format!("{cookie}{token}"), "{}");
+    let good = site.request("POST /do", &format!("{cookie}{token}"), STOP);
     let host = format!("Host: {at}\r\n");
     let refused = |request: &str| {
         assert_eq!(status(&site.raw(request.as_bytes())), 403, "{request}");
@@ -250,7 +261,7 @@ fn a_session_is_by_the_name_it_began_with() {
     let by_address = site.session();
     for ((cookie, token), name) in [(by_name, true), (by_address, false)] {
         for line in ["GET /events", "POST /do"] {
-            let request = site.request(line, &format!("{cookie}{token}"), "{}");
+            let request = site.request(line, &format!("{cookie}{token}"), STOP);
             let (own, other) = match name {
                 true => (named(request.clone()), request),
                 false => (request.clone(), named(request)),
@@ -265,7 +276,7 @@ fn a_session_is_by_the_name_it_began_with() {
 
 /// Spec `web-models`, "From the network": a session that did not begin on
 /// this computer administers nothing, and what it sends is not read. It does
-/// the rest.
+/// the rest. Every command has a row, and one without is none.
 #[test]
 fn only_this_computer_administers() {
     let site = site();
@@ -279,13 +290,33 @@ fn only_this_computer_administers() {
         assert_eq!(status(&site.raw(request.as_bytes())), 403, "{length}");
     }
     assert!(site.asked.try_recv().is_err(), "something got inside");
-    assert_eq!(status(&site.ask("POST /do", &network, "{}")), 200);
-    assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({})));
+    for (name, who) in commands::COMMANDS {
+        let command = json!({ "do": name });
+        for (keys, may) in [(&network, *who == Who::All), (&here, true)] {
+            let (right, wrong) = match who {
+                Who::All => ("POST /do", "POST /administer"),
+                Who::Here => ("POST /administer", "POST /do"),
+            };
+            let text = command.to_string();
+            assert_eq!(status(&site.ask(wrong, keys, &text)), 403, "{name}");
+            assert!(site.asked.try_recv().is_err(), "{name} got inside");
+            let got = status(&site.ask(right, keys, &text));
+            assert_eq!(got, if may { 200 } else { 403 }, "{name}");
+            if may {
+                assert_eq!(site.did(), command);
+            }
+        }
+    }
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+    let none = r#"{"do":"administer"}"#;
+    for (path, keys) in [("POST /do", &network), ("POST /do", &here), (line, &here)] {
+        assert_eq!(status(&site.ask(path, keys, none)), 400);
+    }
 
     assert_eq!(status(&site.ask(line, &here, command)), 200);
     let models = json!({ "do": "models" });
     let session = || match site.asked.recv().unwrap() {
-        Asked::Administer(command, session) if command == models => session,
+        Asked::Do(command, session) if command == models => session,
         other => panic!("{other:?}"),
     };
     let first = session();
@@ -296,6 +327,28 @@ fn only_this_computer_administers() {
         assert_eq!(session() == first, same);
     }
     assert_eq!(status(&site.ask("GET /administer", &here, "")), 405);
+}
+
+/// The page asks each command where the table has it, and there is no other.
+#[test]
+fn the_page_asks_by_the_table() {
+    let page = include_str!("../../page/src/server.ts");
+    let asked = page.split("{ do: \"").collect::<Vec<_>>();
+    let mut there: Vec<_> = (asked.windows(2))
+        .map(|two| {
+            let call = two[0].rsplit("this.").next().unwrap();
+            let who = match call.starts_with("administer") {
+                true => Who::Here,
+                false => Who::All,
+            };
+            (two[1].split('"').next().unwrap(), who)
+        })
+        .collect();
+    let mut table = commands::COMMANDS.to_vec();
+    there.sort_by_key(|(name, _)| *name);
+    there.dedup();
+    table.sort_by_key(|(name, _)| *name);
+    assert_eq!(there, table);
 }
 
 /// The link is by name only where Windows needs it so.
@@ -413,14 +466,17 @@ fn long_requests_are_refused() {
     let long = &long.as_bytes()[..http::MAX_HEAD];
     assert_eq!(status(&site.raw(long)), 431);
 
-    let body = |len: usize| format!("\"{}\"", "x".repeat(len - 2));
+    let body = |len: usize| {
+        let start = r#"{"do":"stop","text":""#;
+        format!("{start}{}\"}}", "x".repeat(len - start.len() - 2))
+    };
     let reply = site.ask("POST /do", &both, &body(http::MAX_BODY));
     assert_eq!(status(&reply), 200);
     let long = site.request("POST /do", &both, &body(http::MAX_BODY + 1));
     let (head, _) = long.split_once("\r\n\r\n").unwrap();
     let reply = site.raw(format!("{head}\r\n\r\n").as_bytes());
     assert_eq!(status(&reply), 413);
-    for bad in ["", "{", "nonsense"] {
+    for bad in ["", "{", "nonsense", "{}", r#"{"do":1}"#] {
         assert_eq!(status(&site.ask("POST /do", &both, bad)), 400, "{bad}");
     }
 }
@@ -449,7 +505,7 @@ fn silent_strangers_take_nobodys_place() {
 fn a_request_has_its_time() {
     let limit = Duration::from_millis(100);
     let site = site_with(limit, || Reply::status(200));
-    let half = site.request("POST /do", &site.session_at_the_door(), "{}");
+    let half = site.request("POST /do", &site.session_at_the_door(), STOP);
     let half = half.strip_suffix('}').unwrap();
     for sent in ["", "GET / HT", half] {
         let start = Instant::now();
@@ -848,7 +904,7 @@ fn a_hostile_cell_only_shows_text() {
     let of = Arc::clone(&board);
     let inside = move |asked: Asked| match asked {
         Asked::Events => Reply::Lines(Box::new(Arc::clone(&of).events())),
-        Asked::Do(command) => {
+        Asked::Do(command, _) => {
             let text = command["text"].as_str().unwrap();
             let id = command["task"].as_u64().unwrap() as u32;
             let (n, _) = of.with(|t| t.say(id, text, Instant::now())).unwrap();
@@ -875,7 +931,6 @@ fn a_hostile_cell_only_shows_text() {
             };
             json_reply(200, shown.to_string())
         }
-        Asked::Administer(..) => Reply::status(404),
     };
     let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
     let link = format!("http://{at}/#{}", server.door.link().unwrap());

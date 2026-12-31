@@ -415,6 +415,7 @@ export class Pretend {
 
   private administer(asked: Asked): Response {
     const { models } = this;
+    if (!["models", "unload", "new-with", "model"].includes(asked.do)) return this.command(asked);
     if (!models) return new Response(null, { status: 403 });
     if (asked.do === "models") return Response.json(models);
     const refuse = (why: string) => Response.json({ why }, { status: 409 });
@@ -432,7 +433,7 @@ export class Pretend {
     }
     if (!models.models.some((m) => m.name === asked.model && !m.hosted))
       return refuse("the model server does not have that model now");
-    if (asked.do === "new") return this.command(asked);
+    if (asked.do === "new-with") return this.command({ ...asked, do: "new" });
     const id = asked.task!;
     if (this.tasks.get(id)?.state === "working")
       return refuse("it is answering: wait until it ends");

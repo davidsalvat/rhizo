@@ -3,7 +3,6 @@
 //! VM: nothing is done for a request that did not prove its session, and
 //! everything a stranger can make it hold is bounded.
 
-#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
 mod commands;
 mod confirm;
 #[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
@@ -28,6 +27,7 @@ use crate::proxy::Until;
 use crate::sheet::unused;
 use crate::state::Dir;
 use crate::{args, screen};
+use commands::Who;
 use door::{Door, Visit};
 use http::{Head, Reply, body};
 use models::Models;
@@ -118,10 +118,8 @@ enum Asked {
     Task(String),
     /// Files of the task the query names.
     Files(String),
-    /// One of the page's commands.
-    Do(Value),
-    /// One that administers, from this computer, and its session.
-    Administer(Value, door::Digest),
+    /// One of the page's commands, which who asks may ask, and its session.
+    Do(Value, door::Digest),
 }
 
 struct Server<F> {
@@ -318,16 +316,21 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             ("GET", "/events") => Asked::Events,
             ("GET", "/task") => Asked::Task(query.into()),
             ("GET", "/files") => Asked::Files(query.into()),
-            ("POST", "/do") => match body(&head, from).ok()? {
-                Ok(command) => Asked::Do(command),
-                Err(status) => return Some(Reply::status(status)),
-            },
             // Refused before what it asks is read.
             ("POST", "/administer") if !here => return Some(Reply::status(403)),
-            ("POST", "/administer") => match body(&head, from).ok()? {
-                Ok(command) => Asked::Administer(command, session),
-                Err(status) => return Some(Reply::status(status)),
-            },
+            ("POST", "/do" | "/administer") => {
+                let command = match body(&head, from).ok()? {
+                    Ok(command) => command,
+                    Err(status) => return Some(Reply::status(status)),
+                };
+                let who = command["do"].as_str().and_then(commands::who);
+                match (who, path) {
+                    (Some(Who::All), "/do") | (Some(Who::Here), "/administer") => {}
+                    (Some(_), _) => return Some(Reply::status(403)),
+                    (None, _) => return Some(Reply::status(400)),
+                }
+                Asked::Do(command, session)
+            }
             (_, "/events" | "/task" | "/files" | "/do" | "/administer") => {
                 return Some(Reply::status(405));
             }
@@ -429,7 +432,8 @@ impl Work {
                 Some(files) => files,
                 None => return Reply::status(404),
             },
-            Asked::Do(command) => {
+            Asked::Do(command, session) => {
+                let model = command["model"].as_str();
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
@@ -460,10 +464,23 @@ impl Work {
                     (
                         Some(
                             "say" | "start" | "delete" | "answer" | "wake" | "stop" | "ideas"
-                            | "use" | "bring-back",
+                            | "use" | "bring-back" | "model",
                         ),
                         None,
                     ) => return Reply::status(404),
+                    (Some("new-with"), _) => match (command["text"].as_str(), model) {
+                        (Some(text), Some(model)) => self.new_with(text, model),
+                        _ => return Reply::status(400),
+                    },
+                    (Some("models"), _) => self.has_model().map(|(models, _)| models.list()),
+                    (Some("model"), Some(id)) => match model {
+                        Some(model) => self.change(id, model),
+                        None => return Reply::status(400),
+                    },
+                    (Some("unload"), _) => match model {
+                        Some(model) => self.unload(model, command["confirm"].as_str(), *session),
+                        None => return Reply::status(400),
+                    },
                     (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
@@ -477,25 +494,6 @@ impl Work {
                     _ => return Reply::status(400),
                 }
             }
-            Asked::Administer(command, session) => match command["do"].as_str() {
-                Some("models") => self.has_model().map(|(models, _)| models.list()),
-                Some("new") => match (command["text"].as_str(), command["model"].as_str()) {
-                    (Some(text), Some(model)) => self.new_with(text, model),
-                    _ => return Reply::status(400),
-                },
-                Some("model") => {
-                    let id = command["task"].as_u64().and_then(|id| id.try_into().ok());
-                    match (id, command["model"].as_str()) {
-                        (Some(id), Some(model)) => self.change(id, model),
-                        _ => return Reply::status(400),
-                    }
-                }
-                Some("unload") => match command["model"].as_str() {
-                    Some(model) => self.unload(model, command["confirm"].as_str(), *session),
-                    None => return Reply::status(400),
-                },
-                _ => return Reply::status(400),
-            },
         };
         match done {
             Ok(done) => json_reply(200, done.to_string()),

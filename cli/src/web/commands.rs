@@ -10,7 +10,7 @@ pub enum Who {
 }
 use Who::{All, Here};
 
-const COMMANDS: &[(&str, Who)] = &[
+pub const COMMANDS: &[(&str, Who)] = &[
     ("new", All),
     ("say", All),
     ("start", All),
@@ -20,9 +20,6 @@ const COMMANDS: &[(&str, Who)] = &[
     ("use", All),
     ("bring-back", All),
     ("delete", All),
-    ("sessions", All),
-    // A guest ends only guests': the door looks at that.
-    ("end-session", All),
     ("new-with", Here),
     ("model", Here),
     ("models", Here),
