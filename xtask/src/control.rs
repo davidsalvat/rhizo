@@ -2047,6 +2047,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a cell made on the page"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
+        web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
+            .map_err(|e| fail(&e, "a group on the page"))?;
         web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a page in a full VM"))?;
         // The agent, against the host's fake model.

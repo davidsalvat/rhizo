@@ -1,7 +1,8 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Unsent } from "./box.tsx";
 import { Formatted } from "./formatted.tsx";
-import type { Said, Task } from "./server.ts";
+import { Beyonds, reason } from "./maker.tsx";
+import type { Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
 import { type Answer, blocks, type Step, type Thought, time } from "./talk.ts";
 
@@ -122,22 +123,129 @@ function Thinking({ of, now }: { of: Thought; now?: () => number }) {
 
 /** A cell the agent proposes. What it gets is for the form's card to say. */
 function Proposed({ of, store }: { of: Said; store: Store }) {
-  const { sheet, why, text } = of;
+  const { sheet, why, text, made, outside, answer } = of;
+  const cell = made ?? (typeof answer === "number" ? answer : undefined);
+  const title = why
+    ? "A cell that is not right yet"
+    : cell !== undefined
+      ? "A cell that was made"
+      : outside && !answer
+        ? "It asks for more than the rules allow"
+        : "A cell to look at";
+  const group = (outside && store.task(of.task)?.group) || "";
   return (
     <div className="rounded-lg border border-line px-3.5 py-2.5">
       <p className="font-semibold wrap-anywhere">
-        {why ? "A cell that is not right yet" : "A cell to look at"}
+        {title}
         {text && `: ${text}`}
       </p>
       {sheet?.purpose && <p className="wrap-anywhere">{sheet.purpose}</p>}
       {why && <p className="text-sm wrap-anywhere text-danger">{why}</p>}
+      {made !== undefined && (
+        <p className="text-sm text-muted">Without asking: it is within the rules of its group.</p>
+      )}
+      {outside && <Beyonds of={outside} />}
+      {answer === "no" && <p className="mt-2 text-sm text-muted">You said no.</p>}
+      {answer === "late" && (
+        <p className="mt-2 text-sm text-muted">Nobody answered in a day: it was not made.</p>
+      )}
+      {outside && !answer && <Answers of={of} store={store} />}
       <button
         className="button mt-2"
-        onClick={() => sheet && store.setMaker({ shown: true, sheet, group: "" })}
+        onClick={() => {
+          if (cell !== undefined) return store.go(cell);
+          if (!sheet) return;
+          store.setMaker({ sheet, group });
+          store.show("cell");
+        }}
       >
-        {why ? "Go on in the form" : "See what it gets"}
+        {cell !== undefined
+          ? "See what it prints"
+          : why
+            ? "Go on in the form"
+            : outside
+              ? "See all it gets"
+              : "See what it gets"}
       </button>
     </div>
+  );
+}
+
+/** What its owner can say to a sheet that is outside the rules. */
+function Answers({ of, store }: { of: Said; store: Store }) {
+  const [widening, setWidening] = useState<Widening>();
+  const [busy, setBusy] = useState(false);
+  const [why, setWhy] = useState("");
+  const { server } = store;
+  const { task, n } = of;
+  // Once answered, its line comes again and says so.
+  const does = async (what: Promise<unknown>) => {
+    setBusy(true);
+    setWhy("");
+    await what.catch((e: unknown) => setWhy(reason(e)));
+    setBusy(false);
+  };
+  return (
+    <>
+      {widening ? (
+        <div role="group" aria-label="Change the rules" className="mt-2 text-sm">
+          <p>From now on, for every cell of the group:</p>
+          <dl className="my-1 grid grid-cols-[auto_1fr] gap-x-4">
+            {widening.rows.map(([name, before, after]) => (
+              <div key={name} className="col-span-2 grid grid-cols-subgrid">
+                <dt className="text-muted">{name}</dt>
+                <dd className="wrap-anywhere whitespace-pre-line">
+                  <del className="text-muted">{before}</del>
+                  <br />
+                  <ins className="no-underline">{after}</ins>
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <span className="flex flex-wrap gap-2">
+            <button className="button" autoFocus onClick={() => setWidening(undefined)}>
+              Back
+            </button>
+            <button
+              className="button"
+              disabled={busy}
+              onClick={() => void does(server.widen(task, n, widening.code))}
+            >
+              Change the rules and make it
+            </button>
+          </span>
+        </div>
+      ) : (
+        <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="Your answer">
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() => void does(server.answer(task, n, "once"))}
+          >
+            Yes, this time
+          </button>
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() => void does(server.widening(task, n).then(setWidening))}
+          >
+            Yes, always
+          </button>
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() => void does(server.answer(task, n, "no"))}
+          >
+            No
+          </button>
+        </div>
+      )}
+      {why && (
+        <p className="mt-1 text-sm wrap-anywhere text-danger" role="alert">
+          {why}
+        </p>
+      )}
+    </>
   );
 }
 
