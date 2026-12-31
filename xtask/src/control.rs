@@ -2023,6 +2023,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 ok(&["kill", &cell])?;
             }
         }
+        web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
+            .map_err(|e| fail(&e, "a page in a full VM"))?;
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;
