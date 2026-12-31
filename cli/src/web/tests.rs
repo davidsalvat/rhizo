@@ -819,7 +819,7 @@ fn a_hostile_cell_only_shows_text() {
             format!(
                 "```mermaid\nflowchart TD\nA[<img src={evil}/n>] -->|<script>alert(21)</script>| B\nclick A \"javascript:alert(22)\"\nstyle A fill:url({evil}/o)\n```"
             ),
-            "```mermaid\nflowchart TD\nA[a] -->|b| B\n```",
+            "```mermaid\nflowchart TD\nA[some of-two-lines-as-the-other-one] -->|b| B\n```",
             "<script>alert(21)</script>".into(),
         ),
     ];
