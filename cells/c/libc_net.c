@@ -1,8 +1,8 @@
 // Descriptors that wait and sockets through a real libc (specs `linux-abi`
-// and `networking`): a pipe and an event counter with poll, a TCP echo over
-// 127.0.0.1 with epoll, select, UDP datagrams with sendmsg and recvmsg, and a
-// Unix socket. Run in an empty directory, it prints the same on Linux and in
-// a cell.
+// and `networking`): a pipe and an event counter with poll, edge-triggered
+// entries, a TCP echo over 127.0.0.1 with epoll, select, UDP datagrams with
+// sendmsg and recvmsg, and a Unix socket. Run in an empty directory, it prints
+// the same on Linux and in a cell.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +31,86 @@ static int fail(const char *what) {
 }
 
 static struct sockaddr *sa(void *addr) { return (struct sockaddr *)addr; }
+
+static int edges;
+
+/// Two waits in a row on `edges`: what each reported.
+static void waits(const char *when) {
+    struct epoll_event got[4];
+    int first = epoll_wait(edges, got, 4, 0);
+    printf("%s %d%d, ", when, first, epoll_wait(edges, got, 4, 0));
+}
+
+static void add(int counter) {
+    uint64_t one = 1;
+    write(counter, &one, 8);
+}
+
+static void *waiter(void *reported) {
+    struct epoll_event got;
+    *(int *)reported = epoll_wait(edges, &got, 1, 300);
+    return NULL;
+}
+
+/// Edge-triggered entries of a counter and of a pipe.
+static int edge_triggered(void) {
+    int e = eventfd(0, 0), other = eventfd(0, 0), p[2];
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET}, got;
+    edges = epoll_create1(0);
+    if (e < 0 || other < 0 || edges < 0 || pipe(p)) return fail("edges");
+    epoll_ctl(edges, EPOLL_CTL_ADD, e, &ev);
+    waits("edges: empty");
+    add(e);
+    waits("written");
+    add(e);
+    waits("again");
+    add(dup(e));
+    waits("by a dup");
+    epoll_ctl(edges, EPOLL_CTL_MOD, e, &ev);
+    waits("changed");
+    epoll_ctl(edges, EPOLL_CTL_DEL, e, NULL);
+    epoll_ctl(edges, EPOLL_CTL_ADD, e, &ev);
+    waits("added");
+    add(e);
+    struct epoll_event *volatile nowhere = (struct epoll_event *)8;
+    waits(epoll_wait(edges, nowhere, 1, 0) < 0 ? "not written out" : "written to 8");
+    ev.events |= EPOLLONESHOT;
+    epoll_ctl(edges, EPOLL_CTL_MOD, e, &ev);
+    waits("once");
+    add(e);
+    waits("off");
+    epoll_ctl(edges, EPOLL_CTL_MOD, e, &ev);
+    waits("on");
+    ev.events = EPOLLIN | EPOLLET;
+    epoll_ctl(edges, EPOLL_CTL_DEL, e, NULL);
+    epoll_ctl(edges, EPOLL_CTL_ADD, p[0], &ev);
+    write(p[1], "x", 1);
+    waits("pipe");
+    close(p[1]);
+    waits("closed");
+    printf("\n");
+
+    // One write, two threads that wait: one gets it.
+    pthread_t threads[2];
+    int reported[2];
+    epoll_ctl(edges, EPOLL_CTL_ADD, e, &ev);
+    while (epoll_wait(edges, &got, 1, 0) > 0) {}
+    for (int i = 0; i < 2; i++) {
+        if (pthread_create(&threads[i], NULL, waiter, &reported[i])) return fail("pthread_create");
+    }
+    usleep(20000);
+    add(e);
+    for (int i = 0; i < 2; i++) pthread_join(threads[i], NULL);
+    printf("edge for two threads: %d\n", reported[0] + reported[1]);
+
+    // A change of something else is no edge on Linux. A cell may report one
+    // more for it, and then no other.
+    add(other);
+    int more = epoll_wait(edges, &got, 1, 0);
+    printf("edge of another: %s\n",
+           more <= 1 && epoll_wait(edges, &got, 1, 0) == 0 ? "one more at most" : "again");
+    return 0;
+}
 
 int main(void) {
     char buf[256];
@@ -67,6 +148,7 @@ int main(void) {
     printf("drained: %zd errno %d\n", got, errno);
     struct pollfd t = {e, POLLIN, 0};
     printf("poll timeout: %d\n", poll(&t, 1, 20));
+    if (edge_triggered()) return 1;
 
     // A TCP echo over loopback, with epoll.
     int l = socket(AF_INET, SOCK_STREAM, 0);

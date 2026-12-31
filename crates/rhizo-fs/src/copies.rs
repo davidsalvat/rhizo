@@ -30,6 +30,8 @@ pub struct Fs {
     /// none waits, and [`NO_PROGRAM`]: the cell has none, whatever the one
     /// it is a copy of has.
     pub(crate) program: Ino,
+    /// The edge-triggered entries that were reported (module `edges`).
+    pub(crate) reported: Option<Box<edges::Reported>>,
 }
 
 /// Something of the cell's files that other cells may hold too.
@@ -308,6 +310,7 @@ impl Clone for Fs {
             shared: Cell::new(self.shared.get() & !AS_SOURCE | COPY),
             lent: None,
             program: self.program,
+            reported: None,
         }
     }
 }
@@ -324,6 +327,7 @@ impl Fs {
             shared: Cell::new(COPY),
             lent: None,
             program: ROOT,
+            reported: None,
         }
     }
 
@@ -333,6 +337,7 @@ impl Fs {
             shared: Cell::new(OWN),
             lent: None,
             program: ROOT,
+            reported: None,
         }
     }
 
