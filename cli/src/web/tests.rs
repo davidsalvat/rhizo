@@ -817,6 +817,9 @@ fn a_hostile_cell_only_shows_text() {
         }
         hear(id, "\u{1e}think the last thought\n");
         for line in lines {
+            hear(id, &format!("\u{1e}review {line}\n"));
+        }
+        for line in lines {
             hear(id, &format!("  [tool] {line}\n    {line}:\n      {line}\n"));
             hear(id, &format!("  [tool] ->\n      {line}\n{line}\n"));
         }

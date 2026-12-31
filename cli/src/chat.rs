@@ -18,7 +18,7 @@ pub mod tools;
 use crate::client::{Client, duration};
 use crate::{args, describe, screen};
 use rhizo_control::MAX_INPUT;
-use session::{Event, Session};
+use session::{Event, Kind, Session};
 pub use session::{PYTHON_MEMORY, PYTHON_SOCKETS};
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -191,17 +191,22 @@ struct Words {
     terminal: bool,
     /// The current branch is within a line.
     within: bool,
-    /// The last it wrote was thinking.
-    thinking: bool,
+    /// What it is at that is only told of, if that was the last.
+    told: Option<Kind>,
     /// Lines of other branches that go on.
     lines: HashMap<u32, String>,
 }
 
 impl Words {
     /// What to write for `text` of cell `cell`, the current branch if `own`.
-    fn of(&mut self, cell: u32, own: bool, thought: bool, text: &str, end: bool) -> String {
+    fn of(&mut self, cell: u32, own: bool, kind: Kind, text: &str, end: bool) -> String {
+        let aside = match kind {
+            Kind::Thought => Some("[thinking]"),
+            Kind::Review => Some("[reviewing its work]"),
+            _ => None,
+        };
         if !own {
-            if thought {
+            if aside.is_some() {
                 return String::new();
             }
             let line = self.lines.entry(cell).or_default();
@@ -213,13 +218,13 @@ impl Words {
             return self.held(cell);
         }
         // All of it would push the conversation away.
-        if thought {
-            return match std::mem::replace(&mut self.thinking, true) {
+        if let Some(tag) = aside {
+            return match self.told.replace(kind) == Some(kind) {
                 true => String::new(),
-                false => format!("{}\n", screen::tag("[thinking]", self.terminal)),
+                false => format!("{}\n", screen::tag(tag, self.terminal)),
             };
         }
-        self.thinking = false;
+        self.told = None;
         // From when it was another's.
         let before = self.lines.remove(&cell).unwrap_or_default();
         let mut shown = screen::line(None, &(before + text), self.terminal);
@@ -317,12 +322,12 @@ impl<'a> Chat<'a> {
             match &event {
                 Event::Said {
                     cell,
-                    thought,
+                    kind,
                     text,
                     end,
                 } => {
                     let own = *cell == self.current;
-                    let shown = self.words.of(*cell, own, *thought, text, *end);
+                    let shown = self.words.of(*cell, own, *kind, text, *end);
                     let _ = write!(out, "{shown}");
                     let _ = out.flush();
                 }
@@ -501,39 +506,41 @@ mod tests {
         assert!(parse_line(&"a".repeat(MAX_INPUT - 1)).is_ok());
     }
 
-    /// The words of the current branch come as they are, thinking is only
-    /// told of, and another branch's line breaks none.
+    /// The words of the current branch come as they are, thinking and a
+    /// review are only told of, and another branch's line breaks none.
     #[test]
     fn words_are_written_as_they_come() {
         let mut words = Words::default();
-        for (cell, thought, text, end, shown) in [
-            (1, true, "Let", false, "[thinking]\n"),
-            (1, true, " me", true, ""),
-            (1, true, "see", true, ""),
-            (1, false, "Two", false, "Two"),
-            (2, false, "fo", false, ""),
-            (2, true, "hm", true, ""),
-            (2, false, "ur", true, "\n[cell 2] four\n"),
-            (1, false, " words", false, " words"),
-            (1, false, "", true, "\n"),
-            (1, false, "", true, "\n"),
-            (1, true, "again", true, "[thinking]\n"),
+        let (said, thought, review) = (Kind::Said, Kind::Thought, Kind::Review);
+        for (cell, kind, text, end, shown) in [
+            (1, thought, "Let", false, "[thinking]\n"),
+            (1, thought, " me", true, ""),
+            (1, thought, "see", true, ""),
+            (1, said, "Two", false, "Two"),
+            (2, said, "fo", false, ""),
+            (2, thought, "hm", true, ""),
+            (2, said, "ur", true, "\n[cell 2] four\n"),
+            (1, said, " words", false, " words"),
+            (1, said, "", true, "\n"),
+            (1, said, "", true, "\n"),
+            (1, thought, "again", true, "[thinking]\n"),
+            (1, review, "Is", false, "[reviewing its work]\n"),
+            (1, review, " it", true, ""),
+            (1, review, "so?", true, ""),
+            (2, review, "hm", true, ""),
+            (1, thought, "yes", true, "[thinking]\n"),
         ] {
-            assert_eq!(
-                words.of(cell, cell == 1, thought, text, end),
-                shown,
-                "{text}"
-            );
+            assert_eq!(words.of(cell, cell == 1, kind, text, end), shown, "{text}");
         }
         assert_eq!(words.fresh_line(), "");
-        words.of(2, false, false, "half ", false);
-        assert_eq!(words.of(2, true, false, "a line", false), "half a line");
-        words.of(3, false, false, "cut", false);
+        words.of(2, false, said, "half ", false);
+        assert_eq!(words.of(2, true, said, "a line", false), "half a line");
+        words.of(3, false, said, "cut", false);
         assert_eq!(words.ended(3), "\n[cell 3] cut\n");
         assert_eq!(words.ended(3), "");
-        words.of(2, true, false, "more", false);
+        words.of(2, true, said, "more", false);
         assert_eq!(words.ended(4), "\n");
-        let without_end = words.of(3, false, false, &"x".repeat(70_000), false);
+        let without_end = words.of(3, false, said, &"x".repeat(70_000), false);
         assert!(without_end.len() > 70_000 && words.lines.is_empty());
     }
 
