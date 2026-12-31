@@ -212,7 +212,8 @@ impl Tables {
         if !filled {
             if new {
                 // Nothing was written: no block, and no block list past the end.
-                changing.spare = file.blocks[b].take();
+                // It may have some of the bytes, so it is no spare one.
+                changing.old = file.blocks[b].take();
                 file.cut(slots, account, &mut None);
             }
             self.changed_block(changing);
@@ -317,9 +318,9 @@ impl Tables {
     /// `ftruncate`.
     pub fn truncate(&mut self, fd: Fd, size: u64) -> Result<()> {
         if self.views.is_some()
-            && let Some((file, own)) = self.file_to_write(fd)?
+            && let Some((file, own, owner)) = self.file_to_write(fd)?
         {
-            let done = file.change(own, |t, fd| match t.disk() {
+            let done = file.change(own, owner, |t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
             });
