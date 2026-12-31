@@ -26,6 +26,7 @@
 
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
+use rhizo_accel::cost::{CardPoll, Carried, charges};
 use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
 use rhizo_accel::greet::{Greeting, Key, NONCE_LEN, Side};
 use rhizo_accel::kv::{BlockId, KvBlock, KvIndex};
@@ -177,6 +178,16 @@ struct Link {
     credits: Vec<(u32, u64)>,
     /// The broker replied since the sessions were last looked at.
     replied: bool,
+    /// What this poll sent and the replies it had, with their work, and what
+    /// it sent with its bytes, whose frames the card's next poll sends: then
+    /// `leaving`. `last`: what the last frames known were of, for those that
+    /// only acknowledge them.
+    carried: Vec<Carried>,
+    queued: Vec<Carried>,
+    leaving: Vec<Carried>,
+    last: Vec<Carried>,
+    /// What the last poll of the card that moved no frame took.
+    empty: u64,
 }
 
 /// A session's `Export` in flight, and the blocks come back.
@@ -450,6 +461,11 @@ static LINK: Global<Link> = Global::new(Link {
     polls: 0,
     credits: Vec::new(),
     replied: false,
+    carried: Vec::new(),
+    queued: Vec::new(),
+    leaving: Vec::new(),
+    last: Vec::new(),
+    empty: 0,
 });
 
 /// Whether some session is open: the card is then polled for the broker.
@@ -610,6 +626,7 @@ impl Link {
             if !s.waits() && !(s.refill && s.eager) {
                 continue;
             }
+            let from = now_ns();
             match s.broker {
                 None => {
                     s.opening = true;
@@ -682,12 +699,29 @@ impl Link {
                     }
                 }
             }
+            self.carried.push(Carried {
+                cell: s.cell,
+                ns: now_ns() - from,
+                bytes: 0,
+            });
         }
         for (sent, domain, end, r) in sends {
+            let (from, before) = (now_ns(), self.out.len());
             let id = self.send(domain, end, &r);
             let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
                 continue;
             };
+            let bytes = (self.out.len() - before) as u64;
+            self.queued.push(Carried {
+                cell: s.cell,
+                ns: 0,
+                bytes,
+            });
+            self.carried.push(Carried {
+                cell: s.cell,
+                ns: now_ns() - from,
+                bytes: 0,
+            });
             match sent {
                 Sent::Turn => {}
                 Sent::Append => s.append = Some(id),
@@ -732,8 +766,9 @@ impl Link {
     }
 
     /// One reply from the broker, to each session its request was for;
-    /// `false` if it is no answer to that request.
-    fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) -> bool {
+    /// `false` if it is no answer to that request. `read`: the time it took
+    /// to read, and its bytes.
+    fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply, read: (u64, u64)) -> bool {
         let id = header.id;
         #[cfg(feature = "ktest")]
         if let Reply::Forked { session, .. } = *reply
@@ -742,7 +777,7 @@ impl Link {
             self.made += 1;
             self.send(header.domain, NOBODY, &Request::Close { session });
             let failure = Failure::Unavailable;
-            return self.reply(net, header, &Reply::Failed { session, failure });
+            return self.reply(net, header, &Reply::Failed { session, failure }, read);
         }
         #[cfg(feature = "ktest")]
         match reply {
@@ -769,7 +804,20 @@ impl Link {
             self.send(header.domain, NOBODY, &Request::Close { session });
         }
         self.replied = true;
-        ends.into_iter().all(|end| self.answer(net, id, end, reply))
+        let each = ends.len().max(1) as u64;
+        ends.into_iter().all(|end| {
+            let from = now_ns();
+            let sent = self.answer(net, id, end, reply);
+            // Copies of a session may share a request.
+            if let Some(s) = self.sessions.iter().find(|s| s.end == end) {
+                self.carried.push(Carried {
+                    cell: s.cell,
+                    ns: now_ns() - from + read.0 / each,
+                    bytes: read.1 / each,
+                });
+            }
+            sent
+        })
     }
 
     /// Reply `reply` to request `id` of the session at `end`; `false` if it
@@ -902,6 +950,7 @@ impl Link {
             return false;
         }
         if !self.connected {
+            net.count_frames(at);
             let to = Addr::Inet {
                 ip: at.0,
                 port: at.1,
@@ -964,12 +1013,13 @@ impl Link {
             return true;
         }
         loop {
+            let from = now_ns();
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
                     self.inbound.drain(..used);
                     // More than it was asked for is garbage too.
                     let right = match self.proved {
-                        true => self.reply(net, header, &reply),
+                        true => self.reply(net, header, &reply, (now_ns() - from, used as u64)),
                         false => self.challenged(&reply),
                     };
                     if !right {
@@ -1647,6 +1697,38 @@ impl Host {
         if let Some(delay) = owed {
             self.wire_delay = Some(self.wire_delay.map_or(delay, |d| d.min(delay)));
             self.wire_due = self.wire_due.min(now_ns() + delay);
+        }
+    }
+
+    /// Charges what the poll of the link just made carried to the cells whose
+    /// turns it was, with their part of the card's poll before it, which took
+    /// `ns` (design D1 of `count-turns`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn charge_turns(&mut self, ns: u64) {
+        let frames = NET.with(|net| net.frames());
+        let (empty, carried) = LINK.with(|l| {
+            if frames[1] == 0 {
+                l.empty = ns;
+            }
+            let queued = core::mem::take(&mut l.queued);
+            let leaving = core::mem::replace(&mut l.leaving, queued);
+            let mut carried = core::mem::take(&mut l.carried);
+            carried.extend(leaving);
+            if carried.iter().any(|c| c.bytes > 0) {
+                l.last.clear();
+                l.last
+                    .extend(carried.iter().map(|c| Carried { ns: 0, ..*c }));
+            } else if frames[0] > 0 {
+                carried.extend_from_slice(&l.last);
+            }
+            (l.empty, carried)
+        });
+        let card = CardPoll { ns, empty, frames };
+        let tree = self.tree.get();
+        let charged: Vec<_> = charges(card, &carried, |id| tree.get(id).is_some()).collect();
+        for (cell, ns) in charged {
+            self.charge_part(cell, ns);
         }
     }
 }
