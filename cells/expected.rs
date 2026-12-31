@@ -100,10 +100,6 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          not written out 10, once 10, off 00, on 10, pipe 10, closed 10, \n\
          edge for two threads: 1\n\
          edge of another: one more at most\n\
-         edges: empty 00, written 10, again 10, by a dup 10, changed 10, added 10, \
-         not written out 10, once 10, off 00, on 10, pipe 10, closed 10, \n\
-         edge for two threads: 1\n\
-         edge of another: one more at most\n\
          listening on 127.0.0.1: a port\n\
          connect: started\n\
          epoll: 1 ready, data 42\n\

@@ -88,6 +88,7 @@ static int edge_triggered(void) {
     waits("pipe");
     close(p[1]);
     waits("closed");
+    epoll_ctl(edges, EPOLL_CTL_DEL, p[0], NULL);
     printf("\n");
 
     // One write, two threads that wait: one gets it.
