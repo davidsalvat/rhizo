@@ -25,7 +25,16 @@ A fenced block `chart` with JSON:
   darker the more there is. A series of bars may be a line over them
   (`"type": "line"`), and `stack` puts bars or areas on each other as parts of a
   whole, whose sum the page says. `x`: names, or numbers for `line` and
-  `point`. `unit` is optional. One vertical axis, never two.
+  `point`. `unit` is optional.
+- Lines of different sizes: `right` gives a series an axis at the right, with
+  its own `unit`, and `index` begins each at 100. The first form of this design
+  had one axis and never two, as two can suggest what is not so. The owner asked
+  for the second one, the page had none, and the model said that it was there. So
+  the reader has the three ways a press away, whatever the model wrote. Where the
+  largest series is 20 times the smallest or more, one of them would be
+  flat: such lines have two axes from the start, and the legend says which is at the right.
+- `color` is one of seven names. Red is only for who asks for it, as it is near orange.
+- Years and dates are as far apart as they are, not at equal steps.
 - Bounds: 6 series, 31 rows of a map, or 3 of points, as any two of those can come together and
   no more colours can be told apart by everybody; 200 values each, 16 KiB. Bars
   start at 0. `null` is a missing value. Another that is no finite number, lists of different lengths, or an unknown type make it no chart:
@@ -56,6 +65,12 @@ A fenced block `chart` with JSON:
   for a formula is made text.
 - While the answer comes, the block shows "Drawing" and the size it will have,
   so that the text below does not jump.
+
+- A chart that a later answer changes keeps what it was: under the newest one
+  are its versions, one press each. The page tells it by itself, from the same
+  title, or the same places with a series that has the same name or values: a
+  small model forgets an identifier. Two charts of one answer are no versions.
+  The earlier ones stay where they were said.
 
 ## D3. Pictures of the task
 

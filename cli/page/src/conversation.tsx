@@ -5,6 +5,7 @@ import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
 import type { Said, Task, Widening } from "./server.ts";
 import { Pictures } from "./picture.tsx";
+import { Versions } from "./versions.tsx";
 import { Slided } from "./slides.tsx";
 import type { Store } from "./store.ts";
 import {
@@ -632,54 +633,56 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   };
   return (
     <Pictures value={picture}>
-      {/* Backwards, so that it stays at its end while it grows. */}
-      <div
-        ref={view}
-        className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"
-        tabIndex={0}
-        role="log"
-        aria-label="Conversation"
-        // Read out once it is whole, not at each word.
-        aria-busy={working}
-      >
-        <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
-          {(task.cut || talk.cut) && (
-            <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
-          )}
-          {all.filter((b) => !waiting.includes(b)).map(show)}
-          {working && begun && !open && (
-            <Turn who="Agent">
-              <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
-            </Turn>
-          )}
-          {task.writing && (
-            <p
-              className="mb-6 flex items-center gap-2 text-sm text-muted compact:mb-2"
-              role="status"
-            >
-              <Mark is="working" />
-              Its program is being written and tested
-            </p>
-          )}
-          {working && task.no_stop && (
-            <p className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
-              This answer cannot be stopped: {task.no_stop}. Only deleting the task ends it.
-            </p>
-          )}
-          {waiting.map(show)}
-          {own.map((m) => (
-            <You key={`mine ${m.key}`} text={m.text}>
-              <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
-            </You>
-          ))}
-          {task.state === "unstarted" && <Unstarted store={store} task={task} />}
-          {working && !begun && (
-            <Turn who="Agent">
-              <Live step="Starting" busy={busy} />
-            </Turn>
-          )}
+      <Versions key={task.id}>
+        {/* Backwards, so that it stays at its end while it grows. */}
+        <div
+          ref={view}
+          className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"
+          tabIndex={0}
+          role="log"
+          aria-label="Conversation"
+          // Read out once it is whole, not at each word.
+          aria-busy={working}
+        >
+          <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
+            {(task.cut || talk.cut) && (
+              <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
+            )}
+            {all.filter((b) => !waiting.includes(b)).map(show)}
+            {working && begun && !open && (
+              <Turn who="Agent">
+                <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
+              </Turn>
+            )}
+            {task.writing && (
+              <p
+                className="mb-6 flex items-center gap-2 text-sm text-muted compact:mb-2"
+                role="status"
+              >
+                <Mark is="working" />
+                Its program is being written and tested
+              </p>
+            )}
+            {working && task.no_stop && (
+              <p className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
+                This answer cannot be stopped: {task.no_stop}. Only deleting the task ends it.
+              </p>
+            )}
+            {waiting.map(show)}
+            {own.map((m) => (
+              <You key={`mine ${m.key}`} text={m.text}>
+                <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
+              </You>
+            ))}
+            {task.state === "unstarted" && <Unstarted store={store} task={task} />}
+            {working && !begun && (
+              <Turn who="Agent">
+                <Live step="Starting" busy={busy} />
+              </Turn>
+            )}
+          </div>
         </div>
-      </div>
+      </Versions>
     </Pictures>
   );
 }

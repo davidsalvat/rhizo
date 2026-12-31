@@ -16,6 +16,24 @@ values SHALL be shown as that table.
 - **WHEN** the block has an unknown type, too many values or no JSON
 - **THEN** it is shown as code
 
+### Requirement: Lines of different sizes
+The page SHALL let the reader see the lines of a chart on one scale, on two, or
+each from 100, whatever the answer asked for. It SHALL begin with two where some
+would be flat beside the others, and SHALL say which series is at the right.
+
+#### Scenario: A country beside the world
+- **WHEN** an answer has a chart with two lines, one 100 times the other
+- **THEN** the smaller has an axis at the right, and the legend says so
+
+### Requirement: Versions of a chart
+The page SHALL offer, under a chart that changes one of an earlier answer, what
+it was before. The agent SHALL be told to change its drawing when the user
+speaks of it, and to say what the page cannot do.
+
+#### Scenario: A line is added
+- **WHEN** a user asks to add a series to a chart, and the next answer has both
+- **THEN** the newer chart says that it is version 2 of 2, and the first is a press away
+
 ### Requirement: Figures
 The page SHALL draw a `figure` block as steps that were done, a guide for the user to
 follow, options, a change, a time line or parts, as its type says, and SHALL show a block that is none of them within the

@@ -3,7 +3,7 @@ import { Glob } from "bun";
 
 const COLOURS = "bg panel hover line edge text muted accent on-accent danger".split(" ");
 /** Those of the series of a chart, which are never those of a text. */
-const CHART = [1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`);
+const CHART = [1, 2, 3, 4, 5, 6, 7].map((i) => `chart-${i}`);
 const css = await Bun.file(`${import.meta.dir}/page.css`).text();
 
 /** Each colour, light and dark, as red, green and blue from 0 to 1. */
@@ -24,7 +24,7 @@ function contrast(a: number[], b: number[]): number {
   return Math.max(x, y) / Math.min(x, y);
 }
 
-test("the page has ten colours, and six for charts", () => {
+test("the page has ten colours, and seven for charts", () => {
   expect([...values.keys()]).toEqual([...COLOURS, ...CHART]);
 });
 

@@ -4,12 +4,18 @@ import {
   axis,
   change,
   chart,
+  colours,
+  indexed,
+  isChanged,
   MOST_CHART,
   MOST_VALUES,
+  seen,
   short,
   shown,
   spans,
   standing,
+  times,
+  wayOf,
 } from "./chart.ts";
 
 const bars = {
@@ -187,4 +193,66 @@ test("a value says where it stands, and how it changed", () => {
   ]);
   // There is no part of nothing, nor of a debt.
   expect([change([0, 5], 1), change([-5, 5], 1)]).toEqual(["", ""]);
+});
+
+const people = {
+  type: "line",
+  title: "People",
+  x: [1900, 1950, 2000, 2020],
+  series: [
+    { name: "World", y: [1600, 2500, 6100, 7800] },
+    { name: "Spain", y: [18.6, 28, 40.5, 47.4], color: "red" },
+  ],
+};
+
+test("a line too small for the others has a scale of its own, unless it is told", () => {
+  const of = chart(JSON.stringify(people))!;
+  expect(of.x).toEqual(["1900", "1950", "2000", "2020"]);
+  expect(wayOf(of)).toBe("two");
+  expect(seen(of, "two").series.map((s) => !!s.right)).toEqual([false, true]);
+  expect(seen(of, "one").series.some((s) => s.right)).toBe(false);
+  expect(colours(of)).toEqual([0, 6]);
+  const near = {
+    ...people,
+    series: [people.series[0], { name: "Asia", y: [900, 1400, 3700, 4600] }],
+  };
+  expect(wayOf(chart(JSON.stringify(near))!)).toBe("one");
+  // What was asked for stays, and another scale needs something on the first.
+  const [world, spain] = people.series;
+  const right = (series: object[]) =>
+    chart(JSON.stringify({ ...near, series }))!.series.map((s) => !!s.right);
+  expect(right([{ ...world, right: true }, spain!])).toEqual([true, false]);
+  expect(right([{ ...world, right: true }])).toEqual([false]);
+});
+
+test("each line from 100 tells how much it grew", () => {
+  const of = chart(JSON.stringify({ ...people, index: true }))!;
+  expect(wayOf(of)).toBe("index");
+  expect(indexed(of.series[1]!.y)).toEqual([100, 150.5, 217.7, 254.8]);
+  expect(indexed([null, 4, 6])).toEqual([null, 100, 150]);
+  const none = {
+    ...people,
+    index: true,
+    series: [{ name: "a", y: [0, 1, 2, 3] }, people.series[0]],
+  };
+  expect(chart(JSON.stringify(none))!.index).toBeUndefined();
+});
+
+test("years and dates are as far apart as they are", () => {
+  const [a, b, c] = times(["1950", "2000", "2020"])!;
+  expect((c! - b!) / (b! - a!)).toBeCloseTo(0.4, 2);
+  expect(times(["2026-01", "2026-02-15"])).toBeDefined();
+  for (const none of [["2000", "1990"], ["2000", "2000"], ["a", "b"], ["2000"]])
+    expect(times(none)).toBeUndefined();
+});
+
+test("a chart is told from one of something else", () => {
+  const read = (of: object) => chart(JSON.stringify({ ...people, ...of }))!;
+  const first = read({ title: "World", series: [{ name: "n", y: people.series[0]!.y }] });
+  expect(isChanged(first, read({}))).toBe(true);
+  expect(isChanged(first, read({ title: "World", x: [1, 2, 3, 4] }))).toBe(true);
+  expect(isChanged(first, read({ title: "Rain", series: [{ name: "m", y: [1, 2, 3, 4] }] }))).toBe(
+    false,
+  );
+  expect(isChanged(first, read({ title: "Rain", x: [1, 2, 3, 4] }))).toBe(false);
 });

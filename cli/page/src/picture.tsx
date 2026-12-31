@@ -9,6 +9,8 @@ const MOST = 8;
 export const Pictures = createContext<((path: string) => Promise<Blob>) | undefined>(undefined);
 /** The paths that an answer shows. */
 const Shown = createContext<Set<string> | undefined>(undefined);
+/** The answer that something is in: another one for each. */
+export const Within = Shown;
 
 /** An answer, whose pictures are counted. */
 export function Album({ children }: { children: ReactNode }) {

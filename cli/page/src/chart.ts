@@ -8,7 +8,19 @@ export type Chart = {
   /** Names, or for lines and points numbers. */
   x: string[] | number[];
   /** Of a heat map each is a row. Of bars, one may be a line over them. */
-  series: { name: string; y: (number | null)[]; line?: true }[];
+  series: {
+    name: string;
+    y: (number | null)[];
+    line?: true;
+    /** On an axis of its own, at the right. */
+    right?: true;
+    /** What its values are, if not what the others are. */
+    unit?: string;
+    /** The one asked for, by its place in [`COLOUR_NAMES`]. */
+    colour?: number;
+  }[];
+  /** Each in parts of its first value, which is 100. */
+  index?: true;
   /** Each on the one before it, as parts of a whole. */
   stack?: true;
   /** What `x` and the values are. */
@@ -35,6 +47,88 @@ const isList = (of: unknown): of is unknown[] =>
 const isNumber = (of: unknown): of is number => typeof of === "number" && Math.abs(of) <= 1e100;
 const isName = (of: unknown): of is string => typeof of === "string" && of.length <= MOST_NAME;
 
+/** What a series may be told to be drawn in, each in the place of its colour. */
+const COLOUR_NAMES = "none blue orange teal amber pink green red".split(" ").slice(1);
+
+/** The place of the colour of each series: what was asked for, and for the
+ * others the first ones that are left. */
+export function colours({ series }: Chart): number[] {
+  const asked = new Set(series.map((s) => s.colour));
+  const left = COLOUR_NAMES.map((_, i) => i).filter((i) => !asked.has(i));
+  return series.map((s) => s.colour ?? left.shift()!);
+}
+
+/** The highest of each series, by its size. */
+const sizes = ({ series }: Chart) =>
+  series.map((s) => Math.max(...s.y.map((v) => Math.abs(v ?? 0))));
+
+/** Whether each series may have a scale of its own. */
+export const isParted = (of: Chart) => of.type === "line" && !of.stack && of.series.length > 1;
+/** Whether each may begin at 100. */
+export const isIndexed = (of: Chart) =>
+  isParted(of) && of.series.every((s) => (s.y.find((v) => v !== null) ?? 0) > 0);
+
+/** The ways to see lines of different sizes together. */
+export type Way = "one" | "two" | "index";
+
+/** The way that `of` was written in. Lines so far apart that some would be flat
+ * have two scales, though nobody asked for them. */
+export function wayOf(of: Chart): Way {
+  if (of.index) return "index";
+  if (of.series.some((s) => s.right)) return "two";
+  const all = sizes(of);
+  const flat = isParted(of) && Math.min(...all) > 0 && Math.max(...all) >= 20 * Math.min(...all);
+  return flat ? "two" : "one";
+}
+
+/** `of` seen another way. */
+export function seen(of: Chart, way: Way): Chart {
+  if (way === wayOf(of) && (way !== "two" || of.series.some((s) => s.right))) return of;
+  const { index: _, ...rest } = of;
+  const series = of.series.map(({ right: _, ...s }) => s);
+  if (way === "index") return { ...rest, series, index: true };
+  if (way === "one") return { ...rest, series };
+  // Parted where one is furthest from the next: the smaller are at the right.
+  const all = sizes(of);
+  const down = all.toSorted((a, b) => b - a);
+  const steps = down.slice(1).map((v, i) => down[i]! / (v || Number.MIN_VALUE));
+  const least = down[steps.indexOf(Math.max(...steps))]!;
+  return {
+    ...rest,
+    series: series.map((s, i) => (all[i]! < least ? { ...s, right: true as const } : s)),
+  };
+}
+
+/** `y` in parts of its first value, which is 100. */
+export function indexed(y: (number | null)[]): (number | null)[] {
+  const first = y.find((v) => v !== null)!;
+  return y.map((v) => (v === null ? null : Number(((v / first) * 100).toPrecision(4))));
+}
+
+const YEAR = /^[12]\d{3}$/;
+/** Where each of `names` is in time, if they are years or dates one after the
+ * other: from 2000 to 2020 is less than from 1950 to 2000. */
+export function times(names: string[]): number[] | undefined {
+  const at = names.map((name) =>
+    YEAR.test(name)
+      ? Date.parse(`${name}-01-01`)
+      : /^\d{4}-\d\d(-\d\d)?$/.test(name)
+        ? Date.parse(name)
+        : NaN,
+  );
+  return at.length > 1 && at.every((v, i) => (i ? v > at[i - 1]! : v === v)) ? at : undefined;
+}
+
+/** Whether `next`, of a later answer, is `of` changed: what both have says so,
+ * as a small model forgets a name that it is to repeat. */
+export function isChanged(of: Chart, next: Chart): boolean {
+  if (of.title && of.title === next.title) return true;
+  if (of.x.join("\n") !== next.x.join("\n")) return false;
+  const values = next.series.map((s) => s.y.join());
+  const names = next.series.map((s) => s.name).filter(Boolean);
+  return of.series.some((s) => names.includes(s.name) || values.includes(s.y.join()));
+}
+
 /** The chart that `text` says, or nothing if it is none within the bounds. */
 export function chart(text: string): Chart | undefined {
   if (text.length > MOST_CHART) return undefined;
@@ -55,10 +149,19 @@ export function chart(text: string): Chart | undefined {
   const read: Chart["series"] = [];
   for (const one of series) {
     if (typeof one !== "object" || one === null) return undefined;
-    const { name = "", y, type: as } = one as { name?: unknown; y?: unknown; type?: unknown };
+    const { name = "", y, type: as, right, unit, color } = one as Record<string, unknown>;
     if (!isName(name) || !isList(y) || y.length !== x.length) return undefined;
     if (!y.every((v) => v === null || isNumber(v))) return undefined;
-    read.push({ name, y, ...(type === "bar" && as === "line" && { line: true }) });
+    const colour = COLOUR_NAMES.indexOf(String(color));
+    const free = colour >= 0 && !read.some((s) => s.colour === colour);
+    read.push({
+      name,
+      y,
+      ...(type === "bar" && as === "line" && { line: true }),
+      ...(right === true && { right }),
+      ...(isName(unit) && unit && { unit }),
+      ...(free && { colour }),
+    });
   }
   if (!read.some((s) => s.y.some((v) => v !== null))) return undefined;
   // Bars that are all lines are a line.
@@ -71,7 +174,13 @@ export function chart(text: string): Chart | undefined {
     (type === "bar" || type === "line") &&
     parts.length > 1 &&
     parts.every((s) => s.y.every((v) => v === null || v >= 0));
+  // Another scale is for lines, beside something on the first one.
+  const lined = (s: Chart["series"][number]) => type === "line" || !!s.line;
+  if (stack || !read.every((s) => !s.right || lined(s)) || read.every((s) => s.right))
+    for (const s of read) delete s.right;
   const names = x.map(String);
+  // Years are names: 1,950 is none.
+  const years = numbers && type === "line" && names.every((n) => YEAR.test(n));
   // What is added to a chart is left out if it is wrong: the chart is not.
   const { axes, look } = of;
   const place = isName(look) || isNumber(look) ? names.indexOf(String(look)) : -1;
@@ -81,7 +190,7 @@ export function chart(text: string): Chart | undefined {
       const at = names.indexOf(name);
       if (at >= 0 && isName(note) && note.trim()) notes.set(at, note);
     }
-  return {
+  const whole: Chart = {
     ...(Array.isArray(axes) &&
       axes.length === 2 &&
       axes.every(isName) && { axes: [axes[0], axes[1]] as [string, string] }),
@@ -91,9 +200,10 @@ export function chart(text: string): Chart | undefined {
     type: lines ? "line" : type,
     title,
     unit,
-    x: numbers && type !== "bar" && type !== "heat" ? x : x.map(String),
+    x: numbers && type !== "bar" && type !== "heat" && !years ? x : names,
     series: read,
   };
+  return of.index === true && isIndexed(whole) ? { ...whole, index: true } : whole;
 }
 
 /** The ends of an axis that has all of `values`, and the round numbers

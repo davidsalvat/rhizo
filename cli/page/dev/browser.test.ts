@@ -532,6 +532,45 @@ test("a chart is drawn, and its values are read in three ways", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a chart that an answer changed has its versions, and other scales", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const x = ["1900", "1950", "2000", "2020"];
+  const world = { name: "Mundo", y: [1600, 2500, 6100, 7800] };
+  const spain = { name: "España", y: [18.6, 28, 40.5, 47.4], color: "red" };
+  const say = (n: number, title: string, series: object[]) => {
+    const text = `Hecho.\n\`\`\`chart\n${JSON.stringify({ type: "line", title, unit: "M", x, series })}\n\`\`\``;
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+    pretend.tell({ said: { task: 1, n: n + 1, kind: "turn", text: "", total_ns: 1, model_ns: 1 } });
+    pretend.tell({ said: { task: 1, n: n + 2, kind: "you", text: "otra" } });
+  };
+  say(1001, "Población", [{ ...world, name: "Total" }]);
+  const versions = log(page).getByRole("group", { name: "Versions of the chart" });
+  await log(page)
+    .getByRole("img", { name: /^Población\./ })
+    .waitFor();
+  expect(await versions.count()).toBe(0);
+  say(1011, "Mundo y España", [world, spain]);
+  await versions.getByText("Version 2 of 2").waitFor();
+  const last = log(page).getByRole("figure").last();
+  // Flat beside the other, it has its axis at the right, though nobody said so.
+  await last.getByText("M, right axis").or(last.getByText("right axis")).first().waitFor();
+  const scale = last.getByLabel("Scale");
+  await last.hover();
+  expect(await scale.inputValue()).toBe("two");
+  await scale.selectOption("index");
+  await last.getByText("the first of each is 100").waitFor();
+  await scale.selectOption("one");
+  expect(await last.getByText("right axis").count()).toBe(0);
+  await versions.getByRole("button", { name: "Version before" }).click();
+  await versions.getByText("Version 1 of 2").waitFor();
+  expect(await last.locator("figcaption").textContent()).toContain("Población");
+  await versions.getByRole("button", { name: "Version after" }).click();
+  expect(await last.locator("figcaption").textContent()).toContain("Mundo y España");
+});
+
 test("figures are drawn, one for each thing to explain", async () => {
   await using at = await open("conversation", { viewport: { width: 390, height: 800 } });
   const { page, pretend } = at;
