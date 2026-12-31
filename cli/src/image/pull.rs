@@ -74,7 +74,7 @@ pub fn pull(
     let images = ask::images(dir)?;
     sweep(&images);
     let login = super::login::of(dir, &name.registry)?;
-    let mut registry = Registry::new(agent, &name.registry, &name.path, login);
+    let registry = Registry::new(agent, &name.registry, &name.path, login);
     let found = registry.find(&name.at, arch)?;
     let digest = found.digest.to_string();
     let at = file(dir, found.digest);
@@ -82,12 +82,10 @@ pub fn pull(
         eprintln!("{name}: fetching {}", size(found.size() as usize));
         let mut why = None;
         private::write_with(&at, |out| {
-            let mut out = io::BufWriter::new(out);
-            registry.save(&found, &mut out).map_err(|e| {
+            registry.save(&found, out).map_err(|e| {
                 why = Some(e);
-                io::ErrorKind::Other
-            })?;
-            io::Write::flush(&mut out)
+                io::ErrorKind::Other.into()
+            })
         })
         .map_err(|e| why.unwrap_or(e))?;
     }
@@ -168,6 +166,7 @@ fn table(pins: &Pins) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::image::registry::AT_ONCE;
     use crate::image::saved::Saved;
     use crate::image::saved_tests::tar;
     use crate::image::saved_tests::{Layout, OCI, layers, list};
@@ -175,7 +174,8 @@ pub mod tests {
     use crate::proxy::tests::{Answer, client, serve_tls, temp};
     use std::collections::BTreeSet;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
 
     /// A registry of repository `a/b` and a host its layers are on. The
     /// heads of the requests each got.
@@ -185,6 +185,34 @@ pub mod tests {
         files: Arc<Mutex<Vec<String>>>,
         /// What it holds: a tag or a digest, and the bytes.
         holds: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        gate: Arc<Gate>,
+        /// Requests for layers after which its first token is too old; never
+        /// if 0.
+        old: Arc<AtomicUsize>,
+    }
+
+    /// Holds the layers' host's answers until `need` of them wait.
+    #[derive(Default)]
+    struct Gate {
+        need: AtomicUsize,
+        /// How many wait now, and the most there were.
+        waits: Mutex<(usize, usize)>,
+        more: Condvar,
+    }
+
+    impl Gate {
+        fn pass(&self) {
+            let need = self.need.load(Ordering::Relaxed);
+            let mut waits = self.waits.lock().unwrap();
+            waits.0 += 1;
+            waits.1 = waits.1.max(waits.0);
+            self.more.notify_all();
+            // Too few for this long are all there will be.
+            let limit = Duration::from_secs(if need == usize::MAX { 3600 } else { 20 });
+            let few = |w: &mut (usize, usize)| w.1 < need;
+            let (mut waits, _) = self.more.wait_timeout_while(waits, limit, few).unwrap();
+            waits.0 -= 1;
+        }
     }
 
     fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
@@ -212,26 +240,40 @@ pub mod tests {
             let holds: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
             let seen: Arc<Mutex<Vec<String>>> = Arc::default();
             let files: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (gate, old): (Arc<Gate>, Arc<AtomicUsize>) = Default::default();
             let (blobs, heads) = (Arc::clone(&holds), Arc::clone(&files));
+            let held = Arc::clone(&gate);
             let host = serve(move |_, head| {
                 heads.lock().unwrap().push(head.into());
                 let digest = path(head).strip_prefix("/files/").unwrap();
                 let digest = digest.strip_suffix("?signature=s3cret").unwrap();
-                (200, vec![], blobs.lock().unwrap()[digest].clone())
+                let blob = blobs.lock().unwrap().get(digest).cloned();
+                let Some(blob) = blob else {
+                    return (404, vec![], vec![]);
+                };
+                held.pass();
+                (200, vec![], blob)
             });
             let (parts, heads) = (Arc::clone(&holds), Arc::clone(&seen));
+            let (after, asked) = (Arc::clone(&old), AtomicUsize::new(0));
             let registry = serve(move |port, head| -> Answer {
                 heads.lock().unwrap().push(head.into());
                 let path = path(head);
+                let blob = path.strip_prefix("/v2/a/b/blobs/");
+                let asked = asked.fetch_add(blob.is_some().into(), Ordering::Relaxed);
+                let after = after.load(Ordering::Relaxed);
+                let token = ["t0ken", "t0ken2"][usize::from(after > 0 && asked > after)];
                 if path.starts_with("/token") {
-                    return (200, vec![], br#"{"access_token":"t0ken"}"#.to_vec());
+                    let token = format!(r#"{{"access_token":"{token}"}}"#);
+                    return (200, vec![], token.into_bytes());
                 }
-                if header(head, "authorization") != Some("Bearer t0ken") {
+                let bearer = format!("Bearer {token}");
+                if header(head, "authorization") != Some(&bearer) {
                     let realm = format!("https://127.0.0.1:{port}/token?x=1");
                     let wants = format!(r#"Bearer realm="{realm}",service="a, b",scope="all""#);
                     return (401, vec![("WWW-Authenticate".into(), wants)], vec![]);
                 }
-                if let Some(digest) = path.strip_prefix("/v2/a/b/blobs/") {
+                if let Some(digest) = blob {
                     let to = format!("https://localhost:{host}/files/{digest}?signature=s3cret");
                     return (307, vec![("Location".into(), to)], vec![]);
                 }
@@ -246,6 +288,8 @@ pub mod tests {
                 seen,
                 files,
                 holds,
+                gate,
+                old,
             }
         }
 
@@ -355,6 +399,50 @@ pub mod tests {
         for path in ["/proc/self/exe", "./missing.tar"].map(Path::new) {
             assert_eq!(found(&dir, path).unwrap(), path);
         }
+    }
+
+    /// An image of `n` layers, each a file of its own.
+    fn many(n: usize) -> Vec<(&'static str, Vec<u8>)> {
+        let file = |i| (OCI, tar(&[entry(&format!("f{i:02}"), &"x".repeat(i))]));
+        (0..n).map(file).collect()
+    }
+
+    /// Several layers come at once, but no more than [`AT_ONCE`], and with one
+    /// token: also when it gets too old for all of them.
+    #[test]
+    fn layers_are_fetched_at_once() {
+        let (fake, dir) = (Fake::new(), state("at-once"));
+        fake.push("1", &many(20));
+        // The layers wait until so many are asked for.
+        fake.gate.need.store(AT_ONCE, Ordering::Relaxed);
+        fake.old.store(4, Ordering::Relaxed);
+        let (pin, _) = pull(&dir, &fake.name(":1"), "amd64", client()).unwrap();
+        let expected = (0..20).map(|i| format!("f{i:02}={}", "x".repeat(i)));
+        assert_eq!(files(&dir, &pin), expected.collect::<Vec<_>>());
+        assert_eq!(
+            fake.gate.waits.lock().unwrap().1,
+            AT_ONCE,
+            "the most at once"
+        );
+        let seen = fake.seen.lock().unwrap();
+        let tokens = seen.iter().filter(|h| path(h).starts_with("/token"));
+        assert_eq!(tokens.count(), 2);
+        let _ = fs::remove_dir_all(&dir.0);
+    }
+
+    /// One that fails ends the pull while the others get no answer, and leaves
+    /// nothing.
+    #[test]
+    fn a_layer_that_fails_ends_the_others() {
+        let (fake, dir) = (Fake::new(), state("one-fails"));
+        fake.push("1", &many(3));
+        let bad = Sum::of(&many(3)[1].1).to_string();
+        fake.holds.lock().unwrap().remove(&bad);
+        fake.gate.need.store(usize::MAX, Ordering::Relaxed);
+        let why = pull(&dir, &fake.name(":1"), "amd64", client()).unwrap_err();
+        assert_eq!(why, "is not there");
+        assert_eq!(fs::read_dir(dir.0.join("images")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir.0);
     }
 
     /// What is not what its digest names is refused, whatever part it is and
