@@ -404,6 +404,10 @@ impl Work {
             }
             Asked::Administer(command) => match command["do"].as_str() {
                 Some("models") => self.has_model().map(|(models, _)| models.list()),
+                Some("new") => match (command["text"].as_str(), command["model"].as_str()) {
+                    (Some(text), Some(model)) => self.new_with(text, model),
+                    _ => return Reply::status(400),
+                },
                 _ => return Reply::status(400),
             },
         };
@@ -426,11 +430,27 @@ impl Work {
         Ok(json!({ "task": id }))
     }
 
+    /// A new task with the model that the page has as `model`.
+    fn new_with(self: &Arc<Self>, text: &str, model: &str) -> Result<Value, String> {
+        let model = self.has_model()?.0.choose(model)?;
+        let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
+        self.board.with(|t| t.model(id, &model, Instant::now()));
+        let record = json!({ "kind": "task-model", "task": id, "model": model });
+        let dir = crate::audit::dir(&self.dir.0);
+        if let Err(why) = crate::audit::append_host(&dir, &record) {
+            self.board.with(|t| t.delete(id));
+            return Err(why);
+        }
+        self.start(id);
+        Ok(json!({ "task": id }))
+    }
+
     /// Starts an agent for task `id`, which waits for one.
     fn start(self: &Arc<Self>, id: u32) {
         self.listen(id, move |work, client| {
             let (models, agent) = work.has_model()?;
-            let (llm, model) = (&models.llm, &models.given);
+            let llm = &models.llm;
+            let model = &(work.board).with(|t| t.model(id, &models.given, Instant::now()));
             let one = lock(&work.starting);
             let (designs, group) = work.board.with(|t| (t.designs(id), t.group(id)));
             let there = designs.then(|| {

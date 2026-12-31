@@ -50,6 +50,8 @@ pub struct Models {
 struct Last {
     /// The last answer, and when it was read.
     read: Option<(Instant, Value)>,
+    /// What was in it.
+    models: Vec<Model>,
     /// What the models seen loaded took then.
     took: HashMap<String, u64>,
 }
@@ -110,12 +112,26 @@ impl Models {
         {
             return list.clone();
         }
-        let list = self.read(&mut last.took);
+        let list = self.read(&mut last);
         last.read = Some((Instant::now(), list.clone()));
         list
     }
 
-    fn read(&self, took: &mut HashMap<String, u64>) -> Value {
+    /// The model that the page has as `name`, if a task may have it.
+    pub fn choose(&self, name: &str) -> Result<String, String> {
+        self.list();
+        let last = lock(&self.last);
+        let mut models = last.models.iter();
+        let model = models.find(|m| shown(m.name.as_bytes()) == name);
+        match model {
+            None => Err("the model server does not have that model now".into()),
+            // Until there is a way to accept it (design D9).
+            Some(m) if m.hosted => Err("that model does not run on this computer".into()),
+            Some(m) => Ok(m.name.clone()),
+        }
+    }
+
+    fn read(&self, last: &mut Last) -> Value {
         let until = Instant::now() + PATIENCE;
         let ask = |path: &str| get(self.server.address(), &self.server.path(path), until);
         let tags = ask("/api/tags").and_then(|tags| tagged(&tags));
@@ -134,6 +150,7 @@ impl Models {
         };
         let cut = models.len() > MAX_MODELS;
         models.truncate(MAX_MODELS);
+        let took = &mut last.took;
         took.retain(|name, _| models.iter().any(|m| m.name == *name));
         for model in &models {
             if let Some(loaded) = &model.loaded {
@@ -145,6 +162,7 @@ impl Models {
         let told: Vec<_> = (models.iter())
             .map(|m| m.told(fits(m, took.get(&m.name).copied(), cards)))
             .collect();
+        last.models = models;
         json!({
             "kind": kind,
             "given": shown(self.given.as_bytes()),
