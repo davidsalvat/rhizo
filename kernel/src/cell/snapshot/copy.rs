@@ -13,11 +13,12 @@ impl Host {
     pub(super) fn keep_template(&mut self, live: Live) {
         let Live {
             cell,
-            mut fs,
+            fs,
             demand,
             mut frames,
             ..
         } = live;
+        let mut fs = fs.into_sole();
         fs.inherit();
         let root = self.is_root(cell.id);
         let mut keeps = frames.is_family() || frames.is_limited();
@@ -153,7 +154,7 @@ impl Host {
         let (mut parent, wake) = self.take_cell(id)?;
         // Not of a crew: what it took counts for nobody else (design D5 of
         // `add-cell-processes`).
-        if parent.frames.account().is_some() {
+        if parent.frames.account().is_some() || parent.fs.one().is_none() {
             self.requeue(parent, wake);
             return None;
         }
@@ -183,12 +184,12 @@ impl Host {
         parent.demand.lazy = None;
         sync_fp(&mut parent, false);
         let ends: Vec<u32> = match any_handles() {
-            true => parent.fs.sockets().collect(),
+            true => parent.fs.sole().sockets().collect(),
             false => Vec::new(),
         };
         // Design D3 of `bound-file-copies`.
         let handles = any_handles() && self.holds_handles(id);
-        let aside = hold_for_copies(&parent.fs, handles, n, limited && !siblings);
+        let aside = hold_for_copies(parent.fs.sole(), handles, n, limited && !siblings);
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             if aside.is_none() || !may_copy(&parent.cell) {
@@ -203,7 +204,7 @@ impl Host {
             };
             let Some(mut child) = self.child_of(
                 parent.cell.clone(),
-                parent.fs.clone(),
+                parent.fs.sole().clone(),
                 parent.demand.wx.clone(),
                 (parent.output.is_some(), parent.echo),
                 (siblings && !limited, limited),
@@ -216,7 +217,7 @@ impl Host {
             if !parent.deadlines.is_empty() {
                 child.deadlines.clone_from(&parent.deadlines);
             }
-            if parent.fs.locks_volumes() {
+            if parent.fs.sole().locks_volumes() {
                 // A lock its threads wait for wakes the source only: each
                 // asks for itself.
                 child.cell.threads.wake_io();
@@ -330,7 +331,8 @@ impl Host {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
-        let undone = live.frames.account().is_none() && undo_cut(&mut live);
+        let undone =
+            live.frames.account().is_none() && live.fs.one().is_some() && undo_cut(&mut live);
         let lazy = live.demand.lazy.as_mut();
         if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);
@@ -338,8 +340,8 @@ impl Host {
         }
         // A template never lets a lock go, and none wakes its copies. What
         // they counted goes with its meter, below.
-        if live.fs.locks_volumes() {
-            live.fs.lose_locks(None);
+        if live.fs.sole().locks_volumes() {
+            live.fs.sole_mut().lose_locks(None);
             live.cell.threads.wake_io();
         }
         sync_fp(&mut live, true);
@@ -624,7 +626,7 @@ impl Host {
         }
         // In what is set aside by now for its limit, or in its source's.
         let (mut meter, more) = live.frames.fork()?;
-        self.admitted -= more + live.frames.fork_files(&mut meter, live.fs.blocks());
+        self.admitted -= more + live.frames.fork_files(&mut meter, live.fs.sole().blocks());
         Some(meter)
     }
 }

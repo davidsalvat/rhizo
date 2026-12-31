@@ -340,7 +340,7 @@ impl Host {
             accel::credits_follow(origin, id);
         }
         if back && any_handles() {
-            self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
+            self.handles_back(origin, id, lazy.snapshot(), live.fs.sole_mut());
             if accel::any_session() {
                 self.resume_sessions(id, &live, lazy.snapshot());
             }
@@ -352,24 +352,24 @@ impl Host {
             && !binds.accels.is_empty()
             && origin == 0
         {
-            let had = live.fs.names();
+            let had = live.fs.sole().names();
             binds.accel_refused = self.load_sessions(&mut live, lazy.snapshot(), binds.accels);
             // They count with its files, below.
-            live.frames.credit(live.fs.names() - had);
+            live.frames.credit(live.fs.sole().names() - had);
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it
         // owned, but for one whose links may be another cell's.
-        if live.fs.has_detached() {
+        if live.fs.sole().has_detached() {
             live.wait_again();
-            live.fs.forget_detached(spin);
+            live.fs.sole_mut().forget_detached(spin);
         }
         // Loaded from bytes, its files are its own (a template's copies
         // share the template's).
         if !back && self.tree.get().get(origin).is_none() {
-            let queues = rhizo_abi::queues_hold(&live.fs);
+            let queues = rhizo_abi::queues_hold(live.fs.sole());
             live.frames
-                .bring_queues(rhizo_abi::files_hold(&live.fs), queues);
+                .bring_queues(rhizo_abi::files_hold(live.fs.sole()), queues);
         }
         // Not `then_some`, which copies it once more.
         if lazy.left > 0 {
@@ -412,13 +412,13 @@ impl Host {
     pub(in crate::cell) fn discard(live: &Live) {
         // Its file blocks are all its source's.
         let blocks = if live.frames.shares_files() {
-            live.fs.blocks()
+            live.fs.sole().blocks()
         } else {
             0
         };
         live.frames.gave_up_files(blocks);
         free_tag(live.tag);
-        release_sockets(&live.fs, live.cell.id, true);
+        release_sockets(live.fs.sole(), live.cell.id, true);
         sharing(true, || {
             space::destroy(
                 PageTable::<Format>::from_root(live.cell.root),

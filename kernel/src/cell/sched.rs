@@ -849,11 +849,12 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
                 false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
             });
         }
-        release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
+        let fs = live.fs.into_sole();
+        release_sockets(&fs, live.cell.id, ending != Ending::Suspended);
         signals::forget_kept(live.cell.id);
         // Its queues go first: their part of the limit is then free to be
         // set aside for its parent (`Meter::end`).
-        let files = leave_files(&mut live.frames, live.fs);
+        let files = leave_files(&mut live.frames, fs);
         let Captured {
             bytes: output,
             lost,

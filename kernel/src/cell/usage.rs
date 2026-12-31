@@ -141,8 +141,8 @@ impl Host {
         let (count, (memory, open)) = match found {
             Some(found) => found,
             None => {
-                let (live, wake) = self.take_cell(id)?;
-                let read = read(&live);
+                let (mut live, wake) = self.take_cell(id)?;
+                let read = read(&mut live);
                 let count = self.locked(count);
                 self.requeue(live, wake);
                 (count, read)
@@ -222,11 +222,17 @@ fn count_room() -> bool {
 
 /// The bytes `live` counts against its memory quota, and what it has open.
 /// Takes no lock: the caller may hold the host's.
-fn read(live: &Live) -> (u64, OpenUse) {
-    let fs = &live.fs;
-    let (descriptors, sockets) = fs.limits();
+fn read(live: &mut Live) -> (u64, OpenUse) {
+    let limits = live.fs.alone().map(|fs| fs.limits());
+    let open = live
+        .fs
+        .look(|t| open_use(t, limits.unwrap_or_else(|| t.limits())));
+    (live.frames.counted() * FRAME_SIZE, open)
+}
+
+fn open_use(fs: &Tables, (descriptors, sockets): (usize, usize)) -> OpenUse {
     let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    let open = OpenUse {
+    OpenUse {
         files: fs.holds_apart(),
         descriptors: small(fs.descriptor_count()),
         descriptor_limit: small(descriptors),
@@ -234,6 +240,5 @@ fn read(live: &Live) -> (u64, OpenUse) {
         socket_limit: small(sockets),
         sessions: 0,
         tokens: Some(0),
-    };
-    (live.frames.counted() * FRAME_SIZE, open)
+    }
 }

@@ -261,14 +261,14 @@ struct Stdin<'a>(&'a mut Live);
 impl rhizo_net::Input for Stdin<'_> {
     fn has_room(&mut self, len: usize) -> bool {
         let live = &mut *self.0;
-        live.fs.input_room().is_none_or(|room| {
+        live.fs.look(|t| t.input_room()).is_none_or(|room| {
             // Under the scheduler's lock: only the allocator is asked.
             len <= room && {
                 let made = change_with(
                     live,
                     memory::set_aside,
                     |_| Adds::Unasked,
-                    |l| l.fs.make_input_room(len),
+                    |l| l.fs.on(|t| t.make_input_room(len)),
                 );
                 if made.is_err()
                     && INPUT_LATE.swap(now_ns() + INPUT_RETRY_NS, Ordering::AcqRel) == 0
@@ -281,7 +281,7 @@ impl rhizo_net::Input for Stdin<'_> {
         })
     }
     fn push(&mut self, bytes: &[u8]) -> bool {
-        self.0.fs.push_input(bytes).is_ok()
+        self.0.fs.on(|t| t.push_input(bytes)).is_ok()
     }
 }
 
@@ -473,7 +473,9 @@ impl Host {
         // A taken label is refused before anything is granted.
         let mut path = b"/run/rhizo/cell/".to_vec();
         path.extend_from_slice(label.as_bytes());
-        match self.with_live(holder, |l| l.fs.rhizo_entry(None, &path).is_ok()) {
+        match self.with_live(holder, |l| {
+            l.fs.look(|t| t.rhizo_entry(None, &path)).is_ok()
+        }) {
             None => return Err(CapError::NotFound),
             Some(true) => return Err(CapError::Exists),
             Some(false) => {}
@@ -483,7 +485,9 @@ impl Host {
             grants.grant(tree, net.channels(), by, object, ask)
         })?;
         let place = rhizo_fs::Place::Cell(label.as_bytes());
-        let put = self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
+        let put = self.change_files(holder, |l| {
+            l.fs.on(|t| t.rhizo_put(place, rhizo_fs::Kept::Grant(g)))
+        });
         let refused = match put {
             Some(Ok(())) => return Ok(g),
             Some(Err(rhizo_fs::Error::Exists)) => CapError::Exists,
@@ -549,7 +553,7 @@ impl Host {
         let mut path = b"/run/rhizo/chan/".to_vec();
         path.extend_from_slice(label.as_bytes());
         for c in [a, b] {
-            match self.with_live(c, |l| l.fs.rhizo_entry(None, &path).is_ok()) {
+            match self.with_live(c, |l| l.fs.look(|t| t.rhizo_entry(None, &path)).is_ok()) {
                 None => return Err(CapError::NotFound),
                 Some(true) => return Err(CapError::Exists),
                 Some(false) => {}
@@ -591,14 +595,15 @@ impl Host {
         })?;
         let place = rhizo_fs::Place::Chan(label.as_bytes());
         for (k, (&(_, s), holder)) in made.iter().zip([a, b]).enumerate() {
-            let put =
-                self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Socket(s)));
+            let put = self.change_files(holder, |l| {
+                l.fs.on(|t| t.rhizo_put(place, rhizo_fs::Kept::Socket(s)))
+            });
             if put == Some(Ok(())) {
                 continue;
             }
             // Take back the entries made, then let go of both ends.
             for &c in &[a, b][..k] {
-                let _ = self.change_files(c, |l| l.fs.rhizo_take(place));
+                let _ = self.change_files(c, |l| l.fs.on(|t| t.rhizo_take(place)));
             }
             self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &made));
             return Err(match put {
