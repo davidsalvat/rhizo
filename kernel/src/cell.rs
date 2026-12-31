@@ -92,6 +92,8 @@ mod transfer;
 pub use saves::Saved;
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use transfer::Stream;
+#[cfg(any(feature = "ktest", feature = "control"))]
+mod outside;
 mod tree;
 #[cfg(any(feature = "ktest", feature = "control"))]
 mod usage;
