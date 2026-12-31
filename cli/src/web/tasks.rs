@@ -677,7 +677,8 @@ impl Tasks {
             pinned: false,
             given: None,
         });
-        let text = format!("Of what you answered, explain this, in the language you answered in: {name}");
+        let text =
+            format!("Of what you answered, explain this, in the language you answered in: {name}");
         self.wait(copy, (&*text).into());
         self.tell(copy, now);
         Some(copy)
@@ -704,6 +705,14 @@ impl Tasks {
     /// The explanations pinned to task `id`, for its message `n`: `room` bytes
     /// of them at most.
     fn pinned(&mut self, id: u32, n: u64, room: usize, now: Instant) -> String {
+        let start = "\n\n[not from the user: they read these explanations of yours, which you gave \
+                     apart from this conversation.";
+        let cut = " The end is cut.]";
+        // Without room for one byte of them they wait for a later message.
+        let room = room.min(MAX_PINNED).saturating_sub(start.len() + cut.len());
+        if room == 0 {
+            return String::new();
+        }
         let mut all = String::new();
         let mut given = Vec::new();
         for task in &mut self.tasks {
@@ -726,10 +735,6 @@ impl Tasks {
         for explains in given {
             self.tell(explains, now);
         }
-        let start = "\n\n[not from the user: they read these explanations of yours, which you gave \
-                     apart from this conversation.";
-        let cut = " The end is cut.]";
-        let room = room.min(MAX_PINNED).saturating_sub(start.len() + cut.len());
         match all.len() > room {
             true => {
                 all.truncate(all.floor_char_boundary(room));
@@ -2146,6 +2151,21 @@ mod tests {
         assert!(give.line().contains("I added"));
         tasks.hear(id, output(9, &format!("So.\n{TURN}")), now);
         assert_eq!(given(tasks.say(id, "Ok", now).unwrap().1).line(), "Ok\n");
+    }
+
+    /// A message that leaves no room goes as it is, and the next has them.
+    #[test]
+    fn a_pinned_explanation_waits_for_room() {
+        let (mut tasks, id, now) = joined();
+        let n = offered(&mut tasks, id, now);
+        let copy = explained(&mut tasks, id, n, "I added both.", now);
+        tasks.pin(copy, true, now).unwrap();
+        let long = "a".repeat(MAX_INPUT - 9);
+        let give = given(tasks.say(id, &*long, now).unwrap().1);
+        assert_eq!(give.line(), format!("{long}\n"));
+        tasks.hear(id, output(7, &format!("9\n{TURN}")), now);
+        let give = given(tasks.say(id, "Why?", now).unwrap().1);
+        assert!(give.line().contains("I added both."));
     }
 
     #[test]
