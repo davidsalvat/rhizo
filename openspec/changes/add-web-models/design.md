@@ -71,8 +71,10 @@ The lines are guesses.
 - **A background server from before this change** has no gate: the commands say
   to run `rhizo down` and `rhizo up`, and never go around it.
 - **Rights and records** (D2): `rhizo web` checks the session, as only it knows
-  sessions. The gate writes the record before it acts, whoever asks. Who can
-  open the socket can open the control socket too: they are the owner.
+  sessions, and writes the record before it asks the gate, which can write in
+  its own directory only. If the gate then refuses, a second record says that
+  the task kept its model. Who can open the socket can open the control socket
+  too: they are the owner.
 
 ### What it takes
 
@@ -238,7 +240,11 @@ and the conversation stay. What it costs, said before accepting:
 - What the old one had computed is of no use to the new one.
 - If the new one's context is known and smaller than the conversation, the page
   says so.
-- It is changed for the copies of the task too (D1), which are named.
+- It is changed for the copies of the task too (D1). The page names them once it
+  makes copies (`add-web-chat`, 4.2).
+
+Only `rhizo web` that started the task knows its path. A task that it joined
+with `rhizo web N`, or found, says that its model cannot be changed.
 
 It is refused while the task, or a copy, is answering. A line in the
 conversation says from where another model answers. Whether models take each

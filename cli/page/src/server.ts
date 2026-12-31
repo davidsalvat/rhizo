@@ -123,6 +123,7 @@ export type Said = {
     | "args"
     | "result"
     | "sheet"
+    | "model"
     | "turn"
     | "end";
   text: string;
@@ -204,6 +205,11 @@ export class Server {
   async start(text: string, model?: string): Promise<number> {
     const path = model === undefined ? "/do" : "/administer";
     return (await this.do<{ task: number }>({ do: "new", text, model }, path)).task;
+  }
+
+  /** Has `model` answer in a task from its next question on. */
+  async change(task: number, model: string): Promise<void> {
+    await this.do({ do: "model", task, model }, "/administer");
   }
 
   /** What there is to choose from, for who may. */

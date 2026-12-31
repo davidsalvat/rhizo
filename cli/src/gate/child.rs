@@ -45,6 +45,12 @@ const CONVERSATION: &str = "/v1/chat/completions";
 enum Command {
     /// A path to a model.
     Open(Model),
+    /// Another model for a path.
+    Model {
+        path: String,
+        #[serde(flatten)]
+        model: Model,
+    },
 }
 
 struct Server {
@@ -220,6 +226,7 @@ impl Server {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
             let done = match serde_json::from_str(&line) {
                 Ok(Command::Open(model)) => lock(&self.book).open(model),
+                Ok(Command::Model { path, model }) => lock(&self.book).change(path, model),
                 Err(why) => Err(why.to_string()),
             };
             let reply = match done {

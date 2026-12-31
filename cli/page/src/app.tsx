@@ -4,7 +4,7 @@ import { Conversation, Mark } from "./conversation.tsx";
 import { Groups } from "./groups.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker } from "./maker.tsx";
-import { Little } from "./models.tsx";
+import { Change, Little } from "./models.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -174,12 +174,6 @@ function Head({ store, task }: { store: Store; task: Task }) {
         <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold compact:text-[15px]">
           {task.name}
         </h1>
-        {task.model && (
-          <p className="max-w-2/5 truncate text-sm text-muted">
-            <span className="sr-only">Model: </span>
-            {task.model}
-          </p>
-        )}
         {task.id > NEW && asks !== "yes" && (
           <button
             className="button flex shrink-0 items-center gap-1.5 text-muted hover:text-text"
@@ -205,6 +199,7 @@ function Head({ store, task }: { store: Store; task: Task }) {
           </button>
         )}
       </div>
+      {task.model && <Change store={store} task={task} model={task.model} />}
       {asks === "yes" && (
         <div
           className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm"

@@ -35,7 +35,7 @@ const CARDS_ANSWER: u64 = 16 << 10;
 
 /// The models of one server.
 pub struct Models {
-    server: Server,
+    pub server: Server,
     /// As it was given to `rhizo web`.
     pub llm: String,
     /// Its model for who chooses none.

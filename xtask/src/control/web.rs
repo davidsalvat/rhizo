@@ -457,6 +457,75 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
     }
 }
 
+/// Spec `web-models`, "Two tasks at once", "While it answers" and "Changed
+/// within a conversation": a task answers with its model while another waits
+/// for its own; that one's cannot be changed meanwhile, and is changed after
+/// it, in the same cell and with the whole conversation. `tail` reads the
+/// audit log.
+pub(super) fn two_models_at_once(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ps: &dyn Fn() -> Result<String>,
+    tail: &dyn Fn() -> Result<String>,
+) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let administer = |page: &Page, command: Value| page.ask("POST", "/administer", &command);
+    let which = hostnet::WHICH;
+
+    let (_, list) = administer(&page, json!({ "do": "models" }))?;
+    let names: Vec<_> = body(&list)?["models"]
+        .as_array()
+        .map(|all| all.iter().map(|m| m["name"].clone()).collect())
+        .unwrap_or_default();
+    if names != ["fake", "other"] {
+        return Err(format!("not the models there are: {list}"));
+    }
+
+    let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
+    let new = json!({ "do": "new", "text": which, "model": "other" });
+    administer(&page, new)?;
+    let got = printed(&page.said(1)?);
+    let change = json!({ "do": "model", "task": slow, "model": "other" });
+    let (early, why) = administer(&page, change.clone())?;
+    // Whatever went wrong, the server is not left waiting.
+    hostnet::go_on();
+    if !got.contains("other: message 1.") {
+        return Err(format!(
+            "the second task did not answer with its model: {got}"
+        ));
+    }
+    if early != 409 || !why.contains("it is answering") {
+        return Err(format!("changed while it answered: {early} {why}"));
+    }
+    page.said(1)?;
+
+    let cells = |ps: String| -> Vec<String> {
+        let ids = ps.lines().filter_map(|l| l.split(' ').next());
+        ids.map(String::from).collect()
+    };
+    let before = cells(ps()?);
+    let (status, why) = administer(&page, change)?;
+    if status != 200 {
+        return Err(format!("not changed: {status} {why}"));
+    }
+    page.does(&json!({ "do": "say", "task": slow, "text": which }))?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("other: message 2.") {
+        return Err(format!("the new model did not get all of it: {got}"));
+    }
+    let after = cells(ps()?);
+    if after != before {
+        return Err(format!("other cells: {before:?}, then {after:?}"));
+    }
+    let records = tail()?;
+    match records.contains("task-model") && records.contains("\"before\":\"fake\"") {
+        true => Ok(()),
+        false => Err(format!("no record of the change: {records}")),
+    }
+}
+
 /// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
 /// a second task says why it has none and keeps its message, `rhizo chat`
 /// says the same, and once the first is deleted the message is answered.
