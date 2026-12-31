@@ -41,17 +41,27 @@ process holds the channel that controls every cell, and the gate reads what
 cells send and holds the keys. Apart, a fault in one gives nothing of the other.
 The lines are guesses.
 
-- **Started** by the background server once the VM runs, and ended with it.
-  Should it end alone, it is started again, and goes on from its list.
+- **Started** by the background server when a command first asks for it, or with
+  the VM if there were conversations before in this state directory. A VM that
+  nobody talks in has its VMM and nothing else. It ends with the VM; should it
+  end alone, it is started again, and goes on from its list. Both sockets are the
+  background server's, which hands them to each process: who connects in between
+  waits for the next one instead of being refused.
 - **Asked** through a socket of its own in the state directory (0700), a line of
   JSON for each request: `open` (the server's address and the model: gives the
-  path), `model` (another for a path), `close`, `used`; and, with section 2, to
-  keep, replace and remove a key. **None gives a key back.** The control
+  port and the path), and, each with the task that needs it, `model` (another
+  for a path), `close`, `used`; and, with section 2, to keep, replace and remove
+  a key. **None gives a key back.** The control
   protocol does not change, and `rhizo scope` does not pass this socket on.
-- **Confined** as the package proxy is, but that it may open connections: no
-  file but its own and the audit log, no other program.
-- **What it keeps**, in `gate.json` (0600): its port and, for each path, the
-  server, the model, the limit and what was used. So a limit holds after a
+- **Confined** as the package proxy is, but that it may open TCP connections: no
+  file but those of its directory (`gate/`), no other program, no socket by
+  path, so not the control socket either. A kernel without Landlock (before 5.13, or
+  with it off) cannot keep files from it: the server's log says so, and the rest
+  holds.
+- **What it keeps**, in `gate/gate.json` (0600, replaced whole): for each path,
+  its digest, the server, the model, the limit and what was used. A path itself
+  is written nowhere. The port is in `gate.port`, which the background server
+  writes, as it is the one that listens. So a limit holds after a
   restart, and a cell saved and loaded in a later VM finds its model. If another
   program has the port, the agents from before have none, and `rhizo up` says
   so. On another computer a saved agent has no model.
@@ -67,7 +77,8 @@ The lines are guesses.
 
 The gate takes one kind of request, `POST <path>/v1/chat/completions`, and
 answers everything else with 404. Of the request it reads only `messages` (text,
-and tool calls with their results) and `tools` (functions). It writes a new
+and tool calls with their results) and `tools` (functions), each checked and
+passed on as it was written. It writes a new
 request with those and with what the host decides: the model, the limit of the
 answer, the key. So a cell cannot name another model, ask for a dearer service or
 have the provider fetch an address.
@@ -80,7 +91,9 @@ The answer is built anew too: the message, its tool calls and nothing else.
   origin's memory. So they share the model and the limit: six ideas do not have
   six limits. Comparing two models is done with two tasks.
 - **Bounds**: 5 MiB a request (the agent writes 4), 1 MiB an answer (what it
-  reads), 8 connections a path and 64 in all, 10 s for a request to arrive.
+  reads), 8 requests at once a path and 64 in all, 10 s for a request to arrive
+  and an hour for its answer. A connection may stay open between requests, as the
+  agent's does: 256 at most, and one more closes the oldest.
 - **Browsers**: a request with an `Origin`, or that is not `application/json`,
   is refused. A page open on this computer cannot spend the owner's money.
 - **When the agent goes away** (Stop, or its cell ends), the connection to a

@@ -4,7 +4,7 @@
 //! everything a stranger can make it hold is bounded.
 
 mod door;
-mod http;
+pub(crate) mod http;
 mod tasks;
 
 use crate::chat::session::Session;

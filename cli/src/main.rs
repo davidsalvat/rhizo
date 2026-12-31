@@ -17,6 +17,7 @@ mod chat;
 mod client;
 mod confine;
 mod floor;
+mod gate;
 mod hostcheck;
 mod image;
 mod keys;
@@ -117,6 +118,11 @@ fn main() -> ExitCode {
         && command == proxy::COMMAND
     {
         proxy::serve(given);
+    }
+    if let [command, given @ ..] = &words[..]
+        && command == gate::COMMAND
+    {
+        gate::serve(given);
     }
     if matches!(&words[..], [command] if command == image::reader::COMMAND) {
         image::reader::main();
