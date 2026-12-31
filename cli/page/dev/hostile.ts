@@ -35,6 +35,8 @@ const show = async (task: string) => {
 };
 
 await page.goto(link);
+// Seen first, so that neither is news while the two are compared.
+await show("Cell 2");
 await show("Cell 1");
 const plain = await elements();
 await show("Cell 2");

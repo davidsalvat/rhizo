@@ -42,12 +42,16 @@ const OTHER = new RegExp(
     String.raw`(['"-]|:\s*)(red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet` +
       "|purple|fuchsia|pink|rose|slate|gray|grey|zinc|neutral|stone|taupe|mauve|mist|olive" +
       String.raw`|white|black)(-\d+)?(?=['"\s/;]|$)`,
+    // Nor a part of one, whose contrast nobody measured.
+    String.raw`\bopacity-\d|-(${COLOURS.join("|")})\/\d+`,
   ].join("|"),
   "gi",
 );
 
 test("no other colour is in the page", async () => {
-  expect("text-red-500 #fff 'white' bg-black/50".match(OTHER)).toHaveLength(4);
+  expect(
+    "text-red-500 #fff 'white' bg-black/50 text-muted/50 opacity-50".match(OTHER),
+  ).toHaveLength(6);
   const files = [...new Glob("**/*.{ts,tsx,css}").scanSync(import.meta.dir)];
   expect(files.length).toBeGreaterThan(3);
   for (const file of files.filter((f) => !f.endsWith(".test.ts"))) {
