@@ -32,6 +32,19 @@ pub struct Give {
     pub text: String,
 }
 
+/// What gives memory for one more agent, for who has the page.
+pub const DELETE: &str = "Delete a task you no longer need";
+
+/// What a message that was written leads to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Then {
+    /// It waits.
+    Wait,
+    Give(Give),
+    /// An agent is to be started for its task.
+    Start,
+}
+
 /// What the agent's lines are part of. It prints a tool's call as `  [tool]
 /// NAME`, its arguments, `  [tool] ->` and the result, both indented. A cell
 /// can print such lines without any call: this tells what it printed, not
@@ -83,6 +96,8 @@ struct Task {
     starting: bool,
     /// Since when it works on a message, or starts.
     busy: Option<Instant>,
+    /// Why its agent did not start: its messages wait until one does.
+    unstarted: Option<String>,
     ended: bool,
     heard: Heard,
     part: Part,
@@ -102,11 +117,12 @@ impl Task {
     fn summary(&self, now: Instant) -> Value {
         let state = match (self.ended, self.busy) {
             (true, _) => "ended",
+            _ if self.unstarted.is_some() => "unstarted",
             (_, Some(_)) => "working",
             _ => "idle",
         };
         let busy = self.busy.map(|since| now.duration_since(since));
-        json!({
+        let mut summary = json!({
             "id": self.id,
             "name": self.name,
             "state": state,
@@ -114,7 +130,11 @@ impl Task {
             "answer": self.answer,
             "cut": self.cut,
             "bare": self.bare,
-        })
+        });
+        if let Some(why) = &self.unstarted {
+            summary["why"] = why.as_str().into();
+        }
+        summary
     }
 }
 
@@ -128,6 +148,8 @@ pub struct Tasks {
     /// Whether the page may start agents.
     pub fresh: bool,
     tasks: Vec<Task>,
+    /// The number of the last task: none has that of one that was deleted.
+    last_task: u32,
     /// The number of the last line said, or message that waits.
     last: u64,
     /// What all of `said` takes.
@@ -156,9 +178,10 @@ impl Tasks {
 
     fn open(&mut self, name: &str, cell: Option<u32>, now: Instant) -> Result<u32, String> {
         if self.tasks.len() == MAX_TASKS {
-            return Err(format!("there are {MAX_TASKS} tasks already"));
+            return Err(format!("there are {MAX_TASKS} tasks already: delete one"));
         }
-        let id = self.tasks.len() as u32 + 1;
+        self.last_task += 1;
+        let id = self.last_task;
         self.tasks.push(Task {
             id,
             name: shown_lines(name.as_bytes()),
@@ -166,6 +189,7 @@ impl Tasks {
             bare: false,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
+            unstarted: None,
             ended: false,
             heard: Heard::default(),
             part: Part::default(),
@@ -179,26 +203,57 @@ impl Tasks {
         Ok(id)
     }
 
-    /// The agent of task `id` runs in `cell`, and has no tools if `bare`.
-    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) {
-        let task = self.at(id);
+    /// The agent of task `id` runs in `cell`, and has no tools if `bare`;
+    /// whether there is still such a task.
+    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) -> bool {
+        let Some(task) = self.find(id) else {
+            return false;
+        };
         task.cell = Some(cell);
         task.bare = bare;
         if bare {
             self.tell(id, now);
         }
+        true
     }
 
-    /// Somebody writes `text` in task `id`: the message's number, and the
-    /// message to give now unless it waits.
-    pub fn say(
-        &mut self,
-        id: u32,
-        text: &str,
-        now: Instant,
-    ) -> Result<(u64, Option<Give>), String> {
+    /// Somebody wants the agent of task `id` tried again; whether it is to be
+    /// started now.
+    pub fn start(&mut self, id: u32, now: Instant) -> bool {
+        let Some(task) = self.find(id) else {
+            return false;
+        };
+        let again = task.unstarted.take().is_some();
+        if again {
+            task.starting = true;
+            task.busy = Some(now);
+            self.tell(id, now);
+        }
+        again
+    }
+
+    /// The cell of task `id`, which [`delete`](Self::delete) is told of once
+    /// it ended.
+    pub fn cell(&mut self, id: u32) -> Option<u32> {
+        self.find(id)?.cell
+    }
+
+    /// Forgets task `id`, and all that was said in it.
+    pub fn delete(&mut self, id: u32) {
+        let Some(at) = self.tasks.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.size -= self.tasks.remove(at).size;
+        self.change(&json!({ "gone": id }));
+    }
+
+    /// Somebody writes `text` in task `id`: the message's number, and what is
+    /// to be done now.
+    pub fn say(&mut self, id: u32, text: &str, now: Instant) -> Result<(u64, Then), String> {
         let text = checked(text)?;
-        let task = self.at(id);
+        let Some(task) = self.find(id) else {
+            return Err("it was deleted".into());
+        };
         if task.ended {
             return Err("its agent has ended".into());
         }
@@ -207,10 +262,12 @@ impl Tasks {
         }
         let idle = task.busy.is_none();
         let n = self.wait(id, text);
-        Ok(match idle {
-            true => (n, self.next(id, now)),
-            false => (n, None),
-        })
+        let then = match idle {
+            _ if self.start(id, now) => Then::Start,
+            true => self.next(id, now).map_or(Then::Wait, Then::Give),
+            false => Then::Wait,
+        };
+        Ok((n, then))
     }
 
     /// Adds `text` to what waits on task `id`.
@@ -249,7 +306,7 @@ impl Tasks {
     /// The kernel did not take `give`: it comes back to who wrote it, and the
     /// next message is to be given.
     pub fn refused(&mut self, give: &Give, why: &str, now: Instant) -> Option<Give> {
-        self.at(give.task).heard.asked.remove(&give.cell);
+        self.find(give.task)?.heard.asked.remove(&give.cell);
         self.unsent(give.task, give.n, &give.text, why, now);
         match self.at(give.task).ended {
             true => None,
@@ -265,7 +322,7 @@ impl Tasks {
     /// Takes what the kernel says of the cell of task `id`: the message to
     /// give it next, if its turn ended and one waits.
     pub fn hear(&mut self, id: u32, message: Message, now: Instant) -> Option<Give> {
-        if let Err(why) = self.at(id).heard.hear(message, now) {
+        if let Err(why) = self.find(id)?.heard.hear(message, now) {
             self.ended(id, &why, now);
         }
         let mut free = false;
@@ -299,9 +356,16 @@ impl Tasks {
         }
     }
 
-    /// The agent of task `id` is no more: what waited comes back.
+    /// The agent of task `id` is no more: what waited comes back. If it never
+    /// was, that goes on waiting for one.
     pub fn ended(&mut self, id: u32, why: &str, now: Instant) {
-        let task = self.at(id);
+        let Some(task) = self.find(id) else { return };
+        if task.cell.is_none() {
+            task.starting = false;
+            task.busy = None;
+            task.unstarted = Some(shown_lines(why.as_bytes()));
+            return self.tell(id, now);
+        }
         if std::mem::replace(&mut task.ended, true) {
             return;
         }
@@ -315,12 +379,16 @@ impl Tasks {
 
     /// Whether there is a task `id`.
     pub fn has(&self, id: u32) -> bool {
-        (1..=self.tasks.len() as u32).contains(&id)
+        self.tasks.iter().any(|t| t.id == id)
     }
 
-    /// Task `id`, which [`has`](Self::has) found or this made.
+    fn find(&mut self, id: u32) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Task `id`, which was found or made before.
     fn at(&mut self, id: u32) -> &mut Task {
-        &mut self.tasks[id as usize - 1]
+        self.find(id).expect("tasks are not deleted halfway")
     }
 
     /// Adds a line to what was said in task `id`, dropping the oldest where
@@ -383,12 +451,12 @@ impl Tasks {
     }
 
     /// The conversation of task `id`, for a browser that opens it.
-    pub fn conversation(&self, id: u32) -> String {
-        let task = &self.tasks[id as usize - 1];
+    pub fn conversation(&self, id: u32) -> Option<String> {
+        let task = self.tasks.iter().find(|t| t.id == id)?;
         let waiting = |(n, text): &(u64, String)| message(id, *n, "waiting", text).to_string();
         let said = task.said.iter().map(|(_, line)| line.clone());
         let all: Vec<String> = said.chain(task.waiting.iter().map(waiting)).collect();
-        format!("{{\"said\":[{}]}}", all.join(","))
+        Some(format!("{{\"said\":[{}]}}", all.join(",")))
     }
 
     /// All the tasks, and how many changes there were up to them.
@@ -427,6 +495,7 @@ fn checked(text: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::session::Unstarted;
     use rhizo_control::State;
     use std::time::Duration;
 
@@ -440,7 +509,7 @@ mod tests {
 
     /// The kind and the text of all that a browser shows of task `id`.
     fn shown(tasks: &Tasks, id: u32) -> Vec<(String, String)> {
-        let whole: Value = serde_json::from_str(&tasks.conversation(id)).unwrap();
+        let whole: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
         let text = |v: &Value| v.as_str().unwrap().to_string();
         let said = whole["said"].as_array().unwrap().iter();
         said.map(|s| (text(&s["kind"]), text(&s["text"]))).collect()
@@ -452,6 +521,13 @@ mod tests {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    fn given(then: Then) -> Give {
+        match then {
+            Then::Give(give) => give,
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A task that is idle, on cell 7.
@@ -467,14 +543,14 @@ mod tests {
     fn messages_wait_for_their_turn() {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
-        assert_eq!(tasks.say(id, "second", now).unwrap().1, None);
+        assert_eq!(tasks.say(id, "second", now).unwrap().1, Then::Wait);
         tasks.started(id, 7, false, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
         // The agent's words for the start and for a turn are not lines.
         assert_eq!(tasks.hear(id, output(7, READY), now), None);
-        assert_eq!(tasks.say(id, "third", now).unwrap().1, None);
+        assert_eq!(tasks.say(id, "third", now).unwrap().1, Then::Wait);
         let give = tasks.hear(id, output(7, &format!("one\n{TURN}")), now);
         assert_eq!(give.unwrap().text, "second");
         let give = tasks.hear(id, output(7, TURN), now);
@@ -490,15 +566,15 @@ mod tests {
             kinds,
             ["text", "you", "text", "turn", "you", "turn", "you", "turn"]
         );
-        assert!(tasks.say(id, "fourth", now).unwrap().1.is_some());
+        given(tasks.say(id, "fourth", now).unwrap().1);
     }
 
     #[test]
     fn waiting_messages_are_bounded() {
         let (mut tasks, id, now) = joined();
-        assert!(tasks.say(id, "works", now).unwrap().1.is_some());
+        given(tasks.say(id, "works", now).unwrap().1);
         for _ in 0..MAX_WAITING {
-            assert!(tasks.say(id, "waits", now).unwrap().1.is_none());
+            assert_eq!(tasks.say(id, "waits", now).unwrap().1, Then::Wait);
         }
         assert!(tasks.say(id, "too many", now).is_err());
         assert!(tasks.say(id, " \n ", now).is_err(), "empty");
@@ -557,7 +633,7 @@ mod tests {
     #[test]
     fn a_refused_message_comes_back() {
         let (mut tasks, id, now) = joined();
-        let give = tasks.say(id, "first", now).unwrap().1.unwrap();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
         tasks.say(id, "second", now).unwrap();
         let next = tasks.refused(&give, "no such cell", now).unwrap();
         assert_eq!(next.text, "second");
@@ -574,7 +650,7 @@ mod tests {
     #[test]
     fn what_waits_comes_back_when_the_agent_ends() {
         let (mut tasks, id, now) = joined();
-        let give = tasks.say(id, "first", now).unwrap().1.unwrap();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
         tasks.say(id, "second", now).unwrap();
         let state_ = State::Exited(1);
         let ended = Message::Ended {
@@ -593,18 +669,82 @@ mod tests {
         assert!(tasks.say(id, "more", now).is_err());
     }
 
+    /// An agent that did not start is said so, with all that waits for it kept
+    /// in order: it is given once one starts, whoever asks for it.
+    #[test]
+    fn what_waits_is_kept_for_an_agent_that_did_not_start() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.new_task("first", now).unwrap();
+        tasks.say(id, "second", now).unwrap();
+        assert!(!tasks.start(id, now), "one is being started");
+        tasks.ended(id, "no room", now);
+        assert_eq!(state(&tasks, id), "unstarted");
+        let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+        assert_eq!(whole["tasks"][0]["why"], "no room");
+        assert_eq!(tasks.say(id, "third", now).unwrap().1, Then::Start);
+        assert_eq!(state(&tasks, id), "working");
+        tasks.ended(id, "no room", now);
+        assert!(tasks.start(id, now));
+        assert!(!tasks.start(id, now), "one is being started");
+        assert!(tasks.started(id, 7, false, now));
+        for (text, line) in [("first", READY), ("second", TURN), ("third", TURN)] {
+            let give = tasks.hear(id, output(7, line), now).unwrap();
+            assert_eq!((give.cell, &*give.text), (7, text));
+        }
+        let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+        assert_eq!(whole["tasks"][0]["why"], Value::Null);
+    }
+
+    /// A deleted task leaves nothing, whatever comes for it later, and its
+    /// number is nobody else's.
+    #[test]
+    fn a_deleted_task_is_gone() {
+        let (mut tasks, id, now) = joined();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
+        let before = tasks.count();
+        assert_eq!(tasks.cell(id), Some(7));
+        tasks.delete(id);
+        assert_eq!(tasks.changes(before).unwrap(), "{\"gone\":1}");
+        assert_eq!(tasks.size, 0);
+        assert_eq!(tasks.conversation(id), None);
+        assert!(!tasks.has(id) && !tasks.start(id, now));
+        assert_eq!(tasks.hear(id, output(7, TURN), now), None);
+        assert_eq!(tasks.refused(&give, "no such cell", now), None);
+        tasks.ended(id, "killed", now);
+        assert!(tasks.say(id, "more", now).is_err());
+        assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
+        tasks.delete(id + 1);
+        assert!(!tasks.started(id + 1, 8, false, now), "its cell is to end");
+        tasks.delete(id);
+    }
+
+    /// As many tasks as there may be, deleted, leave room for as many more.
+    #[test]
+    fn deleted_tasks_leave_room() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        for round in 0..2 {
+            let ids: Vec<_> = (0..MAX_TASKS)
+                .map(|_| tasks.new_task("a", now).unwrap())
+                .collect();
+            assert!(tasks.new_task("one more", now).is_err(), "round {round}");
+            for id in ids {
+                tasks.delete(id);
+            }
+        }
+    }
+
     /// An agent joined in the middle of an answer: its end counts for the
     /// first message, no message is lost, and after a pause all is in step.
     #[test]
     fn a_task_joined_in_an_answer_gets_in_step() {
         let (mut tasks, id, now) = joined();
-        assert!(tasks.say(id, "first", now).unwrap().1.is_some());
+        given(tasks.say(id, "first", now).unwrap().1);
         let rest = output(7, &format!("rest\n{TURN}"));
         assert_eq!(tasks.hear(id, rest, now), None);
         assert_eq!(state(&tasks, id), "idle");
         let own = output(7, &format!("to first\n{TURN}"));
         assert_eq!(tasks.hear(id, own, now), None);
-        assert!(tasks.say(id, "second", now).unwrap().1.is_some());
+        given(tasks.say(id, "second", now).unwrap().1);
         let own = output(7, &format!("to second\n{TURN}"));
         assert_eq!(tasks.hear(id, own, now), None);
         assert_eq!(state(&tasks, id), "idle");
@@ -746,7 +886,7 @@ mod tests {
                           queue.add(order)\n  [tool] ->\n      wrote 61 bytes\n";
 
     /// Spec `web-chat`: a slow answer with a tool's call, a message that
-    /// waits, one refused, an agent that ends and one that fails to start.
+    /// waits, one refused, and an agent with no room to start.
     #[test]
     fn the_recorded_conversation_is_what_the_server_sends() {
         let now = Instant::now();
@@ -757,7 +897,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| t.started(1, 7, false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, false, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -770,10 +910,16 @@ mod tests {
         r.prints(2000, 1, 7, &format!("Ten of ten pass.\n{TURN}"));
         r.does(500, |t, now| {
             let give = t.say(1, "Write it down for the team.", now).unwrap().1;
-            t.refused(&give.unwrap(), "not running: the cell is suspended", now);
+            t.refused(&given(give), "not running: the cell is suspended", now);
         });
         r.does(500, |t, now| _ = t.new_task("Look for a race", now));
-        r.does(300, |t, now| t.ended(2, "out of memory", now));
+        let full = Unstarted::Full {
+            needs: 64 << 20,
+            free: 10 << 20,
+            vm: 1024,
+        };
+        let why = full.words(DELETE);
+        r.does(300, |t, now| t.ended(2, &why, now));
         r.is("conversation");
     }
 
