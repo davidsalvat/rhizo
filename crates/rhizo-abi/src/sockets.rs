@@ -325,19 +325,28 @@ pub(crate) fn bind<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
                 if cx.net.net().local_addr(h).map_err(net_err)?.is_some() {
                     return Err(-EINVAL);
                 }
-                // The name counts against the cell's memory, as a file's.
-                let before = cx.held();
-                if !cx.store(NAME_BYTES) {
-                    return Err(-ENOMEM);
-                }
-                let made = bind_name(cx, h, &path);
-                cx.settle(NAME_BYTES, before);
-                made?;
+                bind_path(cx, h, &path)?;
             }
         }
         Ok(0)
     };
     run(cx).unwrap_or_else(|e| e)
+}
+
+/// Gives socket `h` the name `path`, which counts against the cell's memory
+/// as a file's.
+pub(crate) fn bind_path<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: Handle,
+    path: &[u8],
+) -> Result<(), i64> {
+    let before = cx.held();
+    if !cx.store(NAME_BYTES) {
+        return Err(-ENOMEM);
+    }
+    let made = bind_name(cx, h, path);
+    cx.settle(NAME_BYTES, before);
+    made
 }
 
 /// Makes the name `path` and gives it to socket `h`, or neither.
@@ -357,7 +366,15 @@ fn bind_name<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
         path: path.to_vec(),
     };
     cx.net.net().bind(h, &addr).map_err(|e| {
-        let _ = cx.fs.on(|t| t.unasked(|t| t.unlink(None, path, false))); // made above
+        // Made above, unless another process moved it and put another there.
+        cx.fs.on(|t| {
+            let link = t
+                .lstat(None, path)
+                .is_ok_and(|s| s.kind == rhizo_fs::Kind::Link);
+            if !link && t.socket_name(None, path) == Ok(name) {
+                let _ = t.unasked(|t| t.unlink(None, path, false));
+            }
+        });
         net_err(e)
     })
 }
