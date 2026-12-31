@@ -232,10 +232,14 @@ Commands:
       --steps <n>            Most requests to the model for one message, from
                              4 to 200 (30); the last one is for an answer
   chat <id>                  Talk to it again, resuming it if suspended
-  web <the same> [--port <n>]
+  web <the same> [--port <n>] [--lan <address>]
                              The same on a page that only this computer
                              reaches, on 127.0.0.1 (port 7446): it prints
                              a link that works once
+      --lan <address>        Serve it on this address of this computer in a
+                             local network too, with TLS and a password that
+                             it prints: who comes in there reads and writes
+                             in every task, and makes no cell
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
@@ -598,6 +602,8 @@ pub struct Web {
     pub chat: Chat,
     /// On 127.0.0.1.
     pub port: u16,
+    /// The address of a local network it is served on besides.
+    pub lan: Option<std::net::Ipv4Addr>,
 }
 
 /// Options of `run`.
@@ -2000,17 +2006,31 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
 
 fn parse_web(args: &[String]) -> Result<Web, String> {
     let mut args = args.to_vec();
-    let mut port = 7446;
-    if let Some(at) = args.iter().position(|a| a == "--port") {
-        let value = args.get(at + 1).ok_or("--port needs a value")?;
-        port = match value.parse() {
+    let mut taken = |flag: &str| {
+        let Some(at) = args.iter().position(|a| a == flag) else {
+            return Ok(None);
+        };
+        let value = args.get(at + 1).cloned();
+        let value = value.ok_or_else(|| format!("{flag} needs a value"))?;
+        args.drain(at..at + 2);
+        Ok::<_, String>(Some(value))
+    };
+    let port = match taken("--port")? {
+        None => 7446,
+        Some(value) => match value.parse() {
             Ok(port) if port > 0 => port,
             _ => return Err(format!("--port: `{value}` is no port")),
-        };
-        args.drain(at..at + 2);
-    }
+        },
+    };
+    let lan = match taken("--lan")? {
+        None => None,
+        Some(value) => match value.parse() {
+            Ok(address) => Some(address),
+            Err(_) => return Err(format!("--lan: `{value}` is no IPv4 address")),
+        },
+    };
     let chat = parse_chat(&args).map_err(|e| e.replace("rhizo chat", "rhizo web"))?;
-    Ok(Web { chat, port })
+    Ok(Web { chat, port, lan })
 }
 
 /// What `--steps` takes.
@@ -3260,12 +3280,17 @@ mod tests {
 
     #[test]
     fn web_takes_what_chat_takes_and_a_port() {
-        let web = |port| {
+        let at = |port, lan| {
             Command::Web(Web {
                 chat: Chat::Cell(12),
                 port,
+                lan,
             })
         };
+        let web = |port| at(port, None);
+        let lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 5));
+        assert_eq!(command("web --lan 192.168.1.5 12"), at(7446, lan));
+        assert_eq!(command("web 12 --port 80 --lan 192.168.1.5"), at(80, lan));
         assert_eq!(command("web 12"), web(7446));
         assert_eq!(command("web --port 80 12"), web(80));
         assert_eq!(command("web 12 --port 80"), web(80));
@@ -3273,10 +3298,19 @@ mod tests {
             command("web --llm http://h:1 --port 9 --model m"),
             Command::Web(Web {
                 chat: Chat::New { .. },
-                port: 9
+                port: 9,
+                lan: None,
             })
         ));
-        for words in ["web", "web --port 80", "web 12 --port", "web 12 --port 0"] {
+        for words in [
+            "web",
+            "web --port 80",
+            "web 12 --port",
+            "web 12 --port 0",
+            "web 12 --lan",
+            "web 12 --lan all",
+            "web 12 --lan ::1",
+        ] {
             assert!(parse_words(words).is_err(), "{words}");
         }
         assert!(parse_words("web x --port 1 --port 2").is_err());

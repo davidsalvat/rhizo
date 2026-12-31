@@ -209,7 +209,8 @@ impl Door {
     }
 }
 
-fn id(cookie: &Digest) -> String {
+/// What the list has a session as.
+pub fn id(cookie: &Digest) -> String {
     module::hex(&cookie[..8])
 }
 

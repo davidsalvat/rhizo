@@ -183,6 +183,8 @@ export type Said = {
     | "turn"
     | "end";
   text: string;
+  /** The name of who wrote it, if they came in from a local network. */
+  by?: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
   /** Why a message was not sent, or what of a sheet is wrong. */
@@ -209,11 +211,20 @@ export type More = { task: number; n: number; at: number; text: string };
 
 /** A line of `GET /events`: how all stands, first, then each change. */
 export type Event =
-  | { tasks: Task[]; fresh: boolean }
+  | { tasks: Task[]; fresh: boolean; shared?: boolean }
   | { task: Task }
   | { gone: number }
   | { said: Said }
   | { more: More };
+
+/** Somebody inside: one on the server's computer has no name. */
+export type Session = {
+  id: string;
+  you: boolean;
+  name: string | null;
+  address: string | null;
+  since_ms: number;
+};
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
@@ -222,19 +233,28 @@ export class Outside extends Error {}
 export class Refused extends Error {}
 
 export class Server {
+  /** Whether this browser comes from a local network: only that is served over
+   * TLS. The server knows by itself; this is for what the page shows. */
+  readonly guest: boolean;
+
   constructor(
     /** Where it is: the page's own origin. */
     private at: string,
     private storage: Pick<Storage, "getItem" | "setItem">,
-  ) {}
+  ) {
+    this.guest = at.startsWith("https:");
+  }
 
-  /** Uses up the secret of a link. */
-  async enter(secret: string): Promise<void> {
+  /** Uses up the secret of a link, or comes in as `name` with the password. */
+  async enter(secret: string, name?: string): Promise<void> {
     const reply = await fetch(`${this.at}/enter`, {
       method: "POST",
-      body: JSON.stringify({ secret }),
+      body: JSON.stringify({ secret, name }),
     });
     if (reply.status === 403) throw new Outside();
+    if (reply.status === 429)
+      throw new Refused("Too many wrong passwords were tried. Wait a minute, then try again.");
+    if (reply.status === 400) throw new Refused("A name has 1 to 32 characters.");
     if (!reply.ok) throw new Error(`status ${reply.status}`);
     const { token } = (await reply.json()) as { token: string };
     this.storage.setItem("token", token);
@@ -260,6 +280,15 @@ export class Server {
   private async do<Answer>(command: object, path = "/do"): Promise<Answer> {
     const reply = await this.ask(path, { method: "POST", body: JSON.stringify(command) });
     return (await reply.json()) as Answer;
+  }
+
+  /** Who is inside. */
+  async sessions(): Promise<Session[]> {
+    return (await this.do<{ sessions: Session[] }>({ do: "sessions" })).sessions;
+  }
+
+  async endSession(id: string): Promise<void> {
+    await this.do({ do: "end-session", id });
   }
 
   /** Starts a task with its first message, and with `model` if one was

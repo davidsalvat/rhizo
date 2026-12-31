@@ -106,7 +106,7 @@ impl Write for Wire<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::web::lan;
     use std::net::{Ipv4Addr, TcpListener};
@@ -130,7 +130,7 @@ mod tests {
     }
     type Served = (TcpStream, std::thread::JoinHandle<io::Result<String>>);
 
-    fn config() -> Arc<ServerConfig> {
+    pub fn config() -> Arc<ServerConfig> {
         static MADE: std::sync::OnceLock<Arc<ServerConfig>> = std::sync::OnceLock::new();
         let made = MADE.get_or_init(|| {
             let path = std::env::temp_dir().join(format!("rhizo-wire-{}", std::process::id()));
@@ -145,7 +145,7 @@ mod tests {
     }
     static CERTIFICATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
-    fn client(stream: TcpStream) -> impl Read + Write {
+    pub fn client(stream: TcpStream) -> impl Read + Write + use<> {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CERTIFICATE.get().unwrap().clone().into())

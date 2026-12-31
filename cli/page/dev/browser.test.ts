@@ -1387,3 +1387,61 @@ test("a loaded model is unloaded, after a second word if a task uses it", async 
   await models(page).getByText("loaded:").waitFor({ state: "detached" });
   expect(pretend.models!.models[0]!.loaded).toBeNull();
 });
+
+test("one comes in from a network with a name, talks, and administers nothing", async () => {
+  const pretend = new Pretend();
+  pretend.slow = 0;
+  await pretend.play((await recording("conversation")).map((step) => ({ ...step, after: 0 })));
+  const since_ms = Date.now();
+  pretend.sessions = [
+    { id: "own", you: false, name: null, address: null, since_ms },
+    { id: "eve", you: false, name: "Eve", address: "192.168.1.7", since_ms },
+  ];
+  const site = pretend.serve(0, true);
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(4000);
+  try {
+    // A link is of the other side: it is not tried here.
+    await page.goto(`${site.url}#pretend`);
+    const comes = async (name: string, password: string) => {
+      await page.getByLabel("Your name").fill(name);
+      await page.getByLabel("Password").fill(password);
+      await page.getByRole("button", { name: "Come in" }).click();
+    };
+    await comes("Ana", "wrong");
+    await page.getByRole("alert").getByText("That is not the password.").waitFor();
+    pretend.tired = true;
+    await comes("Ana", "pretend");
+    await page.getByRole("alert").getByText("Wait a minute").waitFor();
+    pretend.tired = false;
+    await comes("Ana", "pretend");
+
+    await row(page, "The checkout test").click();
+    await log(page).getByText("Ten of ten pass.").waitFor();
+    for (const name of ["New cell", "Groups"])
+      expect(await page.getByRole("button", { name }).count()).toBe(0);
+    // What the owner wrote and what this one does are told apart.
+    expect(await log(page).getByText("Owner", { exact: true }).count()).toBeGreaterThan(0);
+    await send(page, "Mine");
+    await log(page).getByText("a pretend answer").waitFor();
+    pretend.tell({ said: { task: 1, n: 900, kind: "you", text: "Hers", by: "Eve <b>" } });
+    await log(page).getByRole("paragraph").getByText("Eve <b>", { exact: true }).waitFor();
+    expect(await log(page).getByText("Ana", { exact: true }).count()).toBe(0);
+
+    await page.getByRole("button", { name: "People" }).click();
+    const list = page.getByRole("list", { name: "Sessions" });
+    expect(await list.getByRole("listitem").count()).toBe(3);
+    await list.getByRole("button", { name: "End the session of Eve" }).click();
+    await expect.poll(() => list.getByRole("listitem").count()).toBe(2);
+    // The owner's has no button.
+    expect(await list.getByRole("button").count()).toBe(1);
+    await list.getByRole("button", { name: "Leave" }).click();
+    await page.reload();
+    await page.getByRole("heading", { name: "Come in" }).waitFor();
+    expect(await page.getByLabel("Your name").inputValue()).toBe("Ana");
+  } finally {
+    await context.close();
+    await site.stop(true);
+  }
+});
