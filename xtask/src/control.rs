@@ -2936,6 +2936,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         None => {
             up_with(&["--memory", "1536"])?;
             let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            web::bun_is_asked_for(rhizo, &state, &llm)
+                .map_err(|e| fail(&e, "a page asks before it fetches Bun"))?;
             let said = std::cell::RefCell::default();
             let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
             done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;

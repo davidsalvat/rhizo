@@ -105,6 +105,10 @@ and the page SHALL say so.
 - **WHEN** a turn of an agent with its tools in Bun is stopped, or ideas are tried from it
 - **THEN** its snippets find the variables and files they had before that message, and no cell of a copy that went is listed
 
+#### Scenario: Bun is asked for
+- **WHEN** `rhizo web --tools bun` is started and Bun has not run there yet
+- **THEN** it asks at the terminal, saying what it fetches, how much and the memory it takes, and serves nothing before the answer; with no terminal it refuses and names `--yes`
+
 #### Scenario: No room to go back
 - **WHEN** a message is sent in a VM with no memory for a copy of the task's cell
 - **THEN** it is answered, and until then the page says that the answer cannot be stopped and why

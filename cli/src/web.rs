@@ -15,6 +15,7 @@ use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
+use crate::image::ask;
 use crate::proxy::Until;
 use crate::sheet::unused;
 use crate::state::Dir;
@@ -879,9 +880,6 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     let floor = client.info.floor.as_ref();
     let floor = floor.ok_or("the VM's server does not say which of its ports cells reach")?;
     unreached(floor, Vmm::parse(&client.info.vmm)?, web.port)?;
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
-    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
-
     let board = Arc::new(Board::default());
     let mut work = Work {
         dir: dir.clone(),
@@ -897,13 +895,10 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         args::Chat::New { llm, model, agent } => {
             let server = crate::gate::server(&client, &llm)?;
             if let args::Agent::Bun { size, yes } = agent {
-                // Refused here, where it is read.
-                let asked = |q: &str| {
-                    if yes {
-                        Ok(Some(true))
-                    } else {
-                        tools::unasked(q)
-                    }
+                // Asked before anything is served.
+                let asked = |question: &str| match yes {
+                    true => Ok(Some(true)),
+                    false => ask::at_terminal(question),
                 };
                 tools::template(&mut client, size.memory, asked, screen::say)?;
             }
@@ -917,6 +912,9 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         }
     }
     drop(client);
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
+    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
+
     let work = Arc::new(work);
     if let Some((id, cell)) = joined {
         work.listen(id, move |_, client| {
