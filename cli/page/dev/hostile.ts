@@ -44,6 +44,9 @@ const hostile = await elements();
 // As many lines of each kind, so nothing else may differ.
 if (JSON.stringify(plain) !== JSON.stringify(hostile))
   wrong.push(`other elements: ${hostile.filter((e) => !plain.includes(e)).join("; ")}`);
+// Nor may the two have any of these alike.
+if (await log.locator("a, img, iframe, script, style, [href], [src]").count())
+  wrong.push("an element that loads or leads somewhere");
 const shown = await log.innerText();
 for (const text of JSON.parse(process.argv[3]!) as string[])
   if (!shown.includes(text)) wrong.push(`not shown: ${text}`);

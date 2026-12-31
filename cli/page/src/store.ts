@@ -42,6 +42,8 @@ export class Store {
   /** The last answer of each task that was shown in this browser. */
   private seen: Record<number, number>;
   private keys = 0;
+  /** How many times something was sent. */
+  sent = 0;
   /** Tasks that begin. The server has given them no number yet: here theirs
    * are below `NEW`. */
   private begins = new Map<number, Task>();
@@ -246,6 +248,7 @@ export class Store {
     const open = this.open(this.current);
     const text = open.draft.trim();
     if (!text) return;
+    this.sent++;
     open.draft = "";
     void this.say(this.current, text);
   }
@@ -255,7 +258,15 @@ export class Store {
     const box = this.open(NEW);
     const id = Math.min(NEW, ...this.begins.keys()) - 1;
     const name = text.split("\n")[0]!;
-    this.begins.set(id, { id, name, state: "working", busy_ms: 0, answer: 0, cut: false });
+    this.begins.set(id, {
+      id,
+      name,
+      state: "working",
+      busy_ms: 0,
+      answer: 0,
+      cut: false,
+      bare: false,
+    });
     this.since.set(id, Date.now());
     const first: Mine = { key: again?.key ?? ++this.keys, text };
     const open = this.open(id);
