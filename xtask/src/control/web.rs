@@ -377,6 +377,99 @@ pub(super) fn a_page_has_a_cell_designed(
         .map(drop)
 }
 
+/// Spec `cell-creator`, "Checks are compared, not judged": the sheet for which
+/// `text` has the designer of `task` ask for a program, once others wrote it or
+/// did not, and all that was said until then. `task` is new if it is none.
+fn programmed(page: &mut Page, text: &str, task: Option<&Value>) -> Result<(Value, Vec<Value>)> {
+    let asked = match task {
+        Some(task) => json!({ "do": "say", "task": task, "text": text }),
+        None => json!({ "do": "design", "text": text }),
+    };
+    let reply = page.does(&asked)?;
+    let task = task.unwrap_or(&reply["task"]).clone();
+    // Its turn ends while others write.
+    page.said(1)?;
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, said) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+        let said = body(&said)?["said"].as_array().cloned().unwrap_or_default();
+        let since = said.iter().rposition(|s| s["kind"] == "you").unwrap_or(0);
+        if let Some(line) = said[since..].iter().find(|s| s["kind"] == "sheet") {
+            return Ok((line.clone(), said[since..].to_vec()));
+        }
+        if Instant::now() > end {
+            return Err(format!("no sheet came: {said:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// From a message to a cell whose program others wrote and `rhizo` tested, and
+/// one whose program never passes: its sheet says why, and none was kept.
+pub(super) fn a_page_has_a_program_written(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let text = format!("Greet {}", hostnet::PROGRAMMED);
+    let (line, said) = programmed(&mut page, &text, None)?;
+    let of = |kind: &str| said.iter().find(|s| s["kind"] == kind).map(|s| &s["text"]);
+    let holds = |kind: &str, what: &str| {
+        let text = of(kind).and_then(Value::as_str);
+        text.is_some_and(|t| t.contains(what))
+    };
+    let from = line["sheet"]["files"][0]["from"]
+        .as_str()
+        .unwrap_or_default();
+    if !holds("checks", "hello from a cell")
+        || !holds("program", "it fails")
+        || !line["why"].is_null()
+        || !Path::new(from).starts_with(state.join("programs"))
+    {
+        return Err(format!("not a tested program: {line}, {said:?}"));
+    }
+    let mut asked = json!({ "do": "sheet", "sheet": line["sheet"] });
+    let card = page.does(&asked)?;
+    if !card
+        .to_string()
+        .contains("written by agents, and its checks passed")
+    {
+        return Err(format!("the card does not say whose program it is: {card}"));
+    }
+    // Kept, and used again as it was: the same card.
+    (asked["do"], asked["code"]) = ("keep".into(), card["code"].clone());
+    page.does(&asked)?;
+    let kept = page.does(&json!({ "do": "choices" }))?["kept"].clone();
+    asked = json!({ "do": "sheet", "sheet": kept[0] });
+    let again = page.does(&asked)?;
+    let program = |card: &Value| {
+        card.to_string()
+            .contains("written by agents, and its checks passed")
+    };
+    if kept[0]["name"] != line["sheet"]["name"] || !program(&again) {
+        return Err(format!("not kept as it was: {kept}, {again}"));
+    }
+    (asked["do"], asked["code"]) = ("make".into(), again["code"].clone());
+    let made = page.does(&asked)?["task"].clone();
+
+    let text = format!("Greet {} {}", hostnet::PROGRAMMED, hostnet::HOPELESS);
+    let (never, said) = programmed(&mut page, &text, Some(&line["task"]))?;
+    let why = never["why"].as_str().unwrap_or_default();
+    if !why.contains("none was kept")
+        || never["sheet"]["files"] != json!([])
+        || said.iter().any(|s| s["kind"] == "program")
+    {
+        return Err(format!("not said that none passes: {never}, {said:?}"));
+    }
+    page.does(&json!({ "do": "forget", "name": kept[0]["name"] }))?;
+    let kept = page.does(&json!({ "do": "choices" }))?["kept"].clone();
+    if kept != json!([]) {
+        return Err(format!("still kept: {kept}"));
+    }
+    for task in [&line["task"], &made] {
+        page.does(&json!({ "do": "delete", "task": task }))?;
+    }
+    Ok(())
+}
+
 /// Spec `cell-creator`, "Rules once, then exceptions": within the rules of its
 /// group a designer's cell is made without asking; outside them its owner is
 /// asked, a no is remembered, and "always" shows the rule it changes. The
@@ -412,6 +505,12 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     let line = sheet(&page.said(1)?)?;
     if !made(&line) {
         return Err(format!("asked for one within the rules: {line}"));
+    }
+    // With a program that is written and tested first, within the group.
+    let text = format!("Greet {}", hostnet::PROGRAMMED);
+    let (line, _) = programmed(&mut page, &text, Some(&task))?;
+    if !made(&line) || line["sheet"]["files"] == json!([]) {
+        return Err(format!("not made with its program: {line}"));
     }
     let line = ask(&mut page, "24M")?;
     let outside = &line["outside"];
@@ -451,7 +550,14 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     if !made(&line) {
         return Err(format!("asked again after an always: {line}"));
     }
-    summary_is(&mut page, "paged", "3", "0 once, 1 always, 1 no")?;
+    summary_is(&mut page, "paged", "5", "0 once, 1 always, 1 no")?;
+    let did = page.does(&json!({ "do": "summary", "group": "paged" }))?;
+    if !did
+        .to_string()
+        .contains(r#"["checks","1 passed, 0 failed"]"#)
+    {
+        return Err(format!("not the checks of the group: {did}"));
+    }
     page.does(&json!({ "do": "delete", "task": task }))?;
 
     drop(page);

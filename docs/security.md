@@ -36,7 +36,9 @@ then by a review of modules, their signing and the builder (change
 [Modules, signing and the builder](#modules-signing-and-the-builder-add-cell-modules)),
 then by a review of volumes on the host's disk (changes `add-volumes` and
 `grow-volumes`, section
-[Volumes](#volumes-the-store-the-disk-and-its-host-add-volumes-grow-volumes)).
+[Volumes](#volumes-the-store-the-disk-and-its-host-add-volumes-grow-volumes)),
+and by a review of the cells that agents design (change `add-cell-creator`,
+section [Cells that agents design](#cells-that-agents-design-add-cell-creator)).
 
 The scope we would hand an external auditor (trust boundaries, components
 ranked by risk with their size, open questions and an effort estimate) is
@@ -1691,6 +1693,61 @@ In the `control` step (`xtask/src/control.rs`), on both architectures:
   (`FAIL rhizo-demo: hash mismatch`).
 - `rhizo module build --twice` gives equal trees and leaves no builder.
 - `module load` refuses a file without its signature.
+
+## Cells that agents design (`add-cell-creator`)
+
+A model can propose a cell, write its program and its tests. This is the review of
+what it reaches by that. All of it is on the host, in `cli/src/sheet.rs`,
+`cli/src/sheet/` and `cli/src/web/{maker,tasks,kept}.rs`: the kernel knows a group
+as a cell with children and nothing of sheets, rules or cards.
+
+### Threat model
+
+- **A deceived or hostile agent**: a text it read, or the model itself, wants a cell
+  with more than its owner allowed, the owner's files, or a card that says less than
+  it asks.
+- **A hostile program**, which an agent wrote, wants to pass for tested, or out of
+  its cell.
+- **A mistake in `rhizo`**, which checks every sheet.
+- **Trusted**: the owner, who runs `rhizo`, and whoever enters the page by the link
+  given on this computer. The page's server can command every cell of the VM.
+
+### The boundary
+
+| What | What holds it |
+|---|---|
+| **What an agent can do** | It has one tool, whose call is a line that its cell prints. Its cell has no network but the model gate, no file, no kernel endpoint and no channel. So a call is a proposal: `rhizo` reads it, and only `rhizo` makes cells. A line in an answer that looks like a call is worth the same. |
+| **What a proposal can name** | Text fields only. A program or image is looked up in the list the agent was given, not on the disk, and an answer to it is the same whether a file is there or not. Files and skills it gives are dropped: it cannot ask for a file of the owner's. |
+| **What is approved** | The sheet with its names resolved to digests and what it leaves out filled in, in one form. The card is drawn from that, the agent's words apart as one row, and the answer carries its digest. The cell is made from the same bytes; a file or an image changed since then gives another digest, and no cell. Each approval is in the audit log before the cell is made. |
+| **A group's rules** | A sheet is made without asking only if every line is within them. A file of the owner's never is, nor a model on another computer. A refusal by a rule changes nothing. A network is within a rule if one entry of the rule covers it: in doubt, it is asked. |
+| **A group's totals** | The group is a cell, and its cells are its children: memory, CPU time, CPUs, sockets, number and network are the kernel's to hold, whatever `rhizo` gets wrong. |
+| **Programs agents write** | Tried before the owner has said yes, so only for a cell within the rules of its group, or without one with at most 512 MiB and 2 CPUs. Each check is a new cell with no network and none of the owner's files, ended by the kernel after 30 seconds: at most 16 checks and three tries. `rhizo` compares the exit code and every byte printed; an agent has no word in it. |
+| **Telling them from the owner's files** | One whose checks passed is kept in the state folder under its SHA-256, and is taken for one only at that path and with that digest, read again each time. Any other path, or one byte changed, is a file of the owner's, which is asked. |
+| **Keeping a cell** | What the form had and those programs. Not the cell's memory, what was said, or what the owner's files hold: only where they are. Its cell is approved again as any other. |
+| **Skills** | Known by the digest of all their files, copied into the cell. What one needs is checked against the sheet and gives nothing. Those of others are not taken yet. |
+
+### What is left
+
+- **Passing its checks is no proof that a program is harmless.** Another agent, often
+  the same model, wrote the checks. What holds the program is its cell.
+- **A card is read by a person.** Only differences are shown and a no is kept for a
+  day, but who says yes to all has no other protection than the group's totals.
+- **A yes to a file together with network** lets the file leave. The card says so.
+- **Skills in one cell are not kept from each other**: each can do what the cell can.
+- **Inside a group**, a busy cell can make another wait longer than a cell of another
+  group would; no bound is given for it yet.
+- **Who can write in the state folder** can change rules, kept cells and these
+  programs. It is the user who runs `rhizo`, who can do more than that already.
+
+### Tests
+
+`a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host`,
+`a_program_is_written_for_a_cell_that_runs_it`,
+`a_program_that_was_written_is_not_the_owners`,
+`what_is_kept_has_the_sheet_and_no_data`, `a_designer_has_three_tries` and
+`a_text_stays_in_its_place` (host, the last a property), and the `control` step: a
+designed cell, a group with a card, a written program that passes and one that never
+does.
 
 ## Volumes: the store, the disk and its host (`add-volumes`, `grow-volumes`)
 

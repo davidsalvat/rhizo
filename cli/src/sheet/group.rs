@@ -287,7 +287,7 @@ impl Rules {
             let within = self.skills.contains(&skill);
             add(within, "skill", skill, listed(&self.skills));
         }
-        for file in &s.files {
+        for file in s.files.iter().filter(|f| !f.ours) {
             let asks = format!("a copy of {}", file.from);
             let why = match s.network {
                 Egress::None => "always asked: it is yours",

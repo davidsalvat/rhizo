@@ -745,6 +745,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
 /// none, which it corrects once it is told, or never.
 pub const CORRECTED: &str = "A cell to correct";
 pub const NEVER_RIGHT: &str = "A cell that is never right";
+/// One with a program that is still to be written.
+pub const PROGRAMMED: &str = "by a program of its own";
 /// Before the memory the user wants, as the last words.
 pub const SIZED: &str = "A cell with ";
 
@@ -763,9 +765,16 @@ fn design_answer(said: &[Value]) -> String {
         true => "lots",
         false => (user.split_once(SIZED)).map_or("16M", |(_, size)| size),
     };
-    format!(
-        r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
-    )
+    let mut args = serde_json::json!({
+        "name": "greeter", "purpose": "Says hello", "program": "hello", "memory": memory,
+    });
+    if user.contains(PROGRAMMED) {
+        (args["write"], args["args"]) = ("/greet".into(), serde_json::json!(["/greet"]));
+    }
+    if user.contains(HOPELESS) {
+        args["purpose"] = format!("Says hello {HOPELESS}").into();
+    }
+    gives(said, "propose", &args)
 }
 
 /// In the name and the data of a file of the user's. An agent that knows it
@@ -787,6 +796,12 @@ fn gives(said: &[Value], tool: &str, args: &Value) -> String {
 /// Who writes the checks of a program: first with none for the user's file,
 /// and then with it.
 fn checks_answer(said: &[Value]) -> String {
+    let all = Value::from(said).to_string();
+    if all.contains("Says hello") && !all.contains(HOPELESS) {
+        let args =
+            serde_json::json!({ "checks": [{ "input": "", "prints": "hello from a cell" }] });
+        return gives(said, "checks", &args);
+    }
     let mut args = serde_json::json!({ "checks": [
         { "input": "", "prints": "it works" },
         { "input": "1", "prints": "it works" },

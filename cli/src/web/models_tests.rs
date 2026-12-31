@@ -2,7 +2,6 @@ use super::*;
 use crate::state::Dir;
 use crate::web::{Board, Work};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -39,8 +38,16 @@ fn raw(f: impl Fn(&str, &mut TcpStream) + Send + 'static) -> (Server, Arc<Atomic
 fn program(name: &str, script: &str) -> &'static str {
     let name = format!("rhizo-cards-{name}-{}", std::process::id());
     let file = std::env::temp_dir().join(name);
-    std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // By a process of its own: one that another test starts meanwhile would
+    // hold a file open to write here, which then does not run.
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod 700 \"$0\"",
+        ])
+        .args([file.as_os_str(), script.as_ref()])
+        .status();
+    assert!(made.unwrap().success());
     file.to_string_lossy().into_owned().leak()
 }
 
@@ -94,7 +101,7 @@ fn ollama(path: &str) -> Option<String> {
 /// Spec `web-models`, "Ollama" and "Two that do not fit together".
 #[test]
 fn ollama_tells_what_is_there_and_what_is_loaded() {
-    let one = program("one", "echo '0, NVIDIA, RTX, 16384, 6144'");
+    let one = program("ollama", "echo '0, NVIDIA, RTX, 16384, 6144'");
     let (server, _) = server(ollama);
     let list = models(server, one).list();
     assert_eq!(

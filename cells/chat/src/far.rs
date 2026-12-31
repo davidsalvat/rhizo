@@ -8,6 +8,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long a call may take.
@@ -18,7 +19,7 @@ const DROPPED: usize = 64;
 const CHANNEL: Duration = Duration::from_secs(10);
 const CHANNELS: &str = "/run/rhizo/chan";
 
-/// The channel with the greatest number above the one given, and its number.
+/// The channel with the greatest number but the one given, and its number.
 type Newest = Box<dyn FnMut(u64) -> Option<(u64, UnixDatagram)>>;
 
 pub struct Far {
@@ -42,7 +43,11 @@ impl std::fmt::Debug for Far {
 /// Calls go to the newest channel `tools-K` that the host gave.
 impl Default for Far {
     fn default() -> Self {
-        Self::on(Box::new(given), TIME, CHANNEL)
+        Self::on(
+            Box::new(|last| given(Path::new(CHANNELS), last)),
+            TIME,
+            CHANNEL,
+        )
     }
 }
 
@@ -89,17 +94,19 @@ impl Far {
         if let Some((number, channel)) = (self.newest)(self.number) {
             (self.number, self.channel) = (number, Some(channel));
         }
+        // All of it, a wait for a new channel included, ends by then.
+        let until = Instant::now() + self.times.0 + self.times.1;
         // One that ended is found out here: a copy of this cell reads its
         // source's channels as ended. What was sent is never sent again.
-        if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, self.times.0)) {
+        if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, until)) {
             self.wait_for_channel()?;
-            if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, self.times.0)) {
+            if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, until)) {
                 (self.channel, self.lost) = (None, true);
                 return Err(b"the tools' cell is gone".into());
             }
         }
         self.calls = id;
-        let answer = self.answer(id);
+        let answer = self.answer(id, until);
         if let Err(Gone(why)) = &answer {
             (self.channel, self.lost) = (None, true);
             let why = format!("{why}, and its variables and files are lost");
@@ -137,13 +144,14 @@ impl Far {
         }
     }
 
-    /// The answer to call `id`. The time counts from here, whatever comes.
-    fn answer(&self, id: u64) -> Result<Json, Gone> {
+    /// The answer to call `id`. The time counts from here, whatever comes, and
+    /// ends at `until` at the latest.
+    fn answer(&self, id: u64, until: Instant) -> Result<Json, Gone> {
         let Some(channel) = &self.channel else {
             return Err(Gone("the tools' cell ended".into()));
         };
         let number = id.to_string();
-        let until = Instant::now() + self.times.0;
+        let until = until.min(Instant::now() + self.times.0);
         let mut message = vec![0; MESSAGE + 1];
         let mut dropped = 0;
         while dropped < DROPPED {
@@ -176,32 +184,61 @@ impl Far {
     }
 }
 
-/// Whether `call` went out, which a server that reads nothing holds up for
-/// `time` at most.
-fn sent(channel: &UnixDatagram, call: &[u8], time: Duration) -> bool {
+/// Whether `call` went out, which a server that reads nothing holds up to
+/// `until` at most.
+fn sent(channel: &UnixDatagram, call: &[u8], until: Instant) -> bool {
+    let left = until.saturating_duration_since(Instant::now());
+    let time = left.max(Duration::from_millis(1));
     channel.set_write_timeout(Some(time)).is_ok() && channel.send(call).is_ok()
 }
 
 /// The cell is no use any more, and why.
 struct Gone(String);
 
-/// The newest channel `tools-K` with `K` above `last`. The entries of older
-/// ones go: each counts as a socket of this cell, and so do its copies'. The
-/// newest stays, so that the host gives no channel its number again.
-fn given(last: u64) -> Option<(u64, UnixDatagram)> {
-    let numbers = fs::read_dir(CHANNELS).ok()?.filter_map(|e| {
+/// The newest channel `tools-K`, if `K` is not `last`. The entries of all
+/// others go: each counts as a socket of this cell, and so do its copies'. So
+/// any other that comes is new, a lower number too: the host does not see the
+/// channels of a copy that `rhizo fork` made, and counts from 1 again there.
+fn given(channels: &Path, last: u64) -> Option<(u64, UnixDatagram)> {
+    let numbers = fs::read_dir(channels).ok()?.filter_map(|e| {
         let name = e.ok()?.file_name();
         name.to_str()?.strip_prefix("tools-")?.parse().ok()
     });
     let mut numbers: Vec<u64> = numbers.collect();
     numbers.sort_unstable();
-    let number = numbers.pop().filter(|k| *k > last)?;
-    for old in numbers {
-        let _ = fs::remove_file(format!("{CHANNELS}/tools-{old}"));
+    let number = *numbers.iter().rfind(|k| **k != last)?;
+    for old in numbers.into_iter().filter(|k| *k != number) {
+        let _ = fs::remove_file(channels.join(format!("tools-{old}")));
     }
-    let path = format!("{CHANNELS}/tools-{number}");
+    let path = channels.join(format!("tools-{number}"));
     let end = fs::File::options().read(true).write(true).open(path).ok()?;
     // An end of a channel is a socket that keeps messages apart, which is
     // all that is asked of it here.
     Some((number, OwnedFd::from(end).into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The host sees no channel of a copy that plain `rhizo fork` made, and
+    /// counts from 1 again: any number but the last used is a new channel.
+    #[test]
+    fn a_channel_with_a_lower_number_is_new() {
+        let dir = std::env::temp_dir().join(format!("rhizo-far-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let give = |number: u64| fs::write(dir.join(format!("tools-{number}")), b"").unwrap();
+        let next = |last: u64| given(&dir, last).map(|(number, _)| number);
+        let left = || fs::read_dir(&dir).unwrap().count();
+        give(1);
+        give(3);
+        assert_eq!((next(0), left()), (Some(3), 1), "the older one is removed");
+        assert_eq!(next(3), None);
+        give(1);
+        assert_eq!((next(3), left()), (Some(1), 1));
+        assert_eq!(next(1), None);
+        give(2);
+        assert_eq!((next(1), left()), (Some(2), 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
