@@ -99,7 +99,9 @@ Commands:
       --cpu-max <cpus>       CPU cap of its subtree (1.5)
       --llm <url>            The model endpoint `--egress model` names,
                              opened in the deny floor for this cell and
-                             those below it whose policy names it too
+                             those below it whose policy names it too;
+                             `gate`: the way of an agent of `chat`, `web` or
+                             `run python-agent`, saved and loaded again
       --net-rate <rate>      Network budget through the card, bytes per
                              second each way (256K, 10M; none), shared
                              with its children that have none of their own

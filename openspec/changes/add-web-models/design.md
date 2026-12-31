@@ -61,8 +61,10 @@ The lines are guesses.
   its digest, the server, the model, the limit and what was used. A path itself
   is written nowhere. The port is in `gate.port`, which the background server
   writes, as it is the one that listens. So a limit holds after a
-  restart, and a cell saved and loaded in a later VM finds its model. If another
-  program has the port, the agents from before have none, and `rhizo up` says
+  restart, and a cell saved and loaded in a later VM finds its model, if it is
+  loaded with `--egress model --llm gate`: a file holds no permission, and that
+  gives it the gate's port and no other. If another
+  program has the port, the agents from before have none, and `server.log` says
   so. On another computer a saved agent has no model.
 - **A path ends** when its task is deleted. The gate does not know when a cell
   ends: at 1,024 paths, the one unused for longest goes.

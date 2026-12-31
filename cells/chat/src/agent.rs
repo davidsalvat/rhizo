@@ -35,6 +35,20 @@ const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo c
 /// With skills and no other tool.
 const SKILLED: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Answer from what you know and what was said, briefly.";
 
+/// The designer's (design D8 of `add-cell-creator`), before what there is.
+const DESIGNER: &[u8] = b"You run inside an isolated Rhizo cell and prepare another one for the user. A cell is a small closed computer that runs one program. When the user says what they need, call propose with it: they see what the cell gets and decide, and you make nothing yourself. Leave out what they did not ask for: it is then closed or low (no network, 128M of memory, 1 CPU, 10m of CPU time, ends after 24h). Propose network only if they ask for it. You cannot give it their files: say which one they are to add. Ask a question only if you cannot tell what the cell is for. Answer briefly.\n\nWhat there is:\n";
+
+/// The one tool of the designer: a line for `rhizo`, which answers with one.
+/// What it proposes grants nothing.
+const PROPOSE: Tool = Tool {
+    name: "propose",
+    params: &[],
+    told: r#"{"type": "function", "function": {"name": "propose", "description": "Propose the cell to the user. Give a program or an image, not both, and only from the list you were given.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "One word for it."}, "purpose": {"type": "string", "description": "What it is for, in one sentence."}, "program": {"type": "string", "description": "A program of the list, such as python."}, "image": {"type": "string", "description": "An image of the list."}, "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments of the program, for python such as -c and then the code."}, "memory": {"type": "string", "description": "Such as 256M."}, "cpus": {"type": "string", "description": "Such as 0.5 or 2."}, "cpu-time": {"type": "string", "description": "Such as 10m."}, "network": {"type": "string", "description": "none, full, or an address such as tcp:1.2.3.4:443."}, "ends": {"type": "string", "description": "After how long it is ended, such as 24h."}}, "required": ["name", "purpose"]}}}"#,
+};
+/// What the line of a proposal starts with, and the most bytes of one.
+const PROPOSED: &[u8] = b"\x1epropose ";
+const PROPOSAL: usize = 16 << 10;
+
 /// The tools' cell behind the channel of this number is of no use any more:
 /// `rhizo` ends it and gives another.
 const LOST: &str = "\x1etools lost ";
@@ -48,8 +62,8 @@ pub fn run(
     offered: &[Tool],
     far: Option<Far>,
     skills: Skills,
-    mut input: impl BufRead,
-    mut out: impl Write,
+    input: impl BufRead,
+    out: impl Write,
 ) -> io::Result<()> {
     let mut system = match (offered, skills.is_empty()) {
         ([], true) => BARE,
@@ -63,36 +77,30 @@ pub fn run(
     if !skills.is_empty() {
         offered.push(READ_SKILL);
     }
-    let mut agent = Agent {
+    let agent = Agent {
         model,
         offered,
         tools: Tools::with(skills, far),
         talk: Talk::new(name, &system),
     };
-    out.write_all(b"\x1eready\n")?;
-    let mut line = Vec::new();
-    while input.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        let started = Instant::now();
-        agent.model.waited = Default::default();
-        let text = strip(&line);
-        if !text.is_empty()
-            && let Err(why) = agent.turn(text, &mut out)?
-        {
-            let (Failure::Lost(why) | Failure::Bad(why)) = why;
-            let words = one_line(&why);
-            let words = &words[..words.len().min(SHOWN)];
-            show(&mut out, &[b"[agent] the model failed: ", words])?;
-            agent.talk.forget_turn();
-        }
-        writeln!(
-            out,
-            "\x1eturn model_ns={} agent_ns={}",
-            agent.model.waited.as_nanos(),
-            started.elapsed().as_nanos()
-        )?;
-        line.clear();
-    }
-    Ok(())
+    agent.serve(input, out)
+}
+
+/// As [`run`], an agent that only proposes cells, made of what `there` is.
+pub fn design(
+    model: Model,
+    name: &[u8],
+    there: &[u8],
+    input: impl BufRead,
+    out: impl Write,
+) -> io::Result<()> {
+    let agent = Agent {
+        model,
+        offered: vec![PROPOSE],
+        tools: Tools::default(),
+        talk: Talk::new(name, &[DESIGNER, there].concat()),
+    };
+    agent.serve(input, out)
 }
 
 /// The request with every message so far, written once: what follows the
@@ -204,16 +212,54 @@ struct Agent {
 }
 
 impl Agent {
+    /// Answers each line of `input` until its end.
+    fn serve(mut self, mut input: impl BufRead, mut out: impl Write) -> io::Result<()> {
+        out.write_all(b"\x1eready\n")?;
+        let mut line = Vec::new();
+        while input.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let started = Instant::now();
+            self.model.waited = Default::default();
+            let text = strip(&line);
+            if !text.is_empty()
+                && let Err(why) = self.turn(text, &mut input, &mut out)?
+            {
+                let (Failure::Lost(why) | Failure::Bad(why)) = why;
+                let words = one_line(&why);
+                let words = &words[..words.len().min(SHOWN)];
+                show(&mut out, &[b"[agent] the model failed: ", words])?;
+                self.talk.forget_turn();
+            }
+            writeln!(
+                out,
+                "\x1eturn model_ns={} agent_ns={}",
+                self.model.waited.as_nanos(),
+                started.elapsed().as_nanos()
+            )?;
+            line.clear();
+        }
+        Ok(())
+    }
+
     /// One message of the user: requests and tool calls until the model
     /// answers in text.
-    fn turn(&mut self, text: &[u8], out: &mut impl Write) -> io::Result<Result<(), Failure>> {
-        let done = self.steps(text, out);
+    fn turn(
+        &mut self,
+        text: &[u8],
+        input: &mut impl BufRead,
+        out: &mut impl Write,
+    ) -> io::Result<Result<(), Failure>> {
+        let done = self.steps(text, input, out);
         // Thinking goes back to the model only until it has answered.
         self.talk.forget_thoughts();
         done
     }
 
-    fn steps(&mut self, text: &[u8], out: &mut impl Write) -> io::Result<Result<(), Failure>> {
+    fn steps(
+        &mut self,
+        text: &[u8],
+        input: &mut impl BufRead,
+        out: &mut impl Write,
+    ) -> io::Result<Result<(), Failure>> {
         let said = self.talk.add(true, |m| {
             m.extend(b"{\"role\": \"user\", \"content\": ");
             json::write_text(m, text);
@@ -234,7 +280,7 @@ impl Agent {
                 return Ok(Ok(()));
             }
             for call in &message.calls {
-                if let Err(why) = self.call(call, out)? {
+                if let Err(why) = self.call(call, input, out)? {
                     return Ok(Err(why));
                 }
             }
@@ -344,7 +390,12 @@ impl Agent {
     }
 
     /// Runs one tool call, shows it and adds its result.
-    fn call(&mut self, call: &Json, out: &mut impl Write) -> io::Result<Result<(), Failure>> {
+    fn call(
+        &mut self,
+        call: &Json,
+        input: &mut impl BufRead,
+        out: &mut impl Write,
+    ) -> io::Result<Result<(), Failure>> {
         let function = call.get("function").unwrap_or(&Json::Null);
         let name = function.get("name").and_then(Json::text).unwrap_or(b"");
         let args = match function.get("arguments") {
@@ -359,6 +410,8 @@ impl Agent {
         };
         // What was written of the call holds its arguments, so they are
         // within the writer's bound.
+        let designs = self.offered.iter().any(|t| t.name == PROPOSE.name);
+        let proposal = designs && name == PROPOSE.name.as_bytes();
         let result = match (
             &args,
             self.offered.iter().find(|t| t.name.as_bytes() == name),
@@ -370,9 +423,14 @@ impl Agent {
                 let inside = &quoted[1..quoted.len() - 1];
                 [b"error: no tool named '", inside, b"'"].concat()
             }
+            (Some(args), Some(_)) if proposal => propose(args, input, out)?,
             (Some(args), Some(tool)) => self.tools.run(tool, args),
         };
         let args = args.unwrap_or_default();
+        // `rhizo` shows what it read in a proposal.
+        if proposal {
+            return Ok(self.answer_call(call, &result));
+        }
         show(out, &[b"  [tool] ", name])?;
         for (name, value) in &args {
             if args.len() > 1 {
@@ -385,16 +443,21 @@ impl Agent {
         if let Some(channel) = self.tools.take_lost() {
             writeln!(out, "{LOST}{channel}")?;
         }
-        Ok(self.talk.add(false, |m| {
+        Ok(self.answer_call(call, &result))
+    }
+
+    /// Adds the `result` of `call` to the conversation.
+    fn answer_call(&mut self, call: &Json, result: &[u8]) -> Result<(), Failure> {
+        self.talk.add(false, |m| {
             m.extend(b"{\"role\": \"tool\", \"tool_call_id\": ");
             match call.get("id") {
                 Some(id) => id.write(m),
                 None => m.extend(b"\"call\""),
             }
             m.extend(b", \"content\": ");
-            json::write_text(m, &result);
+            json::write_text(m, result);
             m.push(b'}');
-        }))
+        })
     }
 }
 
@@ -629,6 +692,25 @@ fn text_call(text: &[u8], offered: &[Tool]) -> Option<Json> {
         }
     }
     None
+}
+
+/// Writes the proposal with the members `args`, and reads what `rhizo` says of it.
+fn propose(
+    args: &[(Vec<u8>, Json)],
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> io::Result<Vec<u8>> {
+    let mut line = PROPOSED.to_vec();
+    Json::Object(args.to_vec()).write(&mut line);
+    if line.len() > PROPOSAL {
+        return Ok(b"error: it is too long: propose less".into());
+    }
+    line.push(b'\n');
+    out.write_all(&line)?;
+    let mut said = Vec::new();
+    // At the end of the input nobody is there to answer.
+    input.read_until(b'\n', &mut said)?;
+    Ok(strip(&said).to_vec())
 }
 
 /// Writes `parts` as one line, without any [`MARK`]. All but the agent's

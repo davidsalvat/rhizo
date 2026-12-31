@@ -220,12 +220,20 @@ one falls back to when the model does not manage.
 ## D8. The designer
 
 The agent of `rhizo chat` with one tool, `propose(sheet)`. No other tool, no files,
-no network but its model. It gets the list of programs, models and skills by name.
-It never gives a digest or an address: `rhizo` resolves names.
+no network but its model. It gets the list of programs and images by name, and
+later of models and skills: both are for a cell with a model (`[model]`), which a
+sheet does not have yet. It never gives a digest: `rhizo` resolves names.
 
-`rhizo` answers with what is wrong, in words. After three tries the form opens with
-what there is. A line that looks like a proposal in an answer is worth the same as
-one: it is a proposal, and grants nothing.
+The tool is a line that its cell prints, `\x1epropose` and the sheet in JSON, and
+the line that `rhizo` writes back. `rhizo` looks up a name of its only in the lists
+it gave, and leaves out files and skills: what it answers must not tell a cell what
+there is on the computer.
+
+`rhizo` answers with what is wrong, in words. A sheet with nothing wrong, or the
+third that is wrong with why, is shown in the conversation with a button that opens
+the form filled in with it, and the next is looked at after the next message. A
+line that looks like a proposal in an answer is worth the same as one: it is a
+proposal, and grants nothing.
 
 Whether a 7B model fills in eight fields well is to try, on the owner's computer:
 20 requests, how many sheets are right the first time, and after correcting. Under
