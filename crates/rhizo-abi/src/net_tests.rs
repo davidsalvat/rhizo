@@ -529,7 +529,11 @@ fn a_change_is_an_edge_of_what_else_is_ready_too() {
         u32::from_le_bytes(w.peek(OUT, 4).try_into().unwrap())
     });
     told.sort_unstable();
-    assert_eq!(told, [EPOLLIN, 0x10], "the counter, and EPOLLHUP of the pipe");
+    assert_eq!(
+        told,
+        [EPOLLIN, 0x10],
+        "the counter, and EPOLLHUP of the pipe"
+    );
     assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0);
 }
 

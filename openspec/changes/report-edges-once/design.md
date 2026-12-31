@@ -57,7 +57,17 @@ Beside the tables, in what each copy of a cell has for itself (`Fs`), and in no 
 
 ## D3. Cost
 
-To be measured: `fork_touch`, the counts of `cargo xtask bench --icount-only`, and the size of a cell's record.
+Counted on x86_64, `microvm` emulated with `-icount`, against the commit this starts from:
+
+| Instructions | Before | After |
+|---|---|---|
+| `cell.fork_touch` | 7,804,265 | 7,804,265 |
+| `cell.fork` | 3,029 | 3,029 |
+| `volume.poll` | 2,518 | 2,518 |
+
+A cell's record has no byte more. A wait on edges copies no tables, in a fork either (`a_fork_has_edges_of_its_own`).
+
+Idle cells of Bun 1.5.0 as in "Measured", with the final code, their CPU time in about 4 s: 0.005 s with one long timer, 0.10 s in a loop of 50 ms sleeps and 0.012 s with an idle thread besides.
 
 ## D4. The processes of a crew
 
