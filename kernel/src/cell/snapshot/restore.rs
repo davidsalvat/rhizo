@@ -164,11 +164,17 @@ impl Host {
         // no reason to refuse it.
         let limited = back && self.held_aside.iter().any(|h| h.0 == origin);
         let left = limited.then(|| self.aside(origin) * FRAME_SIZE);
+        // The note of its files counts against its limit until it is read
+        // below: what the limit has less for it is no reason to refuse.
+        let note = match self.suspended.last() {
+            Some(s) if limited => s.note().next_multiple_of(FRAME_SIZE),
+            _ => 0,
+        };
         // All that is decoded below, asked for before any of it is (design D1
         // of `resume-files-once`); what is not taken goes back as this
         // returns. The files of a cell a save reads are in the save's.
         let room = snapshot.restore_room_beside(&self.lent);
-        let Some(_aside) = hold_own(room, left) else {
+        let Some(_aside) = hold_sparing(room, left, SPARE + note) else {
             return Err(snapshot);
         };
         // A profile this CPU cannot keep makes nothing (design D5 of
@@ -185,7 +191,7 @@ impl Host {
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
-            let aside = (self.aside(origin) * FRAME_SIZE).saturating_sub(room);
+            let aside = (self.aside(origin) * FRAME_SIZE + note).saturating_sub(room);
             if bytes > aside && !cells_may_take(bytes - aside) {
                 return Err(snapshot);
             }
@@ -268,7 +274,8 @@ impl Host {
                 "another's record"
             );
             if let Some(s) = held {
-                (heap, queues, uncounted) = (s.heap, s.queues, s.uncounted);
+                heap = s.heap.saturating_sub(s.note());
+                (queues, uncounted) = (s.queues, s.uncounted);
             }
         }
         // Restored once and dropped: the frames it alone holds come back

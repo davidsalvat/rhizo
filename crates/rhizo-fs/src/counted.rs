@@ -130,6 +130,10 @@ impl Tables {
         self.used * BLOCK as u64 + (self.used + self.holes) * SLOT_COST
     }
 
+    fn held_blocks(&self) -> u64 {
+        self.used + self.apart
+    }
+
     /// [`charged`](Self::charged) and the blocks and holes others count.
     pub fn holds(&self) -> u64 {
         match self.views {
@@ -178,9 +182,10 @@ impl Fs {
         all - blocks - volumes.sum::<u64>()
     }
 
-    /// What the cell has not counted, for its files once decoded; `None` if
-    /// it counts all it has.
-    pub fn uncounted_data(&self) -> Option<Box<Uncounted>> {
+    /// The blocks [`uncounted_data`](Self::uncounted_data) notes at most;
+    /// `None` if the cell counts all it has, and there is nothing to note.
+    #[inline]
+    pub fn blocks_to_note(&self) -> Option<u64> {
         let t = &self.tables;
         let (blocks, holes) = match self.counts() {
             true => (t.apart, t.gaps),
@@ -190,9 +195,21 @@ impl Fs {
         if blocks + holes == 0 && t.views.is_none() {
             return None;
         }
-        let (mut blocks, mut n) = (Vec::new(), 0);
+        Some(t.held_blocks() + t.owned_volumes(Tables::held_blocks))
+    }
+
+    /// What the cell has not counted of `most` blocks, for its files once
+    /// decoded. Takes [`Uncounted::room`] once: a volume others wrote to since
+    /// they were looked at may have more, which are not noted.
+    pub fn uncounted_data(&self, most: u64) -> Box<Uncounted> {
+        let t = &self.tables;
+        let holes = t.gaps + if self.counts() { 0 } else { t.holes };
+        let (mut blocks, mut n) = (Vec::with_capacity(most.div_ceil(64) as usize), 0);
         t.encoded_files(&mut |file, account| {
             for block in file.blocks.iter().flatten() {
+                if n as u64 == most {
+                    return;
+                }
                 if n % 64 == 0 {
                     blocks.push(0);
                 }
@@ -201,7 +218,7 @@ impl Fs {
                 n += 1;
             }
         });
-        Some(Box::new(Uncounted { blocks, holes }))
+        Box::new(Uncounted { blocks, holes })
     }
 
     /// Files just decoded do not count what `uncounted` says, as before they
@@ -248,4 +265,16 @@ pub struct Uncounted {
     /// A bit for each block, in the order of the encoding.
     blocks: Vec<u64>,
     holes: u64,
+}
+
+impl Uncounted {
+    /// The bytes a note of `most` blocks takes.
+    pub fn room(most: u64) -> u64 {
+        most.div_ceil(64) * 8 + size_of::<Self>() as u64
+    }
+
+    /// The bytes this one takes.
+    pub fn bytes(&self) -> u64 {
+        Self::room(self.blocks.capacity() as u64 * 64)
+    }
 }

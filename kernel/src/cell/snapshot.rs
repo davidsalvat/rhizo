@@ -84,6 +84,10 @@ impl Host {
         if accel::any_session() && handles > 0 {
             bytes += accel::sessions_room(id);
         }
+        let to_note = live.fs.blocks_to_note();
+        if let Some(most) = to_note {
+            bytes += rhizo_fs::Uncounted::room(most);
+        }
         // What its memory limit leaves is its own (design D4 of
         // `add-cell-hierarchy`): its snapshot stays charged to it. All set
         // aside at once, until it is written (design D1 of
@@ -137,7 +141,7 @@ impl Host {
             }
         }
         let (files, sockets) = export_sockets(&live.fs, id);
-        let uncounted = live.fs.uncounted_data();
+        let uncounted = to_note.map(|most| live.fs.uncounted_data(most));
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -193,11 +197,14 @@ impl Host {
         let queues = live.frames.queues();
         let heap =
             (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes() + live.fs.lent());
+        // Its note is counted below, once what is held for it is let go of.
+        let noted = heap + uncounted.as_ref().map_or(0, |u| u.bytes());
+        let note = noted.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
         // At most this many tables; of its pages, only a family tells.
         let most = 1 + 3 * snapshot.pages() as u64;
         let first = match mapped.is_some() {
-            true => (used, most.min(used)),
-            false => (heap.div_ceil(FRAME_SIZE), most),
+            true => (used + note, most.min(used)),
+            false => (noted.div_ceil(FRAME_SIZE), most),
         };
         self.suspended.push(Suspended {
             id,
@@ -231,6 +238,11 @@ impl Host {
         drop(files);
         self.end(live, Ending::Suspended);
         drop(aside);
+        if noted > heap
+            && let Some(at) = self.suspended.iter().position(|s| s.id == id)
+        {
+            self.recount(at, noted); // past its limit too: it is there
+        }
         Some(snapshot)
     }
 }
