@@ -393,6 +393,8 @@ struct Work {
     board: Arc<Board>,
     /// The models and the agent of a new task, if the page can start one.
     agent: Option<(Models, args::Agent)>,
+    /// The most model requests of its messages, if not the agent's own.
+    steps: Option<u32>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
     /// Held while cells that are over end: who needs their room waits for it.
@@ -587,7 +589,7 @@ impl Work {
             let started = work.in_room(needs, || match &there {
                 Some(there) => (session.giver((llm, model), Role::Design, there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
-                None => session.start(llm, model, *agent, screen::say),
+                None => session.start(llm, model, (*agent, work.steps), screen::say),
             });
             drop(one);
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
@@ -916,6 +918,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         dir: dir.clone(),
         board: Arc::clone(&board),
         agent: None,
+        steps: None,
         starting: Mutex::default(),
         sweeping: Mutex::default(),
         confirm: confirm::Confirm::default(),
@@ -923,7 +926,12 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     };
     let mut joined = None;
     match web.chat {
-        args::Chat::New { llm, model, agent } => {
+        args::Chat::New {
+            llm,
+            model,
+            agent,
+            steps,
+        } => {
             let server = crate::gate::server(&client, &llm)?;
             if let args::Agent::Bun { size, yes } = agent {
                 // Asked before anything is served.
@@ -933,6 +941,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
                 };
                 tools::template(&mut client, size.memory, asked, screen::say)?;
             }
+            work.steps = steps;
             work.agent = Some((Models::new(server, llm, model), agent));
             board.with(|t| t.fresh = true);
         }
