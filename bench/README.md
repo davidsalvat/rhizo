@@ -107,6 +107,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.file_write_read_us/rhizo/<vmm>` | timing | The `filer` cell creating a file, writing 1 MiB in 64 KiB writes and reading it back, spawn to exit |
 | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
 | `cell.copy_rewrites_files_insns/rhizo/<vmm>-icount` | count | A copy of a cell, both with a memory limit, made, writing again the 4 MiB file it shares with its source, and ended (`count-inherited-memory` 3.1); no baseline yet, so not gated |
+| `cell.fork_live_insns/rhizo/<vmm>-icount` | count | A copy of a cell that runs on, holds 1 MiB and has no memory limit; the other forks here copy a template; no baseline yet, so not gated |
 | `cell.make_file_insns/rhizo/<vmm>-icount` | count | Making a file (`open` with `O_CREAT`) in the files of a cell that holds 3,000 in 60 directories, the mean of 16: what it takes may not grow with them |
 | `cell.thread_end_insns/rhizo/<vmm>-icount` | count | A thread made, run and ended in a copy of a template whose zero pages are marked, on glibc's default stack of 8 MiB, which it gives up as it ends (`MADV_DONTNEED`); the mean of 8 (change `mark-zero-pages`); no baseline yet, so not gated |
 | `cell.pipe_rtt_ns/rhizo/<vmm>` | timing | The `piper` cell writing one byte into a pipe and reading it back (two system calls), per round trip over 2000 |
@@ -884,7 +885,8 @@ gh workflow run pairs.yml -f base=<commit> -f head=<commit>
 
 runs the whole benchmark of two commits in turns, three rounds on each of
 four machines, then the cells' figures of both on `microvm` with every
-function on a line of 64 bytes: about two hours. Compare within a round, then
+function on a line of 64 bytes: about two hours. Both kernels are built first,
+plain and with cells, and a job ends there if one does not build. Compare within a round, then
 across the machines: the artifacts are `pairs-N`.
 
 Where the linker puts the functions moves `cell.run_us`, `cell.run_kpti_us`,
@@ -900,6 +902,10 @@ aligned functions read 0.4 % apart there and 0.8 % on a 7763 (run
   side by side, so the pair as built is never left out. Seen on two classes,
   both EPYC; on a Xeon 6973P-C `cell.switch_untagged_ns` still read 4 % apart
   with aligned functions, and 2.5 % the other way as built (run 52553454344).
+
+A figure of `laptop` can move by the host's backing of a new 2 MiB when the
+kernel's image changes size. Count first uses of memory before looking for
+another cause.
 
 "Place" excuses no loss without the aligned pair of that very change. When the
 gate on main is red on one of the four, the aligned pair of the merges in its

@@ -1083,6 +1083,21 @@ that moves under one with a CPU cap has room for that cap too.
 Some changes still have the scheduler learn the whole tree; 3.2c4 and 3.2c5
 take them away.
 
+**The sets by what changes (3.2c5).** A cell that comes to a domain with an
+exclusive CPU set, or leaves it, enters or leaves the table of sets alone,
+with the room taken before; to leave takes none. When the root that has the
+set ends, the set goes with it: its CPUs are shared again, and those left of
+its domain wait in the shared queues. Only the host's change of a set looks at
+that domain's cells. Nor do sets alone need the shares: they are learnt when a
+weight, a cap or a child first needs them, as without sets.
+
+The walk that promotes cells tells each one as it moves it: the top first,
+which brings its domain and the room for all that come to it, then those
+below. From the end that promotes them until then they are nobody's children
+to the scheduler, and stand still. Beside those kept under an ancestor, its
+other children get their shares once the last one is in place. Without memory
+for a domain the scheduler learns the whole tree at the walk's end, as before.
+
 **Below another parent, on use (3.2c3).** There the shares of a whole subtree
 change at once. The parent notes the change's number; a cell whose number is
 older finds its share again when it is charged, queued or picked. The number

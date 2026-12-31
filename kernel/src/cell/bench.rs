@@ -425,7 +425,8 @@ fn benchmarks(console: &mut impl Console) {
     let copy = copy_rewrites_files();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-copy rewrites_files_ns={copy}"
+        "rhizo-copy rewrites_files_ns={copy} fork_live_ns={}",
+        fork_live()
     );
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),

@@ -1,10 +1,22 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
-import { Formatted } from "./formatted.tsx";
+import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
 import type { Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
-import { type Answer, blocks, type Step, type Thought, time, type Written } from "./talk.ts";
+import {
+  type Answer,
+  blocks,
+  failed,
+  type Notice,
+  type Step,
+  type Review,
+  type Thought,
+  time,
+  type Work,
+  type Written,
+} from "./talk.ts";
 
 /** What a task is doing: a ring while it works, a dot when it has news. */
 export function Mark({ is }: { is: "working" | "news" | "" }) {
@@ -74,50 +86,177 @@ function Folded({ children }: { children: ReactNode }) {
   );
 }
 
-/** What the agent did, folded in one line. */
-function Steps({ steps }: { steps: Step[] }) {
+/** All of its text is seen without moving it sideways. */
+const PRE = "font-mono text-[13px]/[1.5] font-normal wrap-anywhere whitespace-pre-wrap";
+
+/** What a tool does, while it does and after: any other has its own name. */
+const TOOLS = new Map([
+  ["run_js", ["Running JavaScript", "JavaScript"]],
+  ["run_python", ["Running Python", "Python"]],
+  ["read_file", ["Reading a file", "Read a file"]],
+  ["write_file", ["Writing a file", "Wrote a file"]],
+  ["list_dir", ["Looking in a directory", "Looked in a directory"]],
+]);
+
+/** One thing it did: what it was given, and what came of it. */
+function Did({ step }: { step: Step }) {
+  const fails = failed(step);
   return (
-    <details className="group text-sm text-muted">
-      <Folded>{`${steps.length} ${steps.length === 1 ? "step" : "steps"}`}</Folded>
-      {steps.map((step, i) => (
-        // They are only added to.
-        <pre
-          key={i}
-          className="my-1 max-h-80 overflow-auto rounded bg-panel px-3 py-2 font-mono text-[13px]/[1.5] text-text"
-        >
-          {[step.tool, ...step.args.map((l) => `  ${l}`), ...step.result].join("\n")}
+    <li>
+      <p className="mb-1 wrap-anywhere">
+        {TOOLS.get(step.tool)?.[1] ?? step.tool}
+        {fails && <span className="font-semibold text-danger"> · failed</span>}
+      </p>
+      {step.args.length > 0 && (
+        <pre className={`${PRE} rounded-md bg-panel px-3 py-2 text-text`}>
+          {step.args.join("\n")}
         </pre>
-      ))}
+      )}
+      {step.result.length > 0 && (
+        <div className={`mt-1 border-l-2 pl-2 ${fails ? "border-danger" : "border-accent"}`}>
+          <p className="px-1">{fails ? "Error" : "Result"}</p>
+          <pre className={`${PRE} px-1 py-0.5 ${fails ? "text-danger" : "text-text"}`}>
+            {step.result.join("\n").trimEnd() || "(empty)"}
+          </pre>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function Thinks({ of }: { of: Thought }) {
+  const { thought, from, to } = of;
+  const took = from !== undefined && to !== undefined ? time((to - from) * 1e6) : "";
+  return (
+    <li>
+      <p>{["Thought", took].filter(Boolean).join(" for ")}</p>
+      <Thoughts text={thought.join("\n")} />
+    </li>
+  );
+}
+
+function Reviews({ of }: { of: Review }) {
+  return (
+    <li>
+      <p>Review of its own work</p>
+      <p className="mb-1">
+        The agent asked the model to doubt what it had done so far. It may be wrong too.
+      </p>
+      <Thoughts text={of.review.join("\n")} />
+    </li>
+  );
+}
+
+/** What the agent thought and did before it said something, folded in one
+ * line. `busy` is how long it has worked, while it is at this; `end` that of
+ * an answer with no other such line. */
+function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said }) {
+  const [open, setOpen] = useState(false);
+  const { work } = of;
+  const steps = work.filter((w) => "tool" in w);
+  const fails = steps.filter(failed).length;
+  const last = work.at(-1);
+  const now =
+    last && "tool" in last && !last.result.length
+      ? (TOOLS.get(last.tool)?.[0] ?? `Using ${last.tool}`)
+      : last && "review" in last
+        ? "Reviewing its work"
+        : "Thinking";
+  const only = work.length === 1 && last && "thought" in last ? last : undefined;
+  const thought = only?.to !== undefined && only.from !== undefined ? only.to - only.from : 0;
+  const says = [
+    busy ? (
+      <>
+        {now} <Seconds of={busy} />
+      </>
+    ) : end ? (
+      `Worked ${time(end.total_ns ?? 0)}`
+    ) : (
+      !steps.length &&
+      (last && "review" in last
+        ? "Reviewed its work"
+        : thought
+          ? `Thought for ${time(thought * 1e6)}`
+          : "Thought")
+    ),
+    steps.length > 0 && `${steps.length} ${steps.length === 1 ? "step" : "steps"}`,
+    fails > 0 && <span className="text-danger">{fails} failed</span>,
+  ].filter(Boolean);
+  return (
+    <details
+      className="group text-sm text-muted"
+      onToggle={(e) => {
+        const { open, firstElementChild: line } = e.currentTarget;
+        flushSync(() => setOpen(open));
+        // Many steps would push it out of what is seen.
+        line!.scrollIntoView({ block: "nearest" });
+      }}
+    >
+      <Folded>
+        <span className="min-w-0 wrap-anywhere">
+          {says.map((part, i) => (
+            <Fragment key={i}>
+              {i > 0 && " · "}
+              {part}
+            </Fragment>
+          ))}
+        </span>
+      </Folded>
+      {open && (
+        <div className="mt-1 mb-2 border-l-2 border-line pl-3">
+          {work.some((w) => "thought" in w) && (
+            <p className="mb-2">
+              A thought is what the model wrote before answering. It may be wrong, and it is not the
+              answer.
+            </p>
+          )}
+          <ol className="space-y-3">
+            {work.map((w, i) =>
+              // They are only added to.
+              "tool" in w ? (
+                <Did key={i} step={w} />
+              ) : "review" in w ? (
+                <Reviews key={i} of={w} />
+              ) : (
+                <Thinks key={i} of={w} />
+              ),
+            )}
+          </ol>
+          {end && <Times end={end} />}
+        </div>
+      )}
     </details>
   );
 }
 
-/** What the model wrote before it answered: as it was written, and only for
- * who opens it. `now` is how long it has worked, while it thinks. */
-function Thinking({ of, now }: { of: Thought; now?: () => number }) {
-  const [open, setOpen] = useState(false);
-  const { from, to } = of;
-  const took = from !== undefined && to !== undefined ? time((to - from) * 1e6) : "";
+/** What the agent says of an answer that is not whole. */
+function Noticed({ of, again }: { of: Notice; again?: () => void }) {
+  const { notice, raw, failed } = of;
   return (
-    <details className="group text-sm text-muted" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <Folded>
-        {now ? (
-          <>
-            Thinking <Seconds of={() => now() - (from ?? 0)} />
-          </>
-        ) : (
-          ["Thought", took].filter(Boolean).join(" for ")
+    <div
+      className="flex items-baseline gap-2.5 rounded-lg border border-line px-3.5 py-2 text-sm"
+      role="note"
+    >
+      <span className="font-semibold text-danger" aria-hidden="true">
+        !
+      </span>
+      <div className="min-w-0 flex-1 wrap-anywhere">
+        <p>
+          {notice.charAt(0).toUpperCase() + notice.slice(1).replace(/\.$/, "")}.{" "}
+          {failed && again && (
+            <button className="cursor-pointer underline" onClick={again}>
+              Send again
+            </button>
+          )}
+        </p>
+        {raw && (
+          <details className="group text-muted">
+            <Folded>What it said</Folded>
+            <pre className={PRE}>{raw}</pre>
+          </details>
         )}
-      </Folded>
-      {open && (
-        <div className="mt-1 mb-2 border-l-2 border-line pl-3">
-          <p className="mb-1.5">
-            What the model wrote before answering. It may be wrong, and it is not the answer.
-          </p>
-          <p className="wrap-anywhere whitespace-pre-wrap">{of.thought.join("\n")}</p>
-        </div>
-      )}
-    </details>
+      </div>
+    </div>
   );
 }
 
@@ -276,15 +415,22 @@ function Answers({ of, store }: { of: Said; store: Store }) {
   );
 }
 
-/** How long an answer took, and what of it was the model's. */
-function Worked({ end }: { end: Said }) {
+/** What of the time of an answer was the model's. */
+function Times({ end }: { end: Said }) {
   const { total_ns: total = 0, model_ns: model = 0 } = end;
   return (
+    <p className="mt-1 tabular-nums">
+      model {time(model)} · rhizo {time(Math.max(0, total - model))}
+    </p>
+  );
+}
+
+/** How long an answer took. */
+function Worked({ end }: { end: Said }) {
+  return (
     <details className="group text-sm text-muted">
-      <Folded>Worked {time(total)}</Folded>
-      <p className="tabular-nums">
-        model {time(model)} · rhizo {time(Math.max(0, total - model))}
-      </p>
+      <Folded>Worked {time(end.total_ns ?? 0)}</Folded>
+      <Times end={end} />
     </details>
   );
 }
@@ -312,25 +458,45 @@ function Live({ step, busy }: { step: string; busy: () => number }) {
 
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
-function Agent({ answer, busy, store }: { answer: Answer; busy?: () => number; store: Store }) {
+function Agent({
+  answer,
+  busy,
+  again,
+  store,
+}: {
+  answer: Answer;
+  busy?: () => number;
+  again?: () => void;
+  store: Store;
+}) {
   const { parts, end } = answer;
   const last = parts.at(-1);
+  // One line for all it did, with its time, where there is only one.
+  const turn = end?.kind === "turn" ? end : undefined;
+  const one = parts.filter((p) => "work" in p).length === 1;
   return (
     <Turn who="Agent">
       <div className="space-y-2 compact:space-y-1">
         {parts.map((part, i) => {
           // They are only added to.
-          if ("thought" in part)
-            return <Thinking key={i} of={part} now={part === last ? busy : undefined} />;
+          if ("work" in part)
+            return (
+              <Working
+                key={i}
+                of={part}
+                busy={part === last ? busy : undefined}
+                end={one ? turn : undefined}
+              />
+            );
+          if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
-          if ("steps" in part) return <Steps key={i} steps={part.steps} />;
           if ("written" in part) return <Writes key={i} of={part} />;
           return <Formatted key={i} text={part.text.join("\n").trim()} />;
         })}
-        {busy && !(last && "thought" in last) && (
+        {busy && !(last && "work" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
         )}
-        {end?.kind === "turn" && <Worked end={end} />}
+        {turn && !one && <Worked end={turn} />}
       </div>
     </Turn>
   );
@@ -388,15 +554,18 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
     task.state === "ended" ? undefined : () => store.say(task.id, line.text);
   const waiting = all.filter((b) => "line" in b && b.line.kind === "waiting");
   const show = (block: (typeof all)[number]) => {
-    if ("answer" in block)
+    if ("answer" in block) {
+      const { asked } = block.answer;
       return (
         <Agent
+          again={asked && again(asked)}
           key={block.answer.n}
           answer={block.answer}
           store={store}
           busy={working && block === open ? busy : undefined}
         />
       );
+    }
     const { line } = block;
     if (line.kind === "end")
       return (
@@ -408,8 +577,10 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       return (
         <p key={line.n} className="mb-6 text-sm text-muted compact:mb-3">
           Stopped. The conversation and its files are as they were before that message.
-          {!task.bare && " What snippets kept, variables and files of their own, is gone."} What it
-          did outside its cell stays done.
+          {!task.bare &&
+            !task.keeps &&
+            " What snippets kept, variables and files of their own, is gone."}{" "}
+          What it did outside its cell stays done.
         </p>
       );
     if (line.kind === "model")

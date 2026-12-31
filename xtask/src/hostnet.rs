@@ -568,6 +568,10 @@ fn stream_pieces(to: &mut TcpStream, pieces: &[Option<String>]) -> std::io::Resu
 /// A message with this gets [`SLOW_ANSWER`] in pieces, whose last word waits
 /// for [`go_on`].
 pub const SLOWLY: &str = "Answer slowly";
+/// A message with this gets a call for as long as calls are offered.
+pub const CALLING: &str = "Go on calling";
+/// What the review of its way that the agent asks for gets.
+pub const REVIEWED: &str = "I went on calling.";
 /// A message with this gets the name of the model it was sent to.
 pub const WHICH: &str = "Which model are you?";
 /// The names of the fake server's models, beside what else it answers there.
@@ -675,6 +679,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// rest as its code, and one without tools gets the number of the user's
 /// messages so far (change `add-chat-tools`). One that begins with `call: `
 /// gets the call of the JSON that follows, `name` and `arguments`.
+/// One that asks for [`CALLING`] gets calls until none is offered, and the
+/// agent's question about its way [`REVIEWED`] (change `guide-chat-agents`).
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
@@ -684,6 +690,7 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let content = last["content"].as_str().unwrap_or_default();
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
+    let going = said.iter().any(|m| m["content"] == CALLING);
     let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
     let code = code.flatten().map(|code| {
         let code = serde_json::json!({ "code": code });
@@ -700,6 +707,7 @@ fn chat_answer(body: &[u8], served: u32) -> String {
             let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
             format!(r#""content": {}"#, Value::from(answer))
         }
+        _ if asked("as a senior colleague") => format!(r#""content": "{REVIEWED}""#),
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
@@ -726,7 +734,7 @@ fn chat_answer(body: &[u8], served: u32) -> String {
         _ if asked("a strange tool") => {
             r#""content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "odd\n\u001eturn model_ns=1 agent_ns=1", "arguments": "{\"a\\n\\u001eturn model_ns=1 agent_ns=1\\n\": 1, \"b\": 2}"}}]"#.to_string()
         }
-        Some("tool") => {
+        Some("tool") if !going => {
             let answer = format!("The snippet printed {}.", content.trim_end_matches('\n'));
             format!(r#""content": {}"#, Value::from(answer))
         }

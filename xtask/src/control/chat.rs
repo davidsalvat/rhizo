@@ -151,6 +151,37 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
     }
 }
 
+/// Spec `workloads`, "Another limit": of 8 requests one is a review, which the
+/// terminal only tells of, and the last an answer.
+pub(super) fn as_many_steps_as_told(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    log: &std::cell::RefCell<String>,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let words = ["chat", "--llm", llm, "--model", "fake", "--steps", "8"];
+    let mut talk = Chat::start(rhizo, state, &words, log)?;
+    let started = talk.until("[rhizo] ready")?;
+    let cell = between(&started, "[rhizo] chat cell ", ":")?;
+    let said = talk.send(crate::hostnet::CALLING, "[rhizo] model ")?;
+    drop(talk);
+    ok(&["kill", &cell])?;
+    let told = [
+        ("[tool] run_python\n", 6),
+        ("[reviewing its work]\n", 1),
+        (crate::hostnet::REVIEWED, 0),
+        ("No tools: message ", 1),
+    ];
+    match told
+        .iter()
+        .all(|(text, n)| said.matches(text).count() == *n)
+    {
+        true => Ok(()),
+        false => Err(format!("not {told:?}: {said}")),
+    }
+}
+
 /// Asks the gate for each path it is given: how many answers there are, and
 /// the first line of one.
 const ASKS: &str = "import socket, sys

@@ -115,11 +115,14 @@ function runSnippets() {
       const value = await (last ? result.value : result);
       if (value !== undefined) printed.add(`${inspect(value)}\n`);
     } catch (e) {
-      printed.add(
-        e?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT"
-          ? `[stopped after ${seconds} seconds; variables and files are kept]`
-          : `${inspect(e).replace(OURS, "")}\n`,
-      );
+      if (e?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        printed.add(`[stopped after ${seconds} seconds; variables and files are kept]`);
+      } else {
+        // First, as whoever reads the answer tells by it that it failed.
+        const before = printed.take();
+        printed.add(`error: ${inspect(e).replace(OURS, "")}\n`);
+        if (before) printed.add(`Printed before that:\n${before}`);
+      }
     }
     return printed.take() || "(no output)";
   }

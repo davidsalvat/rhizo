@@ -2055,6 +2055,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 ok(&["kill", &cell])?;
             }
         }
+        web::a_page_tries_ideas(rhizo, &state, &llm, &ok)
+            .map_err(|e| fail(&e, "several ideas at once"))?;
         web::a_page_makes_a_cell(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell made on the page"))?;
         sheets::written(&files, &llm, &ok, &rhizo_run)
@@ -2689,6 +2691,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             for other in children[1..].iter().chain([&parent]) {
                 ok(&["kill", other])?;
             }
+            chat::as_many_steps_as_told(rhizo, &state, &llm, &log, &ok)
+                .map_err(|e| fail(&e, "`--steps 8` gives 6 calls, a review and an answer"))?;
             let cells = web::a_page_talks_to_an_agent(rhizo, &state, &llm, &|| ok(&["ps"]))
                 .map_err(|e| fail(&e, "a conversation through `rhizo web`"))?;
             for cell in &cells {
@@ -2934,9 +2938,19 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         None => {
             up_with(&["--memory", "1536"])?;
             let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            web::bun_is_asked_for(rhizo, &state, &llm)
+                .map_err(|e| fail(&e, "a page asks before it fetches Bun"))?;
             let said = std::cell::RefCell::default();
             let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
             done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+            web::a_page_tries_ideas_with_bun(rhizo, &state, &llm)
+                .map_err(|e| fail(&e, "ideas with tools in Bun"))?;
+            ok(&["down"])?;
+            // As `rhizo` says for Bun.
+            up_with(&["--memory", "1024"])?;
+            let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            web::a_page_with_bun(rhizo, &state, &llm, &ok)
+                .map_err(|e| fail(&e, "Stop with tools in Bun"))?;
             ok(&["down"])?;
         }
         Some(why) => report::text(&format!("[xtask] no chat with Bun: {why}")),

@@ -2969,8 +2969,9 @@ mod fair_shares {
         /// Cells come: below a cell or as roots, with a weight and a cap.
         Come(Option<usize>, u32, Option<u64>, u32),
         /// A cell ends; those of its children whose bit is set are kept, as
-        /// roots or below another cell, with a weight each and maybe a cap.
-        End(usize, u32, Option<usize>, u32, Option<u64>),
+        /// roots or below another cell, with a weight each and maybe a cap;
+        /// told at once or by parts.
+        End(usize, u32, Option<usize>, (u32, Option<u64>), bool),
         /// The same, and the scheduler learns the whole tree later: with
         /// those that ended taken from it first, or not.
         EndUntold(usize, u32, bool),
@@ -2990,8 +2991,8 @@ mod fair_shares {
         let cap = || proptest::option::weighted(0.2, 1..=3 * PERIOD_NS);
         let turn = prop_oneof![
             4 => (to(), weight(), cap(), 1..4u32).prop_map(|(p, w, c, n)| Turn::Come(p, w, c, n)),
-            2 => (cell(), any::<u32>(), to(), weight(), cap())
-                .prop_map(|(c, k, to, w, cap)| Turn::End(c, k, to, w, cap)),
+            3 => (cell(), any::<u32>(), to(), (weight(), cap()), any::<bool>())
+                .prop_map(|(c, k, to, own, parts)| Turn::End(c, k, to, own, parts)),
             1 => (cell(), any::<u32>(), any::<bool>())
                 .prop_map(|(c, k, first)| Turn::EndUntold(c, k, first)),
             2 => (cell(), to(), proptest::option::of(weight()))
@@ -3087,6 +3088,50 @@ mod fair_shares {
             (children, gone)
         }
 
+        /// As a walk tells of an end: those kept stand still while others
+        /// run, and each is told alone.
+        fn end_by_parts(&mut self, kept: &[u32], gone: &[u32], told: &[Told]) {
+            let now = self.now;
+            let below = |t: &Self, top| t.tree.below(top).into_iter().collect::<Vec<u32>>();
+            let still: Vec<u32> = kept.iter().flat_map(|&top| below(self, top)).collect();
+            for key in still {
+                self.s.remove(key);
+            }
+            let f = self.s.shares();
+            kept.iter().for_each(|&top| f.unlink(top));
+            let (weighs, left) = told
+                .iter()
+                .filter(|t| !matches!(t, Told::Placed(_)))
+                .partition::<Vec<Told>, _>(|t| matches!(t, Told::Weighs(_)));
+            f.tell(&self.tree, weighs.into_iter(), &mut Vec::new(), now);
+            self.s.unhold();
+            self.runs(2);
+            for &top in kept {
+                let domain = self.tree.0[&top].domain;
+                let cells = self.tree.all().filter(|n| n.domain == domain).count();
+                let room = &mut Room {
+                    take: true,
+                    ..Room::default()
+                };
+                let keys = below(self, top);
+                let f = self.s.shares();
+                let caps = f.caps() + 1;
+                f.room(room, (f.len(), caps), [(domain, cells)].into_iter(), (0, 0));
+                f.room_below(room, keys.into_iter(), caps);
+                f.moved(&self.tree, top, now);
+                for key in below(self, top).into_iter().filter(|&k| k != top) {
+                    self.s.shares().moved(&self.tree, key, now);
+                    self.s.unhold();
+                    self.runs(1);
+                }
+                below(self, top).iter().for_each(|&k| _ = self.s.place(k));
+            }
+            let f = self.s.shares();
+            gone.iter().for_each(|&k| f.gone(k));
+            f.tell(&self.tree, left.into_iter(), &mut Vec::new(), now);
+            self.s.unhold();
+        }
+
         fn turn(&mut self, turn: &Turn) {
             match *turn {
                 Turn::Come(to, weight, cap, n) => {
@@ -3101,7 +3146,7 @@ mod fair_shares {
                     self.tell(&keys, n, &told);
                     keys.iter().for_each(|&key| _ = self.s.place(key));
                 }
-                Turn::End(at, kept, to, weight, cap) => {
+                Turn::End(at, kept, to, (weight, cap), parts) => {
                     let Some(top) = self.key(at) else { return };
                     let parent = self.tree.0[&top].parent;
                     let up = |key: &u32| self.tree.0[key].parent;
@@ -3122,6 +3167,9 @@ mod fair_shares {
                         let n = self.tree.0.get_mut(&root).expect("the root stays");
                         n.weight = n.weight / 2 + 1; // it gave them some
                         told.push(Told::Weighs(root));
+                    }
+                    if parts {
+                        return self.end_by_parts(&kept, &gone, &told);
                     }
                     self.s.shares().unlink(top);
                     self.tell(&kept, 0, &told);

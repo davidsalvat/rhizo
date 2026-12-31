@@ -246,6 +246,21 @@ impl Fair {
         }
     }
 
+    /// Known cell `key` of a subtree that moved has what its place in `tree`
+    /// gives it, told alone: the top first, then each of those below, which
+    /// stand still until they are. [`room`](Self::room) took what the top's
+    /// domain needs. [`Scheduler::unhold`] follows.
+    ///
+    /// [`Scheduler::unhold`]: crate::Scheduler::unhold
+    pub fn moved(&mut self, tree: &impl Forest, key: u32, now: u64) {
+        if self.knows(key) {
+            let node = tree.node(key);
+            self.each(node.into_iter(), Self::link);
+            self.each(node.into_iter(), Self::place);
+            self.limit(node.into_iter(), now);
+        }
+    }
+
     /// Runs `f` on each known cell of `nodes`, with its place: found with no
     /// search if they come in the order of their identifiers.
     fn each(&mut self, nodes: impl Iterator<Item = Node>, f: impl Fn(&mut Self, usize, &Node)) {

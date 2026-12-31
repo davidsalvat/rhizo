@@ -155,11 +155,11 @@ impl From<String> for Unstarted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// Its agent printed `text`, which goes on what it printed last until an
-    /// `end` of the line: part of an answer, what the model thought before it
-    /// if `thought`, or a tool's call, whose lines come whole.
+    /// `end` of the line: part of an answer, or a tool's call, whose lines
+    /// come whole, unless `kind` says that it is another thing.
     Said {
         cell: u32,
-        thought: bool,
+        kind: Kind,
         text: String,
         end: bool,
     },
@@ -182,15 +182,20 @@ pub enum Event {
 
 /// What a line the agent prints is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Said,
+    /// What the model thought before it answered.
     Thought,
+    /// What it said of its own work so far, when asked to doubt it.
+    Review,
     /// It is for `rhizo`, whole.
     Mark,
 }
 
 /// How a line of thinking starts.
 const THINK: &str = "\x1ethink ";
+/// How a line of a review does.
+const REVIEW: &str = "\x1ereview ";
 /// How a line with a proposal does.
 const PROPOSE: &str = "\x1epropose ";
 
@@ -200,6 +205,7 @@ impl Kind {
     fn of(text: &str, whole: bool) -> Option<Kind> {
         match text.chars().next() {
             _ if text.starts_with(THINK) => Some(Kind::Thought),
+            _ if text.starts_with(REVIEW) => Some(Kind::Review),
             _ if text.len() > MAX_LINE => Some(Kind::Said),
             Some('\x1e') => whole.then_some(Kind::Mark),
             None | Some(' ') => whole.then_some(Kind::Said),
@@ -247,8 +253,10 @@ impl Partial {
             Some(kind) => kind,
             None => {
                 let kind = Kind::of(line, end.is_some())?;
-                if kind == Kind::Thought {
-                    self.text.drain(..THINK.len());
+                match kind {
+                    Kind::Thought => _ = self.text.drain(..THINK.len()),
+                    Kind::Review => _ = self.text.drain(..REVIEW.len()),
+                    _ => {}
                 }
                 kind
             }
@@ -309,10 +317,9 @@ impl Heard {
                 partial.read(&data);
                 while let Some((kind, text, end)) = partial.next() {
                     let event = if kind != Kind::Mark {
-                        let thought = kind == Kind::Thought;
                         Event::Said {
                             cell,
-                            thought,
+                            kind,
                             text,
                             end,
                         }
@@ -338,7 +345,7 @@ impl Heard {
                             true => Event::Lost { cell, channel },
                             false => Event::Said {
                                 cell,
-                                thought: false,
+                                kind: Kind::Said,
                                 text: format!(
                                     "{RENEWALS} tools' cells were lost: no other before the next \
                                      message"
@@ -438,13 +445,14 @@ impl<'a> Session<'a> {
     }
 
     /// Starts an agent in a cell of its own: the new branch, which is
-    /// [`Event::Ready`] later, the agent it is and its way to the model. `say` gets what is done
-    /// meanwhile.
+    /// [`Event::Ready`] later, the agent it is and its way to the model. It has
+    /// `steps` requests for a message, or its own number of them. `say` gets
+    /// what is done meanwhile.
     pub fn start(
         &mut self,
         llm: &str,
         model: &str,
-        agent: Agent,
+        (agent, steps): (Agent, Option<u32>),
         say: fn(&str),
     ) -> Result<(u32, Agent, Way), Unstarted> {
         let agent = match agent {
@@ -468,6 +476,19 @@ impl<'a> Session<'a> {
         let url = way.url.as_str();
         let placement = agent::agent_placement(self.client, &way.endpoint)?;
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let steps = steps.map(|n| n.to_string());
+        let chat = |tools: &[&str]| {
+            let steps = steps.iter().flat_map(|n| ["--steps", n]);
+            words(
+                &[
+                    &["chat"],
+                    &steps.collect::<Vec<_>>()[..],
+                    &[url, model],
+                    tools,
+                ]
+                .concat(),
+            )
+        };
         let run = match agent {
             Agent::Python => Run {
                 image: b"cpython".to_vec(),
@@ -479,7 +500,7 @@ impl<'a> Session<'a> {
             },
             Agent::Bare => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", url, model, "no-tools"]),
+                argv: chat(&["no-tools"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: BARE_LIMITS,
@@ -489,7 +510,7 @@ impl<'a> Session<'a> {
             },
             Agent::Bun { size, .. } => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", url, model, "bun"]),
+                argv: chat(&["bun"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: tools::agent_limits(size.memory, 1),
@@ -521,7 +542,7 @@ impl<'a> Session<'a> {
                 };
                 Run {
                     image: b"chat".to_vec(),
-                    argv: words(&["chat", url, model]),
+                    argv: chat(&[]),
                     input: true,
                     placement,
                     modules: Some(Box::new(policy)),
@@ -693,7 +714,7 @@ impl<'a> Session<'a> {
                             Err(why) => {
                                 return Ok(Event::Said {
                                     cell,
-                                    thought: false,
+                                    kind: Kind::Said,
                                     text: why,
                                     end: true,
                                 });
@@ -793,14 +814,14 @@ mod tests {
     }
 
     fn line(cell: u32, text: &str) -> Event {
-        said(cell, false, text, true)
+        said(cell, Kind::Said, text, true)
     }
 
-    fn said(cell: u32, thought: bool, text: &str, end: bool) -> Event {
+    fn said(cell: u32, kind: Kind, text: &str, end: bool) -> Event {
         let text = text.into();
         Event::Said {
             cell,
-            thought,
+            kind,
             text,
             end,
         }
@@ -832,7 +853,7 @@ mod tests {
         };
         let expected = [
             line(2, "two ñ"),
-            said(2, false, "and", false),
+            said(2, Kind::Said, "and", false),
             line(1, "  [tool] run_python"),
             line(2, " more"),
             turn(2, 40, 5, 6),
@@ -877,7 +898,13 @@ mod tests {
     #[test]
     fn a_line_without_an_end_is_not_held() {
         let end = "\x1eturn model_ns=1 agent_ns=2";
-        for start in ["a", " ", "\x1e", THINK] {
+        for (start, kind) in [
+            ("a", Kind::Said),
+            (" ", Kind::Said),
+            ("\x1e", Kind::Said),
+            (THINK, Kind::Thought),
+            (REVIEW, Kind::Review),
+        ] {
             let mut heard = Heard::default();
             heard.asked.insert(1, Instant::now());
             let long = format!("{start}{}", "ñ".repeat(MAX_LINE));
@@ -887,34 +914,39 @@ mod tests {
             }
             assert!(heard.asked.contains_key(&1), "the turn goes on");
             let whole = long + end;
-            let whole = whole.strip_prefix(THINK).unwrap_or(&whole);
-            let thought = start == THINK;
+            let whole = match kind {
+                Kind::Said => &whole,
+                _ => &whole[start.len()..],
+            };
             assert_eq!(
                 together(heard.events),
-                [(thought, whole.into(), true), (false, "next".into(), true)]
+                [
+                    (kind, whole.into(), true),
+                    (Kind::Said, "next".into(), true)
+                ]
             );
         }
     }
 
-    /// What was said, each line together: whether it is thinking, its text
+    /// What was said, each line together: what it is, its text
     /// and whether it ended.
-    fn together(events: VecDeque<Event>) -> Vec<(bool, String, bool)> {
-        let mut lines: Vec<(bool, String, bool)> = Vec::new();
+    fn together(events: VecDeque<Event>) -> Vec<(Kind, String, bool)> {
+        let mut lines: Vec<(Kind, String, bool)> = Vec::new();
         for event in events {
             let Event::Said {
-                thought, text, end, ..
+                kind, text, end, ..
             } = event
             else {
-                lines.push((false, format!("{event:?}"), true));
+                lines.push((Kind::Mark, format!("{event:?}"), true));
                 continue;
             };
             match lines.last_mut() {
                 Some(last) if !last.2 => {
-                    assert_eq!(last.0, thought, "a line is one thing");
+                    assert_eq!(last.0, kind, "a line is one thing");
                     last.1 += &text;
                     last.2 = end;
                 }
-                _ => lines.push((thought, text, end)),
+                _ => lines.push((kind, text, end)),
             }
         }
         lines
@@ -931,13 +963,13 @@ mod tests {
             heard.hear(output, Instant::now()).unwrap();
             Vec::from(std::mem::take(&mut heard.events))
         };
-        assert_eq!(tell(b"Two"), [said(1, false, "Two", false)]);
-        assert_eq!(tell(b" w\xc3"), [said(1, false, " w", false)]);
-        assert_eq!(tell(b"\xb1\r"), [said(1, false, "ñ", false)]);
+        assert_eq!(tell(b"Two"), [said(1, Kind::Said, "Two", false)]);
+        assert_eq!(tell(b" w\xc3"), [said(1, Kind::Said, " w", false)]);
+        assert_eq!(tell(b"\xb1\r"), [said(1, Kind::Said, "ñ", false)]);
         assert_eq!(tell(b"\n"), [line(1, "")]);
         assert_eq!(tell(b"\x1ethi"), []);
-        assert_eq!(tell(b"nk so"), [said(1, true, "so", false)]);
-        assert_eq!(tell(b"\n  [tool]"), [said(1, true, "", true)]);
+        assert_eq!(tell(b"nk so"), [said(1, Kind::Thought, "so", false)]);
+        assert_eq!(tell(b"\n  [tool]"), [said(1, Kind::Thought, "", true)]);
         assert_eq!(tell(b" x\n"), [line(1, "  [tool] x")]);
     }
 
@@ -990,7 +1022,7 @@ mod tests {
             .unwrap();
         assert!(heard.asked.is_empty() && !heard.partial.contains_key(&1));
         let events = Vec::from(heard.events);
-        assert_eq!(events[0], said(1, false, "half", false));
+        assert_eq!(events[0], said(1, Kind::Said, "half", false));
         assert_eq!(events[1], Event::Ended { cell: 1, state });
         assert!(matches!(events[2], Event::Turn { cell: 2, .. }));
     }
