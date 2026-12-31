@@ -2,18 +2,19 @@
 //! `add-cell-creator`): one agent writes the checks of a sheet's program and
 //! then another writes the program, until `rhizo` sees every check pass.
 //! They get the sheet's words and where its files are in the cell: never what
-//! a file holds, nor its name on this computer.
+//! a file holds, nor its name on this computer. The page has them for the
+//! cells that its designer proposes.
 
 use super::check::{Checks, tell};
 use super::{Sheet, is_label, quoted, source};
 use crate::chat::session::{Event, Role, Session, Unstarted};
 use crate::client::Client;
 use crate::state::Dir;
-use crate::{audit, module, shown};
+use crate::{audit, module, screen, shown};
 use rhizo_control::Request;
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How often an agent may give something that is wrong.
 const TRIES: usize = 3;
@@ -95,7 +96,7 @@ fn given<T>(
     (role, there): (Role, &str),
     mut take: impl FnMut(&str) -> Result<Result<T, String>, String>,
 ) -> Result<T, String> {
-    let started = session.giver(of, role, there, |line| println!("{line}"));
+    let started = session.giver(of, role, there, screen::say);
     let (cell, _) = started.map_err(|e: Unstarted| e.words("End one with `rhizo kill`"))?;
     let mut wrong = 0;
     let mut talk = || {
@@ -156,6 +157,107 @@ fn missing(sheet: &Sheet, folder: &Path) -> Result<(String, String), String> {
     }
 }
 
+/// A program to be written.
+pub struct Job<'a> {
+    pub dir: &'a Dir,
+    pub sheet: &'a Sheet,
+    /// Which of the sheet's files it is, by its place in the cell.
+    pub place: &'a str,
+    /// What the names of the sheet's files start from.
+    pub folder: &'a Path,
+    /// The address of the model's server, and the model.
+    pub of: (&'a str, &'a str),
+    /// The group it is for, and its cell: the program is tried within it.
+    pub group: Option<(&'a str, u32)>,
+    /// Hears how it goes, in lines.
+    pub say: &'a dyn Fn(&str),
+}
+
+impl Job<'_> {
+    /// What the program would be tested on, or why `checks` are none of it.
+    fn on(&self, checks: &Checks, program: &str) -> Result<super::Resolved, String> {
+        let at = (self.folder, self.dir);
+        checks.on(self.sheet.clone(), at, Some((self.place, program)))
+    }
+
+    /// Checks of the program, by an agent: a file of them.
+    pub fn checks(&self) -> Result<String, String> {
+        let there = known(self.sheet, self.place);
+        let mut client = Client::connect(self.dir)?;
+        let mut session = Session::new(&mut client);
+        let text = given(&mut session, self.of, (Role::Check, &there), |given| {
+            let text = checks(given, self.place);
+            Ok(text.and_then(|text| {
+                self.on(&Checks::parse(&text)?, "")?;
+                Ok(text)
+            }))
+        });
+        text.map_err(|e| format!("no checks were written: {e}"))
+    }
+
+    /// The program, by an agent, once it passes each of the checks in `its`.
+    pub fn program(&self, its: &str) -> Result<String, String> {
+        let checks = Checks::parse(its)?;
+        self.on(&checks, "")?;
+        let known = known(self.sheet, self.place);
+        let there = format!("{known}\nOne of its checks: {}", checks.first().example());
+        let (mut tries, mut passed, mut failed) = (0, 0, 0);
+        let mut client = Client::connect(self.dir)?;
+        let mut session = Session::new(&mut client);
+        let text = given(&mut session, self.of, (Role::Write, &there), |given| {
+            let given: Value = serde_json::from_str(given).unwrap_or_default();
+            let Some(text) = given["text"].as_str() else {
+                return Ok(Err("`text` has to be the text of the program".into()));
+            };
+            let on = match self.on(&checks, text) {
+                Ok(on) => on,
+                Err(why) => return Ok(Err(why)),
+            };
+            tries += 1;
+            (self.say)(&format!("try {tries}:"));
+            let done = checks.run(self.dir, &on, self.group.map(|(_, cell)| cell))?;
+            let wrong = tell(&done, self.say);
+            (passed, failed) = (passed + done.len() - wrong, failed + wrong);
+            if wrong == 0 {
+                return Ok(Ok(text.to_string()));
+            }
+            let why = done.iter().filter_map(|(_, why)| why.clone());
+            Ok(Err(why.collect::<Vec<_>>().join("\n")))
+        });
+        let mut record = json!({
+            "kind": "program-written", "sheet": self.sheet.name, "model": self.of.1,
+            "tries": tries, "passed": passed, "failed": failed,
+            "checks": module::sha256(its.as_bytes()),
+            "program": text.as_ref().ok().map(|t| module::sha256(t.as_bytes())),
+        });
+        if let Some((name, _)) = self.group {
+            record["group"] = json!(name);
+        }
+        audit::append_host(&audit::dir(&self.dir.0), &record)?;
+        text.map_err(|why| match tries {
+            TRIES => "no program passed the checks: none was kept".into(),
+            _ => format!("no program was written: {why}"),
+        })
+    }
+}
+
+/// Keeps `program`, whose checks passed, for a cell of the page: where it is.
+pub fn keep_ours(dir: &Dir, program: &str) -> Result<PathBuf, String> {
+    let to = dir.programs();
+    std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let at = to.join(module::sha256(program.as_bytes()));
+    match at.exists() {
+        true => Ok(at),
+        false => keep(&at, program).map(|()| at),
+    }
+}
+
+/// Whether the file at `path`, whose digest is `hash`, is one of
+/// [`keep_ours`].
+pub fn is_kept(dir: &Dir, path: &str, hash: &str) -> bool {
+    std::path::absolute(dir.programs().join(hash)).is_ok_and(|at| at == Path::new(path))
+}
+
 /// `rhizo write SHEET CHECKS`: the checks if there are none, and the program.
 pub fn write(dir: &Dir, sheet: &Path, checks_at: &Path, of: (&str, &str)) -> Result<(), String> {
     let at = |file: &Path, e: String| format!("{}: {e}", file.display());
@@ -165,56 +267,23 @@ pub fn write(dir: &Dir, sheet: &Path, checks_at: &Path, of: (&str, &str)) -> Res
         return Err(at(sheet, "say in `purpose` what the program does".into()));
     }
     let (place, name) = missing(&wanted, folder).map_err(|e| at(sheet, e))?;
-    let known = known(&wanted, &place);
-    // What the program would be tested on, or why these are no checks of it.
-    let on = |checks: &Checks, program: &str| {
-        checks.on(wanted.clone(), (folder, dir), Some((&place, program)))
+    let job = Job {
+        dir,
+        sheet: &wanted,
+        place: &place,
+        folder,
+        of,
+        group: None,
+        say: &|line| println!("{line}"),
     };
-    let mut client = Client::connect(dir)?;
-    let mut session = Session::new(&mut client);
     if !checks_at.exists() {
-        let text = given(&mut session, of, (Role::Check, &known), |given| {
-            let text = checks(given, &place);
-            Ok(text.and_then(|text| {
-                on(&Checks::parse(&text)?, "")?;
-                Ok(text)
-            }))
-        });
-        let text = text.map_err(|e| format!("no checks were written: {e}"))?;
-        keep(checks_at, &text)?;
+        keep(checks_at, &job.checks()?)?;
         println!("the checks are in {}: read them", checks_at.display());
     }
     let its = source(checks_at)?;
-    let checks = Checks::parse(&its).map_err(|e| at(checks_at, e))?;
-    on(&checks, "").map_err(|e| at(checks_at, e))?;
-    let there = format!("{known}\nOne of its checks: {}", checks.first().example());
-    let mut tries = 0;
-    let text = given(&mut session, of, (Role::Write, &there), |given| {
-        let given: Value = serde_json::from_str(given).unwrap_or_default();
-        let Some(text) = given["text"].as_str() else {
-            return Ok(Err("`text` has to be the text of the program".into()));
-        };
-        tries += 1;
-        println!("try {tries}:");
-        let on = match on(&checks, text) {
-            Ok(on) => on,
-            Err(why) => return Ok(Err(why)),
-        };
-        let done = checks.run(dir, &on)?;
-        if tell(&done) == 0 {
-            return Ok(Ok(text.to_string()));
-        }
-        let failed = done.iter().filter_map(|(_, why)| why.clone());
-        Ok(Err(failed.collect::<Vec<_>>().join("\n")))
-    });
-    let record = json!({
-        "kind": "program-written", "sheet": wanted.name, "model": of.1, "tries": tries,
-        "checks": module::sha256(its.as_bytes()),
-        "program": text.as_ref().ok().map(|t| module::sha256(t.as_bytes())),
-    });
-    audit::append_host(&audit::dir(&dir.0), &record)?;
-    let text = text.map_err(|_| "no program passed the checks: none was kept".to_string())?;
-    keep(&folder.join(&name), &text)?;
+    let on = Checks::parse(&its).and_then(|checks| job.on(&checks, ""));
+    on.map_err(|e| at(checks_at, e))?;
+    keep(&folder.join(&name), &job.program(&its)?)?;
     println!(
         "{} passes them: `rhizo create {}` makes its cell",
         folder.join(&name).display(),
@@ -282,6 +351,34 @@ mod tests {
                 "{given}: {said:?}"
             );
         }
+    }
+
+    /// Spec `cell-creator`, "Rules once, then exceptions": a program that
+    /// agents wrote is not a file of the owner's; the same bytes elsewhere,
+    /// or others in its place, are.
+    #[test]
+    fn a_program_that_was_written_is_not_the_owners() {
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-ours-{}", std::process::id())));
+        let at = keep_ours(&dir, "code").unwrap();
+        assert_eq!(keep_ours(&dir, "code"), Ok(at.clone()));
+        let copy = dir.0.join("mine");
+        std::fs::write(&copy, "code").unwrap();
+        let ours = |from: &Path| {
+            let text = format!(
+                "rhizo-cell = 1\nprogram = \"idle\"\nnetwork = \"full\"\n[[file]]\n\
+                 from = \"{}\"\nat = \"/main\"\n",
+                from.display()
+            );
+            let read = (Sheet::parse(&text).unwrap()).resolve(Path::new("/"), &dir);
+            let read = read.unwrap();
+            let careful = read.rows().iter().any(|(name, _)| *name == "CAREFUL");
+            assert_eq!(careful, !read.sheet.files[0].ours);
+            read.sheet.files[0].ours
+        };
+        assert!(ours(&at) && !ours(&copy));
+        std::fs::write(&at, "other").unwrap();
+        assert!(!ours(&at));
+        std::fs::remove_dir_all(&dir.0).unwrap();
     }
 
     #[test]

@@ -2057,6 +2057,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a program written and checked by agents"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
+        web::a_page_has_a_program_written(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a program written for a cell of the page"))?;
         web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
             .map_err(|e| fail(&e, "a group on the page"))?;
         web::a_page_makes_an_agent(rhizo, &state, &llm, &rhizo_run)

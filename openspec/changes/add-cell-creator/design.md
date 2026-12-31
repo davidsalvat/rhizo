@@ -272,6 +272,18 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
   file is written over. Each agent is a cell with one tool and its model alone, which
   the kernel ends within an hour. A text in a check without its last end of line gets
   one: it is what a program prints, and small models leave it out.
+- **As built (5.2b), on the page.** The designer may say in `write` where a program goes
+  that is still to be written. Its sheet is looked at first, without it: one for a group
+  has to be within the rules, and any has at most 512 MiB and 2 CPUs, as the program is
+  tried before its owner says yes to anything. The two agents do as in 5.2a, and the
+  conversation has how it goes, the checks and the program. The sheet comes then with
+  the program as a file; if none passed, without it and with why.
+- The program is kept in the VM's state folder under its digest, and only once its
+  checks passed. A file there with that digest is not one of the owner's: a group
+  within whose rules the rest is gets its cell without asking. Any other path or bytes
+  is a file of the owner's as before. An agent cannot name a file at all.
+- In a group the program is tried in children of the group's cell, so its totals hold
+  for them too, and the summary counts the checks that passed and that failed.
 - The program's own file is read by a test, not made up: the checks name it in `uses`.
   An agent cannot say it: `rhizo` writes that line.
 - Files go one way: builder, test cell, new cell. Nothing from a cell that has seen

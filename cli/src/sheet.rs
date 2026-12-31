@@ -126,6 +126,9 @@ pub struct File {
     pub at: String,
     /// What a sheet in the fixed form says it holds.
     pub pinned: Option<String>,
+    /// It is a program that agents wrote for this cell and whose checks
+    /// passed: nothing of the owner's. Known once it is read.
+    pub ours: bool,
 }
 
 /// A sheet with its files read.
@@ -584,8 +587,9 @@ impl Sheet {
             if f.pinned.as_ref().is_some_and(|p| *p != hash) {
                 return Err(at("it is not what the sheet says it holds"));
             }
-            f.pinned = Some(hash);
             f.from = whole(folder, &f.from)?;
+            f.ours = write::is_kept(dir, &f.from, &hash);
+            f.pinned = Some(hash);
             contents.push(held);
         }
         let mut skills: Vec<Skill> = Vec::new();
@@ -766,12 +770,15 @@ impl Resolved {
                 ns => format!("after {} without work", time(ns)),
             },
         );
-        if s.files.is_empty() {
+        if s.files.iter().all(|f| f.ours) {
             field("files", "none of yours".into());
         }
         for (f, held) in s.files.iter().zip(&self.contents) {
             field("file", seen(f.at.as_bytes()));
-            field("  a copy of", seen(f.from.as_bytes()));
+            match f.ours {
+                true => field("  it is", "written by agents, and its checks passed".into()),
+                false => field("  a copy of", seen(f.from.as_bytes())),
+            }
             field("  size", format!("{} bytes", held.len()));
         }
         for (asked, skill) in s.skills.iter().zip(&self.skills) {
@@ -781,7 +788,7 @@ impl Resolved {
             field("  asks for", skill.asks());
             field("  it says", seen(skill.description.as_bytes()));
         }
-        if s.network != Egress::None && !s.files.is_empty() {
+        if s.network != Egress::None && s.files.iter().any(|f| !f.ours) {
             let why = "it has files of yours and network: they can leave this computer";
             field("CAREFUL", why.into());
         }

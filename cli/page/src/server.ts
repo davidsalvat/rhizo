@@ -19,6 +19,8 @@ export type Task = {
   made?: boolean;
   /** Its agent only proposes cells. */
   designer?: boolean;
+  /** Others are writing the program of one it proposed. */
+  writing?: boolean;
   /** The group it proposes them for. */
   group?: string | null;
   /** Its model, if it began here. */
@@ -139,6 +141,9 @@ export type Said = {
     | "args"
     | "result"
     | "sheet"
+    | "writing"
+    | "checks"
+    | "program"
     | "model"
     | "turn"
     | "end";

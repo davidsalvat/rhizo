@@ -186,10 +186,15 @@ impl Checks {
         &self.all[0]
     }
 
-    /// Runs `on` as each check says: the names of those that passed, and of
-    /// the others with why not.
-    pub(super) fn run(&self, dir: &Dir, on: &Resolved) -> Result<Vec<Done<'_>>, String> {
-        let one = |c| Ok((Check::name(c), c.differs(&c.run(dir, on.clone())?)));
+    /// Runs `on` as each check says, below cell `parent` if there is one: the
+    /// names of those that passed, and of the others with why not.
+    pub(super) fn run(
+        &self,
+        dir: &Dir,
+        on: &Resolved,
+        parent: Option<u32>,
+    ) -> Result<Vec<Done<'_>>, String> {
+        let one = |c| Ok((Check::name(c), c.differs(&c.run(dir, on.clone(), parent)?)));
         self.all.iter().map(one).collect()
     }
 }
@@ -274,8 +279,9 @@ impl Check {
     }
 
     /// Runs `sheet` as this check says, in a cell of its own.
-    fn run(&self, dir: &Dir, sheet: Resolved) -> Result<End, String> {
+    fn run(&self, dir: &Dir, sheet: Resolved, parent: Option<u32>) -> Result<End, String> {
         let mut run = sheet.run();
+        run.place.parent = parent;
         if let Some(args) = &self.args {
             run.args.clone_from(args);
         }
@@ -316,12 +322,12 @@ impl Check {
     }
 }
 
-/// Prints how each check went; how many failed.
-pub(super) fn tell(done: &[Done]) -> usize {
+/// Says how each check went; how many failed.
+pub(super) fn tell(done: &[Done], say: &dyn Fn(&str)) -> usize {
     for (name, why) in done {
         match why {
-            None => println!("ok {name}"),
-            Some(why) => print!("FAILED {name}: {why}"),
+            None => say(&format!("ok {name}")),
+            Some(why) => say(&format!("FAILED {name}: {}", why.trim_end())),
         }
     }
     done.iter().filter(|(_, why)| why.is_some()).count()
@@ -335,7 +341,7 @@ pub fn test(dir: &Dir, sheet: &Path, checks: &Path) -> Result<(), String> {
     let read = || Sheet::parse(&super::source(sheet)?).map_err(|e| at(sheet, e));
     let folder = sheet.parent().unwrap_or(Path::new(""));
     let on = (its.on(read()?, (folder, dir), None)).map_err(|e| at(sheet, e))?;
-    let failed = tell(&its.run(dir, &on)?);
+    let failed = tell(&its.run(dir, &on, None)?, &|line| println!("{line}"));
     let of = its.all.len();
     let record = json!({
         "kind": "sheet-tested", "sheet": on.sheet.name, "failed": failed, "of": of,

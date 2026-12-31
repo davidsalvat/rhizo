@@ -654,6 +654,25 @@ test("an agent fills in the form, and its owner goes on from there", async () =>
   await log(page).getByText("This is what a pretend cell prints.").waitFor();
 });
 
+test("a program that others write shows how it goes, and then its checks and itself", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Say what you need/).fill("Primes, with a program");
+  await page.getByRole("button", { name: "Fill it in for me" }).click();
+  await page.getByText("Its program is being written and tested").waitFor();
+  // The last that is known, in one line.
+  const fold = log(page).getByText(/^Its program: /);
+  expect(await fold.textContent()).toBe("Its program: FAILED check 1: it printed something else");
+  pretend.writes();
+  await log(page).getByText("Its program: every check passed").waitFor();
+  await page.getByText("Its program is being written and tested").waitFor({ state: "detached" });
+  await fold.click();
+  await log(page).getByText("rhizo-checks = 1").waitFor();
+  await log(page).getByText("console.log([2, 3, 5]").waitFor();
+  await log(page).getByText("A cell to look at: primes").waitFor();
+});
+
 test("a cell that is suspended says so, and goes on when asked", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;

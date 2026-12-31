@@ -75,6 +75,12 @@ impl Dir {
         self.0.join("sheets")
     }
 
+    /// The programs that agents wrote for cells of the page, each by its digest
+    /// and kept once its checks passed (`crate::sheet::write`).
+    pub fn programs(&self) -> PathBuf {
+        self.0.join("programs")
+    }
+
     /// The model gate's socket, for the commands that start agents: beside
     /// that of control, as a VM nobody asks for a model leaves no `gate/`.
     pub fn gate_socket(&self) -> PathBuf {
@@ -106,6 +112,7 @@ impl Dir {
         }
         // The lock of who makes the warm Bun.
         let _ = fs::remove_dir_all(self.0.join("tools-warm"));
+        let _ = fs::remove_dir_all(self.programs());
     }
 }
 
@@ -290,6 +297,8 @@ mod tests {
         fs::write(audit.join("audit-000000.jsonl"), b"x").unwrap();
         fs::create_dir(dir.0.join("tools-warm")).unwrap();
         fs::write(dir.0.join("tools-warm/lock"), b"").unwrap();
+        fs::create_dir(dir.programs()).unwrap();
+        fs::write(dir.programs().join("0"), b"").unwrap();
         dir.clean();
         let mut left: Vec<_> = fs::read_dir(&dir.0)
             .unwrap()

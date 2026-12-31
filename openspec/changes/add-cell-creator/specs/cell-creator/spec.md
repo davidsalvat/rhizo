@@ -93,6 +93,10 @@ to the group, a charged or remote model, a volume that exists, a published port,
 an image to fetch, or deleting what the group did not make. A sheet with files of
 the owner and network SHALL always be asked.
 
+#### Scenario: A program that agents wrote
+- **WHEN** a sheet within the rules has a program that agents wrote and whose checks passed
+- **THEN** it is made without asking, and with one byte changed it is a file of the owner's, which is asked
+
 #### Scenario: Files and network
 - **WHEN** a group's rules allow a file and an address, and a sheet has both
 - **THEN** there is a card, which says that the file could leave the computer
@@ -109,6 +113,10 @@ The agents that build and test SHALL NOT get the owner's data.
 #### Scenario: A program that agents write
 - **WHEN** an agent writes the checks of a program and another agent writes the program
 - **THEN** the checks are kept before the program is begun, the program only once it passes them, and neither agent gets the name or the data of a file of the owner
+
+#### Scenario: From words to a tested program
+- **WHEN** the owner asks on the page for a cell that needs a program of its own
+- **THEN** agents write its checks and it, the owner sees both with the sheet, and a program that never passes is not kept
 
 #### Scenario: A check without end
 - **WHEN** a program does not end within the time of its check
