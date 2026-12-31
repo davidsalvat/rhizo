@@ -44,6 +44,8 @@ type Asked = {
   group: string;
   code: string;
   n?: number;
+  words?: string;
+  place?: string;
   on?: boolean;
   answer?: string;
   rules?: Rules;
@@ -232,7 +234,11 @@ export class Pretend {
     return Response.json({});
   }
 
-  private explains({ do: does, task: id = 0, n = 0, on = false }: Asked): Response {
+  private line(n: number): string {
+    return this.said.find((s) => s.n === n)!.text;
+  }
+
+  private explains({ do: does, task: id = 0, n = 0, on = false, ...of }: Asked): Response {
     const task = this.tasks.get(id)!;
     if (does === "pin") {
       this.stands(id, { explains: { ...task.explains!, pinned: on } });
@@ -240,8 +246,8 @@ export class Pretend {
     }
     if (this.full) return Response.json({ why: "the VM has no memory" }, { status: 409 });
     const copy = Math.max(...this.tasks.keys()) + 1;
-    const name = this.said.find((s) => s.n === n)!.text;
-    const explains = { task: id, n, pinned: false, given: false };
+    const name = of.text ? `${of.text} (${of.words})` : (of.words ?? this.line(n));
+    const explains = { task: id, n, pinned: false, given: false, place: of.place };
     this.stands(copy, { name, explains, family: id, state: "working", busy_ms: 0 });
     const waits = this.says(copy, "waiting", `Of what you answered, explain this: ${name}`);
     const ends = () => this.stands(copy, { state: "ended" });

@@ -176,12 +176,65 @@ struct Back {
 /// answer.
 struct Explains {
     task: u32,
-    /// The line that offered it.
+    /// The line that offered it, or the end of the answer that has what was
+    /// pointed at.
     n: u64,
+    /// Where in that answer it was, as the page has it.
+    place: Option<String>,
     pinned: bool,
     /// The message it went with: it is of the thread from then on.
     given: Option<u64>,
 }
+
+/// What a reader points at in an answer (design D10 of
+/// `fit-answers-to-the-reader`).
+#[derive(Debug, Clone, Copy)]
+pub struct Point<'a> {
+    /// The words, and the text around them.
+    pub words: &'a str,
+    pub around: &'a str,
+    /// What the page finds the place by: it means nothing here.
+    pub place: &'a str,
+    /// What is asked about them, if not to explain them.
+    pub question: &'a str,
+    pub level: Level,
+}
+
+impl Point<'_> {
+    /// Whether the page can have written it.
+    fn is_valid(&self) -> bool {
+        let place = self.place.as_bytes();
+        !self.words.trim().is_empty()
+            && self.question.len() <= MAX_POINT
+            && (1..=32).contains(&place.len())
+            && (place.iter()).all(|b| b.is_ascii_alphanumeric() || *b == b'.')
+    }
+
+    /// What its copy is called, and what it is asked.
+    fn asks(&self) -> (String, String) {
+        let cut = |text: &str, most: usize| text[..text.floor_char_boundary(most)].to_string();
+        let words = cut(self.words.trim(), MAX_POINT);
+        let around = cut(self.around.trim(), MAX_POINT - words.len());
+        let question = self.question.trim();
+        let mut text = format!("Of what you answered, explain this alone: \"{words}\"");
+        if !question.is_empty() {
+            text = format!("Of what you answered, I ask about this: \"{words}\"\n{question}");
+        }
+        if !around.is_empty() {
+            text += &format!("\nIt is in this part: \"{around}\"");
+        }
+        text +=
+            "\nAnswer only that, in the language you answered in, and for what I had asked you.";
+        let name = match question {
+            "" => words,
+            _ => format!("{question} ({words})"),
+        };
+        (named(&name.replace('\n', " ")), text)
+    }
+}
+
+/// Most bytes of what is pointed at with what is around it, and of a question.
+const MAX_POINT: usize = 1 << 10;
 
 /// Most bytes of the explanations that go with a message.
 const MAX_PINNED: usize = 4 << 10;
@@ -336,10 +389,17 @@ pub enum Said {
 }
 
 impl Task {
-    /// What line `n` offers to explain.
-    fn offer(&self, n: u64) -> Option<&str> {
-        let line = self.said.iter().find(|l| l.n == n && l.kind == "explain");
-        line.map(|l| &*l.text)
+    /// What a copy that explains `point` of the answer that ends at line `n`,
+    /// or else what that line offers, is called and asked.
+    fn offer(&self, n: u64, point: Option<Point>) -> Option<(String, String)> {
+        let line = self.said.iter().find(|l| l.n == n)?;
+        match point {
+            Some(point) => (line.kind == "turn").then(|| point.asks()),
+            None => (line.kind == "explain").then(|| {
+                let text = format!("Of what you answered, explain this: {}", line.text);
+                (line.text.clone(), text)
+            }),
+        }
     }
 
     /// What the list of tasks shows of it.
@@ -378,6 +438,9 @@ impl Task {
             summary["explains"] = json!({
                 "task": of.task, "n": of.n, "pinned": of.pinned, "given": of.given.is_some(),
             });
+            if let Some(place) = &of.place {
+                summary["explains"]["place"] = json!(place);
+            }
         }
         if self.designer.is_some() {
             summary["designer"] = json!(true);
@@ -628,20 +691,36 @@ impl Tasks {
         ideas
     }
 
-    /// Whether what line `n` of task `id` offers can be explained now in a copy
-    /// of it: its cell. The task works until it [`goes_on`](Self::goes_on), so
+    /// Whether what line `n` of task `id` offers, or `point` of the answer that
+    /// ends there, can be explained now in a copy of it: its cell. The task works until it [`goes_on`](Self::goes_on), so
     /// what is written to it waits.
-    pub fn try_explain(&mut self, id: u32, n: u64, now: Instant) -> Result<u32, String> {
+    pub fn try_explain(
+        &mut self,
+        id: u32,
+        n: u64,
+        point: Option<Point>,
+        now: Instant,
+    ) -> Result<u32, String> {
+        if point.is_some_and(|p| !p.is_valid()) {
+            return Err("that is nothing to explain".into());
+        }
         if self.tasks.len() == MAX_TASKS {
             return Err(format!("there are {MAX_TASKS} tasks already: delete one"));
         }
-        let explained = |t: &Task| (t.explains.as_ref()).is_some_and(|e| (e.task, e.n) == (id, n));
-        if self.tasks.iter().any(explained) {
-            return Err("it is explained already".into());
+        let place = point.map(|p| p.place);
+        for task in &self.tasks {
+            let Some(of) = task.explains.as_ref().filter(|e| e.task == id) else {
+                continue;
+            };
+            if (of.n, of.place.as_deref()) == (n, place) {
+                return Err("it is explained already".into());
+            }
+            if !task.ended {
+                return Err("something else is being explained: wait until it ends".into());
+            }
         }
         let task = self.find(id).ok_or("it was deleted")?;
-        task.offer(n)
-            .ok_or("what offered it is not kept any more")?;
+        task.offer(n, point).ok_or("that is not kept any more")?;
         let why = match task.cell {
             _ if task.ended => "its agent has ended",
             _ if task.busy.is_some() => "it is answering: wait until it ends",
@@ -655,11 +734,19 @@ impl Tasks {
         Err(why.into())
     }
 
-    /// `cell`, a copy of task `id`, explains what its line `n` offers: the
-    /// task that shows it, which waits to be [`heard`](Self::heard).
-    pub fn explained(&mut self, id: u32, n: u64, cell: u32, now: Instant) -> Option<u32> {
+    /// `cell`, a copy of task `id`, explains what its line `n` offers or
+    /// `point`: the task that shows it, which waits to be
+    /// [`heard`](Self::heard).
+    pub fn explained(
+        &mut self,
+        id: u32,
+        n: u64,
+        point: Option<Point>,
+        cell: u32,
+        now: Instant,
+    ) -> Option<u32> {
         let from = self.find(id);
-        let Some((from, name)) = from.and_then(|t| Some((&*t, t.offer(n)?.to_string()))) else {
+        let Some((from, (name, text))) = from.and_then(|t| Some((&*t, t.offer(n, point)?))) else {
             self.over.push(cell);
             return None;
         };
@@ -674,11 +761,19 @@ impl Tasks {
         task.explains = Some(Explains {
             task: id,
             n,
+            place: point.map(|p| p.place.into()),
             pinned: false,
             given: None,
         });
-        let text = format!("Of what you answered, explain this: {name}");
-        self.wait(copy, (&*text).into());
+        let level = point.map_or(Level::Normal, |p| p.level);
+        self.wait(
+            copy,
+            Words {
+                text: &text,
+                by: None,
+                level,
+            },
+        );
         self.tell(copy, now);
         Some(copy)
     }
@@ -2058,8 +2153,8 @@ mod tests {
 
     /// What line `n` offers, explained as `said` in cell 8.
     fn explained(tasks: &mut Tasks, id: u32, n: u64, said: &str, now: Instant) -> u32 {
-        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
-        let copy = tasks.explained(id, n, 8, now).unwrap();
+        assert_eq!(tasks.try_explain(id, n, None, now), Ok(7));
+        let copy = tasks.explained(id, n, None, 8, now).unwrap();
         assert!(tasks.goes_on(id, now).is_none());
         let give = tasks.heard(copy, now).unwrap();
         assert_eq!(give.line(), "Of what you answered, explain this: How\n");
@@ -2073,12 +2168,12 @@ mod tests {
     fn a_copy_explains_beside_its_task() {
         let (mut tasks, id, now) = joined();
         let n = offered(&mut tasks, id, now);
-        assert!(tasks.try_explain(id, n - 1, now).is_err());
+        assert!(tasks.try_explain(id, n - 1, None, now).is_err());
 
-        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        assert_eq!(tasks.try_explain(id, n, None, now), Ok(7));
         // While the copy is made a message waits, and is given then.
         assert!(matches!(tasks.say(id, "And 4?", now), Ok((_, Then::Wait))));
-        let copy = tasks.explained(id, n, 8, now).unwrap();
+        let copy = tasks.explained(id, n, None, 8, now).unwrap();
         assert_eq!(tasks.goes_on(id, now).unwrap().line(), "And 4?\n");
         // Both answer at once.
         tasks.heard(copy, now).unwrap();
@@ -2093,9 +2188,96 @@ mod tests {
             given(tasks.say(id, "Thanks", now).unwrap().1).line(),
             "Thanks\n"
         );
-        assert!(tasks.try_explain(id, n, now).is_err());
+        assert!(tasks.try_explain(id, n, None, now).is_err());
         tasks.delete(id);
         assert!(!tasks.has(copy));
+    }
+
+    /// Spec `fitted-answers`, "Going deeper into what one points at".
+    #[test]
+    fn what_is_pointed_at_is_explained_beside_its_task() {
+        let (mut tasks, id, now) = joined();
+        offered(&mut tasks, id, now);
+        let turn = tasks.last;
+        let point = Point {
+            words: "sum",
+            around: "It is the sum of\nboth",
+            place: "a1.b2",
+            question: "",
+            level: Level::Quick,
+        };
+        for wrong in [
+            Point {
+                words: " ",
+                ..point
+            },
+            Point { place: "", ..point },
+            Point {
+                place: "a/b",
+                ..point
+            },
+            Point {
+                place: &"a".repeat(33),
+                ..point
+            },
+            Point {
+                question: &"a".repeat(MAX_POINT + 1),
+                ..point
+            },
+        ] {
+            assert!(tasks.try_explain(id, turn, Some(wrong), now).is_err());
+        }
+        // Only of an answer that ended.
+        assert!(tasks.try_explain(id, turn - 1, Some(point), now).is_err());
+
+        let copy = |tasks: &mut Tasks, point: Point| {
+            assert_eq!(tasks.try_explain(id, turn, Some(point), now), Ok(7));
+            let copy = tasks.explained(id, turn, Some(point), 8, now).unwrap();
+            tasks.goes_on(id, now);
+            (copy, tasks.heard(copy, now).unwrap())
+        };
+        let (first, give) = copy(&mut tasks, point);
+        assert_eq!((give.cell, give.level), (8, Level::Quick));
+        assert_eq!(
+            give.text,
+            "Of what you answered, explain this alone: \"sum\"\n\
+             It is in this part: \"It is the sum of\nboth\"\n\
+             Answer only that, in the language you answered in, and for what I had asked you."
+        );
+        let is = |tasks: &Tasks, id: u32| -> Value {
+            let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+            whole["tasks"][id as usize - 1].clone()
+        };
+        assert_eq!(is(&tasks, first)["name"], "sum");
+        assert_eq!(is(&tasks, first)["explains"]["place"], "a1.b2");
+        // One at a time.
+        let other = Point {
+            place: "a1.c3",
+            question: "Of\nwhat?",
+            ..point
+        };
+        let why = tasks.try_explain(id, turn, Some(other), now).unwrap_err();
+        assert!(why.contains("something else"), "{why}");
+        tasks.hear(first, output(8, &format!("Both.\n{TURN}")), now);
+        let why = tasks.try_explain(id, turn, Some(point), now).unwrap_err();
+        assert!(why.contains("already"), "{why}");
+
+        // What is too long is cut between letters, the words last.
+        let long = "\u{f1}".repeat(MAX_POINT);
+        let (second, give) = copy(
+            &mut tasks,
+            Point {
+                around: &long,
+                ..other
+            },
+        );
+        assert!(
+            give.text
+                .contains("I ask about this: \"sum\"\nOf\nwhat?\nIt is in this part")
+        );
+        assert!(give.text.matches('\u{f1}').count() == (MAX_POINT - 3) / 2);
+        assert_eq!(is(&tasks, second)["name"], "Of what? (sum)");
+        assert!(!format!("{:?}", shown(&tasks, id)).contains("Both"));
     }
 
     /// A copy that could not be made leaves its task as it was.
@@ -2103,13 +2285,13 @@ mod tests {
     fn what_was_not_explained_can_be_asked_again() {
         let (mut tasks, id, now) = joined();
         let n = offered(&mut tasks, id, now);
-        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        assert_eq!(tasks.try_explain(id, n, None, now), Ok(7));
         assert!(tasks.goes_on(id, now).is_none());
         assert_eq!(state(&tasks, id), "idle");
-        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        assert_eq!(tasks.try_explain(id, n, None, now), Ok(7));
         // It was deleted meanwhile: nobody is left to hear the copy.
         tasks.delete(id);
-        assert_eq!(tasks.explained(id, n, 8, now), None);
+        assert_eq!(tasks.explained(id, n, None, 8, now), None);
         assert_eq!(tasks.over, [8]);
     }
 

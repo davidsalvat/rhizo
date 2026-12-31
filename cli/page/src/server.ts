@@ -14,8 +14,9 @@ export type Task = {
   of?: number;
   aside?: boolean;
   /** What line of what task it explains, whether that goes with the next
-   * message there, and whether it went. */
-  explains?: { task: number; n: number; pinned: boolean; given: boolean };
+   * message there, and whether it went; and the place in that answer, if it was
+   * pointed at. */
+  explains?: { task: number; n: number; pinned: boolean; given: boolean; place?: string };
   /** The first of the tasks that are copies of each other, if not itself: one
    * model is that of all. */
   family?: number;
@@ -429,6 +430,22 @@ export class Server {
   /** Explains what line `n` of a task offers in a copy of it: its task. */
   async explain(task: number, n: number): Promise<number> {
     return (await this.do<{ task: number }>({ do: "explain", task, n })).task;
+  }
+
+  /** Explains `words` of the answer of a task that ends at line `n`, or answers
+   * `text` about them. */
+  async explainPointed(
+    task: number,
+    about: {
+      n: number;
+      words: string;
+      around: string;
+      place: string;
+      text: string;
+      level: Level;
+    },
+  ): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "explain", task, ...about })).task;
   }
 
   /** Has what a task explains go with the next message, or not. */

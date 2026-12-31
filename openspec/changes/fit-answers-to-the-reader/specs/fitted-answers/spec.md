@@ -59,6 +59,21 @@ given to the task's agent only if the user pins it.
 - **WHEN** the user pins the explanation before writing
 - **THEN** it goes with that message, marked as something the user read
 
+### Requirement: Going deeper into what one points at
+The page SHALL let the reader ask for an explanation of any text they select in an
+answer, and with one press of a term in bold, a name in a table or a part of a
+drawing. The explanation SHALL come under the paragraph it is about, SHALL fold,
+and SHALL stay out of the conversation unless it is pinned.
+
+#### Scenario: A term that is not known
+- **WHEN** a reader presses a term in bold in an answer and asks to explain it
+- **THEN** the explanation comes under that paragraph, what is above does not
+  move, and the task's agent is asked nothing
+
+#### Scenario: Deeper
+- **WHEN** a reader asks about a word within an explanation
+- **THEN** a second one opens in it, and the way back to the first is shown
+
 ### Requirement: What to say next
 The page SHALL show in an empty message box the reply that the model suggests.
 Tab SHALL write it there and SHALL NOT send it. The page SHALL NOT suggest a

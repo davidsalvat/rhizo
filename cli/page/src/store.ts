@@ -14,6 +14,7 @@ import {
   type Sheet,
   type Task,
 } from "./server.ts";
+import { hash, type Pointed } from "./point.tsx";
 import { message, type Note, sameLine, written } from "./notes.ts";
 import { suggested, Talk } from "./talk.ts";
 
@@ -118,6 +119,8 @@ export class Store {
   models?: Models;
   /** The model chosen for new tasks, if not that of the arguments. */
   model?: string;
+  /** The explanation to open and go to, once it is here. */
+  shows?: number;
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -574,6 +577,26 @@ export class Store {
       () => undefined,
       (e) => why(e),
     );
+  }
+
+  /** Explains what is `pointed` at in task `id`, or answers `question` about
+   * it, and shows that: why not, if so. */
+  async explainPointed(
+    id: number,
+    { n, at, words, around }: Pointed,
+    question: string,
+  ): Promise<string | undefined> {
+    const place = `${at}.${hash(`${words}\n${question}`)}`;
+    const is = (t: Task) => t.explains?.n === n && t.explains.place === place;
+    let task = this.explained(id).find(is)?.id;
+    try {
+      const about = { n, words, around, place, text: question, level: this.level };
+      task ??= await this.server.explainPointed(id, about);
+    } catch (e) {
+      return why(e);
+    }
+    this.shows = task;
+    this.changed();
   }
 
   /** Has what task `id` explains go with the next message, or not: why not,

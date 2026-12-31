@@ -34,7 +34,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
-use tasks::{Give, Tasks, Then, Tools, Words};
+use tasks::{Give, Point, Tasks, Then, Tools, Words};
 use wire::Wire;
 use xtask::vmm::Vmm;
 
@@ -618,7 +618,17 @@ impl Work {
                         done.map(|()| json!({}))
                     }
                     (Some("explain"), Some(id)) => match command["n"].as_u64() {
-                        Some(n) => self.explain(id, n),
+                        Some(n) => {
+                            let of = |what: &str| command[what].as_str().unwrap_or_default();
+                            let point = command["words"].as_str().map(|words| Point {
+                                words,
+                                around: of("around"),
+                                place: of("place"),
+                                question: text,
+                                level,
+                            });
+                            self.explain(id, n, point)
+                        }
                         None => return Reply::status(400),
                     },
                     (Some("pin"), Some(id)) => match command["on"].as_bool() {
@@ -931,16 +941,17 @@ impl Work {
         });
     }
 
-    /// Explains what line `n` of task `id` offers in a copy of it, which goes
-    /// on by itself (design D8 of `fit-answers-to-the-reader`).
-    fn explain(self: &Arc<Self>, id: u32, n: u64) -> Result<Value, String> {
+    /// Explains what line `n` of task `id` offers, or `point` of the answer
+    /// that ends there, in a copy of it, which goes on by itself (design D8 and
+    /// D10 of `fit-answers-to-the-reader`).
+    fn explain(self: &Arc<Self>, id: u32, n: u64, point: Option<Point>) -> Result<Value, String> {
         if self.board.with(|t| t.is_suspended(id)) {
             self.wake(id)?;
         }
-        let cell = (self.board).with(|t| t.try_explain(id, n, Instant::now()))?;
+        let cell = (self.board).with(|t| t.try_explain(id, n, point, Instant::now()))?;
         let copy = self.beside(cell, 1).map(|copies| copies[0]);
         let made = copy.map(|copy| {
-            let task = (self.board).with(|t| t.explained(id, n, copy, Instant::now()));
+            let task = (self.board).with(|t| t.explained(id, n, point, copy, Instant::now()));
             task.map(|task| (task, copy))
         });
         self.sweep();

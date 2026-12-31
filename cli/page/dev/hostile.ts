@@ -80,6 +80,23 @@ if (JSON.stringify(plainSlides) !== JSON.stringify(hostileSlides))
     `other elements in slides: ${hostileSlides.filter((e) => !plainSlides.includes(e)).join("; ")}`,
   );
 
+// What a copy explains of it, under what one pointed at.
+const explain = async (task: string) => {
+  await slides(task);
+  await log.locator("[role=tabpanel]:not([hidden]) p").first().click({ clickCount: 3 });
+  await page.getByRole("form").getByRole("button", { name: "Explain" }).click();
+  await log.getByText("that is all").waitFor();
+  await log.getByRole("button", { name: "Pin" }).waitFor();
+  await page.getByRole("form", { name: "About" }).waitFor({ state: "detached" });
+  return elements();
+};
+const plainWords = await explain("Cell 1");
+const hostileWords = await explain("Cell 2");
+if (JSON.stringify(plainWords) !== JSON.stringify(hostileWords))
+  wrong.push(
+    `other elements in an explanation: ${hostileWords.filter((e) => !plainWords.includes(e)).join("; ")}`,
+  );
+
 // Its files, whose names and lines are as bad.
 const files = page.getByRole("region", { name: "Files" });
 const open = async (task: string) => {
