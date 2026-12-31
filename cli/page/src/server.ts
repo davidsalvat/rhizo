@@ -13,6 +13,40 @@ export type Task = {
   cut: boolean;
   /** Its agent is known to have no tools. */
   bare: boolean;
+  /** It is a cell made from a sheet: it prints, and nothing is written to it. */
+  made?: boolean;
+};
+
+/** What a cell is made from, as its form has it: empty is left out. */
+export type Sheet = {
+  name: string;
+  purpose: string;
+  program: string;
+  image: string;
+  args: string[];
+  memory: string;
+  cpus: string;
+  "cpu-time": string;
+  ends: string;
+  network: string;
+  files: { from: string; at: string }[];
+  skills: string[];
+};
+
+/** What the server read in a sheet: all that its cell gets. */
+export type Card = {
+  name: string;
+  /** What an approval names. */
+  code: string;
+  rows: [string, string][];
+  outside: { what: string; asks: string; allowed: string }[];
+  asked: boolean;
+};
+
+export type Choices = {
+  images: string[];
+  skills: { name: string; description: string; asks: string }[];
+  groups: string[];
 };
 
 /** Something said in a task. Numbers go up in the order things were said. */
@@ -83,6 +117,21 @@ export class Server {
   /** Sends a message to a task: the message's number. */
   async say(task: number, text: string): Promise<number> {
     return (await this.do<{ n: number }>({ do: "say", task, text })).n;
+  }
+
+  /** What the form of a cell offers. */
+  choices(): Promise<Choices> {
+    return this.do({ do: "choices" });
+  }
+
+  /** The card of `sheet`: nothing is made. */
+  card(sheet: Sheet, group: string): Promise<Card> {
+    return this.do({ do: "sheet", sheet, group });
+  }
+
+  /** Makes the cell whose card has `code`: the number of its task. */
+  async make(sheet: Sheet, group: string, code: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
   }
 
   /** What was said in a task. */

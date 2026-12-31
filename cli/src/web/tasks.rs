@@ -79,6 +79,8 @@ struct Task {
     cell: Option<u32>,
     /// Its agent is known to have no tools.
     bare: bool,
+    /// It was made from a sheet: it only prints, and nobody writes to it.
+    made: bool,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
@@ -106,7 +108,7 @@ impl Task {
             _ => "idle",
         };
         let busy = self.busy.map(|since| now.duration_since(since));
-        json!({
+        let mut all = json!({
             "id": self.id,
             "name": self.name,
             "state": state,
@@ -114,7 +116,11 @@ impl Task {
             "answer": self.answer,
             "cut": self.cut,
             "bare": self.bare,
-        })
+        });
+        if self.made {
+            all["made"] = json!(true);
+        }
+        all
     }
 }
 
@@ -154,6 +160,21 @@ impl Tasks {
         self.open(&format!("Cell {cell}"), Some(cell), now)
     }
 
+    /// A task on a cell being made from the sheet `name`.
+    pub fn make(&mut self, name: &str, now: Instant) -> Result<u32, String> {
+        let id = self.open(name, None, now)?;
+        self.at(id).made = true;
+        self.tell(id, now);
+        Ok(id)
+    }
+
+    /// The cell of task `id` was made: it is `cell`, and prints when it does.
+    pub fn is_made(&mut self, id: u32, cell: u32, now: Instant) {
+        let task = self.at(id);
+        (task.cell, task.starting, task.busy) = (Some(cell), false, None);
+        self.tell(id, now);
+    }
+
     fn open(&mut self, name: &str, cell: Option<u32>, now: Instant) -> Result<u32, String> {
         if self.tasks.len() == MAX_TASKS {
             return Err(format!("there are {MAX_TASKS} tasks already"));
@@ -164,6 +185,7 @@ impl Tasks {
             name: shown_lines(name.as_bytes()),
             cell,
             bare: false,
+            made: false,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             ended: false,
@@ -201,6 +223,9 @@ impl Tasks {
         let task = self.at(id);
         if task.ended {
             return Err("its agent has ended".into());
+        }
+        if task.made {
+            return Err("it is no agent: nothing reads what is written to it".into());
         }
         if task.waiting.len() == MAX_WAITING {
             return Err(format!("{MAX_WAITING} messages wait already"));
