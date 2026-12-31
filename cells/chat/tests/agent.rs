@@ -1,5 +1,6 @@
 //! Conversations against a server that sends what each test scripts.
 
+use rhizo_chat::agent::STEPS;
 use rhizo_chat::far::Far;
 use rhizo_chat::http::BODY;
 use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
@@ -78,6 +79,40 @@ fn talk_with(
     skills: Skills,
     scripts: Vec<Script>,
 ) -> (String, Vec<Vec<Vec<u8>>>) {
+    let mut out = Vec::new();
+    let seen = talk_into(input, tools, far, skills, scripts, &mut out);
+    (String::from_utf8(out).expect("text"), seen)
+}
+
+/// As [`talk_with`], printing to `out`.
+fn talk_into(
+    input: &str,
+    tools: &[Tool],
+    far: Option<Far>,
+    skills: Skills,
+    scripts: Vec<Script>,
+    out: impl Write,
+) -> Vec<Vec<Vec<u8>>> {
+    talk_of(("m", STEPS, false), input, tools, far, skills, scripts, out)
+}
+
+/// Whether the agent asks for a review of its way.
+fn is_review(request: &[u8]) -> bool {
+    String::from_utf8_lossy(request).contains("as a senior colleague")
+}
+
+/// As [`talk_into`], with the model `name`. A review the agent asks for is
+/// in its script if `reviews`; else it gets none, and is not among what was
+/// seen.
+fn talk_of(
+    (name, steps, reviews): (&str, u32, bool),
+    input: &str,
+    tools: &[Tool],
+    far: Option<Far>,
+    skills: Skills,
+    scripts: Vec<Script>,
+    out: impl Write,
+) -> Vec<Vec<Vec<u8>>> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("its address"));
     let server = thread::spawn(move || {
@@ -86,7 +121,12 @@ fn talk_with(
             let mut from = BufReader::new(listener.accept().expect("a connection").0);
             let mut seen = Vec::new();
             for answer in script {
-                seen.extend(request(&mut from));
+                let mut asked = request(&mut from);
+                while !reviews && asked.as_deref().is_some_and(is_review) {
+                    let _ = from.get_mut().write_all(&say(r#""""#));
+                    asked = request(&mut from);
+                }
+                seen.extend(asked);
                 // The agent may close it before all of this is sent.
                 let _ = from.get_mut().write_all(&answer);
             }
@@ -94,11 +134,18 @@ fn talk_with(
         }
         all
     });
-    let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
-    agent::run(model, b"m", tools, far, skills, input.as_bytes(), &mut out).expect("written");
-    let out = String::from_utf8(out).expect("text");
-    (out, server.join().expect("the server ends"))
+    agent::run(
+        model,
+        (name.as_bytes(), steps),
+        tools,
+        far,
+        skills,
+        input.as_bytes(),
+        out,
+    )
+    .expect("written");
+    server.join().expect("the server ends")
 }
 
 /// What the agent prints for one message answered with `answer`, and that
@@ -246,7 +293,7 @@ fn words_are_shown_as_they_come() {
         let model = Model::at(&url).expect("a model");
         agent::run(
             model,
-            b"m",
+            (b"m", STEPS),
             TOOLS,
             None,
             Skills::default(),
@@ -501,6 +548,27 @@ fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
     assert!(!last.windows(3).any(|w| w == b"two"));
 }
 
+/// Calls that do not fit are left out, and an answer comes of what was there.
+#[test]
+fn a_message_that_fills_the_conversation_is_answered() {
+    let long = format!("\"{}\"", "\u{e9}".repeat(BODY / 7));
+    let long = call(r#""list_dir""#, &long);
+    let (out, seen) = talk(
+        "one\n",
+        vec![[vec![long; 5], vec![say(r#""fine""#)]].concat()],
+    );
+    let end = &out[out.len().saturating_sub(300)..];
+    assert!(out.ends_with("\nfine") && !out.contains("[agent]"), "{end}");
+    let last = String::from_utf8_lossy(&seen[0][5]).into_owned();
+    assert!(last.len() < WRITTEN + 4096 && parse(last.as_bytes()).is_ok());
+    assert_eq!(
+        last.matches("not a JSON object").count(),
+        4,
+        "the rounds that fit"
+    );
+    assert!(last.contains("no room") && !last.contains(r#""tools": ["#));
+}
+
 /// Every `{` starts a value 64 levels deep, all read before it fails.
 #[test]
 fn the_search_for_a_call_in_the_text_ends() {
@@ -570,6 +638,52 @@ fn tools_run_and_their_errors_are_results() {
         results[6],
         format!("{}\n[truncated]\ndone", "x".repeat(16_000))
     );
+}
+
+/// Whether the file existed when the agent had shown the call that makes it.
+struct Watched {
+    out: Vec<u8>,
+    file: std::path::PathBuf,
+    made: Option<bool>,
+}
+
+impl Write for Watched {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.made.is_none() && String::from_utf8_lossy(&self.out).contains("some words\n") {
+            self.made = Some(self.file.exists());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_call_is_shown_before_it_runs() {
+    let file = std::env::temp_dir().join(format!("rhizo-chat-shown-{}", std::process::id()));
+    let args = format!(
+        r#"{{"path": {}, "content": "some words"}}"#,
+        rhizo_text(&file.to_string_lossy())
+    );
+    let mut out = Watched {
+        out: Vec::new(),
+        file: file.clone(),
+        made: None,
+    };
+    let script = vec![call(r#""write_file""#, &args), say(r#""done""#)];
+    talk_into(
+        "go\n",
+        TOOLS,
+        None,
+        Skills::default(),
+        vec![script],
+        &mut out,
+    );
+    let made = std::fs::remove_file(&file);
+    assert!(made.is_ok(), "the call ran");
+    assert_eq!(out.made, Some(false), "not shown before it ran");
 }
 
 /// `text` as a JSON string.
@@ -665,8 +779,102 @@ fn nothing_but_the_agent_writes_its_marks() {
 #[test]
 fn a_model_that_only_calls_is_stopped() {
     let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
-    let (out, _) = talk("go\n", vec![vec![again; 8]]);
-    assert!(out.ends_with("\n[agent] stopped after 8 model requests"));
+    let (out, _) = talk("go\n", vec![vec![again; 28]]);
+    // Two of them were reviews.
+    assert!(out.ends_with("\n[agent] stopped after 30 model requests"));
+}
+
+/// Told another number, it makes no more requests than that, and the last offers
+/// no tools.
+#[test]
+fn it_makes_as_many_requests_as_it_is_told() {
+    let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    let mut out = Vec::new();
+    let skills = Skills::default();
+    let scripts = vec![vec![again.clone(), again.clone(), again, say(r#""done""#)]];
+    let seen = talk_of(
+        ("m", 4, false),
+        "go\n",
+        TOOLS,
+        None,
+        skills,
+        scripts,
+        &mut out,
+    );
+    let offers = |request: &Vec<u8>| String::from_utf8_lossy(request).contains("\"tools\": ");
+    let offers: Vec<bool> = seen[0].iter().map(offers).collect();
+    assert_eq!(offers, [true, true, true, false]);
+    let out = String::from_utf8(out).expect("text");
+    assert!(out.contains("\ndone\n"), "{out}");
+}
+
+/// What `rhizo`'s gate answers when Ollama cannot read a call of its model.
+fn unreadable() -> Vec<u8> {
+    let body = r#"{"error":{"message":"the model server answered 500: error parsing tool call: invalid character 'T' looking for beginning of value"}}"#;
+    let length = body.len();
+    format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: {length}\r\n\r\n{body}").into()
+}
+
+#[test]
+fn a_call_its_server_cannot_read_is_asked_for_again() {
+    let list = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    // In the middle of an answer in pieces too.
+    let thought = pieces("reasoning", "hm", 2);
+    let whole = String::from_utf8(stream(&thought, "stop")).expect("text");
+    let end = whole.find(r#""delta": {}"#).expect("its end");
+    let begins = &whole[..whole[..end].rfind("data:").expect("an event")];
+    let begins = &begins[..begins.trim_end().rfind("\r\n").expect("a chunk") + 2];
+    let cut = event(r#"{"error": {"message": "error parsing tool call: raw='To'"}}"#);
+    let cut = [begins, &cut].concat().into();
+    let first = vec![list, unreadable(), cut];
+    let then = vec![say(r#""done""#), say(r#""fine""#)];
+    let (out, asked) = talk("one\ntwo\n", vec![first, then]);
+    assert!(out.ends_with("\ndone\nfine"), "{out}");
+    assert!(!out.contains("failed"), "{out}");
+    let last = String::from_utf8_lossy(&asked[1][0]);
+    assert_eq!(last.matches("could not be read").count(), 2, "{last}");
+    assert!(last.contains("/none"), "what was done is kept: {last}");
+}
+
+#[test]
+fn the_words_of_a_servers_error_are_shown_without_its_json() {
+    let body = r#"{"error":{"message":"the model server answered 500: out of memory"}}"#;
+    let length = body.len();
+    let bad = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: {length}\r\n\r\n{body}");
+    let (out, _) = talk("go\n", vec![vec![bad.into()]]);
+    let said = "[agent] the model failed: the model server answered 500: out of memory";
+    assert!(out.lines().any(|l| l == said), "{out}");
+}
+
+#[test]
+fn a_model_whose_calls_are_never_read_is_asked_to_answer() {
+    let mut script = vec![unreadable(); 7];
+    script.push(say(r#""in words""#));
+    let (out, asked) = talk("go\n", vec![script]);
+    assert!(out.ends_with("in words"), "{out}");
+    assert!(!String::from_utf8_lossy(&asked[0][7]).contains(r#""tools": ["#));
+    let (out, _) = talk("go\n", vec![vec![unreadable(); 8]]);
+    assert!(out.contains("[agent] the model failed: "), "{out}");
+}
+
+#[test]
+fn the_last_request_is_for_the_answer() {
+    let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    let mut script = vec![again; 27];
+    script.push(say(r#""about 3""#));
+    let (out, asked) = talk("go\n", vec![script]);
+    assert!(out.ends_with("\nabout 3"), "{out}");
+    let asked: Vec<_> = asked[0]
+        .iter()
+        .map(|r| String::from_utf8_lossy(r))
+        .collect();
+    assert_eq!(asked.len(), 28, "and two reviews");
+    let told = |r: &str| r.contains("no more tool calls for this message");
+    for (i, request) in asked.iter().enumerate() {
+        assert_eq!(request.contains(r#""tools": ["#), i < 27, "request {i}");
+        assert_eq!(told(request), i == 27, "request {i}");
+    }
+    assert!(!told(&out), "it is for the model: {out}");
 }
 
 #[test]
@@ -728,6 +936,193 @@ fn told(request: &[u8]) -> (String, Vec<String>) {
         text(system.expect("a system prompt")),
         tools.iter().filter_map(name).collect(),
     )
+}
+
+/// The same call with the same result is said to be one, and not run a third
+/// time until something new was done.
+#[test]
+fn a_call_that_repeats_is_told_and_then_not_run() {
+    let file = std::env::temp_dir().join(format!("rhizo-repeats-{}", std::process::id()));
+    std::fs::write(&file, "one").expect("written");
+    let path = file.display();
+    let read = || call(r#""read_file""#, &format!(r#""{{\"path\": \"{path}\"}}""#));
+    // The arguments are the same in another order.
+    let write = |text: &str, turned: bool| {
+        let (path, text) = (
+            format!(r#"\"path\": \"{path}\""#),
+            format!(r#"\"content\": \"{text}\""#),
+        );
+        let args = match turned {
+            false => format!(r#""{{{path}, {text}}}""#),
+            true => format!(r#""{{{text}, {path}}}""#),
+        };
+        call(r#""write_file""#, &args)
+    };
+    let done = || say(r#""done""#);
+    let first = vec![read(), read(), read(), write("two", false), read(), done()];
+    // Another message begins anew.
+    let second = vec![read(), write("x", false), write("x", true), done()];
+    let (out, seen) = talk_raw("a\nb\n", TOOLS, vec![[first, second].concat()]);
+    let _ = std::fs::remove_file(&file);
+    let results = results(&out);
+    let told: Vec<_> = (results.iter())
+        .map(|r| (r.contains("the same call gave"), r.contains("not run")))
+        .collect();
+    let (new, again, refused) = ((false, false), (true, false), (false, true));
+    assert_eq!(
+        told,
+        [new, again, refused, new, new, new, new, again],
+        "{out}"
+    );
+    assert!(
+        results[1].contains("one") && results[4].contains("two"),
+        "{out}"
+    );
+    let next = String::from_utf8_lossy(&seen[0][3]);
+    assert!(next.contains("not run"), "the model is told: {next}");
+}
+
+/// Three errors that say the same are told, whatever the calls were, and one
+/// between them that says another thing begins the count again.
+#[test]
+fn errors_that_stay_the_same_are_told() {
+    let bad = |name: &str, n: u32| call(name, &format!(r#""{{\"n\": {n}}}""#));
+    let calls = [
+        (r#""a""#, 1),
+        (r#""a""#, 2),
+        (r#""b""#, 3),
+        (r#""a""#, 4),
+        (r#""a""#, 5),
+    ];
+    let mut script: Vec<_> = calls.iter().map(|(name, n)| bad(name, *n)).collect();
+    script.extend([bad(r#""a""#, 6), say(r#""done""#)]);
+    let (out, _) = talk_raw("a\n", TOOLS, vec![script]);
+    let told: Vec<_> = (results(&out).iter())
+        .map(|r| r.contains("three calls in a row failed"))
+        .collect();
+    assert_eq!(told, [false, false, false, false, false, true], "{out}");
+}
+
+/// One message answered with `script`, reviews included.
+fn reviewed_talk(script: Script) -> (String, Vec<Vec<Vec<u8>>>) {
+    let mut out = Vec::new();
+    let none = Skills::default();
+    let seen = talk_of(
+        ("m", STEPS, true),
+        "task\n",
+        TOOLS,
+        None,
+        none,
+        vec![script],
+        &mut out,
+    );
+    (String::from_utf8(out).expect("text"), seen)
+}
+
+/// A call that lists the `n`th of folders that are all there and differ.
+fn look(n: usize, left: u32) -> Vec<u8> {
+    let path = format!("/{}", "./".repeat(n));
+    let args = format!(r#""{{\"path\": \"{path}\", \"calls_left\": {left}}}""#);
+    call(r#""list_dir""#, &args)
+}
+
+/// After some rounds the model is asked, apart from the conversation, to
+/// challenge its way, and goes on with what it said.
+#[test]
+fn long_work_is_reviewed_and_goes_on_with_it() {
+    let mut script: Vec<_> = (0..4).map(|n| look(n, 1)).collect();
+    script.extend([
+        say(r#""Count them.\nOr ask \u001eready.""#),
+        look(5, 9),
+        say(r#""done""#),
+    ]);
+    let (out, seen) = reviewed_talk(script);
+    let seen = &seen[0];
+    assert_eq!(seen.len(), 7);
+    let (asked, next) = (&seen[4], &seen[5]);
+    let text = String::from_utf8_lossy(asked).into_owned();
+    let question = text.rfind(r#", {"role": "user""#).expect("a question");
+    assert!(text[question..].contains("as a senior colleague"));
+    // Its server has read all before the question, and reads it once more.
+    assert_eq!(asked[..question], next[..question]);
+    let tools = |r: &[u8]| {
+        let text = String::from_utf8_lossy(r).into_owned();
+        text[text.rfind(r#"], "tools""#).expect("tools")..].to_string()
+    };
+    assert_eq!(tools(asked), tools(next));
+    let next = String::from_utf8_lossy(&next[question..]).into_owned();
+    assert!(!next.contains("as a senior colleague"), "{next}");
+    assert!(next.contains("not from the user:\\nCount them."), "{next}");
+    assert!(
+        out.contains("\n\x1ereview Count them.\n\x1ereview Or ask ready.\n"),
+        "{out}"
+    );
+    // What the model expects is the agent's alone.
+    assert!(!out.contains("calls_left"), "{out}");
+    assert!(out.contains("done"), "{out}");
+}
+
+/// Calls that fail bring it sooner, and one that is the same but for what the
+/// model expects is the same.
+#[test]
+fn who_is_stuck_is_reviewed_at_once() {
+    let reviewed = |script: Vec<Vec<u8>>| {
+        let (_, seen) = reviewed_talk(script);
+        seen[0].iter().position(|r| is_review(r))
+    };
+    let end = || [say(r#""look""#), say(r#""done""#)];
+    let bad = |n: u32| call(&format!(r#""no{n}""#), r#""{}""#);
+    assert_eq!(
+        reviewed([(1..5).map(bad).collect::<Vec<_>>(), end().into()].concat()),
+        Some(4)
+    );
+    let same = vec![look(1, 3), look(1, 2), look(1, 1)];
+    assert_eq!(reviewed([same, end().into()].concat()), Some(3));
+}
+
+/// A review that calls a tool, fails or is empty is left out: no tool runs
+/// for it, nobody is shown it, and the work goes on.
+#[test]
+fn a_review_of_no_use_is_left_out() {
+    let failed = b"HTTP/1.1 500 No\r\nContent-Length: 2\r\n\r\nno".to_vec();
+    for review in [look(7, 1), failed, say(r#"" ""#)] {
+        let mut script: Vec<_> = (0..4).map(|n| look(n, 1)).collect();
+        script.extend([review, say(r#""done""#)]);
+        let (out, seen) = reviewed_talk(script);
+        assert_eq!(out.matches("[tool] list_dir").count(), 4, "{out}");
+        assert!(!out.contains("review"), "{out}");
+        assert!(out.contains("\ndone\n"), "{out}");
+        let next = String::from_utf8_lossy(&seen[0][5]).into_owned();
+        assert!(!next.contains("review"), "{next}");
+    }
+}
+
+/// A model with a tools' cell is told how to work in the words for its kind,
+/// then where its tools are, and no more than a small context holds.
+#[test]
+fn a_model_gets_the_instructions_for_its_name() {
+    let first = |name: &str| {
+        let far = Far::on(Box::new(|_| None), Duration::ZERO, Duration::ZERO);
+        let script = vec![vec![say(r#""x""#)]];
+        let seen = talk_of(
+            (name, STEPS, false),
+            "one\n",
+            BUN,
+            Some(far),
+            Skills::default(),
+            script,
+            std::io::sink(),
+        );
+        told(&seen[0][0]).0
+    };
+    let (gpt, any) = (first("some/GPT-oss-x:20b"), first("qwen2.5:7b"));
+    assert!(gpt.contains("lead with the outcome"), "{gpt}");
+    assert!(!any.contains("lead with the outcome"), "{any}");
+    for told in [gpt, any] {
+        assert!(told.contains("inside an isolated Rhizo cell"), "{told}");
+        assert!(told.contains("JavaScript snippets"), "{told}");
+        assert!(told.len() <= 3 << 10, "{} bytes", told.len());
+    }
 }
 
 /// The model is told what each skill is for, and gets the instructions when

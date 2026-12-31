@@ -93,10 +93,18 @@ does, so what snippets kept in the module, variables and files, is gone, which
 the page says too. `rhizo chat` makes no copies.
 
 With no room for the copy the message goes all the same, and the page says
-that this answer can only be deleted. A task that starts or is woken goes before a
-way to stop another: when it finds the VM full, the copies are ended and it is
-tried once more. An agent whose tools run in a cell of their own is not copied
-yet (task 2.5 of `add-chat-tools`).
+that this answer can only be deleted. A task that starts goes before a way to stop
+another: when it finds the VM full, the copies are ended and it is tried once
+more. One that is woken needs none of this: a suspended cell keeps its limit. An agent
+whose tools run in a cell of their own (`--tools bun`) is copied with that cell
+(D4 of `add-chat-tools`), so there the variables and files of its snippets come
+back too, and are in each idea. That sets aside 160 MiB while it answers, and
+128 more for a moment, and takes 3 ms with KVM (D9 there). Fetching Bun is
+asked for at the terminal of `rhizo web`, as `rhizo chat` does, before the page
+is served: the page never asks for it. A new task
+takes the place of such a copy as of any other. The VM of 1024 MiB that `rhizo`
+names for Bun has room for a task and its copy, not for two ideas: the page
+says that a larger one has.
 
 A copy is forgotten once it ended, so `rhizo ps` lists none, but the audit log
 has its start and its end; the summary of a group counts none. The copy of an
@@ -118,10 +126,29 @@ conversation. **Considered: a sleeping copy that gives its limit back**, and
 is woken if the limit fits again. It is work in the kernel, for when tasks
 that answer at once are short of memory.
 
-**Set aside** is only not shown: an idle cell waits for its input and shares
-its memory with its origin. At most 16 are kept; the oldest ends to make room
-for another, or when the kernel has no memory for a fork or a start, which is
-then tried once more. The page says before "Use this one" that they can go.
+**Ideas.** Each is a task of its own, under the one it is of, with a copy of
+what was said there; what Python snippets kept is not in it, as after Stop.
+They are tried from a task that is idle, all at once or none, and what is
+written to it meanwhile waits. From an idea no others are tried until one is
+gone on with. "Use this one" gives that idea the name and the place of the
+task. The task it was tried from is set aside with the others, as "(before the
+ideas)". An agent that only proposes cells has no ideas.
+
+**Set aside** is only not in the list: the task that went on names them, and
+they can be read. An idle cell waits for its input and shares its memory with
+its origin, but its limit stays set aside. At most 16 are kept. The oldest
+ends to make room for another, or when the kernel has no memory for a fork or a
+start. Then the server counts what is free, what the copies for Stop have set
+aside and what these have, ends as many as that takes, in this order and the
+oldest first, and tries once more. If all would not be enough it ends none. A
+copy for Stop ends none either. The page says before "Use this one" that they can go.
+
+**Copies have one model** (`add-web-models`, D1). Changing it changes it for
+all, those set aside too, so the page names them first, and it is refused while
+one answers. All count as users when a model is unloaded.
+
+**From a terminal** a cell may be suspended or resumed: the server looks every
+two seconds, and a message wakes one that is suspended.
 
 **Considered: suspending tasks nobody uses.** The kernel already parks a cell
 that waits (`park-idle-cells`), and a snapshot copies its memory. It would add
@@ -153,6 +180,17 @@ never an invented bar. What one sends is always seen: the conversation goes
 down to it. An answer that arrives moves nobody who reads above. Movement takes
 0.12 to 0.22 s, and none where the system asks for less. A draft stays with its
 task.
+
+**One line for the work.** Thoughts and steps that follow each other are one
+folded line: it says what the agent does now, and then how long it worked, its
+steps and how many failed. Open, it has each in its order, with what it was
+given apart from what came of it. A step failed if its result starts as the
+agent's tools start an error. What the agent itself says of an answer, that
+the model failed or reached its limit, is a notice and no part of the text. A
+model can write the same words, and is then shown the same: it says no more
+there than it can in its answer. An error of the model's server is said in
+words, taken from its answer; that is there for who opens it. The agent has
+forgotten a message whose answer failed, so it can be sent again from there.
 
 **Many pages.** A browser opens 6 connections to one server, for all its
 pages, and a page needs one for its events. So a page that nobody sees ends
@@ -318,10 +356,23 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
   from right to left does not reorder it. Reading takes time in proportion to
   the text, whatever it is; lists and quotes go eight deep, and are text from
   there on. While an answer grows, only its last part is drawn again.
-  *Considered:* `marked` or `react-markdown` (both MIT): code for HTML, links
+- **Formulas** are drawn by KaTeX (MIT; its fonts OFL-1.1): `\[…\]`, `$$…$$`,
+  `\(…\)`, and `$…$` where it can be no money. Its HTML never enters the page:
+  the tree it makes is built again of the page's elements, from closed lists of
+  elements, attributes, styles and classes, and one thing that is in none shows
+  the whole formula as it was written. So are one that cannot be read or has not
+  ended, and one that defines, leads or loads. A formula has at most 4,000
+  characters, 1,000 expansions, 10,000 elements and lengths of 50 em, is cut at
+  its own box, and has the colours of the page. A text with more formulas than a
+  browser draws in a second or two (some 40,000 characters of them) has them as
+  written. Who listens to the page gets MathML. The fonts are files of the
+  server, fetched when a formula needs them. *Considered:* Temml (MIT), which
+  has MathML alone and no fonts: a third of the code, and what it draws is of
+  another quality in each browser.
+  *Considered for the rest:* `marked` or `react-markdown` (both MIT): code for HTML, links
   and extensions that would have to be turned off and kept so.
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
-  'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
+  'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types
   'none'`. With the last two the browser itself refuses `innerHTML`.
   React, Base UI's dialog and menu and Tailwind's one style sheet were tried

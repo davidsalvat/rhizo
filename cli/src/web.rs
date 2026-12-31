@@ -15,6 +15,7 @@ use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
+use crate::image::ask;
 use crate::proxy::Until;
 use crate::sheet::unused;
 use crate::state::Dir;
@@ -22,14 +23,14 @@ use crate::{args, screen};
 use door::{Door, Visit};
 use http::{Head, Reply, body};
 use models::Models;
-use rhizo_control::{Body, Error, Message, Request};
+use rhizo_control::{Body, CellInfo, Error, Message, Request, State};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use tasks::{Give, Tasks, Then};
+use tasks::{Give, Tasks, Then, Tools};
 use xtask::vmm::Vmm;
 
 /// How long a request may take to come, and each part of its reply to go.
@@ -43,6 +44,17 @@ const MAX_GUESTS: usize = 64;
 
 /// A file of the page: its path, its type and what it holds.
 type File = (&'static str, &'static str, &'static [u8]);
+
+/// A font of formulas.
+macro_rules! font {
+    ($name:literal) => {
+        (
+            concat!("/KaTeX_", $name, ".woff2"),
+            "font/woff2",
+            include_bytes!(concat!("../page/dist/KaTeX_", $name, ".woff2")),
+        )
+    };
+}
 
 /// The page, as `cli/page/build.ts` built it.
 const PAGE: &[File] = &[
@@ -66,6 +78,26 @@ const PAGE: &[File] = &[
         "text/plain; charset=utf-8",
         include_bytes!("../page/dist/licences.txt"),
     ),
+    font!("AMS-Regular"),
+    font!("Caligraphic-Bold"),
+    font!("Caligraphic-Regular"),
+    font!("Fraktur-Bold"),
+    font!("Fraktur-Regular"),
+    font!("Main-Bold"),
+    font!("Main-BoldItalic"),
+    font!("Main-Italic"),
+    font!("Main-Regular"),
+    font!("Math-BoldItalic"),
+    font!("Math-Italic"),
+    font!("SansSerif-Bold"),
+    font!("SansSerif-Italic"),
+    font!("SansSerif-Regular"),
+    font!("Script-Regular"),
+    font!("Size1-Regular"),
+    font!("Size2-Regular"),
+    font!("Size3-Regular"),
+    font!("Size4-Regular"),
+    font!("Typewriter-Regular"),
 ];
 
 /// What a request that proved its session asks. Only [`Asked::Do`] may
@@ -316,6 +348,8 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 /// How often an open stream says something, if only an empty line: a browser
 /// that went is noticed by writing to it, and its place is free then.
 const PULSE: Duration = Duration::from_secs(1);
+/// How often it is looked whether a task's cell was suspended elsewhere.
+const SUSPENDED: Duration = Duration::from_secs(2);
 
 /// The tasks, and who waits for them to change.
 #[derive(Default)]
@@ -359,6 +393,8 @@ struct Work {
     board: Arc<Board>,
     /// The models and the agent of a new task, if the page can start one.
     agent: Option<(Models, args::Agent)>,
+    /// The most model requests of its messages, if not the agent's own.
+    steps: Option<u32>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
     /// Held while cells that are over end: who needs their room waits for it.
@@ -386,6 +422,7 @@ impl Work {
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
+                let texts = command["texts"].as_array().into_iter().flatten();
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
                     (Some("design"), _) => self.design(command),
@@ -394,10 +431,28 @@ impl Work {
                     (Some("delete"), Some(id)) => self.delete(id),
                     (Some("wake"), Some(id)) => self.wake(id),
                     (Some("stop"), Some(id)) => self.stop(id),
-                    (Some("answer"), Some(id)) => self.answer_card(id, command),
-                    (Some("say" | "start" | "delete" | "answer" | "wake" | "stop"), None) => {
-                        return Reply::status(404);
+                    (Some("ideas"), Some(id)) => {
+                        // One that is no text is empty, which is refused.
+                        let texts = texts.map(|t| t.as_str().unwrap_or_default());
+                        self.ideas(id, &texts.collect::<Vec<_>>())
                     }
+                    (Some("use"), Some(id)) => {
+                        let done = self.board.with(|t| t.use_idea(id, Instant::now()));
+                        self.sweep();
+                        done.map(|()| json!({}))
+                    }
+                    (Some("bring-back"), Some(id)) => {
+                        let done = self.board.with(|t| t.bring_back(id, Instant::now()));
+                        done.map(|()| json!({}))
+                    }
+                    (Some("answer"), Some(id)) => self.answer_card(id, command),
+                    (
+                        Some(
+                            "say" | "start" | "delete" | "answer" | "wake" | "stop" | "ideas"
+                            | "use" | "bring-back",
+                        ),
+                        None,
+                    ) => return Reply::status(404),
                     (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
@@ -527,19 +582,24 @@ impl Work {
                 maker::there(&work.dir, python, group.as_deref())
             });
             let mut session = Session::new(client);
-            let mut start = || match &there {
+            let needs = |why: &Unstarted, _: &dyn Fn(u32) -> u64| match why {
+                Unstarted::Full { needs, .. } => Some(*needs),
+                Unstarted::Other(_) => None,
+            };
+            let started = work.in_room(needs, || match &there {
                 Some(there) => (session.giver((llm, model), Role::Design, there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
-                None => session.start(llm, model, *agent, screen::say),
-            };
-            let mut started = start();
-            if matches!(started, Err(Unstarted::Full { .. })) && work.make_room() {
-                started = start();
-            }
+                None => session.start(llm, model, (*agent, work.steps), screen::say),
+            });
             drop(one);
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
-            let bare = agent == args::Agent::Bare;
-            let there = (work.board).with(|t| t.started(id, cell, &way.path, bare, Instant::now()));
+            let tools = match agent {
+                args::Agent::Bare => Tools::None,
+                args::Agent::Bun { .. } => Tools::Copied,
+                _ => Tools::Afresh,
+            };
+            let there =
+                (work.board).with(|t| t.started(id, cell, &way.path, tools, Instant::now()));
             match there {
                 true => Ok(()),
                 // It was deleted meanwhile.
@@ -560,14 +620,8 @@ impl Work {
         let cell = self.board.with(|t| t.cell(id));
         let cell = cell.ok_or("it has no cell")?;
         let mut client = Client::connect(&self.dir)?;
-        let mut session = Session::new(&mut client);
-        let woken = session.wake(cell);
-        let full = |why: &String| why.starts_with(Error::NoMemory.as_str());
-        if woken.as_ref().is_err_and(full) && self.make_room() {
-            session.wake(cell)?;
-        } else {
-            woken?;
-        }
+        // It kept its room.
+        Session::new(&mut client).wake(cell)?;
         self.board
             .with(|t| t.suspended(cell, false, Instant::now()));
         Ok(json!({}))
@@ -593,23 +647,112 @@ impl Work {
         Ok(json!({ "text": text }))
     }
 
-    /// Ends the copies kept for Stop: a task that starts or goes on needs the
-    /// memory more. Whether there was any.
-    fn make_room(&self) -> bool {
-        let any = self.board.with(|t| t.stay_all(Instant::now()));
+    /// Tries each of `texts` in a copy of task `id`.
+    fn ideas(self: &Arc<Self>, id: u32, texts: &[&str]) -> Result<Value, String> {
+        if self.board.with(|t| t.is_suspended(id)) {
+            self.wake(id)?;
+        }
+        let cell = self
+            .board
+            .with(|t| t.try_ideas(id, texts, Instant::now()))?;
+        let copies = self.in_room(
+            |e: &String, limit| is_full(e).then(|| limit(cell).saturating_mul(texts.len() as u64)),
+            || self.copies(cell, texts.len() as u32),
+        );
+        // Those of a cell from a sheet are suspended and ended as it is.
+        let noted = copies.as_ref().map_or(Ok(()), |copies| {
+            (copies.iter()).try_for_each(|&copy| unused::goes_on(&self.dir, cell, copy))
+        });
+        let (ideas, give) = self.board.with(|t| {
+            let mut there = copies.clone().unwrap_or_default();
+            if noted.is_err() {
+                t.over.append(&mut there);
+            }
+            t.tried(id, texts, there, Instant::now())
+        });
         self.sweep();
-        any
+        for &(idea, copy) in &ideas {
+            self.listen(idea, move |work, client| {
+                Session::new(client).join(copy)?;
+                if let Some(give) = work.board.with(|t| t.heard(idea, Instant::now())) {
+                    work.give(give);
+                }
+                Ok(())
+            });
+        }
+        if let Some(give) = give {
+            self.give(give);
+        }
+        noted?;
+        copies.map_err(|why| match is_full(&why) {
+            true => {
+                "the VM has no memory for so many: try fewer, delete a task, or start a larger \
+                     VM (`rhizo up --memory`)"
+                    .into()
+            }
+            false => why,
+        })?;
+        let ideas: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
+        Ok(json!({ "tasks": ideas }))
+    }
+
+    /// Does `go`. If the VM has no room for what it `needs`, which is given
+    /// what each cell has set aside, it is done again without as many of the
+    /// copies kept for Stop and the ideas set aside as that takes: a task that
+    /// starts needs the memory more. If all are not enough they stay.
+    fn in_room<T, E>(
+        &self,
+        needs: impl Fn(&E, &dyn Fn(u32) -> u64) -> Option<u64>,
+        mut go: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let done = go();
+        let Err(why) = &done else { return done };
+        let made = || -> Option<bool> {
+            let mut client = Client::connect(&self.dir).ok()?;
+            let Body::List(cells) = client.list(&Request::List).ok()?.body else {
+                return None;
+            };
+            let Body::Stats(stats) = client.call(&Request::Stats).ok()?.body else {
+                return None;
+            };
+            let limit = |cell| {
+                let cell = cells.iter().find(|c| c.id == cell);
+                let tree = cell.and_then(|c| c.tree.as_ref());
+                tree.map_or(0, |t| t.limits.memory)
+            };
+            let short = needs(why, &limit)?.saturating_sub(stats.memory_free);
+            Some(
+                self.board
+                    .with(|t| t.make_room(short, limit, Instant::now())),
+            )
+        };
+        if made() != Some(true) {
+            return done;
+        }
+        self.sweep();
+        go()
     }
 
     /// Ends the cells that are of no task any more.
     fn sweep(&self) {
         let _held = lock(&self.sweeping);
         let over = std::mem::take(&mut lock(&self.board.tasks).over);
+        if over.is_empty() {
+            return;
+        }
+        // The cells under them, which end with them. One that ended has no
+        // parent any more.
+        let there = Client::connect(&self.dir).and_then(|mut c| tools::cells(&mut c));
+        let there = there.unwrap_or_default();
         for cell in over {
+            let under = |c: &&CellInfo| c.tree.as_ref().is_some_and(|t| t.parent == cell);
             match self.kill(cell) {
                 // Again, so that `rhizo ps` does not list one for each
                 // message. Without that it is only listed.
-                Ok(()) => _ = self.kill(cell),
+                Ok(()) => {
+                    let under = there.iter().filter(under).map(|c| c.id);
+                    let _ = under.chain([cell]).try_for_each(|cell| self.kill(cell));
+                }
                 Err(_) => lock(&self.board.tasks).over.push(cell),
             }
         }
@@ -617,19 +760,41 @@ impl Work {
 
     /// Copies `cell`, for Stop.
     fn copy(&self, cell: u32) -> Result<u32, String> {
-        let mut client = Client::connect(&self.dir)?;
-        if tools::are_apart(&mut client, cell)? {
-            return Err("its tools run in a cell of their own".into());
-        }
-        match client.call(&Request::fork(cell, 1)) {
-            Ok(reply) => match reply.body {
-                Body::Cells(copies) if copies.len() == 1 => Ok(copies[0]),
-                other => Err(format!("unexpected reply {other:?}")),
-            },
-            Err(why) if why.starts_with(Error::NoMemory.as_str()) => {
-                Err("the VM has no memory for the copy that takes".into())
-            }
+        match self.copies(cell, 1) {
+            Ok(copies) => Ok(copies[0]),
+            Err(why) if is_full(&why) => Err("the VM has no memory for the copy that takes".into()),
             Err(why) => Err(why),
+        }
+    }
+
+    /// Makes `n` copies of `cell`.
+    fn copies(&self, cell: u32, n: u32) -> Result<Vec<u32>, String> {
+        let mut client = Client::connect(&self.dir)?;
+        match Session::new(&mut client).fork(cell, n)?.0 {
+            copies if copies.len() == n as usize => Ok(copies),
+            other => Err(format!("unexpected copies {other:?}")),
+        }
+    }
+
+    /// Tells of the tasks whose cells somebody suspends or resumes from
+    /// elsewhere, for as long as the page is served.
+    fn watch(&self) {
+        loop {
+            std::thread::sleep(SUSPENDED);
+            let cells = lock(&self.board.tasks).cells();
+            if cells.is_empty() {
+                continue;
+            }
+            let asked = Instant::now();
+            // Without a VM there is nothing to look at.
+            let reply = Client::connect(&self.dir).and_then(|mut c| c.list(&Request::List));
+            let Ok(Body::List(there)) = reply.map(|r| r.body) else {
+                continue;
+            };
+            for cell in there.iter().filter(|c| cells.contains(&c.id)) {
+                let is = matches!(cell.state, State::Suspended { .. });
+                self.board.with(|t| t.suspended(cell.id, is, asked));
+            }
         }
     }
 
@@ -733,6 +898,11 @@ impl Work {
     }
 }
 
+/// Whether the kernel had no memory for what it was asked.
+fn is_full(why: &str) -> bool {
+    why.starts_with(Error::NoMemory.as_str())
+}
+
 fn json_reply(status: u16, body: String) -> Reply {
     Reply::whole(status, "application/json", body.into_bytes())
 }
@@ -743,14 +913,12 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     let floor = client.info.floor.as_ref();
     let floor = floor.ok_or("the VM's server does not say which of its ports cells reach")?;
     unreached(floor, Vmm::parse(&client.info.vmm)?, web.port)?;
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
-    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
-
     let board = Arc::new(Board::default());
     let mut work = Work {
         dir: dir.clone(),
         board: Arc::clone(&board),
         agent: None,
+        steps: None,
         starting: Mutex::default(),
         sweeping: Mutex::default(),
         confirm: confirm::Confirm::default(),
@@ -758,19 +926,22 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     };
     let mut joined = None;
     match web.chat {
-        args::Chat::New { llm, model, agent } => {
+        args::Chat::New {
+            llm,
+            model,
+            agent,
+            steps,
+        } => {
             let server = crate::gate::server(&client, &llm)?;
             if let args::Agent::Bun { size, yes } = agent {
-                // Refused here, where it is read.
-                let asked = |q: &str| {
-                    if yes {
-                        Ok(Some(true))
-                    } else {
-                        tools::unasked(q)
-                    }
+                // Asked before anything is served.
+                let asked = |question: &str| match yes {
+                    true => Ok(Some(true)),
+                    false => ask::at_terminal(question),
                 };
                 tools::template(&mut client, size.memory, asked, screen::say)?;
             }
+            work.steps = steps;
             work.agent = Some((Models::new(server, llm, model), agent));
             board.with(|t| t.fresh = true);
         }
@@ -781,11 +952,18 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         }
     }
     drop(client);
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
+    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
+
     let work = Arc::new(work);
     if let Some((id, cell)) = joined {
         work.listen(id, move |_, client| {
             Session::new(client).join(cell).map(|_| ())
         });
+    }
+    {
+        let work = Arc::clone(&work);
+        std::thread::spawn(move || work.watch());
     }
     {
         let work = Arc::clone(&work);

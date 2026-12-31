@@ -431,6 +431,18 @@ impl Signals {
     /// their default action, and its alternate stacks go. What it ignores,
     /// blocks and has pending stays.
     pub fn new_program(&mut self) {
+        self.default_caught();
+        for t in &mut self.threads {
+            *t = ThreadSignals {
+                mask: t.mask,
+                pending: t.pending,
+                ..ThreadSignals::new(t.tid)
+            };
+        }
+    }
+
+    /// Signals the cell catches get their default action.
+    pub fn default_caught(&mut self) {
         for a in &mut self.actions {
             let handler = if a.handler == SIG_IGN {
                 SIG_IGN
@@ -442,13 +454,15 @@ impl Signals {
                 ..Action::default()
             };
         }
-        for t in &mut self.threads {
-            *t = ThreadSignals {
-                mask: t.mask,
-                pending: t.pending,
-                ..ThreadSignals::new(t.tid)
-            };
-        }
+    }
+
+    /// Leaves what a process keeps of its parent's record, of which it is a
+    /// copy: what each signal does, and of its only thread `tid` the mask
+    /// and the alternate stack. Its timer is not the parent's.
+    pub fn keep_for_process(&mut self, tid: u32) {
+        self.keep_for_copy();
+        self.threads.retain(|t| t.tid == tid);
+        self.interval = 0;
     }
 
     /// Drops the entry of a thread that exited, and the real-time signals

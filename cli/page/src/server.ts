@@ -10,6 +10,12 @@ export type Task = {
   /** Whether what it works on can be stopped, or why not. */
   stop?: boolean;
   no_stop?: string;
+  /** The task it is an idea of, and whether another was gone on with. */
+  of?: number;
+  aside?: boolean;
+  /** The first of the tasks that are copies of each other, if not itself: one
+   * model is that of all. */
+  family?: number;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -18,6 +24,8 @@ export type Task = {
   cut: boolean;
   /** Its agent is known to have no tools. */
   bare: boolean;
+  /** Its copies have what snippets kept. */
+  keeps?: boolean;
   /** It is a cell made from a sheet: it prints, and nothing is written to it. */
   made?: boolean;
   /** Its agent only proposes cells. */
@@ -142,6 +150,7 @@ export type Said = {
     | "unsent"
     | "stopped"
     | "thought"
+    | "review"
     | "text"
     | "tool"
     | "args"
@@ -338,6 +347,21 @@ export class Server {
    * message. */
   async stop(task: number): Promise<string> {
     return (await this.do<{ text: string }>({ do: "stop", task })).text;
+  }
+
+  /** Tries each of `texts` in a copy of a task: their tasks. */
+  async ideas(task: number, texts: string[]): Promise<number[]> {
+    return (await this.do<{ tasks: number[] }>({ do: "ideas", task, texts })).tasks;
+  }
+
+  /** Goes on with an idea in the place of the task it is of. */
+  async use(task: number): Promise<void> {
+    await this.do({ do: "use", task });
+  }
+
+  /** Makes an idea that was set aside a task again. */
+  async bringBack(task: number): Promise<void> {
+    await this.do({ do: "bring-back", task });
   }
 
   /** Ends the agent of a task, and forgets all that was said in it. */

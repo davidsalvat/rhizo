@@ -31,6 +31,8 @@ type Open = {
   meanwhile: Change[];
   mine: Mine[];
   draft: string;
+  /** The ideas being written, in the place of the draft. */
+  ideas?: string[];
 };
 
 /** What happens in a conversation. */
@@ -202,7 +204,7 @@ export class Store {
       for (const id of this.opens.keys()) if (id > NEW && !there.has(id)) this.gone(id);
       // Something may have been said in between.
       for (const open of this.opens.values()) Object.assign(open, { asked: "no", meanwhile: [] });
-      if (this.current === NEW && !this.fresh) this.current = event.tasks[0]?.id ?? NEW;
+      if (this.current === NEW && !this.fresh) this.current = this.rows()[0]?.id ?? NEW;
       void this.ask(this.current);
     } else if ("task" in event) {
       const { task } = event;
@@ -224,7 +226,7 @@ export class Store {
     this.opens.delete(id);
     this.since.delete(id);
     if (this.current !== id) return;
-    this.current = this.fresh ? NEW : (this.tasks[0]?.id ?? NEW);
+    this.current = this.fresh ? NEW : (this.rows()[0]?.id ?? NEW);
     void this.ask(this.current);
   }
 
@@ -348,6 +350,28 @@ export class Store {
     return this.begins.get(id) ?? this.tasks.find((t) => t.id === id);
   }
 
+  /** The ideas of task `id`: those being tried, or those set aside. */
+  ideas(id: number, aside: boolean): Task[] {
+    return this.tasks.filter((t) => t.of === id && t.aside === aside);
+  }
+
+  /** The tasks as the list has them: copies of one stay in its place, ideas
+   * being tried under theirs, and none that was set aside. */
+  rows(): Task[] {
+    return this.tasks
+      .filter((t) => !t.of)
+      .toSorted((a, b) => (a.family ?? a.id) - (b.family ?? b.id) || a.id - b.id)
+      .flatMap((t) => [t, ...this.ideas(t.id, false)]);
+  }
+
+  /** The other tasks that have the model of `task`, as copies do. */
+  copies(task: Task): Task[] {
+    const family = (t: Task) => t.family ?? t.id;
+    return this.tasks.filter(
+      (t) => t.id !== task.id && family(t) === family(task) && t.state !== "ended",
+    );
+  }
+
   /** How long task `id` has worked, in milliseconds. */
   busy(id: number): number {
     return Date.now() - (this.since.get(id) ?? Date.now());
@@ -400,6 +424,43 @@ export class Store {
     } catch (e) {
       return why(e);
     }
+  }
+
+  setIdeas(id: number, ideas?: string[]) {
+    this.open(id).ideas = ideas;
+    this.changed();
+  }
+
+  /** Tries what is written as ideas in copies of task `id`, and goes to the
+   * first: why not, if so. */
+  async tryIdeas(id: number): Promise<string | undefined> {
+    const open = this.open(id);
+    const texts = (open.ideas ?? []).filter((t) => t.trim());
+    try {
+      const [first] = await this.server.ideas(id, texts);
+      open.ideas = undefined;
+      // The first of them was the draft.
+      open.draft = "";
+      if (this.current === id && first) this.go(first);
+    } catch (e) {
+      return why(e);
+    }
+  }
+
+  /** Goes on with idea `id`: why not, if so. */
+  async use(id: number): Promise<string | undefined> {
+    return this.server.use(id).then(
+      () => undefined,
+      (e) => why(e),
+    );
+  }
+
+  /** Makes idea `id` a task again: why not, if so. */
+  async bringBack(id: number): Promise<string | undefined> {
+    return this.server.bringBack(id).then(
+      () => undefined,
+      (e) => why(e),
+    );
   }
 
   /** Deletes task `id`: why it is still there, if it is. */

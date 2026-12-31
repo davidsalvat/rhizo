@@ -74,6 +74,18 @@ conversation of its origin up to the copy.
 - **WHEN** 16 ideas are set aside and one more is
 - **THEN** the one set aside first is ended, and no task shown is
 
+#### Scenario: An idea makes room
+- **WHEN** a task is started in a VM whose memory is that of ideas set aside
+- **THEN** the one set aside first is ended, and the task starts
+
+#### Scenario: Too many for the memory
+- **WHEN** more ideas are tried than the VM has memory for
+- **THEN** none is, the page says so, what was written stays, and nothing set aside is ended for them
+
+#### Scenario: One model for all copies
+- **WHEN** the model of a task with copies is to be changed
+- **THEN** the page names the copies, whose model changes too, and refuses while one answers
+
 ### Requirement: Stop
 The page SHALL offer to stop a turn. The task SHALL then go on with the files
 and the conversation it had before the turn's message, which SHALL come back
@@ -88,6 +100,14 @@ and the page SHALL say so.
 #### Scenario: Nothing left behind
 - **WHEN** a turn ends by itself
 - **THEN** no cell that the page made for going back is left
+
+#### Scenario: Tools in a cell of their own
+- **WHEN** a turn of an agent with its tools in Bun is stopped, or ideas are tried from it
+- **THEN** its snippets find the variables and files they had before that message, and no cell of a copy that went is listed
+
+#### Scenario: Bun is asked for
+- **WHEN** `rhizo web --tools bun` is started and Bun has not run there yet
+- **THEN** it asks at the terminal, saying what it fetches, how much and the memory it takes, and serves nothing before the answer; with no terminal it refuses and names `--yes`
 
 #### Scenario: No room to go back
 - **WHEN** a message is sent in a VM with no memory for a copy of the task's cell
@@ -121,6 +141,44 @@ nothing while one types.
 #### Scenario: Another task while one begins
 - **WHEN** a first message is sent, and another task is opened before its task has begun
 - **THEN** the page stays at the one opened, and the new one gets its messages and its draft
+
+### Requirement: Formulas are drawn
+A formula of a model between `\[` and `\]`, `$$`, `\(` and `\)`, or `$` where it
+can be no money, SHALL be drawn once it has ended, with MathML for who listens
+to the page. One that cannot be read, or asks for what the page does not take,
+SHALL be shown as it was written, whole. Nothing of a formula SHALL load, lead
+elsewhere, define commands or be drawn outside its place.
+
+#### Scenario: Money
+- **WHEN** a model says "$5 and $10"
+- **THEN** the page shows that text
+
+#### Scenario: A formula that comes in pieces
+- **WHEN** half of a formula has come, and then the rest
+- **THEN** it is shown as written until its end, and drawn from then on
+
+#### Scenario: A hostile formula
+- **WHEN** a formula has a link, an image, a class, a definition or a length of 900 em
+- **THEN** it is shown as it was written or within its bounds, and nothing is asked of another server
+
+### Requirement: One line for what an agent did
+Thoughts and steps with no answer between them SHALL be one folded line. While
+the agent works it SHALL say what it does now, and afterwards how long that
+took, how many steps it had and how many failed. Opened, it SHALL show each in
+its order, a step's result apart from what it was given. What the agent says of
+an answer that is not whole SHALL be shown apart from the answer.
+
+#### Scenario: Eight rounds
+- **WHEN** an agent thinks and uses a tool eight times, one of which fails, and then answers
+- **THEN** the page shows one line with the time, 8 steps and 1 failed, and the answer; opened, it has the eight thoughts and steps in order, and tells which failed
+
+#### Scenario: An answer that is cut
+- **WHEN** an answer reaches the model's limit
+- **THEN** a notice after what came of it says so
+
+#### Scenario: The model's server fails
+- **WHEN** the model's server answers a message with an error
+- **THEN** a notice says in words what the server said, has the raw answer folded, and offers to send the message again
 
 ### Requirement: A page for any screen
 All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
