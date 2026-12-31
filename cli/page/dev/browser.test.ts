@@ -1539,3 +1539,114 @@ test("a task that ended meanwhile says its outcome in the list", async () => {
   await other.click();
   await expect.poll(() => other.getByText("There is").count()).toBe(0);
 });
+
+/** Has task 1 of the conversation say `lines` as its next answer. */
+const answers = (pretend: Pretend, from: number, lines: [Said["kind"], string][]) => {
+  const all: [Said["kind"], string][] = [...lines, ["turn", ""]];
+  all.forEach(([kind, text], i) => pretend.tell({ said: { task: 1, n: from + i, kind, text } }));
+  const answer = from + lines.length;
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null, answer } });
+};
+
+test("a message goes with the level, and an answer can be asked for shorter or longer", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const asked = async (does: () => Promise<void>) => {
+    const sent = page.waitForRequest((r) => r.url().endsWith("/do") && r.method() === "POST");
+    await does();
+    const { text, level } = (await sent).postDataJSON();
+    return [text, level];
+  };
+  const button = (name: string) => log(page).getByRole("button", { name });
+  await page.getByLabel("Length of answers").selectOption("quick");
+  expect(await asked(() => send(page, "Is it done?"))).toEqual(["Is it done?", "quick"]);
+  await button("More detail").waitFor();
+
+  // Its detail is there: nobody is asked for it.
+  answers(pretend, 900, [
+    ["you", "And now?"],
+    ["text", "Yes."],
+    ["text", ""],
+    ["text", "All of it. ".repeat(30)],
+    ["text", "And more."],
+  ]);
+  await log(page).getByText("2 lines more").waitFor();
+  expect(await button("More detail").count()).toBe(1);
+  await button("More detail").focus();
+  await page.keyboard.press("Enter");
+  await log(page).getByText("All of it.").waitFor();
+  expect(await button("More detail").count()).toBe(1);
+
+  expect(await asked(() => button("Shorter").click())).toEqual([
+    "The same in two sentences",
+    "quick",
+  ]);
+  await row(page, /checkout test/).waitFor();
+  await expect.poll(() => button("More detail").count()).toBe(1);
+  expect(await button("Shorter").count()).toBe(0);
+  expect(await asked(() => button("More detail").click())).toEqual([
+    "The same with its detail",
+    "detailed",
+  ]);
+  // The level of the box stays.
+  expect(await page.getByLabel("Length of answers").inputValue()).toBe("quick");
+});
+
+test("a correction is over its answer, on the one before and in the list", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "Look for a race").click();
+  const list = row(page, /checkout test/);
+  answers(pretend, 900, [
+    ["you", "2 and 3?"],
+    ["text", "It is 4."],
+  ]);
+  expect(await list.getByText("Corrected").count()).toBe(0);
+  answers(pretend, 910, [
+    ["you", "Is it?"],
+    ["correction", "<img src=x onerror=alert(1)> 4 -> **5**"],
+    ["text", "It is 5."],
+  ]);
+  pretend.tell({ task: { ...pretend.task(1), corrected: 911 } });
+  await list.getByText("Corrected").waitFor();
+
+  await list.click();
+  await expect.poll(() => list.getByText("Corrected").count()).toBe(0);
+  const note = page.getByRole("note", { name: "Correction" });
+  // It is words, whatever is in it.
+  await note.getByText("<img src=x onerror=alert(1)> 4").waitFor();
+  await note.getByText("**5**").waitFor();
+  expect(await page.locator("img").count()).toBe(0);
+  // What was said stays, with the way to what corrects it.
+  await log(page).getByText("It is 4.").waitFor();
+  await page.getByRole("button", { name: "is corrected below" }).click();
+  expect(await note.evaluate((is) => is === document.activeElement)).toBe(true);
+
+  // One that does not say both is shown as it is, in a hurry too.
+  await page.getByLabel("Length of answers").selectOption("quick");
+  answers(pretend, 920, [
+    ["you", "Sure?"],
+    ["correction", "It was no sum"],
+    ["text", "It is 6."],
+  ]);
+  await note.getByText("It was no sum").waitFor();
+  expect(await page.getByRole("button", { name: "is corrected below" }).count()).toBe(2);
+});
+
+test("each has a level of their own", async () => {
+  await using at = await open("conversation");
+  const other = await browser.newContext();
+  try {
+    const page = await other.newPage();
+    await page.goto(`${at.url}#pretend`);
+    const level = (page: Page) => page.getByLabel("Length of answers");
+    await level(at.page).selectOption("quick");
+    await level(page).selectOption("detailed");
+    for (const one of [at.page, page]) await one.reload();
+    expect(await level(at.page).inputValue()).toBe("quick");
+    expect(await level(page).inputValue()).toBe("detailed");
+  } finally {
+    await other.close();
+  }
+});

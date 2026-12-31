@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::Dir;
-use crate::web::{Board, Work};
+use crate::web::{Asked, Board, By, Reply, Work};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -386,22 +386,53 @@ fn told(work: &Work) -> (String, String) {
 #[test]
 fn a_task_with_a_chosen_model_is_recorded_first() {
     let (dir, work) = work("chosen");
-    assert!(work.new_with("Hi", "three").is_err());
+    assert!(work.new_with("Hi".into(), "three").is_err());
     let audit = crate::audit::dir(&dir.0);
     assert!(!audit.exists(), "nothing was done, nothing is recorded");
 
     // The log cannot be written: a file is where it goes.
     std::fs::write(&audit, "").unwrap();
-    assert!(work.new_with("Hi", "two").is_err());
+    assert!(work.new_with("Hi".into(), "two").is_err());
     let (tasks, _) = told(&work);
     assert!(!tasks.contains("Hi"), "{tasks}");
     std::fs::remove_file(&audit).unwrap();
 
-    let id = work.new_with("Hi", "two").unwrap()["task"].clone();
+    let id = work.new_with("Hi".into(), "two").unwrap()["task"].clone();
     let (tasks, records) = told(&work);
     assert!(tasks.contains(r#""model":"two""#), "{tasks}");
     let record = json!({ "kind": "task-model", "task": id, "model": "two" });
     assert!(records.contains(&record.to_string()), "{records}");
+    let _ = std::fs::remove_dir_all(&dir.0);
+}
+
+/// Spec `fitted-answers`, "Level of detail of a message": somebody of a local
+/// network says it as the owner does, and a level there is not is refused.
+#[test]
+fn a_message_says_one_of_the_levels() {
+    let (dir, work) = work("level");
+    let id = work.board.with(|t| t.new_task("Hi", Instant::now()));
+    let id = id.unwrap();
+    let say = |level: Value, name: Option<&str>| {
+        let command = json!({ "do": "say", "task": id, "text": "Go on", "level": level });
+        let by = By {
+            session: Default::default(),
+            here: name.is_none(),
+            name: name.map(String::from),
+        };
+        match work.answer(&Asked::Do(command, by)) {
+            Reply::Whole { status, .. } => status,
+            Reply::Lines(_) => 0,
+        }
+    };
+    for name in [None, Some("Ana")] {
+        for level in ["quick", "normal", "detailed"] {
+            assert_eq!(say(level.into(), name), 200, "{level}");
+        }
+        assert_eq!(say(Value::Null, name), 200);
+        for wrong in ["loud".into(), "".into(), 1.into(), json!(["quick"])] {
+            assert_eq!(say(wrong, name), 400);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir.0);
 }
 

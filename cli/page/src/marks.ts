@@ -194,7 +194,7 @@ export function blocks(text: string): Block[] {
 /** Longest first paragraph that others are folded under, and longest rest that
  * is not worth folding, in characters. */
 const FIRST = 400;
-const REST = 200;
+export const REST = 200;
 
 /** The first paragraph of an answer and what comes after its first blank line,
  * if that can be folded: the paragraph is short text, and the rest is long, or

@@ -49,7 +49,12 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
       >
         <Mark is={is} />
         <span className="min-w-0">
-          <span className="block truncate">{task.name}</span>
+          <span className="flex items-baseline gap-2">
+            <span className="truncate">{task.name}</span>
+            {store.corrects(task) && (
+              <span className="shrink-0 text-[13px] font-normal">≠ Corrected</span>
+            )}
+          </span>
           <span className="sr-only">
             {task.of && ", an idea"}
             {said}

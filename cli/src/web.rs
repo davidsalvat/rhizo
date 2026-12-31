@@ -15,6 +15,7 @@ mod models;
 mod tasks;
 mod wire;
 
+use crate::chat::session::Level;
 use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
@@ -582,9 +583,17 @@ impl Work {
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
+                let level = match &command["level"] {
+                    Value::Null => Some(Level::default()),
+                    level => level.as_str().and_then(Level::called),
+                };
+                let Some(level) = level else {
+                    return Reply::status(400);
+                };
                 let words = |text| Words {
                     text,
                     by: by.name.as_deref(),
+                    level,
                 };
                 let texts = command["texts"].as_array().into_iter().flatten();
                 match (command["do"].as_str(), task) {
@@ -601,8 +610,8 @@ impl Work {
                     (Some("stop"), Some(id)) => self.stop(id),
                     (Some("ideas"), Some(id)) => {
                         // One that is no text is empty, which is refused.
-                        let texts = texts.map(|t| t.as_str().unwrap_or_default());
-                        self.ideas(id, &texts.collect::<Vec<_>>(), by.name.as_deref())
+                        let texts = texts.map(|t| words(t.as_str().unwrap_or_default()));
+                        self.ideas(id, &texts.collect::<Vec<_>>())
                     }
                     (Some("use"), Some(id)) => {
                         let done = self.board.with(|t| t.use_idea(id, Instant::now()));
@@ -622,7 +631,7 @@ impl Work {
                         None,
                     ) => return Reply::status(404),
                     (Some("new-with"), _) => match (command["text"].as_str(), model) {
-                        (Some(text), Some(model)) => self.new_with(text, model),
+                        (Some(text), Some(model)) => self.new_with(words(text), model),
                         _ => return Reply::status(400),
                     },
                     (Some("models"), _) => self.has_model().map(|(models, _)| models.list()),
@@ -702,9 +711,9 @@ impl Work {
     }
 
     /// A new task with the model that the page has as `model`.
-    fn new_with(self: &Arc<Self>, text: &str, model: &str) -> Result<Value, String> {
+    fn new_with(self: &Arc<Self>, words: Words, model: &str) -> Result<Value, String> {
         let model = self.has_model()?.0.choose(model)?;
-        let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
+        let id = self.board.with(|t| t.new_task(words, Instant::now()))?;
         self.board.with(|t| t.model(id, &model, Instant::now()));
         let record = json!({ "kind": "task-model", "task": id, "model": model });
         if let Err(why) = self.record(&record) {
@@ -843,8 +852,8 @@ impl Work {
         Ok(json!({ "text": text }))
     }
 
-    /// Tries each of `texts`, which `by` wrote, in a copy of task `id`.
-    fn ideas(self: &Arc<Self>, id: u32, texts: &[&str], by: Option<&str>) -> Result<Value, String> {
+    /// Tries each of `texts` in a copy of task `id`.
+    fn ideas(self: &Arc<Self>, id: u32, texts: &[Words]) -> Result<Value, String> {
         if self.board.with(|t| t.is_suspended(id)) {
             self.wake(id)?;
         }
@@ -864,7 +873,7 @@ impl Work {
             if noted.is_err() {
                 t.over.append(&mut there);
             }
-            t.tried(id, texts, by, there, Instant::now())
+            t.tried(id, texts, there, Instant::now())
         });
         self.sweep();
         for &(idea, copy) in &ideas {
@@ -1070,7 +1079,9 @@ impl Work {
             let input = Request::Input {
                 cell: give.cell,
                 // The agent reads a message up to its first newline.
-                data: format!("{}\n", give.text.replace('\n', "\r")).into_bytes(),
+                data: (give.level)
+                    .line(&give.text.replace('\n', "\r"))
+                    .into_bytes(),
             };
             let asked = Client::connect(&self.dir).and_then(|mut c| c.call(&input));
             next = match asked {

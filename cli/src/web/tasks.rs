@@ -4,7 +4,7 @@
 //! to give to which cell: it speaks to nobody itself.
 
 use super::files::Held;
-use crate::chat::session::{Event, Heard, Kind, MAX_LINE};
+use crate::chat::session::{CORRECTS, Event, Heard, Kind, Level, MAX_LINE};
 use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ const LINE: usize = 64;
 const THOUGHT: &str = "thought";
 /// That of a line of its review of its own work.
 const REVIEW: &str = "review";
+/// That of what it said before and was wrong.
+const CORRECTION: &str = "correction";
 
 /// What somebody writes.
 #[derive(Debug, Clone, Copy)]
@@ -40,11 +42,17 @@ pub struct Words<'a> {
     pub text: &'a str,
     /// The name of who does, if they gave one.
     pub by: Option<&'a str>,
+    /// How much of an answer they want.
+    pub level: Level,
 }
 
 impl<'a> From<&'a str> for Words<'a> {
     fn from(text: &'a str) -> Self {
-        Words { text, by: None }
+        Words {
+            text,
+            by: None,
+            level: Level::default(),
+        }
     }
 }
 
@@ -58,6 +66,7 @@ pub struct Give {
     pub text: String,
     /// The name of who wrote it.
     pub by: Option<String>,
+    pub level: Level,
 }
 
 /// What gives memory for one more agent, for who has the page.
@@ -218,6 +227,8 @@ struct Task {
     cut: bool,
     /// The number of the end of the last answer.
     answer: u64,
+    /// That of its last correction, or 0.
+    corrected: u64,
     waiting: VecDeque<Waits>,
     /// The files it began with, or why they are not known; nothing until
     /// they are read, once its agent is ready.
@@ -230,6 +241,7 @@ struct Waits {
     n: u64,
     text: String,
     by: Option<String>,
+    level: Level,
 }
 
 /// The files of a task when it began, which its ideas share, or why they are
@@ -316,6 +328,9 @@ impl Task {
             "cut": self.cut,
             "bare": self.tools == Tools::None,
         });
+        if self.corrected > 0 {
+            summary["corrected"] = json!(self.corrected);
+        }
         if self.tools == Tools::Copied {
             summary["keeps"] = json!(true);
         }
@@ -359,13 +374,17 @@ fn message(task: u32, n: u64, kind: &str, text: &str) -> Value {
 /// One that waits on task `id`.
 fn waiting(id: u32, of: &Waits) -> Value {
     let line = message(id, of.n, "waiting", &of.text);
-    named_by(line, of.by.as_deref())
+    named_by(line, of.by.as_deref(), of.level)
 }
 
-/// `line` with the name of who wrote it, if they gave one.
-fn named_by(mut line: Value, by: Option<&str>) -> Value {
+/// `line` with the name of who wrote it, if they gave one, and whether they
+/// asked for all the detail.
+fn named_by(mut line: Value, by: Option<&str>, level: Level) -> Value {
     if let Some(by) = by {
         line["by"] = by.into();
+    }
+    if level == Level::Detailed {
+        line["detailed"] = true.into();
     }
     line
 }
@@ -403,10 +422,10 @@ impl Tasks {
         words: impl Into<Words<'a>>,
         now: Instant,
     ) -> Result<u32, String> {
-        let Words { text, by } = words.into();
-        let text = checked(text)?;
+        let words = checked(words.into())?;
+        let text = words.text;
         let id = self.open(&named(text), None, now)?;
-        self.wait(id, Words { text, by });
+        self.wait(id, words);
         Ok(id)
     }
 
@@ -493,13 +512,18 @@ impl Tasks {
 
     /// Whether `texts` can be tried now in copies of task `id`: its cell. The
     /// task works until [`tried`](Self::tried), so what is written to it waits.
-    pub fn try_ideas(&mut self, id: u32, texts: &[&str], now: Instant) -> Result<u32, String> {
+    pub fn try_ideas<'a>(
+        &mut self,
+        id: u32,
+        texts: &[impl Into<Words<'a>> + Copy],
+        now: Instant,
+    ) -> Result<u32, String> {
         if !IDEAS.contains(&texts.len()) {
             let (least, most) = (IDEAS.start(), IDEAS.end());
             return Err(format!("{least} to {most} ideas are tried at once"));
         }
-        for text in texts {
-            checked(text)?;
+        for &words in texts {
+            checked(words.into())?;
         }
         if self.tasks.len() + texts.len() > MAX_TASKS {
             return Err(format!("there are at most {MAX_TASKS} tasks: delete one"));
@@ -530,11 +554,10 @@ impl Tasks {
     /// wait to be [`heard`](Self::heard). The task itself works until it
     /// [`goes_on`](Self::goes_on), so that its files stay as the copies got
     /// them until they are read.
-    pub fn tried(
+    pub fn tried<'a>(
         &mut self,
         id: u32,
-        texts: &[&str],
-        by: Option<&str>,
+        texts: &[impl Into<Words<'a>> + Copy],
         cells: Vec<u32>,
         now: Instant,
     ) -> Vec<(u32, u32)> {
@@ -547,8 +570,9 @@ impl Tasks {
         let (family, cut, size) = (from.family, from.cut, from.size);
         let (said, thoughts) = (from.said.clone(), from.thoughts.clone());
         let mut ideas = Vec::new();
-        for (text, cell) in texts.iter().zip(cells) {
-            let text = text.trim();
+        for (&words, cell) in texts.iter().zip(cells) {
+            let words = words.into();
+            let text = words.text.trim();
             let idea = self.put(&named(text), Some(cell), now);
             let task = self.at(idea);
             (task.model, task.path) = (model.clone(), path.clone());
@@ -559,7 +583,7 @@ impl Tasks {
             task.held = Some(Err("its files at the start are still being read".into()));
             self.size += size;
             self.fit(idea, now);
-            self.wait(idea, Words { text, by });
+            self.wait(idea, Words { text, ..words });
             self.tell(idea, now);
             ideas.push((idea, cell));
         }
@@ -954,6 +978,7 @@ impl Tasks {
             size: 0,
             cut: false,
             answer: 0,
+            corrected: 0,
             waiting: VecDeque::new(),
             held: None,
         });
@@ -1021,8 +1046,7 @@ impl Tasks {
         words: impl Into<Words<'a>>,
         now: Instant,
     ) -> Result<(u64, Then), String> {
-        let Words { text, by } = words.into();
-        let text = checked(text)?;
+        let words = checked(words.into())?;
         let Some(task) = self.find(id) else {
             return Err("it was deleted".into());
         };
@@ -1039,7 +1063,7 @@ impl Tasks {
             return Err(format!("{MAX_WAITING} messages wait already"));
         }
         let idle = task.busy.is_none();
-        let n = self.wait(id, Words { text, by });
+        let n = self.wait(id, words);
         let then = match idle {
             _ if self.start(id, now) => Then::Start,
             true => self.next(id, now).map_or(Then::Wait, Then::Give),
@@ -1053,7 +1077,8 @@ impl Tasks {
         self.last += 1;
         let n = self.last;
         let (text, by) = (words.text.into(), words.by.map(String::from));
-        let waits = Waits { n, text, by };
+        let level = words.level;
+        let waits = Waits { n, text, by, level };
         self.change(&json!({ "said": waiting(id, &waits) }));
         self.at(id).waiting.push_back(waits);
         n
@@ -1066,7 +1091,8 @@ impl Tasks {
         let task = self.at(id);
         let next = task.cell.zip(task.waiting.pop_front());
         task.busy = next.is_some().then_some(now);
-        let give = next.map(|(cell, Waits { n, text, by })| {
+        let give = next.map(|(cell, waits)| {
+            let Waits { n, text, by, level } = waits;
             // The clock starts here, before its cell can end the turn.
             task.heard.ask(cell, now);
             task.designer = task.designer.take().map(Designer::again);
@@ -1077,10 +1103,14 @@ impl Tasks {
                 n,
                 text,
                 by,
+                level,
             }
         });
-        if let Some(Give { n, text, by, .. }) = &give {
-            let more = named_by(json!({ "was": n }), by.as_deref());
+        if let Some(Give {
+            n, text, by, level, ..
+        }) = &give
+        {
+            let more = named_by(json!({ "was": n }), by.as_deref(), *level);
             self.add(id, "you", text, more, now);
         }
         self.tell(id, now);
@@ -1186,8 +1216,10 @@ impl Tasks {
             return None;
         }
         task.heard.asked.remove(&give.cell);
-        let Give { n, text, by, .. } = give.clone();
-        self.unsent(give.task, &Waits { n, text, by }, why, now);
+        let Give {
+            n, text, by, level, ..
+        } = give.clone();
+        self.unsent(give.task, &Waits { n, text, by, level }, why, now);
         match self.at(give.task).ended {
             true => None,
             false => self.next(give.task, now),
@@ -1196,7 +1228,7 @@ impl Tasks {
 
     fn unsent(&mut self, id: u32, of: &Waits, why: &str, now: Instant) {
         let more = json!({ "was": of.n, "why": shown_lines(why.as_bytes()) });
-        let more = named_by(more, of.by.as_deref());
+        let more = named_by(more, of.by.as_deref(), of.level);
         self.add(id, "unsent", &of.text, more, now);
     }
 
@@ -1271,6 +1303,10 @@ impl Tasks {
                 let review = of == Kind::Review;
                 (if review { REVIEW } else { THOUGHT }, text)
             }
+            (None, Kind::Correction) => {
+                task.part = Part::Text;
+                (CORRECTION, text.strip_prefix(CORRECTS).unwrap_or(text))
+            }
             (None, _) => match task.part.of(text) {
                 Some(is) => is,
                 None => return,
@@ -1286,6 +1322,9 @@ impl Tasks {
                 Some(going) => self.grow(id, going, fits, now),
                 None => {
                     let n = self.add(id, kind, fits, json!({}), now);
+                    if kind == CORRECTION {
+                        self.at(id).corrected = n;
+                    }
                     self.at(id).going = Some(Going {
                         n,
                         kind,
@@ -1525,15 +1564,17 @@ fn named(text: &str) -> String {
 }
 
 /// A message as somebody wrote it, if it can be given.
-fn checked(text: &str) -> Result<&str, String> {
+fn checked(words: Words) -> Result<Words, String> {
+    let Words { text, level, .. } = words;
     let text = text.trim();
     if text.is_empty() {
         return Err("the message is empty".into());
     }
-    if text.len() >= MAX_INPUT {
-        return Err(format!("a message holds at most {} bytes", MAX_INPUT - 1));
+    let most = MAX_INPUT - level.line("").len();
+    if text.len() > most {
+        return Err(format!("a message holds at most {most} bytes"));
     }
-    Ok(text)
+    Ok(Words { text, ..words })
 }
 
 #[cfg(test)]
@@ -1751,6 +1792,59 @@ mod tests {
         given(tasks.say(id, "fourth", now).unwrap().1);
     }
 
+    /// Spec `fitted-answers`, "Level of detail of a message": each message
+    /// keeps its own while it waits.
+    #[test]
+    fn a_message_keeps_its_level() {
+        let (mut tasks, id, now) = joined();
+        let at = |level, text| Words {
+            text,
+            by: None,
+            level,
+        };
+        given(tasks.say(id, "normal", now).unwrap().1);
+        let quick = tasks.say(id, at(Level::Quick, "quick"), now);
+        assert_eq!(quick.unwrap().1, Then::Wait);
+        let detailed = tasks.say(id, at(Level::Detailed, "detailed"), now);
+        assert_eq!(detailed.unwrap().1, Then::Wait);
+        let give = tasks.hear(id, output(7, TURN), now).unwrap();
+        assert_eq!(give.level, Level::Quick);
+        let give = tasks.hear(id, output(7, TURN), now).unwrap();
+        assert_eq!(give.level, Level::Detailed);
+        let said: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
+        let said = said["said"].as_array().unwrap();
+        let of = |text: &str| said.iter().rfind(|s| s["text"] == text).unwrap();
+        assert_eq!(of("quick")["detailed"], Value::Null);
+        assert_eq!(of("detailed")["detailed"], true);
+
+        // What is added for the level is within what a cell is given.
+        let long = "a".repeat(MAX_INPUT - 1);
+        assert!(tasks.say(id, at(Level::Quick, &long), now).is_err());
+        let fits = &long[Level::Quick.line("").len() - 1..];
+        assert!(tasks.say(id, at(Level::Quick, fits), now).is_ok());
+        assert_eq!(Level::Quick.line(fits).len(), MAX_INPUT);
+    }
+
+    /// Spec `fitted-answers`, "Corrections".
+    #[test]
+    fn a_correction_is_a_line_of_its_own_and_marks_its_task() {
+        let (mut tasks, id, now) = joined();
+        given(tasks.say(id, "That is wrong", now).unwrap().1);
+        let out = format!("\x1ecorrection 4 -> 5\nIt is 5.\n{TURN}");
+        tasks.hear(id, output(7, &out), now);
+        let said = shown(&tasks, id);
+        let n = said.len();
+        assert_eq!(
+            said[n - 3..n - 1],
+            [
+                ("correction".into(), "4 -> 5".into()),
+                ("text".into(), "It is 5.".into())
+            ]
+        );
+        let (whole, _) = tasks.whole(now);
+        assert!(whole.contains("\"corrected\":"), "{whole}");
+    }
+
     #[test]
     fn waiting_messages_are_bounded() {
         let (mut tasks, id, now) = joined();
@@ -1919,7 +2013,7 @@ mod tests {
         assert_eq!(cell, Ok(7));
         // What is written while the kernel copies it is not in the copies.
         assert_eq!(tasks.say(id, "Later", now).unwrap().1, Then::Wait);
-        let ideas = tasks.tried(id, &["Red", "Blue"], None, vec![8, 9], now);
+        let ideas = tasks.tried(id, &["Red", "Blue"], vec![8, 9], now);
         // Nor before its files are read.
         assert_eq!(tasks.say(id, "Last", now).unwrap().1, Then::Wait);
         assert_eq!(tasks.goes_on(id, now).unwrap().text, "Later");
@@ -1960,13 +2054,13 @@ mod tests {
         tasks.try_ideas(id, &["a", "b"], now).unwrap();
         let why = tasks.try_ideas(id, &["a", "b"], now).unwrap_err();
         assert!(why.contains("answering"), "{why}");
-        assert_eq!(tasks.tried(id, &["a", "b"], None, vec![], now), []);
+        assert_eq!(tasks.tried(id, &["a", "b"], vec![], now), []);
         assert_eq!(tasks.goes_on(id, now), None);
         assert_eq!(state(&tasks, id), "idle");
         // It was deleted while they were made.
         tasks.try_ideas(id, &["a", "b"], now).unwrap();
         tasks.delete(id);
-        assert_eq!(tasks.tried(id, &["a", "b"], None, vec![8, 9], now), []);
+        assert_eq!(tasks.tried(id, &["a", "b"], vec![8, 9], now), []);
         assert_eq!(tasks.goes_on(id, now), None);
         assert_eq!(tasks.over, [8, 9]);
     }
@@ -2039,7 +2133,7 @@ mod tests {
         for _ in 0..9 {
             tasks.try_ideas(last, &["a", "b"], now).unwrap();
             let cells = vec![cell + 1, cell + 2];
-            let ideas = tasks.tried(last, &["a", "b"], None, cells, now);
+            let ideas = tasks.tried(last, &["a", "b"], cells, now);
             tasks.goes_on(last, now);
             for &(idea, cell) in &ideas {
                 tasks.heard(idea, now).unwrap();

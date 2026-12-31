@@ -343,6 +343,13 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         if !got.contains("No tools: message 1.") || !page.bare {
             return Err(format!("not said to have no tools: {got}"));
         }
+        let wrong = json!({ "do": "say", "task": task, "text": hostnet::WRONG, "level": "quick" });
+        page.does(&wrong)?;
+        let said = page.said(1)?;
+        let corrects = |s: &&Value| s["kind"] == "correction" && s["text"] == "4 -> 5";
+        if said.iter().filter(corrects).count() != 1 || !printed(&said).contains("It is 5.") {
+            return Err(format!("no correction at the quick level: {said:?}"));
+        }
         page.deletes(&task)?;
     }
     Ok(())

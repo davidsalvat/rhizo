@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Branches, canTry, Ideas } from "./ideas.tsx";
-import { type Level, type Mine, NEW, type Store } from "./store.ts";
+import { type Mine, NEW, type Store } from "./store.ts";
 import { Choose } from "./models.tsx";
-import type { Task } from "./server.ts";
+import type { Level, Task } from "./server.ts";
 
 export function focusBox() {
   // After what was asked for with it is drawn.

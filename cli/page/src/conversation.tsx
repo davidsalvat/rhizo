@@ -3,11 +3,12 @@ import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
 import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
-import { outcome } from "./marks.ts";
-import type { Said, Task, Widening } from "./server.ts";
+import { outcome, REST } from "./marks.ts";
+import type { Level, Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
 import {
   type Answer,
+  type Correction,
   blocks,
   failed,
   type Notice,
@@ -500,7 +501,7 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
   return (
     <>
       <Formatted text={first} />
-      <details className="group text-sm text-muted">
+      <details data-rest className="group text-sm text-muted">
         <Folded>{written ? "The rest is being written" : `${amount(rest)} more`}</Folded>
         <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
           <Formatted text={rest} />
@@ -510,17 +511,89 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
   );
 }
 
+/** What was wrong before and what is right: in words and signs, as a colour
+ * alone is not seen by all. */
+function Corrects({ of }: { of: Correction }) {
+  return (
+    <div
+      id={`said-${of.n}`}
+      tabIndex={-1}
+      role="note"
+      aria-label="Correction"
+      className="rounded-lg border border-edge px-3.5 py-2 wrap-anywhere"
+    >
+      <p className="text-sm font-semibold">≠ Correction</p>
+      {of.right === undefined ? (
+        <p>{of.correction}</p>
+      ) : (
+        <>
+          <p className="text-muted">
+            <span className="text-sm">Before: </span>
+            <s>{of.correction}</s>
+          </p>
+          <p>
+            <span className="text-sm">Now: </span>
+            <strong>{of.right}</strong>
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Goes to the correction at line `n`. */
+function Corrected({ n }: { n: number }) {
+  return (
+    <button
+      className="cursor-pointer text-left text-sm text-muted underline"
+      onClick={() => document.getElementById(`said-${n}`)?.focus()}
+    >
+      ≠ Something said up to here is corrected below
+    </button>
+  );
+}
+
+/** Asks for the last answer again, with less or with more. */
+function Fit({ say, long }: { say: (text: string, level: Level) => void; long: boolean }) {
+  const all = "cursor-pointer rounded px-1.5 py-0.5 text-muted hover:bg-hover hover:text-text";
+  return (
+    <div className="-ml-1.5 flex gap-1 text-sm">
+      {long && (
+        <button className={all} onClick={() => say("The same in two sentences", "quick")}>
+          Shorter
+        </button>
+      )}
+      <button
+        className={all}
+        onClick={(e) => {
+          // What is there already is asked of nobody.
+          const answer = e.currentTarget.closest("[data-answer]");
+          const rest = answer?.querySelector<HTMLDetailsElement>("details[data-rest]:not([open])");
+          if (!rest) return say("The same with its detail", "detailed");
+          rest.open = true;
+          rest.querySelector("summary")?.focus();
+        }}
+      >
+        More detail
+      </button>
+    </div>
+  );
+}
+
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
 function Agent({
   answer,
   busy,
   again,
+  say,
   store,
 }: {
   answer: Answer;
   busy?: () => number;
   again?: () => void;
+  /** Writes to the agent, if this is the last it said. */
+  say?: (text: string, level: Level) => void;
   store: Store;
 }) {
   const { parts, end } = answer;
@@ -528,9 +601,10 @@ function Agent({
   // One line for all it did, with its time, where there is only one.
   const turn = end?.kind === "turn" ? end : undefined;
   const one = parts.filter((p) => "work" in p).length === 1;
+  const said = parts.findLast((p) => "text" in p);
   return (
     <Turn who="Agent">
-      <div className="space-y-2 compact:space-y-1">
+      <div data-answer className="space-y-2 compact:space-y-1">
         {parts.map((part, i) => {
           // They are only added to.
           if ("work" in part)
@@ -543,13 +617,14 @@ function Agent({
               />
             );
           if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
+          if ("correction" in part) return <Corrects key={i} of={part} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
           return (
             <Says
               key={i}
               of={part}
-              quick={store.level === "quick"}
+              quick={store.level === "quick" && !answer.asked?.detailed}
               written={!!busy && part === last}
             />
           );
@@ -558,6 +633,10 @@ function Agent({
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
         )}
         {turn && !one && <Worked end={turn} />}
+        {answer.corrected && <Corrected n={answer.corrected} />}
+        {turn && say && said && !said.stopped && (
+          <Fit say={say} long={said.text.join("\n").length > REST} />
+        )}
       </div>
     </Turn>
   );
@@ -612,8 +691,13 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   const begun = lines.some((l) => l.kind !== "waiting");
   const working = task.state === "working";
   const busy = () => store.busy(task.id);
+  const say = (text: string, level: Level) => void store.say(task.id, text, undefined, level);
   const again = (line: Said) =>
-    task.state === "ended" ? undefined : () => store.say(task.id, line.text);
+    task.state === "ended"
+      ? undefined
+      : () => say(line.text, line.detailed ? "detailed" : store.level);
+  const latest = all.findLast((b) => "answer" in b);
+  const asks = task.state === "idle" && !task.made && !task.designer && !task.aside;
   const waiting = all.filter((b) => "line" in b && b.line.kind === "waiting");
   const show = (block: (typeof all)[number]) => {
     if ("answer" in block) {
@@ -624,6 +708,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           key={block.answer.n}
           answer={block.answer}
           store={store}
+          say={block === latest && asks ? say : undefined}
           busy={working && block === open ? busy : undefined}
         />
       );

@@ -4,6 +4,7 @@
 import {
   type Affected,
   type Event,
+  type Level,
   type Models,
   type More,
   Outside,
@@ -20,13 +21,12 @@ import { Talk } from "./talk.ts";
 export type Link = "waiting" | "inside" | "lost" | "outside";
 
 export type Mode = "comfortable" | "compact";
-/** How much of an answer one wants. */
-export type Level = "quick" | "normal" | "detailed";
 
 /** A message drawn before the server has said that it has it. */
 export type Mine = {
   key: number;
   text: string;
+  level: Level;
   n?: number;
   failed?: string;
   /** The server has told of one like it, and not answered yet: that one shows. */
@@ -444,6 +444,11 @@ export class Store {
     return task.answer > (this.seen[task.id] ?? 0);
   }
 
+  /** Whether what is new of a task corrects what it said before. */
+  corrects(task: Task): boolean {
+    return this.news(task) && (task.corrected ?? 0) > (this.seen[task.id] ?? 0);
+  }
+
   /** What the open task has to say is seen, if the page is. */
   private look() {
     const task = this.task(this.current);
@@ -532,7 +537,7 @@ export class Store {
     const open = this.open(id);
     const texts = (open.ideas ?? []).filter((t) => t.trim());
     try {
-      const [first] = await this.server.ideas(id, texts);
+      const [first] = await this.server.ideas(id, texts, this.level);
       open.ideas = undefined;
       // The first of them was the draft.
       open.draft = "";
@@ -584,7 +589,8 @@ export class Store {
       bare: false,
     });
     this.since.set(id, Date.now());
-    const first: Mine = { key: again?.key ?? ++this.keys, text };
+    const level = again?.level ?? this.level;
+    const first: Mine = { key: again?.key ?? ++this.keys, text, level };
     const open = this.open(id);
     Object.assign(open, { mine: [first], draft: box.draft });
     box.mine = box.mine.filter((m) => m !== again);
@@ -599,7 +605,7 @@ export class Store {
       if (this.current === id) this.current = to;
     };
     try {
-      const task = await this.server.start(text, this.model);
+      const task = await this.server.start(text, level, this.model);
       // Its first message is in what the server has of it.
       await this.ask(task);
       const later = open.mine.slice(1);
@@ -620,10 +626,14 @@ export class Store {
   }
 
   /** Sends `text`, or `again` what did not arrive. */
-  async say(id: number, text: string, again?: Mine): Promise<void> {
+  async say(id: number, text: string, again?: Mine, level = this.level): Promise<void> {
     if (id === NEW) return this.begin(text, again);
     const open = this.open(id);
-    const mine: Mine = { key: again?.key ?? ++this.keys, text };
+    const mine: Mine = {
+      key: again?.key ?? ++this.keys,
+      text,
+      level: again?.level ?? level,
+    };
     const change = (old: Mine | undefined, now: Mine[]) => {
       open.mine = open.mine.flatMap((m) => (m === old ? now : [m]));
       this.changed();
@@ -633,7 +643,7 @@ export class Store {
     // It is sent when its task has begun.
     if (id < NEW) return;
     try {
-      const n = await this.server.say(id, text);
+      const n = await this.server.say(id, text, mine.level);
       change(mine, open.talk.has(n) ? [] : [{ ...mine, n, told: false }]);
     } catch (e) {
       change(mine, [{ ...mine, failed: why(e), told: false }]);

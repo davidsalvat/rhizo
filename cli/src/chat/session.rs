@@ -232,7 +232,7 @@ const THINK: &str = "\x1ethink ";
 const REVIEW: &str = "\x1ereview ";
 /// How a correction does, and how it reads.
 const CORRECTION: &str = "\x1ecorrection ";
-const CORRECTS: &str = "Correction: ";
+pub const CORRECTS: &str = "Correction: ";
 /// How a line with a proposal does.
 const PROPOSE: &str = "\x1epropose ";
 

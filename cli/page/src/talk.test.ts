@@ -26,6 +26,7 @@ function part(p: Part): string {
       )
       .join();
   if ("notice" in p) return `notice ${p.notice}`;
+  if ("correction" in p) return `${p.correction} is ${p.right}`;
   if ("written" in p) return `written ${p.written.length}`;
   if ("proposed" in p) return `proposed ${p.proposed.text}`;
   return `${p.text.length}`;
@@ -190,4 +191,22 @@ test("what is stopped ends its answer, and the next is another", () => {
 
 test("times are for people", () => {
   expect([1_500, 12_300_000, 3_120_000_000].map(time)).toEqual(["2 µs", "12 ms", "3.1 s"]);
+});
+
+test("a correction marks the answer before it, and only that", () => {
+  const line = (n: number, kind: Said["kind"], text: string): Said => ({ task: 1, n, kind, text });
+  const all = blocks([
+    line(1, "text", "It is 3."),
+    line(2, "turn", ""),
+    line(3, "text", "It is 4."),
+    line(4, "turn", ""),
+    line(5, "correction", "a -> b -> c"),
+    line(6, "text", "It is c."),
+    line(7, "turn", ""),
+    line(8, "correction", "no sign"),
+  ]);
+  const answers = all.flatMap((b) => ("answer" in b ? [b.answer] : []));
+  expect(answers.map((a) => a.corrected)).toEqual([undefined, 5, 8, undefined]);
+  expect(answers[2]!.parts[0]).toEqual({ correction: "a", right: "b -> c", n: 5 });
+  expect(answers[3]!.parts[0]).toEqual({ correction: "no sign", right: undefined, n: 8 });
 });
