@@ -122,6 +122,10 @@ export class Pretend {
     this.tell({ task: { ...none, ...this.tasks.get(id), ...change } });
   }
 
+  suspend(task: number): void {
+    this.stands(task, { state: "suspended" });
+  }
+
   private async answer(task: number, text: string, was: number) {
     this.says(task, "you", text, { was });
     this.stands(task, { state: "working", busy_ms: 0 });
@@ -216,6 +220,20 @@ export class Pretend {
     }
     if (asked.do === "make") return this.make(asked);
     if (asked.do === "answer") return this.answered(asked);
+    if (asked.do === "wake") {
+      this.stands(asked.task!, { state: "idle" });
+      return Response.json({});
+    }
+    if (asked.do === "summary")
+      return Response.json({
+        rows: [
+          ["cells made", "3"],
+          ["cells ended", "1"],
+          ["you answered", "1 once, 0 always, 1 no"],
+          ["memory now", "48 MiB"],
+          ["CPU time of those there", "2.140 s"],
+        ],
+      });
     if (/group|rules/.test(asked.do)) return this.ofGroups(asked);
     let id = asked.task ?? 0;
     if (asked.do === "delete") {

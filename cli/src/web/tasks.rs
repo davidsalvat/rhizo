@@ -141,6 +141,8 @@ struct Task {
     /// Why its agent did not start: its messages wait until one does.
     unstarted: Option<String>,
     ended: bool,
+    /// Its cell is suspended, as nobody used it or by somebody.
+    suspended: bool,
     heard: Heard,
     part: Part,
     going: Option<Going>,
@@ -210,6 +212,7 @@ impl Task {
         let state = match (self.ended, self.busy) {
             (true, _) => "ended",
             _ if self.unstarted.is_some() => "unstarted",
+            _ if self.suspended => "suspended",
             (_, Some(_)) => "working",
             _ => "idle",
         };
@@ -537,6 +540,7 @@ impl Tasks {
             busy: cell.is_none().then_some(now),
             unstarted: None,
             ended: false,
+            suspended: false,
             heard: Heard::default(),
             part: Part::default(),
             going: None,
@@ -785,6 +789,16 @@ impl Tasks {
         task.size += text.len();
         self.size += text.len();
         self.fit(id, now);
+    }
+
+    /// `cell` was suspended, or runs again.
+    pub fn suspended(&mut self, cell: u32, is: bool, now: Instant) {
+        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended;
+        if let Some(task) = self.tasks.iter_mut().find(of) {
+            task.suspended = is;
+            let id = task.id;
+            self.tell(id, now);
+        }
     }
 
     /// The agent of task `id` is no more: what waited comes back. If it never

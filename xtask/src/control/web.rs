@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
@@ -399,6 +399,7 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     if !made(&line) {
         return Err(format!("asked again after an always: {line}"));
     }
+    summary_is(&mut page, "paged", "3", "0 once, 1 always, 1 no")?;
     page.does(&json!({ "do": "delete", "task": task }))?;
 
     drop(page);
@@ -417,6 +418,62 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     match run(&["group", "stop", "paged"])? {
         (true, _) => Ok(()),
         (false, out) => Err(format!("the group does not stop: {out}")),
+    }
+}
+
+/// Once its `cells` ended, as each prints a line, the summary of `group` says
+/// that they were made and how its cards were answered.
+fn summary_is(page: &mut Page, group: &str, cells: &str, answers: &str) -> Result {
+    let started = Instant::now();
+    loop {
+        let summary = page.does(&json!({ "do": "summary", "group": group }))?;
+        let is = |name: &str, text: &str| {
+            let mut rows = summary["rows"].as_array().into_iter().flatten();
+            rows.any(|r| r[0] == name && r[1] == text)
+        };
+        if !is("cells made", cells) || !is("you answered", answers) {
+            return Err(format!("not what the group did: {summary}"));
+        }
+        if is("cells ended", cells) {
+            return Ok(());
+        }
+        if started.elapsed() > CHAT_STEP {
+            return Err(format!("its cells do not end: {summary}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Spec `cell-creator`, "Cells nobody uses end": one that does nothing is
+/// suspended, says so on the page and goes on when asked; one that computes
+/// is not, and ends at its deadline.
+pub(super) fn a_page_suspends_what_nobody_uses(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let make = |page: &mut Page, program: &str, ends: &str| {
+        let mut asked = json!({ "do": "sheet", "sheet":
+            { "program": program, "memory": "16M", "unused": "2s", "ends": ends } });
+        asked["code"] = page.does(&asked)?["code"].clone();
+        asked["do"] = "make".into();
+        page.does(&asked).map(|made| made["task"].clone())
+    };
+    let until = |page: &mut Page, task: &Value, states: &[&str]| loop {
+        let event = page.event()?;
+        let state = event["task"]["state"].as_str().unwrap_or_default();
+        if event["task"]["id"] == *task && states.contains(&state) {
+            return Ok::<_, String>(state.to_string());
+        }
+    };
+    let idle = make(&mut page, "idle", "1h")?;
+    until(&mut page, &idle, &["suspended"])?;
+    page.does(&json!({ "do": "wake", "task": idle }))?;
+    until(&mut page, &idle, &["idle"])?;
+    until(&mut page, &idle, &["suspended"])?;
+    page.does(&json!({ "do": "delete", "task": idle }))?;
+    let busy = make(&mut page, "spin", "8s")?;
+    match &*until(&mut page, &busy, &["suspended", "ended"])? {
+        "ended" => Ok(()),
+        _ => Err("a cell that computes was taken for unused".into()),
     }
 }
 
