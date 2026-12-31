@@ -85,3 +85,23 @@ opt-level = 3
 
 [profile.dev.package.salsa20]
 opt-level = 3
+
+# `rhizo` unpacks and checks the layers of images: unoptimized, 8 s of the
+# first chat with Bun (design D9 of `add-chat-tools`).
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.adler2]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
