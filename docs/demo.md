@@ -256,6 +256,35 @@ sometimes with an invented result or an empty answer (shown as
 `(no answer)`): that is the model, not the cell. Asking explicitly ("use
 `run_python` to…") or a larger model (Qwen2.5 7B, Llama 3.1 8B) helps.
 
+## Compare what your model is told
+
+`cargo xtask questions` asks your model 30 tasks with sums, texts, files and
+data, each in a new chat with `--tools bun`, and checks the answers by a
+program. With two texts of instructions it says whether one is better. Try the
+command and the model first with each task once, which compares nothing:
+
+```bash
+cargo xtask questions --llm http://127.0.0.1:11434 --model gpt-oss:20b --rounds 1
+```
+
+It fetches Bun's image without asking (84 MiB), and says how long all will
+take, first by a guess and then by the tasks done. At a minute each this is
+half an hour. A comparison asks each task three times with each text, some
+three hours, so leave it for the night:
+
+```bash
+cargo xtask questions --llm http://127.0.0.1:11434 --model gpt-oss:20b \
+  --words xtask/questions/words/before.txt --words own
+```
+
+`own` is what the agent says by itself; an empty file (`none.txt`, beside the
+other) is no instructions. `--tools bun --tools python` compares the two
+languages instead, with the same text. Stop it when you want: the same command goes on
+after the last conversation that ended. At the end come the tables, for each
+side the right answers, times, tokens, requests, repeated calls and failures.
+Conversations that were not right are kept whole, in files on your machine
+only, and the last lines say where. `--only 5,12` asks some tasks alone.
+
 ## Driving cells by hand
 
 `rhizo up` builds the control kernel on first use (or takes `--kernel`) and

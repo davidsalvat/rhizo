@@ -111,7 +111,7 @@ pub const PLACE_MAX: u64 = PLACE_COST + NAME_MAX as u64;
 /// reported (module `edges`), twice, as a list that grew may have room for as
 /// many again.
 pub const INTEREST_COST: u64 =
-    2 * (core::mem::size_of::<io::Interest>() + core::mem::size_of::<edges::Entry>()) as u64;
+    2 * (core::mem::size_of::<io::Interest>() + core::mem::size_of::<edges::Told>()) as u64;
 const ROOT: Ino = 0;
 
 /// A place in a directory being read ([`Fs::dir_place`]): its offset, and
