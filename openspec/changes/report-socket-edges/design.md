@@ -62,4 +62,10 @@ Times on machines with KVM, medians of three pairs on each (run 52930429856, 5c2
 | `cell.revoke_us` | 4.63 | 4.75 | -9.3 to +3.5 % |
 | `net.tcp_rtt_us` | 63.4 | 63.9 | -3.3 to +5.5 % |
 
-**One loss is not traced.** `cell.view_read_us`, a read of 1 MiB through a live view, takes 3 to 6 % longer on `microvm` and Firecracker of the three EPYC machines (39.9 to 41.5 us on the first), and the same as before on the Xeon. With every function aligned to 64 bytes it is still there on the two 9V74 and gone on the 9V45. Its instructions are the same but for 8 in 277,047, the same read of a cell's own files did not change, and nothing of this change runs in it. So it is likely where code or data came to lie, which was not shown.
+**Two losses are not traced.** `cell.view_read_us`, a read of 1 MiB through a live view, takes 3 to 6 % longer on `microvm` and Firecracker of the three EPYC machines (39.9 to 41.5 us on the first), and the same as before on the Xeon. With every function aligned to 64 bytes it is still there on the two 9V74 and gone on the 9V45. Its instructions are the same but for 8 in 277,047, the same read of a cell's own files did not change, and nothing of this change runs in it. So it is likely where code or data came to lie, which was not shown.
+
+`accel.session_open_us` takes 5.1, 5.6, 5.2 and 44.3 % longer on Firecracker (140 to 147 us on the first machine), but -1.5 to +9.8 % on Cloud Hypervisor, -16.3 to +2.1 % on `microvm` and -17.9 to +1.3 % on `q35`. The path is the same length. Under `-icount`, with the whole change (22ed5ef) and without it (6ff6f6b), opening a session takes 26,632 instructions against 26,597, sending the turn 12,912 against 12,897, and closing 20,725 against 20,688, with 503 changes of sockets counted in the whole program. The rest of the time is the wait for the broker, which differs from one answer to the next on both sides.
+
+The instructions and times above, but for those of the session, were taken before D5 was written. D5 changes only the `epoll_wait` of a cell with several processes.
+
+**What it gives:** a program that waits for an idle connection sleeps. Before, it made 1.44 million waits with an event in 4 s, and Linux one.
