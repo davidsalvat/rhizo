@@ -12,6 +12,7 @@ mod kept;
 mod lan;
 mod maker;
 mod models;
+mod picture;
 mod tasks;
 mod wire;
 
@@ -115,6 +116,8 @@ enum Asked {
     Task(String),
     /// Files of the task the query names.
     Files(String),
+    /// A picture among them, or among those of its tools.
+    Picture(String),
     /// One of the page's commands, and who asks it, who may.
     Do(Value, By),
 }
@@ -382,6 +385,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             ("GET", "/events") => Asked::Events,
             ("GET", "/task") => Asked::Task(query.into()),
             ("GET", "/files") => Asked::Files(query.into()),
+            ("GET", "/picture") => Asked::Picture(query.into()),
             // Refused before what it asks is read.
             ("POST", "/administer") if !by.here => return Some(Reply::status(403)),
             ("POST", "/do" | "/administer") => {
@@ -397,7 +401,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
                 }
                 Asked::Do(command, by)
             }
-            (_, "/events" | "/task" | "/files" | "/do" | "/administer") => {
+            (_, "/events" | "/task" | "/files" | "/picture" | "/do" | "/administer") => {
                 return Some(Reply::status(405));
             }
             _ => return Some(Reply::status(404)),
@@ -575,6 +579,11 @@ impl Work {
             }
             Asked::Files(query) => match self.files(query) {
                 Some(files) => files,
+                None => return Reply::status(404),
+            },
+            Asked::Picture(query) => match self.picture(query) {
+                Some(Ok((kind, bytes))) => return Reply::whole(200, kind, bytes),
+                Some(Err(why)) => Err(why),
                 None => return Reply::status(404),
             },
             Asked::Do(command, by) => {
@@ -938,6 +947,25 @@ impl Work {
                 Some(path) => Ok(files::both(ask, cell, &path, was.as_deref().ok())),
                 None => files::list(ask, cell, was.as_deref().map_err(|why| &why[..])),
             }
+        }))
+    }
+
+    /// The picture that `query` names, of its task's tools or its agent;
+    /// nothing if it is no such query or task.
+    fn picture(&self, query: &str) -> Option<Result<(&'static str, Vec<u8>), String>> {
+        let (id, at) = query.strip_prefix("id=")?.split_once("&at=")?;
+        let (id, path) = (id.parse().ok()?, files::path(at)?);
+        let mut tasks = lock(&self.board.tasks);
+        if !tasks.has(id) {
+            return None;
+        }
+        let found = tasks.files(id);
+        drop(tasks);
+        Some(found.and_then(|(cell, _)| {
+            let mut client = Client::connect(&self.dir)?;
+            let tools = tools::own(&mut client, cell)?;
+            let cells: Vec<u32> = tools.into_iter().chain([cell]).collect();
+            picture::read(&mut |r| Ok(client.call(r)?.body), &cells, &path)
         }))
     }
 

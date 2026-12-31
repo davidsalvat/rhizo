@@ -376,6 +376,108 @@ test("a formula is drawn once it has ended", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a press on a chart tells more, and it is saved", async () => {
+  await using at = await open("conversation", { acceptDownloads: true });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const x = Array.from({ length: 24 }, (_, i) => `${i} h`);
+  const chart = {
+    type: "line",
+    title: "Visits",
+    axes: ["Hour", "People"],
+    look: "6 h",
+    notes: { "6 h": "The letter of the morning" },
+    x,
+    series: [{ name: "", y: x.map((_, i) => 100 + i) }],
+  };
+  const text = `\n\`\`\`chart\n${JSON.stringify(chart)}\n\`\`\``;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const plot = log(page).getByRole("img", { name: "Visits" });
+  await plot.waitFor();
+  await log(page).getByText("People", { exact: true }).waitFor();
+  const detail = log(page).getByRole("region", { name: "Detail" });
+  // A few bars take a line of text each.
+  const few = {
+    type: "bar",
+    title: "Pages",
+    x: ["Home", "Prices", "Blog", "Help"],
+    series: [{ y: [420, 610, 180, 95] }],
+  };
+  const bars = `\n\`\`\`chart\n${JSON.stringify(few)}\n\`\`\``;
+  pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: bars } });
+  const low = log(page).getByRole("img", { name: "Pages" });
+  await low.waitFor();
+  expect((await low.boundingBox())!.height).toBeLessThan(115);
+  await low.getByText("610").waitFor();
+  expect(await detail.count()).toBe(0);
+  // By the keyboard, and again to close it.
+  for (let i = 0; i < 7; i++) await plot.press("ArrowRight");
+  await plot.press("Enter");
+  await detail.getByText("The letter of the morning").waitFor();
+  await detail.getByText("0.95 % more than the one before · number 18 of 24").waitFor();
+  await plot.press("Enter");
+  await detail.waitFor({ state: "detached" });
+  // By the pointer.
+  const { width } = (await plot.boundingBox())!;
+  await plot.click({ position: { x: width - 12, y: 60 } });
+  await detail.getByText("the highest of 24").waitFor();
+  await detail.getByRole("button", { name: "Close" }).click();
+  await detail.waitFor({ state: "detached" });
+  const save = async (name: string) => {
+    const [file] = await Promise.all([
+      page.waitForEvent("download"),
+      log(page).getByRole("button", { name }).first().click(),
+    ]);
+    return [file.suggestedFilename(), await Bun.file(await file.path()).bytes()] as const;
+  };
+  const [values, csv] = await save("CSV");
+  expect(values).toBe("Visits.csv");
+  expect(new TextDecoder().decode(csv)).toStartWith("Hour,People\r\n0 h,100\r\n1 h,101\r\n");
+  const [picture, png] = await save("PNG");
+  expect(picture).toBe("Visits.png");
+  expect([...png.slice(1, 4)]).toEqual([80, 78, 71]);
+  await Bun.write(process.env.SHOTS ? `${process.env.SHOTS}/saved.png` : "/dev/null", png);
+});
+
+test("mixed and stacked charts and a heat map say their values", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const say = (n: number, of: object) => {
+    const text = `\n\`\`\`chart\n${JSON.stringify({ x: ["Mon", "Tue", "Wed"], ...of })}\n\`\`\``;
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+  };
+  const two = [
+    { name: "This week", y: [10, 20, 30] },
+    { name: "The last", y: [1, 2, 3] },
+  ];
+  say(1001, { type: "bar", title: "Both", series: [two[0], { ...two[1], type: "line" }] });
+  const both = log(page).getByRole("img", { name: "Both" });
+  await both.waitFor();
+  // Three bars, and one line over them.
+  expect(await both.locator("path.fill-none").count()).toBe(1);
+  expect(await both.locator("path:not(.fill-none)").count()).toBe(3);
+
+  say(1002, { type: "line", stack: true, title: "Parts", series: two });
+  const parts = log(page).getByRole("img", { name: "Parts" });
+  await parts.press("ArrowLeft");
+  await log(page).getByText("33 in all").waitFor();
+  await parts.press("Escape");
+
+  say(1003, { type: "heat", title: "When", unit: "people", series: two });
+  const map = log(page).getByRole("img", { name: "When" });
+  await map.waitFor();
+  expect(await map.locator("rect").count()).toBe(6);
+  for (const key of ["ArrowRight", "ArrowRight", "ArrowDown"]) await map.press(key);
+  await log(page).getByText("The last · Tue").waitFor();
+  await log(page).getByText("2 people").waitFor();
+  const { width } = (await map.boundingBox())!;
+  await map.hover({ position: { x: width - 5, y: 5 } });
+  await log(page).getByText("This week · Wed").waitFor();
+});
+
 test("a chart is drawn, and its values are read in three ways", async () => {
   await using at = await open("conversation", {
     viewport: { width: 390, height: 800 },
@@ -428,6 +530,45 @@ test("a chart is drawn, and its values are read in three ways", async () => {
   // What a cell says is text here too, and nothing is wider than the page.
   expect(await log(page).locator("b").count()).toBe(0);
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
+test("a chart that an answer changed has its versions, and other scales", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const x = ["1900", "1950", "2000", "2020"];
+  const world = { name: "Mundo", y: [1600, 2500, 6100, 7800] };
+  const spain = { name: "España", y: [18.6, 28, 40.5, 47.4], color: "red" };
+  const say = (n: number, title: string, series: object[]) => {
+    const text = `Hecho.\n\`\`\`chart\n${JSON.stringify({ type: "line", title, unit: "M", x, series })}\n\`\`\``;
+    pretend.tell({ said: { task: 1, n, kind: "text", text } });
+    pretend.tell({ said: { task: 1, n: n + 1, kind: "turn", text: "", total_ns: 1, model_ns: 1 } });
+    pretend.tell({ said: { task: 1, n: n + 2, kind: "you", text: "otra" } });
+  };
+  say(1001, "Población", [{ ...world, name: "Total" }]);
+  const versions = log(page).getByRole("group", { name: "Versions of the chart" });
+  await log(page)
+    .getByRole("img", { name: /^Población\./ })
+    .waitFor();
+  expect(await versions.count()).toBe(0);
+  say(1011, "Mundo y España", [world, spain]);
+  await versions.getByText("Version 2 of 2").waitFor();
+  const last = log(page).getByRole("figure").last();
+  // Flat beside the other, it has its axis at the right, though nobody said so.
+  await last.getByText("M, right axis").or(last.getByText("right axis")).first().waitFor();
+  const scale = last.getByLabel("Scale");
+  await last.hover();
+  expect(await scale.inputValue()).toBe("two");
+  await scale.selectOption("index");
+  await last.getByText("the first of each is 100").waitFor();
+  await scale.selectOption("one");
+  expect(await last.getByText("right axis").count()).toBe(0);
+  await versions.getByRole("button", { name: "Version before" }).click();
+  await versions.getByText("Version 1 of 2").waitFor();
+  expect(await last.locator("figcaption").textContent()).toContain("Población");
+  await versions.getByRole("button", { name: "Version after" }).click();
+  expect(await last.locator("figcaption").textContent()).toContain("Mundo y España");
 });
 
 test("figures are drawn, one for each thing to explain", async () => {
@@ -522,6 +663,14 @@ test("a diagram is drawn, and turns where it has no room", async () => {
   await log(page)
     .getByRole("img", { name: "Sequence. You to Page: A message. Page to You: Its answer" })
     .waitFor();
+  // A chain is in one row where it has room, however it was written.
+  await page.setViewportSize({ width: 1000, height: 800 });
+  mermaid(1004, "flowchart TD\nX[In] --> Y[Through] --> Z[Out]");
+  const chain = log(page).getByRole("img", { name: "Diagram. In to Through. Through to Out" });
+  const high = async () => (await chain.boundingBox())!.height;
+  expect(await high()).toBeLessThan(60);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await chain.waitFor();
   // What is not read is its code.
   mermaid(1003, "gantt\ntitle A plan");
   await log(page).getByText("title A plan").waitFor();
@@ -661,6 +810,101 @@ test("an answer in slides is read as its reader wants", async () => {
   pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: `x\n${other}` } });
   await log(page).getByRole("heading", { name: "And another" }).waitFor();
   expect(await log(page).getByRole("tab").count()).toBe(0);
+});
+
+test("nothing that has room has a bar to scroll", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const block = (kind: string, of: unknown) =>
+    `\`\`\`${kind}\n${typeof of === "string" ? of : JSON.stringify(of)}\n\`\`\`\n`;
+  const items = ["Primero", "Segundo"].map((name) => ({ name, text: "Un paso que se explica" }));
+  const slides = [
+    [
+      "Resumen",
+      block("mermaid", "flowchart TD\nA[Teoría de cuerdas] --> B[Predicciones y pruebas]"),
+    ],
+    ["Concepto básico", block("figure", { type: "steps", title: "Pasos", items })],
+    [
+      "Vibraciones y partículas",
+      block("chart", { type: "bar", x: ["a", "b"], series: [{ name: "n", y: [1, 2] }] }),
+    ],
+    ["Dimensiones adicionales", "| Una | Otra |\n|---|---|\n| 1 | 2 |\n\n$$x^2 + \\frac{1}{2}$$\n"],
+    ["Predicciones y pruebas", block("mermaid", "sequenceDiagram\nAna->>Luis: hola")],
+  ];
+  const text = `Listo.\n\n${slides.map(([name, of]) => `[slide] ${name}\n${of}Un texto.\n`).join("")}`;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const tabs = log(page).getByRole("tab");
+  await expect.poll(() => tabs.count()).toBe(5);
+  /** What scrolls although all but a margin of it fits. */
+  const bars = () =>
+    log(page).evaluate((e) =>
+      [...e.querySelectorAll("*")]
+        .filter((e) => {
+          const { overflowX, overflowY, scrollbarWidth } = getComputedStyle(e);
+          const over = [
+            /auto|scroll/.test(overflowX) && e.scrollWidth - e.clientWidth,
+            /auto|scroll/.test(overflowY) && e.scrollHeight - e.clientHeight,
+          ];
+          return scrollbarWidth !== "none" && over.some((by) => by && by <= 24);
+        })
+        .map((e) => `${e.tagName} ${e.className} ${e.scrollWidth}/${e.clientWidth}`),
+    );
+  for (const width of [1440, 1100, 1010, 900, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (let i = 0; i < 5; i++) {
+      await tabs.nth(i).click();
+      await page.waitForTimeout(50);
+      expect(await bars(), `${width} wide, slide ${i + 1}`).toEqual([]);
+    }
+    // Their names have one line, with no bar under it, and stay in sight.
+    const names = log(page).getByRole("tablist");
+    expect(
+      await names.evaluate((e: HTMLElement) => e.offsetHeight - e.clientHeight),
+    ).toBeLessThanOrEqual(1);
+    if (width > 390)
+      expect(await names.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(0);
+  }
+});
+
+test("a picture that the task made is seen, and no other is asked for", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const asked: string[] = [];
+  page.on("request", (r) => asked.push(r.url()));
+  const dot =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const hex = (path: string) => Buffer.from(path).toString("hex");
+  const has = (path: string) =>
+    (pretend.pictures[hex(path)] = new Uint8Array(Buffer.from(dot, "base64")));
+  has("/out/año.png");
+  pretend.pictures[hex("/bad.png")] = new Uint8Array([1, 2, 3]);
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const tell = (n: number, text: string) =>
+    pretend.tell({ said: { task: 1, n, kind: "text", text: `\n${text}` } });
+  tell(
+    1001,
+    "![The curve](out/año.png) ![b](/none.png) ![c](/bad.png) ![d](https://x.example/d.png)",
+  );
+  const seen = log(page).getByRole("img", { name: "The curve" });
+  await expect.poll(() => seen.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(1);
+  await log(page).getByText("(/none.png: not shown, there is none)").waitFor();
+  await log(page).getByText("(/bad.png: not shown, its bytes make no picture)").waitFor();
+  await log(page).getByText("(https://x.example/d.png)").waitFor();
+  expect(asked.filter((url) => url.includes("x.example"))).toEqual([]);
+});
+
+test("an answer shows eight pictures at most", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = Array.from({ length: 9 }, (_, i) => `![p${i}](/${i}.png)`).join("\n\n");
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text: `\n${text}` } });
+  await log(page).getByText("(/8.png: not shown, an answer shows 8 at most)").waitFor();
+  await log(page).getByText("(/7.png: not shown, there is none)").waitFor();
 });
 
 test("who reads above stays there while an answer comes", async () => {

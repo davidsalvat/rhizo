@@ -442,6 +442,13 @@ export class Server {
     return ((await reply.json()) as { said: Said[] }).said;
   }
 
+  /** The picture `path` among the files of a task. */
+  async picture(task: number, path: string): Promise<Blob> {
+    const bytes = new TextEncoder().encode(path.startsWith("/") ? path : `/${path}`);
+    const at = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return (await this.ask(`/picture?id=${task}&at=${at}`)).blob();
+  }
+
   /** The files of a task. */
   async files(task: number): Promise<Files> {
     return (await (await this.ask(`/files?id=${task}`)).json()) as Files;

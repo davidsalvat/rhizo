@@ -4,6 +4,8 @@
 
 - [x] 1.1 Outcome first in the instructions, and the sentence of each level with its message (D1, D2). Verify: the agent's tests: what the model reads at each level, that the talk before it is the same bytes, and that an unknown level is refused.
 - [x] 1.2 The line of a correction (D4). Verify: the agent's tests: a first line that comes in pieces, one in the middle of an answer that stays text, one that is too long, and one with control characters.
+- [x] 1.4 That what may have changed was not looked up is said (requirement "What the model cannot know"). Verify: the agent's tests of what the model reads.
+- [x] 1.3 The language of the user in all of an answer, titles, slides and drawings too: in the instructions, and after each message of the page, as a small model mixed two languages. Verify: the agent's tests of what the model reads.
 
 ## 2. The page
 
@@ -22,6 +24,8 @@
 - [ ] 3b.2 The suggestion in the box (D9). Verify: browser tests of Tab, Enter, Escape and Shift+Tab with an empty and a full box, of a task with a card that waits, with hostile text, and on a phone.
 - [ ] 3b.3 The options, and the explanation in a copy (D8). Verify: browser tests of the row and the block; the `control` step: an explanation comes while the task goes on, its copy ends, and without room the page says so.
 - [ ] 3b.4 Pinning (D8). Verify: host tests of what goes with the next message, pinned, unpinned and cut; that nothing goes otherwise.
+- [ ] 3b.5 "Explain" for selected text, and the explanation under its paragraph (D10). Verify: browser tests with pointer, keyboard and touch; of text over two paragraphs, within a table and in code; that what is above does not move; a hostile answer, whose words go only to its own task.
+- [ ] 3b.6 One press on terms, names in tables and parts of drawings, and going deeper (D10). Verify: browser tests of each kind, of three deep and the way back, and that nothing is underlined before it is pointed at; pictures in light, dark and on a phone.
 
 ## 4. Whether it helps
 

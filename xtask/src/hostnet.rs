@@ -664,6 +664,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// How what follows each message of a page's user begins (`TONGUE` in
+/// `cells/chat/src/agent.rs`).
+const TONGUE: &str = "\n\n[not from the user: write all of the answer in the language";
+
 /// The fake model as the chat agent sees it (`cells/python/agent_chat.py`,
 /// change `add-interactive-chat`): after a user's message, a call to its
 /// `run_python` tool with a snippet derived from the conversation's hash;
@@ -685,9 +689,17 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// One that asks for [`CALLING`] gets calls until none is offered, and the
 /// agent's question about its way [`REVIEWED`] (change `guide-chat-agents`).
 fn chat_answer(body: &[u8], served: u32) -> String {
-    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let mut body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
-    // Nor does what the agent is told of its work.
+    // Nor does what the agent is told of its work, and of the language that it
+    // answers a page in.
+    for said in body["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(content) = said["content"].as_str()
+            && let Some((before, _)) = content.split_once(TONGUE)
+        {
+            said["content"] = before.into();
+        }
+    }
     let said = body["messages"].as_array().map_or(&[][..], |all| all);
     let talk: Value = said
         .iter()

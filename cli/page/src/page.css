@@ -20,6 +20,8 @@
   --color-chart-4: light-dark(#f2a600, #d28e05);
   --color-chart-5: light-dark(#ee7fac, #e24d8b);
   --color-chart-6: light-dark(#008a17, #0aac23);
+  /* Only for who asks for it by its name. */
+  --color-chart-7: light-dark(#d1242f, #f04b4b);
   --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
 }
 
@@ -77,6 +79,44 @@
   }
   font-weight: 500;
   transition: background 0.12s ease-out;
+}
+
+/* What can be done with a drawing shows when one is at it, and always where
+   nothing can hover. */
+@media (hover: hover) {
+  .has-tools:not(:hover, :focus-within) .tools {
+    opacity: 0;
+  }
+}
+.tools {
+  transition: opacity 0.12s ease-out;
+}
+
+/* A value over a line that goes by it. */
+.halo {
+  paint-order: stroke;
+  stroke: var(--color-bg);
+  stroke-width: 4;
+}
+
+/* Bars grow from their 0, once. */
+@media (prefers-reduced-motion: no-preference) {
+  .grow-up {
+    animation: up 0.4s ease-out;
+  }
+  .grow-across {
+    animation: across 0.4s ease-out;
+  }
+}
+@keyframes up {
+  from {
+    transform: scaleY(0);
+  }
+}
+@keyframes across {
+  from {
+    transform: scaleX(0);
+  }
 }
 
 @utility shape {

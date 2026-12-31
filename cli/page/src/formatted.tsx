@@ -3,6 +3,7 @@ import { Charted, Drawing } from "./chart.tsx";
 import { Diagrammed } from "./diagram.tsx";
 import { Figured } from "./figure.tsx";
 import { Drawn, Formula } from "./formula.tsx";
+import { Picture } from "./picture.tsx";
 import * as ties from "./ties.tsx";
 import { DRAWN } from "./tied.ts";
 import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
@@ -23,6 +24,7 @@ function show(parts: Inline[]): ReactNode[] {
         </code>
       );
     if (part.kind === "math") return <Formula key={i} {...part} />;
+    if (part.kind === "picture") return <Picture key={i} says={part.says} path={part.path} />;
     // Nothing a cell says can be pressed. Its address is always seen, and by
     // itself: letters that go from right to left do not reorder it.
     return (

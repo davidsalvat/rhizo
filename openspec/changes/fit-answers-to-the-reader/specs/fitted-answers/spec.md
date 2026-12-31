@@ -10,6 +10,26 @@ answer with a short paragraph that gives its outcome and can be read alone.
 - **WHEN** a chat begins
 - **THEN** its first request asks for the outcome before the detail
 
+### Requirement: What the model cannot know
+An agent of `rhizo chat` SHALL be told to say when an answer may have changed
+since its model learned it and was not looked up, and to make up no figures.
+
+#### Scenario: The latest version of something
+- **WHEN** a user asks which version of a program is the latest, and the agent
+  has no network
+- **THEN** its instructions ask it to say until when it knows
+
+### Requirement: Language of an answer
+An agent of `rhizo chat` SHALL be told to answer in the language of the user's
+last message. On the page it SHALL be told so again after each message, for all
+of the answer: its titles, the names of its slides and the words in its
+drawings.
+
+#### Scenario: A question that is not in English
+- **WHEN** a user of the page asks something in Spanish
+- **THEN** the model reads after the message that all of the answer is to be in
+  that language, though its instructions and their examples are in English
+
 ### Requirement: Level of detail of a message
 A message to a chat agent SHALL carry a level: quick, normal or detailed. The
 agent SHALL tell the model what the level asks for with that message only, and
@@ -58,6 +78,21 @@ given to the task's agent only if the user pins it.
 #### Scenario: Pinned
 - **WHEN** the user pins the explanation before writing
 - **THEN** it goes with that message, marked as something the user read
+
+### Requirement: Going deeper into what one points at
+The page SHALL let the reader ask for an explanation of any text they select in an
+answer, and with one press of a term in bold, a name in a table or a part of a
+drawing. The explanation SHALL come under the paragraph it is about, SHALL fold,
+and SHALL stay out of the conversation unless it is pinned.
+
+#### Scenario: A term that is not known
+- **WHEN** a reader presses a term in bold in an answer and asks to explain it
+- **THEN** the explanation comes under that paragraph, what is above does not
+  move, and the task's agent is asked nothing
+
+#### Scenario: Deeper
+- **WHEN** a reader asks about a word within an explanation
+- **THEN** a second one opens in it, and the way back to the first is shown
 
 ### Requirement: What to say next
 The page SHALL show in an empty message box the reply that the model suggests.
