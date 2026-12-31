@@ -7,8 +7,9 @@
 //! `cells/src/bin/handles.rs` and `cells/src/bin/relay.rs`.
 
 use super::*;
-use crate::cell::no_files;
+use crate::cell::{PAUSE_NS, no_files};
 use alloc::string::String;
+use core::sync::atomic::Ordering;
 use rhizo_cap::{
     Actor, Egress, Error as CapError, HOST, Limits, Object, OnParentEnd, Rights, Spec,
 };
@@ -31,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(entries_count_for_the_cell_that_has_them),
     ktest_case!(a_childs_entry_counts_once_it_has_ended),
     ktest_case!(a_child_without_room_for_its_entry_is_refused),
+    ktest_case!(a_cell_without_room_reads_the_reply),
     ktest_case!(a_refused_child_gives_its_limit_back),
 ];
 
@@ -1263,17 +1265,38 @@ fn a_childs_entry_counts_once_it_has_ended() {
 /// Spec `cell-hierarchy`, "No room for an entry": a child whose entry the
 /// limit of its parent has no room for is refused, nothing is left of it,
 /// and the parent goes on.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use rhizo_hal::Console as _;
+        arch::console::BootConsole.write_bytes(alloc::format!("{}\n", format_args!($($t)*)).as_bytes())
+    }};
+}
+
 fn a_child_without_room_for_its_entry_is_refused() {
+    for round in 0..60 {
+        say!("round {round}: {}", one_round());
+    }
+}
+
+fn one_round() -> &'static str {
     let mut host = Host::new();
     let asker = asks_for_children(&mut host, b"goes-on", 512 << 10);
     let refused = |host: &mut Host| host.output(asker).is_some_and(|o| !o.is_empty());
     let mut children = 0;
     while !refused(&mut host) {
         assert!(children < 1000, "never refused");
-        assert!(host.wake(asker));
+        if !host.wake(asker) {
+            for f in host.take_finished() {
+                if f.id == asker {
+                    say!("ended after {children}: {:?} {}", f.ending, String::from_utf8_lossy(&f.output));
+                }
+            }
+            return "ENDED";
+        }
         host.run(|h| h.asleep(asker) && h.tree().len() == 1);
         children += 1;
     }
+    say!("refused after {children}, {} frames", host.charged_frames(asker).expect("live"));
     let counted = host.charged_heap(asker);
     let (blocks, held) = (crate::heap::stats().live, host.held(asker).len());
     for _ in 0..8 {
@@ -1293,6 +1316,45 @@ fn a_child_without_room_for_its_entry_is_refused() {
     let left = crate::heap::stats().live.saturating_sub(blocks);
     assert!(left < 8, "{left} blocks of 8 refusals");
     assert!(host.kill(asker));
+    "whole"
+}
+
+/// Spec `cell-hierarchy`, "No room for the reply": a cell whose limit leaves
+/// little or nothing asks for a child, and reads the reply whatever it is.
+fn a_cell_without_room_reads_the_reply() {
+    /// Enough for what its tables take more, not counted before a copy
+    /// shares them, to be most of a page.
+    const NAMES: u32 = 400;
+    let start = |own: u64, names: u32| {
+        let mut host = Host::new();
+        let asker = asks_for_children(&mut host, b"later", own);
+        let mut name = |i: u32| host.write_file(asker, alloc::format!("/{i:02}").as_bytes(), b"");
+        assert!((0..names).all(&mut name), "a name");
+        (host, asker)
+    };
+    let (mut host, asker) = start(MIB, NAMES);
+    let used = host.charged_frames(asker).expect("live");
+    assert!(host.kill(asker));
+    let (mut made, mut refused) = (0, 0);
+    PAUSE_NS.store(5_000_000, Ordering::Relaxed);
+    // From less than what it counts to more, besides what a child takes, each
+    // name leaving less of the last page.
+    for (frames, names) in (0..3).flat_map(|f| (0..16).map(move |n| (f, n))) {
+        let (mut host, asker) = start((used - 1 + frames) * FRAME_SIZE, NAMES + names);
+        assert!(host.wake(asker));
+        host.run(|h| h.output(asker).is_none_or(|o| o.ends_with(b"\n")));
+        let out = host.output(asker);
+        let out = out.unwrap_or_else(|| panic!("ended: {frames} pages, {names} names"));
+        match &String::from_utf8_lossy(out)[..] {
+            "reply 0\n" => made += 1,
+            "reply 12\n" | "reply 122\n" => refused += 1,
+            out => panic!("{out}"),
+        }
+        host.run(|h| h.tree().len() == 1 && h.asleep(asker));
+        assert!(host.kill(asker));
+    }
+    PAUSE_NS.store(0, Ordering::Relaxed);
+    assert!(made > 0 && refused > 0, "{made} made, {refused} refused");
 }
 
 /// Spec `cell-hierarchy`, "Failures leave a consistent tree": a copy a cell

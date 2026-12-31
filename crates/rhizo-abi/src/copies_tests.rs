@@ -169,6 +169,33 @@ fn calls_on_shared_files_are_refused_and_then_work() {
     }
 }
 
+/// A cell past its memory limit goes on with the files a copy shares: only a
+/// call that counts more is refused (spec `isolation`, "A cell past its
+/// limit goes on with its files").
+#[test]
+fn a_cell_past_its_limit_goes_on_with_shared_files() {
+    let calls: [(&str, u64, &[u64], i64); 5] = [
+        ("read", 63, &[FILE, DATA, 100], 100),
+        ("read from a pipe", 63, &[PIPE_R, DATA, 100], 100),
+        ("close", 57, &[FILE], 0),
+        ("unlinkat", 35, &[AT_FDCWD, B, 0x200], 0),
+        ("mkdirat", 34, &[AT_FDCWD, A, 0], -28), // ENOSPC
+    ];
+    for (what, nr, args, got) in calls {
+        let mut w = world(Arch::Aarch64);
+        // It counts tables of its own, then a copy shares them.
+        let source = w.fs.clone();
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "F_SETFD");
+        let counted = w.frames.kernel;
+        let copy = w.fs.clone();
+        w.frames.kernel_limit = counted - 1;
+        assert_eq!(w.call(nr, args).0, got, "{what}");
+        assert!(w.frames.kernel <= counted, "{what} counts more");
+        assert_eq!(w.services.aside, None, "{what}: memory still set aside");
+        drop((source, copy));
+    }
+}
+
 /// A file lock is refused for the tables a copy shares, a range then for its
 /// place in them, and is the copy's alone once there is memory.
 #[test]

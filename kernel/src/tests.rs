@@ -256,7 +256,9 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
 /// name fails the run.
 pub fn chosen(cmdline: &[u8]) -> &'static [TestCase] {
     let Some(name) = rhizo_core::options::self_check(cmdline) else {
-        return ALL;
+        let at = ALL.iter().position(|t| t.name.contains("without_room_for_its_entry"));
+        let at = at.expect("the probe");
+        return &ALL[at..=at];
     };
     match SELF_CHECKS.iter().find(|(n, _)| n.as_bytes() == name) {
         Some(&(_, cases)) => cases,

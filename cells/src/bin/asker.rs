@@ -177,7 +177,8 @@
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken. Refused, it fails, or with `goes-on` prints
-//!   `refused E` and goes on; with `lets-go` it drops its handle on each
+//!   `refused E` and goes on; with `later` it reads the reply a
+//!   millisecond after it asked, and prints `reply E`, 0 for a child; with `lets-go` it drops its handle on each
 //!   child (`cell/<label>`) at once.
 //!
 //! Never run on Linux.
@@ -1987,11 +1988,20 @@ fn child_each_wake() -> i32 {
         p.u8(0);
         child(&mut p, &label, 8, 0, false, false, false);
         send(k, SPAWN, p.get(), &[]);
+        let later = rhizo_cells::arg(2) == Some(b"later");
+        if later {
+            rhizo_cells::sleep_ns(1_000_000);
+        }
         let (n, buf, _, _) = reply_frame(k);
         if n <= 0 {
-            return 0;
+            return n.unsigned_abs() as i32;
         }
         let e = errno_of(&buf);
+        if later {
+            line(b"reply", e);
+            round += u32::from(e == 0);
+            continue;
+        }
         if e != 0 && rhizo_cells::arg(2) == Some(b"goes-on") {
             line(b"refused", e);
             continue;

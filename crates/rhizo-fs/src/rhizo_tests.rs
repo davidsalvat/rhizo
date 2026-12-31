@@ -335,6 +335,7 @@ fn rhizo_names_charged_alike_after_a_snapshot() {
     assert_eq!(fs.charged(), before + names(&["chan", "tools"]));
     // A failed one changes nothing.
     assert_eq!(fs.rhizo_put(tools, Kept::Socket(8)), Err(Error::Exists));
+    assert!(fs.rhizo_has(tools) && !fs.rhizo_has(Place::Cell(b"none")));
     assert_eq!(fs.charged(), before + names(&["chan", "tools"]));
     let mut bytes = Vec::new();
     fs.encode(&mut bytes);

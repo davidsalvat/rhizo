@@ -3,6 +3,8 @@ name: weekly
 # Slow checks that do not belong on every pull request (see
 # openspec/specs/code-quality-gates and developer-feedback).
 on:
+  push:
+    branches: [probe-reply]
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
@@ -12,24 +14,21 @@ permissions:
 
 jobs:
   probe:
-    name: ${{ matrix.step }} ${{ matrix.ref }} ${{ matrix.n }}
+    name: ${{ matrix.with }} ${{ matrix.n }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        ref: [021e4b5416ab7d8b693ab2f294c340c58904115a, 20ff2cb9, 0e74bec]
-        n: [1, 2]
-        step: [ktest-smp]
+        n: [1, 2, 3]
+        with: [without, mend]
     steps:
       - uses: actions/checkout@v4
-        with: {fetch-depth: 0}
-      - run: |
-          git checkout ${{ matrix.ref }} -- kernel crates cells cli xtask Cargo.toml Cargo.lock
-          git apply probe-entry.patch
+      - if: matrix.with == 'without'
+        run: git apply -R mend.patch
       - id: setup
         uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
           sources: "true"
-      - run: cargo xtask --arch x86_64 test --only ${{ matrix.step }} --vmm firecracker || true
+      - run: cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker || true

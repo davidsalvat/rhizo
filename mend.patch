@@ -1,0 +1,67 @@
+diff --git a/crates/rhizo-abi/src/count.rs b/crates/rhizo-abi/src/count.rs
+index 5ff825c..4c16f80 100644
+--- a/crates/rhizo-abi/src/count.rs
++++ b/crates/rhizo-abi/src/count.rs
+@@ -181,7 +181,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
+             return None;
+         }
+         let charged = match own.div_ceil(FRAME_SIZE) {
+-            0 => self.frames.charge(counted + list),
++            // A cell past its limit is refused more, not what counts already.
++            0 => counted + list == 0 || self.frames.charge(counted + list),
+             own => {
+                 let own = self.frames.charge_own(counted + list, own);
+                 own.map(|n| self.services.own_counted(n)).is_some()
+diff --git a/kernel/src/cell/changes.rs b/kernel/src/cell/changes.rs
+index b5a59bb..697b65b 100644
+--- a/kernel/src/cell/changes.rs
++++ b/kernel/src/cell/changes.rs
+@@ -218,6 +218,18 @@ pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>)
+     memory::beside(|| change_with(live, image::set_aside, |_| Adds::Unasked, op))
+ }
+ 
++/// Has `live`, taken out of the scheduler, count what a child sharing its
++/// files makes it count: it may read the reply to its request while the child
++/// does. `false`, counting nothing, if its memory limit has no room.
++pub(super) fn count_tables(live: &mut Live) -> bool {
++    if live.fs.is_shared() && change(live, |_| Ok(())).is_err() {
++        return false;
++    }
++    let Live { fs, frames, .. } = live;
++    let count = |bytes| bytes == 0 || frames.charge(bytes);
++    fs.count_own(count)
++}
++
+ /// Puts `kept` at `place` of the `/run/rhizo` of `child`, which no other CPU
+ /// knows yet, as [`Host::put_entry`] does.
+ pub(super) fn put_entry(child: &mut Live, place: Place<'_>, kept: Kept) -> Result<()> {
+diff --git a/kernel/src/cell/snapshot/copy.rs b/kernel/src/cell/snapshot/copy.rs
+index 74e9321..4274f0c 100644
+--- a/kernel/src/cell/snapshot/copy.rs
++++ b/kernel/src/cell/snapshot/copy.rs
+@@ -159,6 +159,10 @@ impl Host {
+         }
+         let memory = parent.cell.quota.memory;
+         let limited = memory != u64::MAX;
++        if limited && !siblings && !count_tables(&mut parent) {
++            self.requeue(parent, wake);
++            return None;
++        }
+         if limited || parent.frames.is_family() {
+             if siblings && !self.admits_copies(id, n, over(&parent.frames, memory)) {
+                 self.requeue(parent, wake);
+diff --git a/kernel/src/cell/children.rs b/kernel/src/cell/children.rs
+index df66e03..1cc81c0 100644
+--- a/kernel/src/cell/children.rs
++++ b/kernel/src/cell/children.rs
+@@ -261,6 +273,10 @@ impl Host {
+         let own = parent.frames.limit();
+         let limited = own < Quota::NONE.frames();
+         if limited {
++            if !count_tables(&mut parent) {
++                self.requeue(parent, wake);
++                return Err(ENOMEM);
++            }
+             let blocks = parent.fs.blocks();
+             if blocks > parent.frames.left().min(limit / FRAME_SIZE) {
+                 self.requeue(parent, wake);

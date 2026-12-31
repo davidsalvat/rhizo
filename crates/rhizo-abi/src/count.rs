@@ -181,7 +181,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
             return None;
         }
         let charged = match own.div_ceil(FRAME_SIZE) {
-            0 => self.frames.charge(counted + list),
+            // A cell past its limit is refused more, not what counts already.
+            0 => counted + list == 0 || self.frames.charge(counted + list),
             own => {
                 let own = self.frames.charge_own(counted + list, own);
                 own.map(|n| self.services.own_counted(n)).is_some()

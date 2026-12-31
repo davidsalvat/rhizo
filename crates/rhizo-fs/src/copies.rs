@@ -424,6 +424,18 @@ impl Fs {
         size
     }
 
+    /// Has `count` count what these tables, the cell's own, take and it has
+    /// not counted, as a change does once a copy shared them; whether it did.
+    pub fn count_own(&mut self, count: impl FnOnce(u64) -> bool) -> bool {
+        debug_assert!(!self.is_shared());
+        let size = self.tables.size();
+        let counted = count(size.saturating_sub(self.tables.own_bytes));
+        if counted {
+            self.own_bytes = self.tables.own_bytes.max(size);
+        }
+        counted
+    }
+
     /// Bytes of names this cell holds and has not counted against its
     /// memory, which [`set_uncounted`](Self::set_uncounted) gives its files
     /// again once restored in place.
