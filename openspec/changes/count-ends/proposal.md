@@ -12,4 +12,4 @@ end to the tree. A cell's requests, turns and signals count as its own time
 
 ## Impact
 - Specs: `cell-hierarchy` (one requirement added).
-- Code: `kernel/src/cell/{sched,tree,walks}.rs`, `crates/rhizo-sched/src/fair.rs`.
+- Code: `kernel/src/cell/{budgets,host,sched,tree,walks}.rs`.

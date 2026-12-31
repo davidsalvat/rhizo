@@ -26,6 +26,22 @@ A part that goes over cells promoted by two ends counts for the first one's paye
 
 ## D4. Cost
 Two readings of the clock and one charge for each end, and the same for each part.
-Ends without a parent, and those on round robin, do not take the scheduler's
-charge. The counts of a child's end, a crowded end and a crowded kill against
-main are written here.
+On round robin, with no CPU-time limit, the CPU that frees the cell reads no clock.
+The time goes from there to the record in a slot of that CPU: a switch carries
+nothing of it. Counts against main (5b6713f):
+
+| | before | after |
+|---|---|---|
+| `cell.child_spawn_insns` | 70,907 | 71,081 |
+| `cell.tcp_resume_insns` | 45,481 | 45,530 |
+| `cell.crowded_end_insns` | 19,934 | 20,023 |
+| `cell.crowded_kill_insns` | 12,941 | 13,030 |
+| `cell.switch_insns` | 827 | 826 |
+
+The first two are over their gates, the first one without this change too.
+
+On real machines (run 52981615457: 100 pairs of boots, four runners, four VMMs).
+The measure, set before the run: the mean logarithm of the ratio for a child's
+spawn and end, level if its 95 % range contains 0 or it is under 1 %. It is
++0.78 % (-0.10 to +1.62): level. The two beside it are dearer: a crowded kill
++1.95 % (+1.31 to +2.64), a crowded end +1.34 % (+0.64 to +2.06).
