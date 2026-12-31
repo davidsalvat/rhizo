@@ -596,7 +596,8 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
             return if off == 0 { -EFAULT } else { off as i64 };
         }
         cx.services.write_bytes(&buf[..n]);
-        cx.net.output(cell, &buf[..n]);
+        let party = cx.party(cell);
+        cx.net.output(party, &buf[..n]);
         off += n as u64;
     }
     off as i64
@@ -674,7 +675,8 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<
                     let cloexec = flags & O_CLOEXEC != 0;
                     let label = name.rsplit(|&b| b == b'/').next().unwrap_or_default();
                     let how = (access, nonblock, cloexec);
-                    return Ok(crate::packets::open(cx, cell.id, entry, label, how));
+                    let id = cx.party(cell.id);
+                    return Ok(crate::packets::open(cx, id, entry, label, how));
                 }
                 Err(_) => return Err(err(Error::NoDevice)),
             },
@@ -704,10 +706,11 @@ fn handle_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>
 ) -> Result<i64, i64> {
     const ENXIO: i64 = 6;
     let label = name.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let id = cx.party(cell.id);
     let on_cell = cx
         .net
         .handles()
-        .and_then(|hs| hs.grants.entry(cell.id, label, g))
+        .and_then(|hs| hs.grants.entry(id, label, g))
         .is_some_and(|x| matches!(x.object(), rhizo_cap::Object::Cell(_)));
     if !on_cell {
         return Err(-ENXIO);
@@ -1371,6 +1374,7 @@ pub(crate) fn unlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kerne
         // A cell handle unlinked from `/run/rhizo/cell/` (design D9 of
         // `add-cell-hierarchy`).
         if cx.fs.look(|t| t.has_dropped()) {
+            let cell = cx.party(cell);
             crate::packets::drop_entries(cx, cell);
         }
         Ok(0)

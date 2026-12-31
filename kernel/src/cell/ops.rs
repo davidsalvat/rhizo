@@ -34,7 +34,7 @@ impl Host {
         // Copied out: other CPUs may run the cell once the lock is gone.
         let mut copy = core::mem::take(&mut self.peeked);
         let found = self.with_live(id, |live| {
-            live.output.as_ref().map(|o| {
+            live.on_output(|o| {
                 copy.clear();
                 copy.extend_from_slice(&o.bytes);
             })
@@ -51,7 +51,7 @@ impl Host {
         allow(dead_code, reason = "used by the control kernel")
     )]
     pub fn take_output(&mut self, id: u32) -> Option<Captured> {
-        self.with_live(id, |live| live.output.as_mut().map(core::mem::take))
+        self.with_live(id, |live| live.on_output(core::mem::take))
             .flatten()
     }
 
@@ -179,6 +179,8 @@ impl Host {
             }),
             None => change(&mut live, |l| l.fs.on(|t| t.close_input())),
         };
+        // Whichever of its processes reads it.
+        wake_crew(&mut live);
         // Filed back from outside the scheduler, its threads waiting on
         // descriptors make their calls again.
         self.admit(|s| file(s, None, live));
@@ -196,7 +198,10 @@ impl Host {
         self.shared.with(|s| {
             s.sched.find(id).is_some_and(|l| {
                 !l.cell.threads.is_runnable()
-                    && l.output.as_ref().is_some_and(|o| !o.bytes.is_empty())
+                    && match &l.output {
+                        Some(o) => !o.bytes.is_empty(),
+                        None => l.crew_output(|o| !o.bytes.is_empty()) == Some(true),
+                    }
             })
         })
     }

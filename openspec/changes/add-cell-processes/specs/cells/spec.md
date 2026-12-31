@@ -31,3 +31,17 @@ and the working directory SHALL belong to each process.
 #### Scenario: Pipeline
 - **WHEN** a shell runs `seq 1 100000 | grep 9 | wc -l` in a crew
 - **THEN** it prints what it prints on Linux, and every pipe is gone after
+
+### Requirement: The console of a crew
+A process SHALL inherit descriptors 0, 1 and 2 as any other. What a process
+writes to the console SHALL be the lead's output, in the order written across the
+crew, and count against its bound as the lead's own. Input the host writes to
+the lead SHALL go to whichever process reads it.
+
+#### Scenario: Two processes print
+- **WHEN** a lead and a process it made print in turn, each after the other
+- **THEN** the lead's captured output holds all they printed, in that order
+
+#### Scenario: A process reads the input
+- **WHEN** a process reads descriptor 0 while the lead waits for it to end, and the host writes a line to the lead
+- **THEN** the process reads the line

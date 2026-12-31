@@ -397,11 +397,11 @@ impl Host {
             if procs::any_asked() {
                 self.pass_on();
                 self.settle();
-                if let Some(_cell) = self.serve_fork() {
+                if let Some((_cell, now)) = self.serve_fork() {
                     #[cfg(feature = "ktest")]
                     LAST.with(|l| (l.cells[served], l.served) = (_cell, served + 1));
                     served += 1;
-                    full = ends(served, now_ns());
+                    full = ends(served, now);
                 }
                 if full {
                     break;

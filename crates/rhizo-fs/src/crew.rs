@@ -20,6 +20,9 @@ pub trait CrewLock {
 ///
 /// A piece holds the files for itself: none can be inside another.
 pub trait Files {
+    /// Whether they are a process's, of a crew.
+    const CREW: bool;
+
     /// Runs `piece` on the tables, to read.
     fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R;
 
@@ -95,6 +98,8 @@ pub trait Files {
 }
 
 impl Files for Fs {
+    const CREW: bool = false;
+
     #[inline(always)]
     fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R {
         piece(self)
@@ -190,6 +195,8 @@ impl Files for Fs {
 }
 
 impl<L: CrewLock> Files for Process<L> {
+    const CREW: bool = true;
+
     fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R {
         self.on(|t| piece(t))
     }
@@ -478,9 +485,9 @@ impl Crew {
             mine.back += self.fs.lent_in_crew(&mut mine.asked, true);
         }
         let t = self.tables();
-        let cwd = (t.own.view_cwd).map_or(Target::Inode(t.own.cwd), Target::View);
-        t.hold_place(&mut mine.works, Some(cwd));
-        t.hold_place(&mut mine.runs, t.own.program.map(Target::Inode));
+        let (cwd, program) = t.own.places();
+        t.hold_place(&mut mine.works, cwd);
+        t.hold_place(&mut mine.runs, program);
         core::mem::swap(&mut t.own, &mut mine.own);
         let is = t.sums();
         let sums = &mut mine.sums;
@@ -502,6 +509,14 @@ impl Crew {
             mine.seen = Some(changes);
         }
         mine.wakes = !self.woken.is_empty();
+    }
+}
+
+impl Own {
+    /// What the process's two places are: where it works and what it runs.
+    fn places(&self) -> (Option<Target>, Option<Target>) {
+        let cwd = (self.view_cwd).map_or(Target::Inode(self.cwd), Target::View);
+        (Some(cwd), self.program.map(Target::Inode))
     }
 }
 
@@ -647,20 +662,31 @@ impl<L: CrewLock> Process<L> {
             crew.members += 1;
             Ok(())
         })?;
-        self.on(|fs| {
+        let mut mine = Mine::new(own);
+        let made = self.on(|fs| {
+            // Its two places are held from here, with room asked for: what
+            // they name may go once the lock is let go of.
+            fs.descs.try_reserve(2).map_err(|_| Error::NoMemory)?;
+            let own = &mut mine.own;
             for &(d, _) in own.fds.iter().flatten() {
                 let desc = fs.descs[d as usize].as_mut();
                 desc.expect("descriptions in use").refs += 1;
             }
             (own.cwd, own.program) = (fs.own.cwd, fs.own.program);
             own.view_cwd = fs.own.view_cwd.map(|slot| fs.copy_view_slot(slot));
+            let (cwd, program) = own.places();
+            fs.hold_place(&mut mine.works, cwd);
+            fs.hold_place(&mut mine.runs, program);
+            Ok(())
         });
-        let mut child = Self {
+        if made.is_err() {
+            self.crew.with(|crew| crew.members -= 1);
+        }
+        made?;
+        Ok(Self {
             crew: self.crew.clone(),
-            mine: Mine::new(own),
-        };
-        child.on(|_| {});
-        Ok(child)
+            mine,
+        })
     }
 
     /// The files of a cell of one process again, as this one is alone in its
