@@ -522,4 +522,9 @@ fn an_edge_during_a_report_is_reported_too() {
     fs.edge_told(ep, &entry, seen, 5);
     assert!(fs.edge_is_old(ep, &entry, 4) && fs.edge_is_old(ep, &entry, 5));
     assert!(!fs.edge_is_old(ep, &entry, 6), "a new one");
+    // The count of a socket that changed 2^32 times.
+    fs.edge_told(ep, &entry, seen, u32::MAX);
+    assert!(!fs.edge_is_old(ep, &entry, 0), "a new one");
+    fs.edge_told(ep, &entry, seen, 0);
+    assert!(fs.edge_is_old(ep, &entry, u32::MAX));
 }

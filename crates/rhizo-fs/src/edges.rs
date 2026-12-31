@@ -12,7 +12,7 @@ const EPOLLET: u32 = 1 << 31;
 type Entry = (u32, Fd, u32);
 
 /// One that was reported, and the [stamp](Tables::edge_stamp) it had then.
-pub(crate) type Told = (Entry, u64);
+pub(crate) type Told = (Entry, u32);
 
 /// The entries reported at `changes` ([`Tables::changes`]): once that moves,
 /// each may have a new edge, so the list holds for that count alone. It is in
@@ -35,7 +35,7 @@ impl Tables {
     /// [`changes`](Self::changes): for a socket, what `socket` gives for it.
     /// `None` if `e` is level-triggered: it did not ask for edges, or it is of
     /// something that does not count them.
-    pub fn edge_stamp(&self, e: &Interest, socket: &dyn Fn(u32) -> Option<u64>) -> Option<u64> {
+    pub fn edge_stamp(&self, e: &Interest, socket: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
         if e.events & EPOLLET == 0 {
             return None;
         }
@@ -56,8 +56,9 @@ impl Tables {
 impl Fs {
     /// Whether entry `e` of `epfd`, edge-triggered, was reported at `stamp` or
     /// a later one since anything changed: another process of a crew may have
-    /// asked the socket after this one did, and taken the edge.
-    pub fn edge_is_old(&self, epfd: Fd, e: &Interest, stamp: u64) -> bool {
+    /// asked the socket after this one did, and taken the edge. Stamps wrap,
+    /// so half of them are later than any one.
+    pub fn edge_is_old(&self, epfd: Fd, e: &Interest, stamp: u32) -> bool {
         let (Some(lent), Ok(epoll)) = (&self.lent, self.epoll_of(epfd)) else {
             return false;
         };
@@ -65,12 +66,12 @@ impl Fs {
         r.changes == self.changes()
             && (r.entries)
                 .binary_search_by_key(&(epoll, e.fd(), e.desc.into()), |(e, _)| *e)
-                .is_ok_and(|at| r.entries[at].1 >= stamp)
+                .is_ok_and(|at| r.entries[at].1.wrapping_sub(stamp) as i32 >= 0)
     }
 
     /// Notes that entry `e` of `epfd`, edge-triggered, was reported as it was
     /// at `changes` and `stamp`. Without memory for it, it is reported again.
-    pub fn edge_told(&mut self, epfd: Fd, e: &Interest, changes: u64, stamp: u64) {
+    pub fn edge_told(&mut self, epfd: Fd, e: &Interest, changes: u64, stamp: u32) {
         let Ok(epoll) = self.epoll_of(epfd) else {
             return;
         };

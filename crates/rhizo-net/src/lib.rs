@@ -81,6 +81,7 @@ pub const SOCKETS_MAX: usize = 4096;
 /// filled, which is at least what `smoltcp` buffers for a connection
 /// through the card both ways.
 pub const SOCKET_BYTES: u64 = (STREAM_BUF + size_of::<Socket>()) as u64;
+const _: () = assert!(size_of::<Socket>() <= 296); // it counts for every cell
 const _: () = assert!(STREAM_BUF >= 2 * wire::TCP_BUF && DGRAM_BUF <= STREAM_BUF);
 /// What a queued datagram counts of [`DGRAM_BUF`]: its bytes and its place
 /// in the queue.
@@ -373,8 +374,8 @@ struct Socket {
     /// Its wait queue: the waiters that looked at it before they blocked,
     /// woken by its next change.
     waiters: Vec<u32>,
-    /// Those changes so far ([`Net::edges`]).
-    changes: u64,
+    /// Those changes so far, wrapping ([`Net::edges`]).
+    changes: u32,
 }
 
 impl Socket {
@@ -997,7 +998,7 @@ impl Net {
     fn touch(&mut self, h: Handle) {
         self.changes += 1;
         if let Some(Some(s)) = self.sockets.get_mut(h as usize) {
-            s.changes += 1;
+            s.changes = s.changes.wrapping_add(1);
             self.woken.append(&mut s.waiters);
         }
     }
@@ -1006,7 +1007,7 @@ impl Net {
     /// ready on it has a new edge once this moves (change
     /// `report-socket-edges`). Only its own cell and its peer move it. `None`
     /// for one on the network card, whose arrivals are not counted.
-    pub fn edges(&self, h: Handle) -> Option<u64> {
+    pub fn edges(&self, h: Handle) -> Option<u32> {
         let s = self.get(h).ok()?;
         let card = s.udp.is_some() || matches!(s.state, State::Wire { .. });
         (!card).then_some(s.changes)

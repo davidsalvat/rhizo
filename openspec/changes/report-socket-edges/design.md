@@ -45,9 +45,11 @@ Its `epoll_wait` asks the sockets with no file held (design D5 of `add-cell-proc
 
 Two processes can ask one socket at different times and come to the files in the other order. The later one then holds the lower count. A count that is not above the one noted is therefore old, so an edge is never given twice. Counts never fall while an entry is listed (D1).
 
+The count has 32 bits and wraps, so "not above" is the sign of the difference. A socket that changes more than 2^31 times, and at most 2^32, between two looks of one waiter hides an edge from it. Only the socket's own cell or its peer can do that. The edge is told at a later change, once 2^32 are passed.
+
 ## D6. Cost
 
-8 bytes in each socket. A noted entry takes 12 more, so each entry of an `epoll` list counts 24 more against the memory of its cell.
+Nothing in a socket's size: the count lies in what was padding, and a line of the crate stops a build whose socket is larger. A noted entry takes 4 bytes more, so each entry of an `epoll` list counts 8 more against the memory of its cell.
 
 Instructions under `-icount` (x86_64, commit 5c2c936 with and without the change, 99 counts): `cell.loopback_rtt` 7,519 to 7,521, `cell.channel_rtt` 8,716 to 8,718, `cell.tcp_resume` 45,405 to 45,411. The largest differences are `cell.revoke` with 102 more (0.25 %) and `cell.copy_rewrites_files` with 4,096 more (0.16 %). `cell.revoke` revokes a handle with 100 copies, and each socket it wakes now counts that; this is read from the code, not traced.
 

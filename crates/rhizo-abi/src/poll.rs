@@ -325,7 +325,7 @@ fn events_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 
 /// The events of a socket and its [edges](rhizo_net::Net::edges), read
 /// together.
-type Seen = (u32, Option<u64>);
+type Seen = (u32, Option<u32>);
 
 /// What `walk` finds in a crew's files, which gives what is [`Seen`] of the
 /// sockets it asks for. They are locked before the files and never while those are
@@ -571,7 +571,7 @@ pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
 
 /// An entry to report: its events, and its
 /// [stamp](rhizo_fs::Tables::edge_stamp) if it is edge-triggered.
-type Found = (u32, rhizo_fs::Interest, Option<u64>);
+type Found = (u32, rhizo_fs::Interest, Option<u32>);
 
 impl Arch {
     /// Size of `struct epoll_event` and offset of its data.
