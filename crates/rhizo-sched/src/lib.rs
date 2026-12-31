@@ -513,6 +513,17 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// when it is put back.
     pub fn set_sets(&mut self, sets: Option<Sets>) {
         self.sets = sets;
+        self.refit();
+    }
+
+    /// The exclusive CPU sets, if any, to be told what changed.
+    pub fn sets_mut(&mut self) -> Option<&mut Sets> {
+        self.sets.as_mut()
+    }
+
+    /// Moves each queued entry a CPU no longer allowed to it holds to the
+    /// shortest queue it may join, after its set changed.
+    pub fn refit(&mut self) {
         for cpu in 0..self.queues.len() {
             let mut i = 0;
             while i < self.queues[cpu].len() {
