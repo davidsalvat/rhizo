@@ -1904,7 +1904,11 @@ fn who_asks_for_an_end_pays_it_only_for_a_root() {
     let mut host = looking_host();
     let capped = super::answers::keep_weights(&mut host);
     let [asks, parent] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
-    assert!(host.set_limits(parent, Quota::DEFAULT, 4));
+    let quota = Quota {
+        memory: 16 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 4));
     let used = |h: &mut Host| [asks, parent].map(|id| h.count_cpu(id).map_or(0, |c| c.ns));
     run_until(&mut host, "all sleep", |h| {
         [asks, parent, capped].iter().all(|&id| h.asleep(id))
