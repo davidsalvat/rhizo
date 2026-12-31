@@ -808,6 +808,9 @@ impl Link {
         ends.into_iter().all(|end| {
             let from = now_ns();
             let sent = self.answer(net, id, end, reply);
+            if let Some(s) = self.sessions.iter().find(|s| s.end == end) {
+                super::budgets::AT[s.cell as usize % 64].store(now_ns(), Ordering::Relaxed);
+            }
             // Copies of a session may share a request.
             if let Some(s) = self.sessions.iter().find(|s| s.end == end) {
                 self.carried.push(Carried {

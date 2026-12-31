@@ -67,6 +67,7 @@ fn drag(id: u32) {
     }
 }
 
+pub static AT: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 pub static PARTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 impl Host {

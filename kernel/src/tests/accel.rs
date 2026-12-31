@@ -154,6 +154,7 @@ fn beats() {
     for round in 0..4 {
         for both in [false, true] {
             let mut took: Vec<u64> = Vec::new();
+            let mut late: Vec<u64> = Vec::new();
             for _ in 0..30 {
                 Host::hold_accel_turns(true);
                 go(&mut host, one);
@@ -163,7 +164,7 @@ fn beats() {
                     dots[1] += 1;
                 }
                 host.run_until(now_ns() + 3_000_000, |_| false);
-                let was = part(one);
+                let (was, from) = (part(one), now_ns());
                 Host::hold_accel_turns(false);
                 host.run(|h| {
                     h.output(one).is_some_and(|o| o.len() >= dots[0])
@@ -171,18 +172,17 @@ fn beats() {
                 });
                 host.run_until(now_ns() + 2_000_000, |_| false);
                 took.push(part(one) - was);
+                late.push(crate::cell::AT[one as usize % 64].load(Relaxed) - from);
             }
             took.sort_unstable();
+            late.sort_unstable();
             let mut console = rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole);
             let _ = writeln!(
                 console,
-                "\nWORK beat {round} {}: {} {} {} {} {}",
+                "\nWORK beat {round} {}: {:?} then {:?}",
                 u32::from(both),
-                took[0],
-                took[7],
-                took[15],
-                took[22],
-                took[29]
+                [0, 7, 15, 22, 29].map(|n: usize| took[n]),
+                [0, 7, 15, 22, 29].map(|n: usize| late[n])
             );
         }
     }
