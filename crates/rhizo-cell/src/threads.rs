@@ -44,6 +44,10 @@ pub enum Wait {
         mount: u32,
         number: u64,
     },
+    /// The host's answer to the process it asked for (design D3 of
+    /// `add-cell-processes`). The thread is back at its system-call
+    /// instruction, for a copy of the cell to ask again. No signal ends it.
+    Reply,
     /// A rest the kernel gives it between two instructions, until this
     /// monotonic time ([`Threads::rest`]). No signal ends it, as the thread
     /// is in no call, and no snapshot holds it.
@@ -89,6 +93,7 @@ impl Wait {
             | Wait::Cut
             | Wait::Closed
             | Wait::Volume
+            | Wait::Reply
             | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Rest(until) => Some(until),
@@ -239,6 +244,19 @@ impl Threads {
         assert!(self.others.is_empty(), "threads of the old program");
         self.current = first;
         self.look = false;
+    }
+
+    /// Leaves only thread `tid`, in a copy of the cell that is a process it
+    /// made; `false`, changing nothing, if there is none.
+    pub fn only(&mut self, tid: u32) -> bool {
+        if !self.make_current(tid) {
+            return false;
+        }
+        self.others = Vec::new();
+        self.look = false;
+        self.open = 0;
+        self.alarm = u64::MAX;
+        true
     }
 
     /// Rebuilds a table from its parts, the current thread first (a

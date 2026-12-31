@@ -686,6 +686,52 @@ fn a_one_shot_event_goes_to_one() {
     }
 }
 
+/// Another process takes a one-shot event each time this one has seen it, and
+/// asks for it again: the call gives up the CPU once that is wanted, looks
+/// again when the thread runs next, however long it may wait, and has the
+/// event once the other lets it.
+#[test]
+fn a_wait_that_finds_all_taken_gives_up_the_cpu() {
+    const ONE_SHOT: u32 = 1 << 30;
+    for timeout in [0, 1000, u64::MAX] {
+        let mut gave_up = false;
+        for armed in [true, false] {
+            let wait = [LIST, BUFFER, 8, timeout, 0, 0];
+            let (mut m, mut other) = two(false);
+            list(&mut m, READS, 1 | ONE_SHOT, 7);
+            assert_eq!(m.call(WRITE, [WRITES, BUFFER, 5, 0, 0, 0]).1, 5);
+            let words = [1 | ONE_SHOT, 7, 0].map(u32::to_le_bytes).concat();
+            other.put(DATA, &words);
+            let mut armed = armed;
+            if !armed {
+                assert_eq!(other.call(EPOLL_WAIT, [LIST, BUFFER, 8, 0, 0, 0]).1, 1);
+            }
+            let rounds = Rc::new(std::cell::Cell::new(0));
+            let count = rounds.clone();
+            BETWEEN.set(Some(Box::new(move || {
+                count.set(count.get() + 1);
+                assert!(count.get() < 1000, "it never gives up the CPU");
+                let (nr, args) = match armed {
+                    true => (EPOLL_WAIT, [LIST, BUFFER, 8, 0, 0, 0]),
+                    false => (EPOLL_CTL, [LIST, 3, READS, DATA, 0, 0]),
+                };
+                assert_eq!(other.call(nr, args).1, i64::from(armed));
+                armed = !armed;
+            })));
+            m.services.wanted = true;
+            let (outcome, _) = m.call(EPOLL_WAIT, wait);
+            BETWEEN.set(None);
+            if outcome == Outcome::Block && rounds.get() > 1 {
+                assert_ne!(woken(&mut m), Woken::default(), "it looks again");
+                gave_up = true;
+            }
+            assert_eq!(m.call(EPOLL_CTL, [LIST, 3, READS, DATA, 0, 0]).1, 0);
+            assert_eq!(m.call(EPOLL_WAIT, wait).1, 1);
+        }
+        assert!(gave_up, "{timeout}");
+    }
+}
+
 /// Two processes wait with one `epoll` instance: an edge goes to one of them,
 /// and to the other if the first cannot be given it, also if the other waits
 /// by then. A change is a new edge.
