@@ -183,6 +183,23 @@ rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:1.5b --tools none
 rhizo web --llm http://127.0.0.1:11434 --model qwen2.5:1.5b --tools none
 ```
 
+With `--tools bun` the model runs JavaScript and TypeScript, with files, and
+again nothing is built but Rhizo itself. Bun runs in a cell of its own beside
+the agent's, with no network:
+
+```bash
+rhizo up --memory 1024
+rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:7b --tools bun
+```
+
+The first time, `rhizo` asks whether it may fetch Bun's image (84 MiB) and
+starts it, which takes 402 MiB of the VM once; it says what it is doing. The
+next chats in that VM share it and take 160 MiB each, and a fork 128 more
+while it runs. `rhizo web` takes the same options, once a chat has fetched
+the image or with `--yes`. Variables and files last from one message to the
+next, and a branch of `/fork` has its own. `--tools-memory` and
+`--tools-cpus` size the tools' cell.
+
 Inside a chat:
 
 | Type | What happens |
