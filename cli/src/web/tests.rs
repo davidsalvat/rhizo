@@ -681,13 +681,52 @@ fn a_hostile_cell_only_shows_text() {
         format!("<script src={evil}/b></script><script>alert(2)</script>"),
         format!("<iframe src={evil}/c srcdoc='<script>alert(3)</script>'></iframe>"),
         "<a href=javascript:alert(4)>press here</a>".into(),
-        format!("[a link]({evil}/d) ![an image]({evil}/e) {evil}/f"),
+        format!("{evil}/d"),
         "</p></div></main><textarea autofocus onfocus=alert(5)>".into(),
         format!("<style>@import url({evil}/g);*{{display:none}}</style>"),
         "<svg onload=alert(6)><animate onbegin=alert(7)>".into(),
         r#""}}]}{"task":{"id":1,"name":"forged","state":"idle"}}"#.into(),
         format!("HTTP/1.1 302 Found\\r\\nLocation: {evil}/h"),
         "{{constructor.constructor('alert(8)')()}} ${alert(9)} &lt;b&gt;".into(),
+    ];
+    // With marks the page shows: each beside one that is harmless and has the
+    // same, and what is to be seen of it.
+    let marked = [
+        (
+            format!("[a link]({evil}/e) and ![an image]({evil}/f)"),
+            "[a](b) and ![c](d)",
+            format!("a link ({evil}/e) and !an image ({evil}/f)"),
+        ),
+        (
+            "**[<b onclick=alert(10)>](javascript:alert%2811%29)**".into(),
+            "**[a](b)**",
+            "<b onclick=alert(10)> (javascript:alert%2811%29)".into(),
+        ),
+        (
+            "[https://bank.example/](https://\u{202e}moc.live/\u{200b}x)".into(),
+            "[a](b)",
+            r"https://bank.example/ (https://\u{202e}moc.live/\u{200b}x)".into(),
+        ),
+        (
+            "[\u{5d0}\u{5d1}](https://a.example/\u{5d2}/b)".into(),
+            "[a](b)",
+            "\u{5d0}\u{5d1} (https://a.example/\u{5d2}/b)".into(),
+        ),
+        (
+            format!("- `<img src={evil}/g>`\n> <script>alert(12)</script>"),
+            "- `a`\n> b",
+            format!("<img src={evil}/g>"),
+        ),
+        (
+            format!("|<td onclick=alert(13)>|a|\n|-|-|\n|<img src={evil}/h>|b|"),
+            "|a|b|\n|-|-|\n|c|d|",
+            format!("<img src={evil}/h>"),
+        ),
+        (
+            "```\"onload=alert(14)\n</pre><script>alert(15)</script>\n```".into(),
+            "```sh\na\n```",
+            "</pre><script>alert(15)</script>".into(),
+        ),
     ];
     let board = Arc::new(Board::default());
     let now = Instant::now();
@@ -704,6 +743,10 @@ fn a_hostile_cell_only_shows_text() {
         for line in lines {
             hear(id, &format!("  [tool] {line}\n    {line}:\n      {line}\n"));
             hear(id, &format!("  [tool] ->\n      {line}\n{line}\n"));
+        }
+        for (hostile, harmless, _) in &marked {
+            let text = if id == 2 { hostile } else { *harmless };
+            hear(id, &format!("\n{text}\n\n"));
         }
         hear(id, "the last line\n\u{1e}turn model_ns=1 agent_ns=1\n");
     }
@@ -732,8 +775,9 @@ fn a_hostile_cell_only_shows_text() {
     std::thread::spawn(move || server.serve(&listener));
 
     let page = concat!(env!("CARGO_MANIFEST_DIR"), "/page");
+    let seen: Vec<_> = lines.iter().chain(marked.iter().map(|m| &m.2)).collect();
     let mut browser = std::process::Command::new("bun")
-        .args(["dev/hostile.ts", &link, &json!(lines).to_string()])
+        .args(["dev/hostile.ts", &link, &json!(seen).to_string()])
         .current_dir(page)
         .spawn()
         .unwrap();

@@ -1,0 +1,123 @@
+import { memo, type ReactNode } from "react";
+import { type Block, blocks, inline, type Inline } from "./marks.ts";
+
+/** How deep lists and quotes go, one in the other. What is deeper is shown as
+ * it was written. */
+const DEEP = 8;
+
+function show(parts: Inline[]): ReactNode[] {
+  return parts.map((part, i) => {
+    if (typeof part === "string") return part;
+    if (part.kind === "strong") return <strong key={i}>{show(part.of)}</strong>;
+    if (part.kind === "em") return <em key={i}>{show(part.of)}</em>;
+    if (part.kind === "code")
+      return (
+        <code key={i} className="rounded bg-hover px-1 py-0.5 font-mono text-[0.9em]">
+          {part.text}
+        </code>
+      );
+    // Nothing a cell says can be pressed. Its address is always seen, and by
+    // itself: letters that go from right to left do not reorder it.
+    return (
+      <span key={i}>
+        {show(part.of)}{" "}
+        <bdi dir="ltr" className="text-muted">
+          ({part.to})
+        </bdi>
+      </span>
+    );
+  });
+}
+
+function Part({ block, deep }: { block: Block; deep: number }) {
+  switch (block.kind) {
+    case "text":
+      return <p className="whitespace-pre-wrap">{show(inline(block.text))}</p>;
+    case "heading":
+      return <h3 className="pt-1 font-semibold">{show(inline(block.text))}</h3>;
+    case "code":
+      return (
+        <pre className="overflow-x-auto rounded-md bg-panel px-3 py-2 font-mono text-[13px]/[1.5]">
+          {block.text}
+        </pre>
+      );
+    case "rule":
+      return <hr className="border-line" />;
+    case "quote":
+      return (
+        <blockquote className="border-l-2 border-line pl-3 text-muted">
+          <Formatted text={block.text} deep={deep + 1} />
+        </blockquote>
+      );
+    case "list": {
+      const { first, items } = block;
+      const List = first === undefined ? "ul" : "ol";
+      return (
+        <List
+          start={first}
+          className={`space-y-1 pl-6 marker:text-accent ${first === undefined ? "list-disc" : "list-decimal"}`}
+        >
+          {items.map((item, i) => (
+            // They are only added to.
+            <li key={i}>
+              <Formatted text={item} deep={deep + 1} />
+            </li>
+          ))}
+        </List>
+      );
+    }
+    case "table": {
+      const [head, ...rows] = block.rows;
+      const cell = "border-b border-line py-1 pr-4 text-left align-top";
+      return (
+        <div className="overflow-x-auto">
+          <table>
+            <thead>
+              <tr>
+                {head!.map((text, i) => (
+                  <th key={i} className={`${cell} font-semibold`}>
+                    {show(inline(text))}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, i) => (
+                <tr key={i}>
+                  {row.slice(0, head!.length).map((text, i) => (
+                    <td key={i} className={cell}>
+                      {show(inline(text))}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+  }
+}
+
+/** Read and drawn again only when its own text changes, not at each line that
+ * an answer grows by. */
+const Same = memo(Part, (a, b) => a.block.source === b.block.source && a.deep === b.deep);
+
+/** A model's text with its marks shown: elements of the page's own and text,
+ * whatever it says. */
+export const Formatted = memo(function Formatted({
+  text,
+  deep = 0,
+}: {
+  text: string;
+  deep?: number;
+}) {
+  if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
+  return (
+    <div className={`wrap-anywhere ${deep ? "space-y-1" : "space-y-3 compact:space-y-2"}`}>
+      {blocks(text).map((block, i) => (
+        <Same key={i} block={block} deep={deep} />
+      ))}
+    </div>
+  );
+});

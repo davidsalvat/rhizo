@@ -216,10 +216,30 @@ with `rhizo web`.
 - **WHEN** one session ends another
 - **THEN** the other gets nothing more, and enters again only with the password
 
+### Requirement: The marks of an answer are shown
+The marks of a model's answer SHALL be shown as headings, bold, italics, code,
+lists, quotes and tables, by elements of the page's own that take nothing but
+text from it. A link SHALL be shown as its text and its whole address, and lead
+nowhere. What a tool printed or a person wrote SHALL be shown as it is. Reading
+an answer SHALL take time in proportion to its length, whatever it holds.
+
+#### Scenario: Hostile marks
+- **WHEN** a model's answer has links and images to elsewhere, tags within marks, and an address with characters that reorder or hide text
+- **THEN** the page has the elements that harmless text with the same marks has, none leads or loads anything, and each address is seen whole with those characters written out
+
+### Requirement: The conversation can be read
+What one reads SHALL have the same size in both modes, and its lines a bounded
+length however wide the screen. A message that is sent SHALL come into view,
+wherever one was reading; an answer that arrives SHALL NOT move what one reads.
+
+#### Scenario: Reading above
+- **WHEN** one reads an earlier answer while another arrives, and then sends a message
+- **THEN** nothing moves until the message is sent, and then it is in view
+
 ### Requirement: What a cell says is text
 What a cell, a model or a person writes, file names and contents included,
-SHALL be shown as text: it SHALL add no element to the page, run nothing and
-cause no request. Control characters and those that reorder text SHALL be
+SHALL be shown as text: no tag in it SHALL become an element of the page,
+and it SHALL run nothing and cause no request. Control characters and those that reorder text SHALL be
 written out. The page SHALL load nothing from elsewhere, be shown inside no
 other page, and have a content policy that refuses inline script and markup
 made from strings. It SHALL hold the last 256 KiB of a task at most, and say

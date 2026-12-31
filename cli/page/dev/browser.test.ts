@@ -389,3 +389,54 @@ for (const width of [360, 1280])
     await keys.press("Enter");
     await log(page).getByText("This is a pretend answer").waitFor();
   });
+
+test("an answer moves nobody who reads above, and what is sent is seen", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  pretend.slow = 60_000;
+  const says = (from: number) => {
+    for (let n = from; n < from + 60; n++)
+      pretend.tell({ said: { task: 1, n: 1000 + n, kind: "text", text: `- **line ${n}**` } });
+  };
+  const top = (text: string) =>
+    log(page)
+      .getByText(text, { exact: true })
+      .evaluate((e) => e.getBoundingClientRect().top);
+  says(0);
+  await log(page).getByText("line 59", { exact: true }).waitFor();
+  await log(page).hover();
+  await page.mouse.wheel(0, -1000);
+  await expect.poll(() => top("line 59")).toBeGreaterThan(1000);
+  const before = await top("line 20");
+  says(60);
+  await log(page).getByText("line 119", { exact: true }).waitFor();
+  expect(Math.abs((await top("line 20")) - before)).toBeLessThan(2);
+  await send(page, "And now?");
+  const sent = log(page).getByText("And now?");
+  await sent.waitFor();
+  const { height } = page.viewportSize()!;
+  await expect.poll(() => top("And now?")).toBeLessThan(height);
+});
+
+test("both modes can be read", async () => {
+  await using at = await open("conversation", { viewport: { width: 2000, height: 1000 } });
+  const { page } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  for (const mode of ["Comfortable", "Compact"]) {
+    await page.getByRole("button", { name: mode }).click();
+    const small = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>("body *")]
+        .filter((e) => [...e.childNodes].some((n) => n.nodeType === 3) && e.offsetWidth)
+        .map((e) => parseFloat(getComputedStyle(e).fontSize))
+        .toSorted((a, b) => a - b),
+    );
+    expect(small[0]).toBeGreaterThanOrEqual(13);
+    const answer = log(page).getByText("Ten of ten pass.");
+    expect(await answer.evaluate((e) => parseFloat(getComputedStyle(e).fontSize))).toBe(15);
+    // About 100 characters, on a screen for 260.
+    expect((await answer.boundingBox())!.width).toBeLessThan(760);
+  }
+});
