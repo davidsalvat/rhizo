@@ -11,6 +11,8 @@ export type Measure = (text: string) => number;
 export const LINE = 18;
 const WIDEST = 170;
 const PAD = 12;
+/** What an icon before a text takes, with the space after it. */
+export const [ICON, BEFORE] = [16, 22];
 /** Between a box and the next, beside it and below it. */
 const GAP = 22;
 /** Straight before a turn, so that the head of an arrow is, and between two
@@ -35,7 +37,8 @@ const widest = (lines: string[], measure: Measure) => Math.max(...lines.map(meas
 export type Drawn = {
   w: number;
   h: number;
-  nodes: (Box & { node: Node; lines: string[] })[];
+  /** `long` is what the longest line of its text takes. */
+  nodes: (Box & { node: Node; lines: string[]; long: number })[];
   groups: (Box & { title: string })[];
   /** Each goes through its points in straight lines, along or across, and has
    * its text in a box of its own. One that is `back` goes to a node before. */
@@ -361,11 +364,12 @@ export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
     const own = flow.edges.filter((e) => e.from === node.id && e.to === node.id);
     const text = [node.text, ...own.map((e) => `↻ ${e.text}`)].join("\n");
     const lines = wrap(text, measure);
-    const [w, h] = [widest(lines, measure) + 2 * PAD, lines.length * LINE + PAD];
-    if (node.shape === "circle") return { lines, w: Math.max(w, h), h: Math.max(w, h) };
+    const long = widest(lines, measure);
+    const [w, h] = [long + (node.icon ? BEFORE : 0) + 2 * PAD, lines.length * LINE + PAD];
+    if (node.shape === "circle") return { lines, long, w: Math.max(w, h), h: Math.max(w, h) };
     // The corners of a text are within the sides of its rhomb.
-    if (node.shape === "choice") return { lines, w: w * 1.5, h: h * 2 };
-    return { lines, w: Math.max(w, 48), h: node.shape === "store" ? h + 14 : h };
+    if (node.shape === "choice") return { lines, long, w: w * 1.5, h: h * 2 };
+    return { lines, long, w: Math.max(w, 48), h: node.shape === "store" ? h + 14 : h };
   };
 
   const lay = (group: Group, ports: Port[]): Placed & { w: number; h: number } => {
@@ -397,8 +401,8 @@ export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
     });
 
     const parts: { of: Placed; w: number; h: number }[] = group.nodes.map((node) => {
-      const { lines, w, h } = size(node);
-      return { of: { ...nothing(), nodes: [{ node, lines, x: 0, y: 0, w, h }] }, w, h };
+      const { lines, long, w, h } = size(node);
+      return { of: { ...nothing(), nodes: [{ node, lines, long, x: 0, y: 0, w, h }] }, w, h };
     });
     for (const g of group.groups) {
       const its = [
@@ -631,7 +635,7 @@ export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
 export type Lines = {
   w: number;
   h: number;
-  who: (Box & { lines: string[]; at: number })[];
+  who: (Box & { lines: string[]; long: number; icon?: string; at: number })[];
   rows: (
     | {
         kind: "message";
@@ -649,9 +653,11 @@ export type Lines = {
 };
 
 /** A sequence with each of its lines in its column and its rows from the top. */
-export function sequenceAt({ who, rows }: Sequence, measure: Measure, most = WIDEST): Lines {
+export function sequenceAt({ who, icons, rows }: Sequence, measure: Measure, most = WIDEST): Lines {
   const heads = who.map((name) => wrap(name, measure, most * 0.75));
-  const wide = heads.map((lines) => Math.max(widest(lines, measure) + PAD, 44));
+  const wide = heads.map((lines, i) =>
+    Math.max(widest(lines, measure) + (icons[i] ? BEFORE : 0) + PAD, 44),
+  );
   // A text between two neighbours makes their room, up to a width.
   const room = who.map((_, i) => (i ? (wide[i - 1]! + wide[i]!) / 2 + GAP : wide[0]! / 2));
   let after = 0;
@@ -678,6 +684,8 @@ export function sequenceAt({ who, rows }: Sequence, measure: Measure, most = WID
     h: 0,
     who: heads.map((lines, i) => ({
       lines,
+      long: widest(lines, measure),
+      ...(icons[i] && { icon: icons[i] }),
       at: at[i]!,
       x: at[i]! - wide[i]! / 2,
       y: 0,

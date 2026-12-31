@@ -1,5 +1,9 @@
 import { memo, type ReactNode, useRef, useState } from "react";
-import { figure, type Figure, spans } from "./figure.ts";
+import { figure, type Figure, type Item, spans } from "./figure.ts";
+import { Icon } from "./icons.tsx";
+import { holdOf, tilesAt } from "./play.ts";
+import { Played } from "./player.tsx";
+import { tieOf } from "./tied.ts";
 
 type Say = (text: string) => ReactNode;
 type Of<T extends Figure["type"]> = { of: Extract<Figure, { type: T }>; say: Say };
@@ -19,6 +23,7 @@ export const Figured = memo(
         {of.type === "change" && <Change of={of} say={say} />}
         {of.type === "time" && <Time of={of} say={say} />}
         {of.type === "parts" && <Parts of={of} say={say} />}
+        {of.type === "play" && <Play of={of} say={say} />}
       </figure>
     );
   },
@@ -27,6 +32,17 @@ export const Figured = memo(
 
 function Text({ text, say }: { text: string; say: Say }) {
   return text ? <div className="text-muted">{say(text)}</div> : null;
+}
+
+/** A name after its icon, if it has one. */
+function Name({ of, say }: { of: Item; say: Say }) {
+  if (!of.icon) return say(of.name);
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Icon name={of.icon} size={16} className="shrink-0" />
+      <span>{say(of.name)}</span>
+    </span>
+  );
 }
 
 /** The line from the number of a step to that of the next. */
@@ -40,14 +56,20 @@ function Steps({ of, say }: Of<"steps">) {
   return (
     <ol>
       {of.items.map((step, i) => (
-        <li key={i} className="group relative flex gap-3 pb-4 last:pb-0">
+        <li
+          key={i}
+          data-tied={tieOf(step.name)}
+          className="group relative flex gap-3 pb-4 last:pb-0"
+        >
           <Line />
           <span className="flex size-6 shrink-0 items-center justify-center rounded border border-line text-[13px] text-muted">
             {i + 1}
           </span>
           <div className="grow @lg:flex @lg:items-start @lg:gap-6">
             <div className="grow">
-              <div className="font-medium">{say(step.name)}</div>
+              <div className="font-medium">
+                <Name of={step} say={say} />
+              </div>
               <Text text={step.text} say={say} />
             </div>
             {step.result && (
@@ -80,6 +102,7 @@ function Guide({ of, say }: Of<"guide">) {
         return (
           <li
             key={i}
+            data-tied={tieOf(step.name)}
             aria-current={now ? "step" : undefined}
             className="group relative flex gap-3 pb-4 last:pb-0"
           >
@@ -94,7 +117,9 @@ function Guide({ of, say }: Of<"guide">) {
               {i < done ? "✓" : i + 1}
             </button>
             <div className="min-w-0 grow">
-              <div className={now ? "font-semibold" : "text-muted"}>{say(step.name)}</div>
+              <div className={now ? "font-semibold" : "text-muted"}>
+                <Name of={step} say={say} />
+              </div>
               <Text text={step.text} say={say} />
               {step.run && <Run text={step.run} now={now} />}
               {step.check && (
@@ -164,10 +189,13 @@ function Options({ of, say }: Of<"options">) {
       {of.items.map((option, i) => (
         <li
           key={i}
+          data-tied={tieOf(option.name)}
           className={`rounded border px-3 py-2.5 ${option.best ? "border-accent ring-1 ring-accent" : "border-line"}`}
         >
           <div className="flex items-baseline justify-between gap-2">
-            <span className="font-semibold">{say(option.name)}</span>
+            <span className="font-semibold">
+              <Name of={option} say={say} />
+            </span>
             {option.best && (
               <span role="img" aria-label="Best" className="shrink-0 font-semibold text-accent">
                 ✓
@@ -189,11 +217,17 @@ function Options({ of, say }: Of<"options">) {
 function Change({ of, say }: Of<"change">) {
   return (
     <ul className="divide-y divide-line">
-      {of.items.map(({ name, text, before, after }, i) => (
-        <li key={i} className="py-2 first:pt-0 last:pb-0 @lg:flex @lg:gap-6">
+      {of.items.map(({ before, after, ...item }, i) => (
+        <li
+          key={i}
+          data-tied={tieOf(item.name)}
+          className="py-2 first:pt-0 last:pb-0 @lg:flex @lg:gap-6"
+        >
           <div className="@lg:w-1/3 @lg:shrink-0">
-            <div className="font-semibold">{say(name)}</div>
-            <Text text={text} say={say} />
+            <div className="font-semibold">
+              <Name of={item} say={say} />
+            </div>
+            <Text text={item.text} say={say} />
           </div>
           {before === after ? (
             <div className="grow text-muted">
@@ -227,13 +261,15 @@ function Time({ of, say }: Of<"time">) {
   const at = spans(of.items);
   return (
     <ul className="space-y-3">
-      {of.items.map(({ name, text, from, to, when }, i) => (
-        <li key={i}>
+      {of.items.map(({ from, to, when, ...item }, i) => (
+        <li key={i} data-tied={tieOf(item.name)}>
           <div className="flex flex-wrap items-baseline justify-between gap-x-4">
-            <span className="font-semibold">{say(name)}</span>
+            <span className="font-semibold">
+              <Name of={item} say={say} />
+            </span>
             <span className="text-[13px] text-muted">{when}</span>
           </div>
-          <Text text={text} say={say} />
+          <Text text={item.text} say={say} />
           <svg aria-hidden className="mt-1 block h-2.5 w-full overflow-visible">
             <line x1="0" x2="100%" y1="5" y2="5" className="stroke-line" />
             {from === to ? (
@@ -262,18 +298,100 @@ function Time({ of, say }: Of<"time">) {
   );
 }
 
+/** How things go from place to place, one moment after another. */
+function Play({ of: { items }, say }: Of<"play">) {
+  const stages = items.map(({ text }, i) => ({ move: i ? 900 : 0, hold: holdOf(text) }));
+  const tiles = items.flatMap((m) => m.rows.flatMap((r) => r.has));
+  // In widths of a digit, with room for the widest letters.
+  const wide = Math.max(4, ...tiles.map((t) => t.name.length * 1.15 + 2 + (t.icon ? 3 : 0)));
+  const places = Math.max(1, ...items.flatMap((m) => m.rows.map((r) => r.has.length)));
+  const { rows } = items[0]!;
+  const titled = rows.some((r) => r.name);
+  const [step, high] = [wide + 1, titled ? 94 : 84];
+  const named = Math.max(0, ...rows.map((r) => r.name.length));
+  return (
+    <>
+      <ol className="sr-only">
+        {items.map((m, i) => (
+          <li key={i}>
+            {m.text}{" "}
+            {m.rows.map((r) => `${r.name}: ${r.has.map((t) => t.name).join(", ")}`).join(". ")}
+          </li>
+        ))}
+      </ol>
+      <Played stages={stages}>
+        {(stage = 0, part) => (
+          <div aria-hidden>
+            <div className="mb-3 grid text-center">
+              {items.map(({ text }, i) => (
+                <div
+                  key={i}
+                  className={`col-start-1 row-start-1 ${i === stage ? "" : "invisible"}`}
+                >
+                  {say(text)}
+                </div>
+              ))}
+            </div>
+            <div className="overflow-x-auto">
+              <div
+                className="relative mx-auto font-mono text-[13px]"
+                style={{
+                  width: `${Math.max(places * step - 1, named)}ch`,
+                  height: rows.length * high,
+                }}
+              >
+                {rows.map((row, y) => (
+                  <div key={y} className="absolute inset-x-0" style={{ top: y * high }}>
+                    {titled && (
+                      <>
+                        <div className="h-6 truncate font-sans text-muted">{row.name}</div>
+                        <div className="h-14 border-b border-line" />
+                      </>
+                    )}
+                  </div>
+                ))}
+                {tilesAt(items, stage, part).map((tile) => (
+                  <div
+                    key={tile.key}
+                    data-tied={tieOf(tile.name)}
+                    className={`absolute top-0 left-0 flex h-9 items-center justify-center gap-1.5 rounded border font-semibold ${tile.on ? "border-accent bg-accent text-on-accent" : "border-edge bg-panel"}`}
+                    style={{
+                      width: `${wide}ch`,
+                      opacity: tile.seen,
+                      transform: `translate(${tile.x * step}ch, ${tile.y * high + (titled ? 38 : 40)}px)`,
+                    }}
+                  >
+                    {tile.icon && <Icon name={tile.icon} size={16} className="shrink-0" />}
+                    {tile.name}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </Played>
+    </>
+  );
+}
+
 function Parts({ of, say }: Of<"parts">) {
   return (
     <ul className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,190px),1fr))] gap-3 rounded border border-edge p-3">
       {of.items.map((part, i) => (
-        <li key={i} className="rounded bg-panel px-3 py-2.5">
-          <div className="font-semibold">{say(part.name)}</div>
+        <li key={i} data-tied={tieOf(part.name)} className="rounded bg-panel px-3 py-2.5">
+          <div className="font-semibold">
+            <Name of={part} say={say} />
+          </div>
           <Text text={part.text} say={say} />
           {part.items.length > 0 && (
             <ul className="mt-2 space-y-1.5">
               {part.items.map((one, i) => (
-                <li key={i} className="rounded border border-line bg-bg px-2.5 py-1">
-                  {say(one.name)}
+                <li
+                  key={i}
+                  data-tied={tieOf(one.name)}
+                  className="rounded border border-line bg-bg px-2.5 py-1"
+                >
+                  <Name of={one} say={say} />
                   <Text text={one.text} say={say} />
                 </li>
               ))}
