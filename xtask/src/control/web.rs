@@ -166,6 +166,13 @@ impl Page {
         Ok(back["text"].as_str().unwrap_or_default().into())
     }
 
+    /// Deletes `task`: its cell and the copy of it have ended after that, so
+    /// the next test has their room.
+    fn deletes(&self, task: &Value) -> Result {
+        self.does(&json!({ "do": "delete", "task": task }))
+            .map(drop)
+    }
+
     /// What is said in the agent's task until `turns` answers ended, as the
     /// events tell it: not what the cells print that it had made.
     fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
@@ -282,11 +289,12 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         .take(2 - usize::from(python))
     {
         let mut page = Page::open(rhizo, state, words)?;
-        page.does(&json!({ "do": "new", "text": "One" }))?;
+        let task = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
         let got = printed(&page.said(1)?);
         if !got.contains("No tools: message 1.") || !page.bare {
             return Err(format!("not said to have no tools: {got}"));
         }
+        page.deletes(&task)?;
     }
     Ok(())
 }
@@ -376,8 +384,7 @@ pub(super) fn a_page_has_a_cell_designed(
     if !its.contains("run chat, a root") || its.matches("Rule").count() != 2 {
         return Err(format!("the last cell made is not the designer's: {its}"));
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
 }
 
 /// Spec `cell-creator`, "Checks are compared, not judged": the sheet for which
@@ -726,7 +733,7 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
         ["turn", ""],
     ];
     match lines == wanted && !told.contains("three") {
-        true => Ok(()),
+        true => page.deletes(&new["task"]),
         false => Err(format!("told {told}, then {lines:?}")),
     }
 }
@@ -760,7 +767,7 @@ pub(super) fn two_models_at_once(
 
     let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
     let new = json!({ "do": "new", "text": which, "model": "other" });
-    administer(&page, new)?;
+    let (_, other) = administer(&page, new)?;
     let got = printed(&page.said(1)?);
     let change = json!({ "do": "model", "task": slow, "model": "other" });
     let (early, why) = administer(&page, change.clone())?;
@@ -800,6 +807,8 @@ pub(super) fn two_models_at_once(
     if !got.contains("other: message 3.") {
         return Err(format!("not the new model after a stop: {got}"));
     }
+    page.deletes(&slow)?;
+    page.deletes(&body(&other)?["task"])?;
     let records = tail()?;
     match records.contains("task-model") && records.contains("\"before\":\"fake\"") {
         true => Ok(()),
@@ -840,8 +849,7 @@ pub(super) fn a_page_stops_an_answer(
     if cells(ps, there + 1)? == origin {
         return Err("the stopped cell goes on".into());
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
 }
 
 /// The same of an agent with tools: a file is as it was before the message
@@ -864,8 +872,7 @@ fn a_stop_brings_the_files_back(page: &mut Page) -> Result {
     if !got.contains("printed before.") || got.contains("error") {
         return Err(format!("not the files from before: {got}"));
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
 }
 
 const FILE: &str = "/one three";
