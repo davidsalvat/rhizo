@@ -8,6 +8,7 @@ mod door;
 mod files;
 pub(crate) mod http;
 mod kept;
+mod lan;
 mod maker;
 mod models;
 mod tasks;
