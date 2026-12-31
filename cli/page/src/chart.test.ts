@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { axis, change, chart, MOST_CHART, MOST_VALUES, short, shown, standing } from "./chart.ts";
+import {
+  axis,
+  change,
+  chart,
+  MOST_CHART,
+  MOST_VALUES,
+  short,
+  shown,
+  spans,
+  standing,
+} from "./chart.ts";
 
 const bars = {
   type: "bar",
@@ -61,6 +71,7 @@ test("what is not one within the bounds is none", () => {
 });
 
 test("an axis has round numbers around its values", () => {
+  expect(axis([0, 260], true, 3).at).toEqual([0, 100, 200, 300]);
   expect(axis([147, 7254], true)).toEqual({ from: 0, to: 8000, at: [0, 2000, 4000, 6000, 8000] });
   expect(axis([0.1, 0.32], false).at).toEqual([0.1, 0.15, 0.2, 0.25, 0.3, 0.35]);
   expect(axis([-3, 5], true)).toEqual({ from: -4, to: 6, at: [-4, -2, 0, 2, 4, 6] });
@@ -117,6 +128,28 @@ test("one that cannot be drawn is code, and one that is coming says so", async (
   expect(html(text.slice(0, -5))).toContain("<pre");
   expect(html(text.slice(0, -5), true)).toContain("Drawing a chart");
   expect(html(`${text}\n\`\`\`\nAnd`, true)).toContain("<figure");
+});
+
+test("kinds are mixed, stacked and laid out as a map", () => {
+  const a = { name: "a", y: [1, 2] };
+  const b = { name: "b", y: [3, null] };
+  const of = (more: object) => read({ type: "bar", x: ["1", "2"], series: [a, b], ...more })!;
+  const mixed = of({ series: [a, { ...b, type: "line" }], stack: true });
+  expect([mixed.series.map((s) => s.line), mixed.stack]).toEqual([[undefined, true], undefined]);
+  // All lines are a line, and only bars have one over them.
+  const lines = of({ series: [{ ...a, type: "line" }] });
+  expect([lines.type, lines.series]).toEqual(["line", [a]]);
+  expect(of({ type: "line", series: [a, { ...b, type: "line" }] }).series).toEqual([a, b]);
+  // Parts of a whole, and what goes below 0 is none.
+  expect(spans(of({ stack: true }))[1]).toEqual([[1, 4], undefined]);
+  expect(spans(of({ type: "line", stack: true }))[1]).toEqual([
+    [1, 4],
+    [2, 2],
+  ]);
+  expect(of({ stack: true, series: [a, { y: [-1, 2] }] }).stack).toBeUndefined();
+  const rows = (n: number) => of({ type: "heat", series: Array.from({ length: n }, () => a) });
+  expect(rows(31).series).toHaveLength(31);
+  expect(rows(32)).toBeUndefined();
 });
 
 test("what is added to a chart is read, or left out if it is wrong", () => {
