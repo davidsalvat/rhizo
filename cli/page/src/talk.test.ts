@@ -128,6 +128,13 @@ test("an answer is in the order it came", () => {
   expect(shown(lines)).toEqual(["answer: thought 2 | 1 | a(0) a,a(0)  | thought 1"]);
 });
 
+test("what is stopped ends its answer, and the next is another", () => {
+  const kinds = ["you", "text", "stopped", "you", "text", "turn"] as const;
+  const lines = kinds.map((kind, n) => ({ task: 1, n, kind, text: `${n}` }));
+  const all = blocks(lines).map((b) => ("line" in b ? b.line.n : [b.answer.n, b.answer.end?.n]));
+  expect(all).toEqual([0, [1, 2], 2, 3, [4, 5]]);
+});
+
 test("times are for people", () => {
   expect([1_500, 12_300_000, 3_120_000_000].map(time)).toEqual(["2 µs", "12 ms", "3.1 s"]);
 });

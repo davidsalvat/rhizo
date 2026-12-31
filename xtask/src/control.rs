@@ -2046,6 +2046,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["audit", "tail"])
         })
         .map_err(|e| fail(&e, "a model for each task, and another in its place"))?;
+        web::a_page_stops_an_answer(rhizo, &state, &llm, &|| ok(&["ps"]))
+            .map_err(|e| fail(&e, "an answer that is stopped"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;

@@ -47,7 +47,8 @@ impl Past {
         let mut there = BTreeSet::new();
         for v in since {
             let cell = v["cell"].as_u64();
-            if v["kind"] == created && v["domain"] == *root && v["cell"] != *root {
+            let new = v["kind"] == created && v["domain"] == *root && v["cell"] != *root;
+            if new && !is_copy(v["detail"].as_str().unwrap_or_default()) {
                 past.made += 1;
                 there.insert(cell);
             } else if v["kind"] == ended && there.remove(&cell) {
@@ -59,6 +60,13 @@ impl Past {
         }
         past
     }
+}
+
+/// Whether the audit log tells a cell with `detail` as a copy: `rhizo web`
+/// makes one for each message, which nobody asked for.
+fn is_copy(detail: &str) -> bool {
+    let (n, _) = detail.split_once(" copies of cell ").unwrap_or_default();
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The summary of group `name`: rows, each a name and lines safe to show.
@@ -135,6 +143,8 @@ mod tests {
             of("created", 7, 5, "run x"),
             of("created", 8, 6, "run x"),
             of("created", 9, 5, "run x"),
+            of("created", 10, 5, "1 copies of cell 7, egress None"),
+            of("ended", 10, 0, "Killed"),
             // Of a cell made before, and of another group's.
             of("ended", 2, 0, "Killed"),
             of("ended", 8, 0, "Killed"),

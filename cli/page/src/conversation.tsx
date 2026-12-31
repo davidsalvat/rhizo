@@ -302,7 +302,7 @@ function Agent({ answer, busy, store }: { answer: Answer; busy?: () => number; s
         {busy && !(last && "thought" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
         )}
-        {end && <Worked end={end} />}
+        {end?.kind === "turn" && <Worked end={end} />}
       </div>
     </Turn>
   );
@@ -376,6 +376,14 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           Its agent has ended: {line.text}.
         </p>
       );
+    if (line.kind === "stopped")
+      return (
+        <p key={line.n} className="mb-6 text-sm text-muted compact:mb-3">
+          Stopped. The conversation and its files are as they were before that message.
+          {!task.bare && " What snippets kept, variables and files of their own, is gone."} What it
+          did outside its cell stays done.
+        </p>
+      );
     if (line.kind === "model")
       return (
         <p key={line.n} className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
@@ -411,6 +419,11 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           <Turn who="Agent">
             <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
           </Turn>
+        )}
+        {working && task.no_stop && (
+          <p className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
+            This answer cannot be stopped: {task.no_stop}. Only deleting the task ends it.
+          </p>
         )}
         {waiting.map(show)}
         {mine.map((m) => (

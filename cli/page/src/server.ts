@@ -7,6 +7,9 @@ export type Task = {
   state: "working" | "idle" | "unstarted" | "suspended" | "ended";
   /** Why its agent did not start, while none has. */
   why?: string;
+  /** Whether what it works on can be stopped, or why not. */
+  stop?: boolean;
+  no_stop?: string;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -133,6 +136,7 @@ export type Said = {
     | "waiting"
     | "you"
     | "unsent"
+    | "stopped"
     | "thought"
     | "text"
     | "tool"
@@ -312,6 +316,12 @@ export class Server {
   /** Tries again to start the agent of a task. */
   async startAgain(task: number): Promise<void> {
     await this.do({ do: "start", task });
+  }
+
+  /** Stops the answer of a task, which goes on from before its message: that
+   * message. */
+  async stop(task: number): Promise<string> {
+    return (await this.do<{ text: string }>({ do: "stop", task })).text;
   }
 
   /** Ends the agent of a task, and forgets all that was said in it. */
