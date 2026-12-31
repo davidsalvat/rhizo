@@ -10,3 +10,31 @@ all the same SHALL be answered with an error.
 #### Scenario: A model that calls a tool it was not told of
 - **WHEN** the model answers an agent without tools with a tool call
 - **THEN** nothing runs, the model reads that no such tool exists, and the conversation goes on
+
+### Requirement: Static chat agent with a tools' cell
+With a tools' cell, the static chat agent SHALL offer `run_js`, `read_file`,
+`write_file` and `list_dir`, all done in that cell. It SHALL take nothing
+from that cell on trust: messages of any size, order and number SHALL
+neither stop the agent nor pass as the answer to another call. A call without
+an answer in 20 s SHALL be answered as an error, and the cell given up.
+
+#### Scenario: A hostile server
+- **WHEN** the tools' cell sends answers to calls nobody made, two answers to one, one after its time, or bytes that are no message
+- **THEN** the agent drops them, and the conversation goes on
+
+#### Scenario: A file larger than a message
+- **WHEN** the model writes a file whose call does not fit one message
+- **THEN** it reads the bound and how to write in parts, and parts written with `append` make the whole file
+
+### Requirement: Snippets of JavaScript and TypeScript
+The tools' cell SHALL run a snippet in the state the last one left and answer
+with what it printed and the value of its last expression. A snippet that does not end
+SHALL be stopped after 10 s, and the model told what was lost.
+
+#### Scenario: An endless loop
+- **WHEN** a snippet runs `while (true) {}`
+- **THEN** it is stopped, and the next one reads the variables and files from before
+
+#### Scenario: Random numbers of copies
+- **WHEN** two chats, or two branches of a fork, draw random numbers and identifiers
+- **THEN** they differ
