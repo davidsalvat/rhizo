@@ -376,6 +376,70 @@ test("a formula is drawn once it has ended", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a press on a chart tells more, and it is saved", async () => {
+  await using at = await open("conversation", { acceptDownloads: true });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const x = Array.from({ length: 24 }, (_, i) => `${i} h`);
+  const chart = {
+    type: "line",
+    title: "Visits",
+    axes: ["Hour", "People"],
+    look: "6 h",
+    notes: { "6 h": "The letter of the morning" },
+    x,
+    series: [{ name: "", y: x.map((_, i) => 100 + i) }],
+  };
+  const text = `\n\`\`\`chart\n${JSON.stringify(chart)}\n\`\`\``;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const plot = log(page).getByRole("img", { name: "Visits" });
+  await plot.waitFor();
+  await log(page).getByText("People", { exact: true }).waitFor();
+  const detail = log(page).getByRole("region", { name: "Detail" });
+  // A few bars take a line of text each.
+  const few = {
+    type: "bar",
+    title: "Pages",
+    x: ["Home", "Prices", "Blog", "Help"],
+    series: [{ y: [420, 610, 180, 95] }],
+  };
+  const bars = `\n\`\`\`chart\n${JSON.stringify(few)}\n\`\`\``;
+  pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: bars } });
+  const low = log(page).getByRole("img", { name: "Pages" });
+  await low.waitFor();
+  expect((await low.boundingBox())!.height).toBeLessThan(115);
+  await low.getByText("610").waitFor();
+  expect(await detail.count()).toBe(0);
+  // By the keyboard, and again to close it.
+  for (let i = 0; i < 7; i++) await plot.press("ArrowRight");
+  await plot.press("Enter");
+  await detail.getByText("The letter of the morning").waitFor();
+  await detail.getByText("0.95 % more than the one before · number 18 of 24").waitFor();
+  await plot.press("Enter");
+  await detail.waitFor({ state: "detached" });
+  // By the pointer.
+  const { width } = (await plot.boundingBox())!;
+  await plot.click({ position: { x: width - 12, y: 60 } });
+  await detail.getByText("the highest of 24").waitFor();
+  await detail.getByRole("button", { name: "Close" }).click();
+  await detail.waitFor({ state: "detached" });
+  const save = async (name: string) => {
+    const [file] = await Promise.all([
+      page.waitForEvent("download"),
+      log(page).getByRole("button", { name }).first().click(),
+    ]);
+    return [file.suggestedFilename(), await Bun.file(await file.path()).bytes()] as const;
+  };
+  const [values, csv] = await save("CSV");
+  expect(values).toBe("Visits.csv");
+  expect(new TextDecoder().decode(csv)).toStartWith("Hour,People\r\n0 h,100\r\n1 h,101\r\n");
+  const [picture, png] = await save("PNG");
+  expect(picture).toBe("Visits.png");
+  expect([...png.slice(1, 4)]).toEqual([80, 78, 71]);
+  await Bun.write(process.env.SHOTS ? `${process.env.SHOTS}/saved.png` : "/dev/null", png);
+});
+
 test("a chart is drawn, and its values are read in three ways", async () => {
   await using at = await open("conversation", {
     viewport: { width: 390, height: 800 },

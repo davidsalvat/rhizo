@@ -822,6 +822,10 @@ fn no_bytes_get_in_without_a_session() {
     assert_eq!(status(&site.ask("GET /events", &both, "")), 200);
 }
 
+/// A picture of one point.
+const DOT: &[u8] =
+    b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
 /// Spec `web-chat`, "A hostile cell", and a cell that prints as fast as it
 /// can: the page in a real browser, driven by `cli/page/dev/hostile.ts`,
 /// which says what it looks at. It needs Bun, the page's packages and
@@ -942,7 +946,7 @@ fn a_hostile_cell_only_shows_text() {
         (
             format!("![<img src={evil}/u onerror=alert(30)>](/a.png) ![b]({evil}/v)"),
             "![a picture of something](/a.png) ![b](c)",
-            format!("<img src={evil}/u onerror=alert(30)>"),
+            format!("!b ({evil}/v)"),
         ),
         // Slides, whose names are tabs, and a word tied to a drawing.
         (
@@ -1019,7 +1023,7 @@ fn a_hostile_cell_only_shows_text() {
             json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
         // The harmless one names no picture that it has either.
-        Asked::Picture(_) => json_reply(409, json!({ "why": "there is none" }).to_string()),
+        Asked::Picture(_) => Reply::whole(200, "image/gif", DOT),
         Asked::Files(query) => {
             let (id, path) = match query.split_once("&at=") {
                 Some((id, at)) => (id, files::path(at)),

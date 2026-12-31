@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { reason } from "./maker.tsx";
+import { save } from "./saved.ts";
 
 /** Most that one answer shows. */
 const MOST = 8;
@@ -19,6 +20,7 @@ export function Album({ children }: { children: ReactNode }) {
 export function Picture({ says, path }: { says: string; path: string }) {
   const [read, shown] = [useContext(Pictures), useContext(Shown)];
   const [at, setAt] = useState("");
+  const [bytes, setBytes] = useState<Blob>();
   const [why, setWhy] = useState("");
   useEffect(() => {
     if (!read || !shown) return;
@@ -29,7 +31,11 @@ export function Picture({ says, path }: { says: string; path: string }) {
     shown.add(path);
     let [over, url] = [false, ""];
     read(path).then(
-      (blob) => over || setAt((url = URL.createObjectURL(blob))),
+      (blob) => {
+        if (over) return;
+        setBytes(blob);
+        setAt((url = URL.createObjectURL(blob)));
+      },
       (e: unknown) => over || setWhy(reason(e)),
     );
     return () => {
@@ -39,12 +45,26 @@ export function Picture({ says, path }: { says: string; path: string }) {
   }, [read, shown, path]);
   if (at && !why)
     return (
-      <img
-        src={at}
-        alt={says}
-        className="my-1 block max-h-[28rem] max-w-full rounded"
-        onError={() => setWhy("its bytes make no picture")}
-      />
+      <span className="has-tools relative my-1 block w-fit max-w-full">
+        <img
+          src={at}
+          alt={says}
+          className="block max-h-[28rem] max-w-full rounded"
+          onError={() => setWhy("its bytes make no picture")}
+        />
+        {/* Where it is, for who wants the file. */}
+        <span className="tools absolute right-1 bottom-1 left-1 flex items-center justify-end gap-2 text-[13px]">
+          <bdi dir="ltr" className="truncate rounded-md bg-bg px-2 py-1 text-muted">
+            {path}
+          </bdi>
+          <button
+            className="button shrink-0"
+            onClick={() => bytes && save(bytes, path.split("/").pop()!)}
+          >
+            Save
+          </button>
+        </span>
+      </span>
     );
   return (
     <span>

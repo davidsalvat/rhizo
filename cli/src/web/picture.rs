@@ -82,6 +82,7 @@ fn of(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
 pub mod tests {
     use super::super::files::tests::kernel;
     use super::*;
+    use rhizo_control::Request;
 
     /// The beginning of a PNG of these sides.
     fn png(wide: u32, high: u32) -> Vec<u8> {
@@ -157,7 +158,17 @@ pub mod tests {
         let mut tools = kernel(&[("/a", &png(1, 1)), ("/c", &png(4, 4))]);
         let mut agent = kernel(&[("/a", &png(2, 2)), ("/b", &png(3, 3))]);
         let ask = &mut |r: &_| match r {
-            rhizo_control::Request::ReadFile { cell: 8, .. } => tools(r),
+            Request::ReadFile {
+                cell: 8,
+                path,
+                at,
+                len,
+            } => tools(&Request::ReadFile {
+                cell: 7,
+                path: path.clone(),
+                at: *at,
+                len: *len,
+            }),
             _ => agent(r),
         };
         assert_eq!(read(ask, &[8, 7], b"/a").unwrap().1, png(1, 1));

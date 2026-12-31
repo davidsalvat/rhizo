@@ -38,11 +38,14 @@ const elements = () =>
     [...document.querySelectorAll("*")].map((e) => `${e.tagName} ${e.getAttributeNames().join()}`),
   );
 const log = page.getByRole("log");
+/** One of the task's own, from the memory of the page. */
+const PICTURE = 'img[src^="blob:"]';
 const show = async (task: string) => {
   await page.getByRole("navigation").getByRole("button", { name: task }).click();
   // It is in the last of the slides, which are all seen this way.
   await log.getByRole("button", { name: "All", exact: true }).click();
   await log.getByText("the last line").waitFor();
+  await log.locator(PICTURE).first().waitFor();
   for (const line of await log.locator("summary").all()) await line.click();
   await log.getByText("the last thought").waitFor();
 };
@@ -59,8 +62,8 @@ if (!fonts) wrong.push("no font of a formula");
 if (JSON.stringify(plain) !== JSON.stringify(hostile))
   wrong.push(`other elements: ${hostile.filter((e) => !plain.includes(e)).join("; ")}`);
 // Nor may the two have any of these alike.
-if (await log.locator("a, img, iframe, script, style, [href], [src]").count())
-  wrong.push("an element that loads or leads somewhere");
+const leads = log.locator(`:is(a, img, iframe, script, style, [href], [src]):not(${PICTURE})`);
+if (await leads.count()) wrong.push("an element that loads or leads somewhere");
 const shown = await log.innerText();
 for (const text of JSON.parse(process.argv[3]!) as string[])
   if (!shown.includes(text)) wrong.push(`not shown: ${text}`);
