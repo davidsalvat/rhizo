@@ -21,6 +21,8 @@ struct Page {
     events: Option<BufReader<TcpStream>>,
     /// Whether an event told of a task whose agent has no tools.
     bare: bool,
+    /// The tasks that are cells made from a sheet, as events told.
+    made: Vec<Value>,
 }
 
 impl Drop for Page {
@@ -54,6 +56,7 @@ impl Page {
             keys: String::new(),
             events: None,
             bare: false,
+            made: Vec::new(),
         };
         let mut line = String::new();
         let _ = out.read_line(&mut line);
@@ -137,12 +140,18 @@ impl Page {
         Err(format!("nothing happened in {CHAT_STEP:?}"))
     }
 
-    /// What is said in the task until `turns` answers ended, as the events
-    /// tell it.
+    /// What is said in the agent's task until `turns` answers ended, as the
+    /// events tell it: not what the cells print that it had made.
     fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
         let mut said: Vec<Value> = Vec::new();
         while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
             let event = self.event().map_err(|e| format!("{e} after {said:?}"))?;
+            if event["task"]["made"] == true && !self.made.contains(&event["task"]["id"]) {
+                self.made.push(event["task"]["id"].clone());
+            }
+            if self.made.contains(&event["said"]["task"]) {
+                continue;
+            }
             grow(&mut said, &event["more"])?;
             self.bare |= event["task"]["bare"] == true;
             if event["said"]["kind"] == "end" {
