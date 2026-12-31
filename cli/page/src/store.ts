@@ -391,6 +391,17 @@ export class Store {
     );
   }
 
+  /** Stops the answer in task `id`, whose message comes back to the box: why
+   * not, if so. */
+  async stop(id: number): Promise<string | undefined> {
+    try {
+      const text = await this.server.stop(id);
+      this.write(id, [text, this.open(id).draft].filter(Boolean).join("\n"));
+    } catch (e) {
+      return why(e);
+    }
+  }
+
   /** Deletes task `id`: why it is still there, if it is. */
   async delete(id: number): Promise<string | undefined> {
     try {

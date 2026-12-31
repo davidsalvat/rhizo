@@ -81,15 +81,42 @@ agent starts has that agent ended as soon as it is there. Numbers go up for as
 long as `rhizo web` runs, so what comes late for a deleted task finds nobody.
 
 **Stop.** A turn cannot be interrupted, so the way out of one is another cell.
-The session forks the cell before each message it gives it, and ends that copy
+`rhizo web` forks the cell before each message it gives it, and ends that copy
 when the turn ends. Stop ends the stuck cell instead, and the task goes on in
 the copy: its files and memory are those from before the message, which comes
-back to the box with those that waited. What the turn did outside the cell (a
-volume, the network, the model's quota) stays done, and the page says so.
+back to the box. The messages that waited are shown as not sent, each with its
+way to send it again, and what the stopped turn said stays, under words that
+the agent knows nothing of it. What the turn did outside the cell (a volume,
+the network, the model's quota) stays done, and the page says so. The copy
+opens its connection to the model and its Python module again, as every fork
+does, so what snippets kept in the module, variables and files, is gone, which
+the page says too. `rhizo chat` makes no copies.
+
 With no room for the copy the message goes all the same, and the page says
-that this answer can only be deleted. The copy opens its connection to the
-model and its Python module again, as every fork does. Task 4.2 measures the
-time and the memory; `rhizo chat` makes no copies.
+that this answer can only be deleted. A task that starts or is woken goes before a
+way to stop another: when it finds the VM full, the copies are ended and it is
+tried once more. An agent whose tools run in a cell of their own is not copied
+yet (task 2.5 of `add-chat-tools`).
+
+A copy is forgotten once it ended, so `rhizo ps` lists none, but the audit log
+has its start and its end; the summary of a group counts none. The copy of an
+agent made from a sheet is a cell of its group while the answer lasts, within
+the group's rules, and when Stop goes back to it, it is suspended and ended
+after the times of that sheet. `rhizo web` ended in the middle of an answer leaves
+that answer's copy with the agent, as cells that `rhizo ps` lists.
+
+Measured in QEMU without KVM, in a VM of 512 MiB: a copy takes 0.4 to 1 ms
+(the first of a VM 5 to 9), for an agent, for one after 61 turns, for one
+with 17 MiB in its Python module and for a cell with 40 MiB touched. An
+agent's copy counts 0.2 MiB, but the kernel sets its memory limit aside, as for every
+cell: 32 MiB for an agent without tools and 64 for one with them. So a task
+takes twice as much while it answers.
+
+**Considered: the copy asleep in a file of the host**, which takes no memory of
+the VM. It took 70 to 105 ms for each message, and a file with the
+conversation. **Considered: a sleeping copy that gives its limit back**, and
+is woken if the limit fits again. It is work in the kernel, for when tasks
+that answer at once are short of memory.
 
 **Set aside** is only not shown: an idle cell waits for its input and shares
 its memory with its origin. At most 16 are kept; the oldest ends to make room

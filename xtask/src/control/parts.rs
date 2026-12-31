@@ -209,10 +209,12 @@ fn save_in_parts(vm: &mut Vm, vmm: Vmm) -> Result {
         track: false,
         since: None,
     })?;
-    // One more, whose client is gone before its turn.
+    // One more, whose client is gone before its turn: nobody listens at port 1,
+    // and no program of this machine is given it, as it could be one just let go.
     let late = ballast(vm, 0)?;
     done(vm, &Request::Suspend(late))?;
-    let host = Transfer::new(vmm)?.host;
+    let mut host = Transfer::new(vmm)?.host;
+    host.port = 1;
     let waits = vm.submit(&Request::Save {
         cell: late,
         host,

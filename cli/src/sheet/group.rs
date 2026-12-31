@@ -3,12 +3,14 @@
 //! it, and a sheet within the group's rules is made without asking. The rules
 //! only say what is not asked; the totals hold whatever is checked here.
 
-use super::{Resolved, SHEET_MAX, Sheet, Skill, Value, decide, is_label, quoted, reaches, value};
+use super::{
+    Model, Resolved, SHEET_MAX, Sheet, Skill, Value, decide, is_label, quoted, reaches, value,
+};
 use crate::approvals::{bytes, count, foreign, row, time};
 use crate::args::Run;
 use crate::client::Client;
 use crate::state::Dir;
-use crate::{audit, image, module, private, tree};
+use crate::{audit, gate, image, module, private, tree};
 use rhizo_control::{Body, Egress, Request, State};
 use serde_json::json;
 use std::io::Read;
@@ -34,6 +36,8 @@ pub struct Rules {
     images: Vec<String>,
     /// `NAME@DIGEST`, as [`Resolved::skill_names`] gives them.
     skills: Vec<String>,
+    /// Each a name and its server, as [`Model::listed`] gives them.
+    models: Vec<String>,
 }
 
 /// What a sheet asks for that its group's rules do not give.
@@ -58,6 +62,7 @@ impl Rules {
             programs: Vec::new(),
             images: Vec::new(),
             skills: Vec::new(),
+            models: Vec::new(),
         };
         let mut seen: Vec<&str> = Vec::new();
         for (n, line) in source.lines().enumerate() {
@@ -84,6 +89,14 @@ impl Rules {
                 ("programs", Value::List(of)) if of.len() <= LIST_MAX => rules.programs = of,
                 ("images", Value::List(of)) if of.len() <= LIST_MAX => rules.images = of,
                 ("skills", Value::List(of)) if of.len() <= LIST_MAX => rules.skills = of,
+                ("models", Value::List(of)) if of.len() <= LIST_MAX => {
+                    if of.iter().any(|m| Model::of(m).is_none()) {
+                        return Err(at("each of `models` is a name and its server, such as \
+                                       \"qwen2.5:7b http://127.0.0.1:11434\""
+                            .into()));
+                    }
+                    rules.models = of;
+                }
                 ("memory" | "cpus" | "cpu-time" | "sockets" | "network", value) => {
                     rules.all.set(key, value).map_err(at)?;
                 }
@@ -136,7 +149,7 @@ impl Rules {
         };
         format!(
             "rhizo-rules = 1\nname = {}\ncells = {}\nnetwork = {}\n{}{}each-ends = \"{}ms\"\n\
-             programs = [{}]\nimages = [{}]\nskills = [{}]\n",
+             programs = [{}]\nimages = [{}]\nskills = [{}]\nmodels = [{}]\n",
             quoted(&self.name),
             self.cells,
             quoted(&tree::show_egress(&self.all.network)),
@@ -146,6 +159,7 @@ impl Rules {
             list(&self.programs),
             list(&self.images),
             list(&self.skills),
+            list(&self.models),
         )
     }
 
@@ -189,6 +203,7 @@ impl Rules {
         field("programs", &or_none(&self.programs));
         field("images", &or_none(&self.images));
         field("skills", &or_none(&self.skills));
+        field("models", &or_none(&self.models));
         rows
     }
 
@@ -237,7 +252,21 @@ impl Rules {
             tree::show_egress(&s.network),
             tree::show_egress(network),
         );
+        if let Some(model) = &s.model {
+            let asks = model.listed();
+            match model.is_here() {
+                true => {
+                    let within = self.models.contains(&asks);
+                    add(within, "model", asks, listed(&self.models));
+                }
+                false => {
+                    let why = "always asked: what is said to it leaves this computer";
+                    add(false, "model", asks, why.into());
+                }
+            }
+        }
         match &s.image {
+            None if s.model.is_some() => {}
             None => add(
                 self.programs.contains(&s.program),
                 "program",
@@ -258,7 +287,7 @@ impl Rules {
             let within = self.skills.contains(&skill);
             add(within, "skill", skill, listed(&self.skills));
         }
-        for file in &s.files {
+        for file in s.files.iter().filter(|f| !f.ours) {
             let asks = format!("a copy of {}", file.from);
             let why = match s.network {
                 Egress::None => "always asked: it is yours",
@@ -287,6 +316,16 @@ impl Rules {
             }
         };
         match &s.image {
+            // With none at first, the group's cell does not reach the gate.
+            None if s.model.is_some() => {
+                let model = s
+                    .model
+                    .iter()
+                    .filter(|m| m.is_here() && !self.models.is_empty());
+                for model in model {
+                    add(&mut to.models, model.listed())?;
+                }
+            }
             None => add(&mut to.programs, s.program.clone())?,
             Some(image) => {
                 let digest = image.pinned.as_deref().unwrap_or_default();
@@ -300,7 +339,9 @@ impl Rules {
         }
         match to.outside(of).first() {
             None => Ok(to),
-            Some(o) if o.what == "file" => Err("your files are always asked".into()),
+            Some(o) if o.allowed.starts_with("always asked") => {
+                Err(format!("{}: {}", o.what, o.allowed))
+            }
             Some(o) => Err(format!(
                 "{}: that is a total of the group, which it has from its start: stop it, and \
                  start one with more",
@@ -322,6 +363,13 @@ impl Rules {
             skills: Vec::new(),
         };
         let mut run = of_limits.run();
+        if !self.models.is_empty()
+            && let Some(egress) = &mut run.place.egress
+        {
+            // What its cells may reach, it has to.
+            egress.model = true;
+            run.llm = Some("gate".into());
+        }
         run.place.cells = Some(self.cells);
         // It ends when it is stopped; each of its cells has its own end.
         run.place.deadline = None;
@@ -425,6 +473,10 @@ fn stands(client: &mut Client, rules: &Rules) -> Result<(), String> {
 /// Starts the group of `rules`, which its owner approved.
 pub fn begin(client: &mut Client, rules: &Rules) -> Result<(), String> {
     stands(client, rules)?;
+    // The gate has its port once somebody asked it for a model.
+    if let Some(model) = rules.models.first().and_then(|m| Model::of(m)) {
+        gate::open(client, &model.server, &model.name)?;
+    }
     let dir = &client.dir;
     let (to, cell) = files(dir, &rules.name)?;
     audit::append_host(

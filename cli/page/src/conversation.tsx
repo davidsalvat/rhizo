@@ -4,7 +4,7 @@ import { Formatted } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
 import type { Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
-import { type Answer, blocks, type Step, type Thought, time } from "./talk.ts";
+import { type Answer, blocks, type Step, type Thought, time, type Written } from "./talk.ts";
 
 /** What a task is doing: a ring while it works, a dot when it has news. */
 export function Mark({ is }: { is: "working" | "news" | "" }) {
@@ -116,6 +116,33 @@ function Thinking({ of, now }: { of: Thought; now?: () => number }) {
           </p>
           <p className="wrap-anywhere whitespace-pre-wrap">{of.thought.join("\n")}</p>
         </div>
+      )}
+    </details>
+  );
+}
+
+/** How others write the program of a cell: the last that is known of it, and
+ * for who opens them all of it, the checks and the program. */
+function Writes({ of }: { of: Written }) {
+  const pre =
+    "my-1 max-h-80 overflow-auto rounded bg-panel px-3 py-2 font-mono text-[13px]/[1.5] text-text";
+  return (
+    <details className="group text-sm text-muted">
+      <Folded>
+        Its program: {of.program ? "every check passed" : of.written.at(-1)?.split("\n")[0]}
+      </Folded>
+      <pre className={pre}>{of.written.join("\n")}</pre>
+      {of.checks && (
+        <>
+          <p>Its checks, written before it</p>
+          <pre className={pre}>{of.checks}</pre>
+        </>
+      )}
+      {of.program && (
+        <>
+          <p>The program</p>
+          <pre className={pre}>{of.program}</pre>
+        </>
       )}
     </details>
   );
@@ -297,12 +324,13 @@ function Agent({ answer, busy, store }: { answer: Answer; busy?: () => number; s
             return <Thinking key={i} of={part} now={part === last ? busy : undefined} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("steps" in part) return <Steps key={i} steps={part.steps} />;
+          if ("written" in part) return <Writes key={i} of={part} />;
           return <Formatted key={i} text={part.text.join("\n").trim()} />;
         })}
         {busy && !(last && "thought" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
         )}
-        {end && <Worked end={end} />}
+        {end?.kind === "turn" && <Worked end={end} />}
       </div>
     </Turn>
   );
@@ -376,6 +404,14 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           Its agent has ended: {line.text}.
         </p>
       );
+    if (line.kind === "stopped")
+      return (
+        <p key={line.n} className="mb-6 text-sm text-muted compact:mb-3">
+          Stopped. The conversation and its files are as they were before that message.
+          {!task.bare && " What snippets kept, variables and files of their own, is gone."} What it
+          did outside its cell stays done.
+        </p>
+      );
     if (line.kind === "model")
       return (
         <p key={line.n} className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
@@ -411,6 +447,17 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           <Turn who="Agent">
             <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
           </Turn>
+        )}
+        {task.writing && (
+          <p className="mb-6 flex items-center gap-2 text-sm text-muted compact:mb-2" role="status">
+            <Mark is="working" />
+            Its program is being written and tested
+          </p>
+        )}
+        {working && task.no_stop && (
+          <p className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
+            This answer cannot be stopped: {task.no_stop}. Only deleting the task ends it.
+          </p>
         )}
         {waiting.map(show)}
         {mine.map((m) => (

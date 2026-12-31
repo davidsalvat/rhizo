@@ -42,6 +42,14 @@ pub fn note(dir: &Dir, cell: u32, times: Times) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// Cell `to` is a copy that goes on in the place of `from`: it is noted with
+/// the same times, if that one was.
+pub fn goes_on(dir: &Dir, from: u32, to: u32) -> Result<(), String> {
+    let text = std::fs::read_to_string(dir.sheets()).unwrap_or_default();
+    let times = noted(&text).find(|(cell, _)| *cell == from);
+    times.map_or(Ok(()), |(_, times)| note(dir, to, times))
+}
+
 /// The cells that `text` notes.
 fn noted(text: &str) -> impl Iterator<Item = (u32, Times)> {
     text.lines().filter_map(|line| {
@@ -260,6 +268,22 @@ mod tests {
                 assert_eq!(cell.look(cpu, at(m)), None);
             }
         }
+    }
+
+    #[test]
+    fn a_copy_has_the_times_of_its_origin() {
+        let at = std::env::temp_dir().join(format!("rhizo-goes-on-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let dir = Dir(at);
+        goes_on(&dir, 7, 8).unwrap();
+        assert!(!dir.sheets().exists(), "its origin is of no sheet");
+        note(&dir, 7, times(10, 30)).unwrap();
+        goes_on(&dir, 7, 8).unwrap();
+        goes_on(&dir, 6, 9).unwrap();
+        let text = std::fs::read_to_string(dir.sheets()).unwrap();
+        let read: Vec<_> = noted(&text).collect();
+        assert_eq!(read, [(7, times(10, 30)), (8, times(10, 30))]);
+        let _ = std::fs::remove_dir_all(&dir.0);
     }
 
     #[test]

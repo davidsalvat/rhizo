@@ -537,6 +537,9 @@ impl Host {
             self.unmount(holder, &volume);
         }
         if stored {
+            // Held files with something open there, now that no cell shares
+            // the tables they are, close it while it is attached.
+            self.release_held_files();
             volumes::leave(&volume);
         }
         if let Some(owner) = owner {

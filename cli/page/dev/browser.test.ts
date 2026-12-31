@@ -329,6 +329,36 @@ test("a task is deleted once one says so, and in every page", async () => {
   await log(page).getByText("This is a pretend answer").waitFor();
 });
 
+test("an answer is stopped, and its message is in the box again", async () => {
+  await using site = await open("conversation");
+  const { page, pretend } = site;
+  const stop = page.getByRole("button", { name: "Stop", exact: true });
+  pretend.slow = 60_000;
+  await page.getByRole("button", { name: "New task" }).click();
+  await send(page, "Count to a million");
+  await stop.waitFor();
+  // By keyboard, from what one writes meanwhile.
+  await box(page).fill("then this");
+  await box(page).press("Tab");
+  await page.keyboard.press("Enter");
+  await log(page).getByText("Stopped. The conversation and its files are as they were").waitFor();
+  await page.waitForFunction(() => document.activeElement?.id === "message");
+  expect(await box(page).inputValue()).toBe("Count to a million\nthen this");
+  expect(await stop.count()).toBe(0);
+
+  pretend.slow = 20;
+  await send(page, "Count to ten");
+  await log(page).getByText("Worked").waitFor();
+  // The stopped answer does not go on beside the new one.
+  expect(await log(page).getByText("a pretend answer").count()).toBe(1);
+
+  pretend.slow = 60_000;
+  pretend.noStop = "the VM has no memory for the copy that takes";
+  await send(page, "Another");
+  await log(page).getByText(`cannot be stopped: ${pretend.noStop}.`).waitFor();
+  expect(await stop.count()).toBe(0);
+});
+
 test("a task says when its agent has no tools", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;
@@ -603,6 +633,33 @@ test("a cell is made from its form once its card was seen", async () => {
   expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
 });
 
+test("an agent with a model is made, and talked to", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Program/).fill("python");
+  await page.getByLabel(/^An agent to talk to/).selectOption("qwen3:8b");
+  // What an agent has no use for is not there, nor sent.
+  for (const gone of [/^Program/, /^Or image/, /^Arguments/, /^Network/])
+    expect(await page.getByLabel(gone).count()).toBe(0);
+  expect(await page.getByLabel("Memory").getAttribute("placeholder")).toBe("32M");
+  await page.getByLabel("csv").check();
+  const card = page.getByRole("region", { name: "Card" });
+  await card.getByText("qwen3:8b").waitFor();
+  await card.getByText("an agent to talk to").waitFor();
+  await page.getByRole("button", { name: "Make it" }).click();
+  await send(page, "Hello");
+  await log(page).getByText("This is a pretend answer").waitFor();
+  // And back to a program.
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^An agent to talk to/).selectOption("");
+  expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
+  await page.getByRole("button", { name: "Groups" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("talkers");
+  await page.getByLabel("qwen3:8b http://127.0.0.1:11434").check();
+  await card.getByText("qwen3:8b http://127.0.0.1:11434").waitFor();
+});
+
 test("an agent fills in the form, and its owner goes on from there", async () => {
   await using at = await open("conversation");
   const { page } = at;
@@ -625,6 +682,43 @@ test("an agent fills in the form, and its owner goes on from there", async () =>
   await page.getByLabel(/^Memory/).fill("64M");
   await page.getByRole("button", { name: "Make it" }).click();
   await log(page).getByText("This is what a pretend cell prints.").waitFor();
+});
+
+test("a program that others write shows how it goes, and then its checks and itself", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Say what you need/).fill("Primes, with a program");
+  await page.getByRole("button", { name: "Fill it in for me" }).click();
+  await page.getByText("Its program is being written and tested").waitFor();
+  // The last that is known, in one line.
+  const fold = log(page).getByText(/^Its program: /);
+  expect(await fold.textContent()).toBe("Its program: FAILED check 1: it printed something else");
+  pretend.writes();
+  await log(page).getByText("Its program: every check passed").waitFor();
+  await page.getByText("Its program is being written and tested").waitFor({ state: "detached" });
+  await fold.click();
+  await log(page).getByText("rhizo-checks = 1").waitFor();
+  await log(page).getByText("console.log([2, 3, 5]").waitFor();
+  await log(page).getByText("A cell to look at: primes").waitFor();
+});
+
+test("a cell that is kept fills the form in again, until it is forgotten", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Name/).fill("primes");
+  await page.getByLabel(/^Or image/).fill("oven/bun:1.5.0-distroless");
+  await page.getByRole("button", { name: "Keep it" }).click();
+  await page.getByRole("button", { name: "Kept" }).waitFor();
+  await page.getByLabel(/^Or image/).fill("");
+  const kept = page.getByRole("region", { name: "Kept cells" });
+  await kept.getByRole("button", { name: "Use primes" }).click();
+  expect(await page.getByLabel(/^Or image/).inputValue()).toBe("oven/bun:1.5.0-distroless");
+  // Asked twice, as it is gone for good.
+  await kept.getByRole("button", { name: "Forget primes" }).click();
+  await kept.getByRole("button", { name: "Yes, forget primes" }).click();
+  await kept.waitFor({ state: "detached" });
 });
 
 test("a cell that is suspended says so, and goes on when asked", async () => {

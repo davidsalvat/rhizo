@@ -167,6 +167,19 @@ Commands:
                              without a terminal it needs the code that
                              --check, which makes nothing, prints. In a
                              group, what its rules allow is not asked
+  test <sheet> <checks>      Run a sheet's program as a TOML file of checks
+                             says, each in a cell of its own without network,
+                             and compare: [[check]] tables (name, args, input,
+                             exit, prints: all of it, within: 30s) and [[data]]
+                             tables (at, holds), made up, in the place of the
+                             sheet's files, which are not read, but for the
+                             program's own, named in `uses`
+  write <sheet> <checks> --llm <url> --model <name>
+                             Have an agent write the checks, unless they are
+                             there, and another the program: the sheet's file
+                             that is not beside it yet. It is kept once it
+                             passes them, in three tries. Neither agent gets
+                             what your files hold
   group start <file> [<code> | --check]
                              Start a group from its rules, a TOML file with
                              what its cells may have in all (memory, cpus,
@@ -609,6 +622,8 @@ pub struct Run {
     pub publish: crate::publish::Publish,
     /// The saved image it is of, instead of a template (`add-images`).
     pub image: Option<crate::image::run::Image>,
+    /// Whether it may be written to: an agent from a sheet.
+    pub input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,6 +647,18 @@ pub enum Command {
         code: Option<String>,
         /// Only show it (`--check`).
         check: bool,
+    },
+    /// A sheet's program on made-up data, compared with what `checks` say.
+    Test {
+        sheet: PathBuf,
+        checks: PathBuf,
+    },
+    /// The checks and the program of a sheet, by two agents.
+    Write {
+        sheet: PathBuf,
+        checks: PathBuf,
+        llm: String,
+        model: String,
     },
     /// A group from its rules.
     GroupStart {
@@ -1041,6 +1068,29 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 check,
             }
         }
+        "test" => match args {
+            [sheet, checks] => Command::Test {
+                sheet: sheet.into(),
+                checks: checks.into(),
+            },
+            _ => return Err("usage: rhizo test <sheet> <checks>".into()),
+        },
+        "write" => match args {
+            [sheet, checks, of @ ..] if !of.is_empty() => match parse_chat(of)? {
+                Chat::New {
+                    llm,
+                    model,
+                    agent: Agent::Static,
+                } => Command::Write {
+                    sheet: sheet.into(),
+                    checks: checks.into(),
+                    llm,
+                    model,
+                },
+                _ => return Err(WRITE.into()),
+            },
+            _ => return Err(WRITE.into()),
+        },
         "group" => {
             let usage = "usage: rhizo group start <file> [<code> | --check], or stop <name>";
             match args {
@@ -1955,6 +2005,8 @@ fn parse_web(args: &[String]) -> Result<Web, String> {
     Ok(Web { chat, port })
 }
 
+const WRITE: &str = "usage: rhizo write <sheet> <checks> --llm http://HOST:PORT --model NAME";
+
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
     const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none|bun] \
                          [--tools-memory SIZE] [--tools-cpus N] [--yes] \
@@ -2223,6 +2275,29 @@ mod tests {
 
     fn command(words: &str) -> Command {
         parse_words(words).expect("parses").command
+    }
+
+    #[test]
+    fn a_program_is_written_with_a_model() {
+        let written = command("write a.toml b.toml --llm http://h:1 --model m");
+        let (llm, model) = ("http://h:1".to_string(), "m".to_string());
+        let (sheet, checks) = ("a.toml".into(), "b.toml".into());
+        let expected = Command::Write {
+            sheet,
+            checks,
+            llm,
+            model,
+        };
+        assert_eq!(written, expected);
+        for words in [
+            "",
+            "a b",
+            "a b --llm http://h:1",
+            "a b 3",
+            "a b --llm http://h:1 --model m --tools none",
+        ] {
+            assert!(parse_words(&format!("write {words}")).is_err(), "{words}");
+        }
     }
 
     /// `rhizo run --image` (design D1 of `add-images`).

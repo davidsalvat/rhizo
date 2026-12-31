@@ -7,6 +7,9 @@ export type Task = {
   state: "working" | "idle" | "unstarted" | "suspended" | "ended";
   /** Why its agent did not start, while none has. */
   why?: string;
+  /** Whether what it works on can be stopped, or why not. */
+  stop?: boolean;
+  no_stop?: string;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -19,6 +22,8 @@ export type Task = {
   made?: boolean;
   /** Its agent only proposes cells. */
   designer?: boolean;
+  /** Others are writing the program of one it proposed. */
+  writing?: boolean;
   /** The group it proposes them for. */
   group?: string | null;
   /** Its model, if it began here. */
@@ -73,7 +78,12 @@ export type Sheet = {
   network: string;
   files: { from: string; at: string }[];
   skills: string[];
+  /** Of an agent to talk to, which has no program of its own. */
+  model?: Reached;
 };
+
+/** A model, and the address of its server. */
+export type Reached = { name: string; server: string };
 
 /** What of a sheet the rules of its group do not allow. */
 export type Beyond = { what: string; asks: string; allowed: string };
@@ -92,6 +102,9 @@ export type Choices = {
   images: string[];
   skills: { name: string; description: string; asks: string }[];
   groups: string[];
+  models: Reached[];
+  /** Those kept to be made again. */
+  kept: Sheet[];
 };
 
 /** What a group's cells may have without asking, as its form has it. */
@@ -107,6 +120,8 @@ export type Rules = {
   programs: string[];
   images: string[];
   skills: string[];
+  /** Each a name and its server's address, with a space between. */
+  models: string[];
 };
 
 export type Widening = { code: string; rows: [string, string, string][] };
@@ -125,12 +140,16 @@ export type Said = {
     | "waiting"
     | "you"
     | "unsent"
+    | "stopped"
     | "thought"
     | "text"
     | "tool"
     | "args"
     | "result"
     | "sheet"
+    | "writing"
+    | "checks"
+    | "program"
     | "model"
     | "turn"
     | "end";
@@ -276,6 +295,15 @@ export class Server {
     return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
   }
 
+  /** Keeps `sheet`, of which one saw the card with `code`. */
+  async keep(sheet: Sheet, group: string, code: string): Promise<void> {
+    await this.do({ do: "keep", sheet, group, code });
+  }
+
+  async forget(name: string): Promise<void> {
+    await this.do({ do: "forget", name });
+  }
+
   async groups(): Promise<Group[]> {
     return (await this.do<{ groups: Group[] }>({ do: "groups" })).groups;
   }
@@ -304,6 +332,12 @@ export class Server {
   /** Tries again to start the agent of a task. */
   async startAgain(task: number): Promise<void> {
     await this.do({ do: "start", task });
+  }
+
+  /** Stops the answer of a task, which goes on from before its message: that
+   * message. */
+  async stop(task: number): Promise<string> {
+    return (await this.do<{ text: string }>({ do: "stop", task })).text;
   }
 
   /** Ends the agent of a task, and forgets all that was said in it. */

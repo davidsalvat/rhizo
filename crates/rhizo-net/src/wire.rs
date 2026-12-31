@@ -131,6 +131,10 @@ pub(crate) struct Wire {
     started: bool,
     /// When the first of the connections still opening is given up.
     opens_by: Option<Instant>,
+    /// The address and port whose frames are counted, and those the last
+    /// poll took or sent: that peer's, and all.
+    counted: Option<([u8; 4], u16)>,
+    frames: [u32; 2],
 }
 
 /// Keeps `port` from new connections, in place of the oldest kept.
@@ -184,6 +188,40 @@ pub(crate) struct Phy<'a> {
     /// The resets `smoltcp` answers received segments with, noted while a
     /// connection is opening.
     resets: Option<Vec<Reset>>,
+    counts: Counts,
+}
+
+/// Frames counted while a peer's are ([`Net::count_frames`]): that peer's,
+/// and all.
+#[derive(Default)]
+pub(crate) struct Counts {
+    of: Option<([u8; 4], u16)>,
+    frames: [u32; 2],
+}
+
+impl Counts {
+    /// Counts `frame`, whose peer is at `peer` in an IPv4 header (its source
+    /// if it was received) and at `port` in the ports after it.
+    fn see(&mut self, frame: &[u8], peer: usize, port: usize) {
+        if self.of.is_none() {
+            return;
+        }
+        let ours = tcp_end(frame, peer, port) == self.of;
+        self.frames = [self.frames[0] + u32::from(ours), self.frames[1] + 1];
+    }
+}
+
+/// The address at `ip` in the IPv4 header of `frame`, and the port at `port`
+/// in its TCP header.
+fn tcp_end(frame: &[u8], ip: usize, port: usize) -> Option<([u8; 4], u16)> {
+    let packet = frame.get(14..)?;
+    if *packet.get(9)? != 6 {
+        return None;
+    }
+    let port = usize::from(packet[0] & 15) * 4 + port;
+    let addr = packet.get(ip..ip + 4)?.try_into().ok()?;
+    let port = packet.get(port..port + 2)?.try_into().ok()?;
+    Some((addr, u16::from_be_bytes(port)))
 }
 
 /// A TCP reset we sent: from our port, to an address and port.
@@ -196,6 +234,7 @@ impl<'a> Phy<'a> {
             frame: Vec::new(),
             left: POLL_FRAMES,
             resets: None,
+            counts: Counts::default(),
         }
     }
 }
@@ -210,7 +249,11 @@ impl Drop for Phy<'_> {
 
 pub(crate) struct Rx<'a>(&'a [u8]);
 /// With where to note a reset, if the frame answers one received.
-pub(crate) struct Tx<'a>(&'a mut dyn NetLink, Option<&'a mut Vec<Reset>>);
+pub(crate) struct Tx<'a>(
+    &'a mut dyn NetLink,
+    Option<&'a mut Vec<Reset>>,
+    &'a mut Counts,
+);
 
 impl RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -238,6 +281,7 @@ impl TxToken for Tx<'_> {
         let mut frame = vec![0u8; len];
         let r = f(&mut frame);
         self.0.send(&frame);
+        self.2.see(&frame, 16, 2);
         if let Some(resets) = self.1 {
             resets.extend(reset_in(&frame));
         }
@@ -265,12 +309,13 @@ impl Device for Phy<'_> {
         if !self.link.recv(&mut |f| frame.extend_from_slice(f)) {
             return None;
         }
-        let answer = Tx(&mut *self.link, self.resets.as_mut());
+        self.counts.see(&self.frame, 12, 0);
+        let answer = Tx(&mut *self.link, self.resets.as_mut(), &mut self.counts);
         Some((Rx(&self.frame), answer))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(&mut *self.link, None))
+        Some(Tx(&mut *self.link, None, &mut self.counts))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -485,6 +530,8 @@ impl Net {
             timeout: TIMEOUT,
             started: false,
             opens_by: None,
+            counted: None,
+            frames: [0; 2],
         };
         match config {
             WireConfig::Dhcp => wire.dhcp = Some(wire.sockets.add(dhcpv4::Socket::new())),
@@ -604,6 +651,20 @@ impl Net {
         }
     }
 
+    /// Counts the frames to and from TCP port `at` from now on: in
+    /// [`frames`](Self::frames), those of each poll.
+    pub fn count_frames(&mut self, at: ([u8; 4], u16)) {
+        if let Some(wire) = self.wire.as_mut() {
+            wire.counted = Some(at);
+        }
+    }
+
+    /// The frames the last poll took from the card and gave it: those of the
+    /// peer [`count_frames`](Self::count_frames) names, and all.
+    pub fn frames(&self) -> [u32; 2] {
+        self.wire.as_ref().map_or([0; 2], |w| w.frames)
+    }
+
     /// Moves frames between the card and `smoltcp` (at most
     /// [`POLL_FRAMES`] received), runs its timers and counts what changed.
     /// Returns when it wants to run again (nanoseconds from now; 0 when it
@@ -619,9 +680,11 @@ impl Net {
         let wire = self.wire.as_mut()?;
         let mut phy = Phy::new(link);
         phy.resets = wire.opens_by.map(|_| Vec::new());
+        phy.counts.of = wire.counted;
         let changed = wire.iface.poll(now, &mut phy, &mut wire.sockets);
         let more = phy.left == 0;
         let resets = phy.resets.take();
+        wire.frames = phy.counts.frames;
         drop(phy);
         if changed == PollResult::SocketStateChanged {
             self.changes += 1;
