@@ -20,8 +20,8 @@ the user's words SHALL be shown without it. Another level SHALL be refused.
 - **THEN** the model is asked for the outcome alone, and what it read before stays the same
 
 ### Requirement: Folded detail
-At the quick level the page SHALL fold what follows the first paragraph of an
-answer that has ended, saying how much it is. An answer without a short first
+At the quick level the page SHALL keep folded what follows the first paragraph
+of an answer, saying how much it is, and SHALL NOT fold by itself what was shown. An answer without a short first
 paragraph SHALL be shown whole.
 
 #### Scenario: A model that ignores the form
@@ -44,3 +44,26 @@ alone, and SHALL mark the answer before it, whose text stays.
 #### Scenario: A wrong figure
 - **WHEN** an answer begins with the mark of a correction
 - **THEN** the page shows both figures over it, and the answer before it says that it was corrected and links to it
+
+### Requirement: What to explain
+At the quick level the page SHALL offer below an answer up to three things to
+explain, written by the model with that answer. An explanation SHALL be made in
+a copy of the task's cell, SHALL be shown apart from the thread, and SHALL be
+given to the task's agent only if the user pins it.
+
+#### Scenario: How it got there
+- **WHEN** the user presses an option and then writes another message
+- **THEN** the explanation is shown under its answer, and the task's agent is not told of it
+
+#### Scenario: Pinned
+- **WHEN** the user pins the explanation before writing
+- **THEN** it goes with that message, marked as something the user read
+
+### Requirement: What to say next
+The page SHALL show in an empty message box the reply that the model suggests.
+Tab SHALL write it there and SHALL NOT send it. The page SHALL NOT suggest a
+reply in a task where a card waits for an answer.
+
+#### Scenario: Two presses
+- **WHEN** a suggestion is shown and the user presses Tab, then Enter
+- **THEN** the first writes it and the second sends it
