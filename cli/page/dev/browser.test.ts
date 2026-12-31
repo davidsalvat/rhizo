@@ -505,6 +505,80 @@ test("an answer is stopped, and its message is in the box again", async () => {
   expect(await stop.count()).toBe(0);
 });
 
+test("what snippets kept is said to be gone only where it is", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const task = { state: "idle", busy_ms: null, answer: 0, cut: false, bare: false } as const;
+  for (const [id, keeps] of [[90, true] as const, [91, undefined] as const]) {
+    const name = `Task ${id}`;
+    pretend.tell({ task: { ...task, id, name, keeps } });
+    pretend.tell({ said: { task: id, n: 5000 + id, kind: "stopped", text: "" } });
+    await row(page, name).click();
+    const stopped = log(page).getByText("Stopped. The conversation and its files are");
+    await stopped.waitFor();
+    await page.getByRole("button", { name: "Try several ideas" }).click();
+    await page.getByText("Each idea is tried in a copy").waitFor();
+    expect(await page.getByText("What snippets kept").count()).toBe(keeps ? 0 : 2);
+  }
+});
+
+test("several ideas are tried, one is used and another comes back", async () => {
+  await using site = await open("conversation");
+  const { page, pretend } = site;
+  pretend.slow = 20;
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const idea = (n: number) => page.getByRole("textbox", { name: `Idea ${n}` });
+  const names = () => page.getByRole("navigation").getByRole("listitem").allTextContents();
+  await button("New task").click();
+  await send(page, "Name the ship");
+  await log(page).getByText("Worked").waitFor();
+  const before = await names();
+
+  // By keyboard, from what one was writing.
+  await box(page).fill("Something short");
+  await box(page).press("Tab");
+  await page.keyboard.press("Enter");
+  await idea(2).waitFor();
+  expect(await idea(1).inputValue()).toBe("Something short");
+  expect(await button("Try them").isDisabled()).toBe(true);
+  await page.keyboard.type("Something old");
+  pretend.full = true;
+  await button("Try them").click();
+  await page.getByText("Not tried: the VM has no memory.").waitFor();
+  expect(await idea(2).inputValue()).toBe("Something old");
+  pretend.full = false;
+  await button("Try them").click();
+
+  // The first is shown, with what was said before and its own idea alone.
+  await page.getByRole("heading", { name: "Something short" }).waitFor();
+  await log(page).getByText("Name the ship").waitFor();
+  await log(page).getByText("Something short").waitFor();
+  expect(await log(page).getByText("Something old").count()).toBe(0);
+  const with2 = await names();
+  expect(with2.length).toBe(before.length + 2);
+  const at = with2.findIndex((n) => n.startsWith("Name the ship"));
+  expect(with2[at + 1]).toStartWith("Something short, an idea");
+  expect(with2[at + 2]).toStartWith("Something old, an idea");
+  // An idea is no place to try ideas from.
+  await log(page).getByText("Worked").nth(1).waitFor();
+  expect(await button("Try several ideas").count()).toBe(0);
+
+  await row(page, "Something old").click();
+  await button("Use this one").click();
+  await page.getByRole("heading", { name: "Name the ship" }).waitFor();
+  await log(page).getByText("Something old").waitFor();
+  expect((await names()).length).toBe(before.length);
+  await page.getByText("2 set aside").click();
+  await button("Something short").click();
+  expect(await box(page).count()).toBe(0);
+  await button("Bring back").click();
+  await box(page).waitFor();
+  expect((await names()).length).toBe(before.length + 1);
+  // Its copies have its model, and are named before it is changed.
+  await page.getByRole("button", { name: "Model:" }).click();
+  await page.getByText("changed for the copies too: “Name the ship").waitFor();
+});
+
 test("a task says when its agent has no tools", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;
