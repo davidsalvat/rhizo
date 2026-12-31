@@ -11,6 +11,8 @@ export type Task = {
   answer: number;
   /** The first of what was said is not kept any more. */
   cut: boolean;
+  /** Its agent is known to have no tools. */
+  bare: boolean;
 };
 
 /** Something said in a task. Numbers go up in the order things were said. */

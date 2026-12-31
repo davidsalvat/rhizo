@@ -195,7 +195,7 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     match chat {
         args::Chat::New { llm, model, agent } => {
             let t0 = Instant::now();
-            let current = session.start(llm, model, *agent, say)?;
+            let (current, _) = session.start(llm, model, *agent, say)?;
             let mut chat = Chat { session, current };
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
                 return Err(format!(

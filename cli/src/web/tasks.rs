@@ -77,6 +77,8 @@ struct Task {
     name: String,
     /// Its agent's cell, once there is one.
     cell: Option<u32>,
+    /// Its agent is known to have no tools.
+    bare: bool,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
@@ -111,6 +113,7 @@ impl Task {
             "busy_ms": busy.map(|b| b.as_millis() as u64),
             "answer": self.answer,
             "cut": self.cut,
+            "bare": self.bare,
         })
     }
 }
@@ -160,6 +163,7 @@ impl Tasks {
             id,
             name: shown_lines(name.as_bytes()),
             cell,
+            bare: false,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             ended: false,
@@ -175,9 +179,14 @@ impl Tasks {
         Ok(id)
     }
 
-    /// The agent of task `id` runs in `cell`.
-    pub fn started(&mut self, id: u32, cell: u32) {
-        self.at(id).cell = Some(cell);
+    /// The agent of task `id` runs in `cell`, and has no tools if `bare`.
+    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) {
+        let task = self.at(id);
+        task.cell = Some(cell);
+        task.bare = bare;
+        if bare {
+            self.tell(id, now);
+        }
     }
 
     /// Somebody writes `text` in task `id`: the message's number, and the
@@ -459,7 +468,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
         assert_eq!(tasks.say(id, "second", now).unwrap().1, None);
-        tasks.started(id, 7);
+        tasks.started(id, 7, false, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
@@ -655,14 +664,24 @@ mod tests {
             json!({"said": {"task": 1, "n": 1, "kind": "waiting", "text": "hello"}}),
             json!({"said": {"task": 1, "n": 2, "kind": "you", "text": "hello", "was": 1}}),
             json!({"task": {"id": 1, "name": "Cell 7", "state": "working", "busy_ms": 0,
-                "answer": 0, "cut": false}}),
+                "answer": 0, "cut": false, "bare": false}}),
             json!({"said": {"task": 1, "n": 3, "kind": "text", "text": "hi"}}),
             json!({"said": {"task": 1, "n": 4, "kind": "turn", "text": "",
                 "total_ns": 1_500_000_000_u64, "model_ns": 2_000_000, "agent_ns": 3_000_000}}),
             json!({"task": {"id": 1, "name": "Cell 7", "state": "idle", "busy_ms": null,
-                "answer": 4, "cut": false}}),
+                "answer": 4, "cut": false, "bare": false}}),
         ];
         assert_eq!(changes, expected);
+    }
+
+    #[test]
+    fn the_browsers_are_told_of_an_agent_without_tools() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.new_task("hello", now).unwrap();
+        let (whole, seen) = tasks.whole(now);
+        assert!(whole.contains("\"bare\":false"));
+        tasks.started(id, 7, true, now);
+        assert!(tasks.changes(seen).unwrap().contains("\"bare\":true"));
     }
 
     /// Writes down what the browsers get while something happens, with the
@@ -738,7 +757,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, _| t.started(1, 7));
+        r.does(0, |t, now| t.started(1, 7, false, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -789,7 +808,7 @@ mod tests {
         ];
         for (name, cell) in names.iter().zip(1..) {
             let id = tasks.new_task(name, now).unwrap();
-            tasks.started(id, cell);
+            tasks.started(id, cell, false, now);
             tasks.hear(id, output(cell, READY), now);
             if id != 1 {
                 tasks.hear(id, output(cell, &format!("Done: {name}.\n{TURN}")), now);
