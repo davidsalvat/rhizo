@@ -4,7 +4,7 @@
 use super::handles::{go, handles_in, output, until_printed};
 use super::smp::watched_progress;
 use super::*;
-use crate::cell::{PART_CELLS, REFUSED_TABLES, WALK_NS, now_ns};
+use crate::cell::{PART_CELLS, REFUSED_TABLES, WALK_NS, drag_work_for, now_ns};
 use crate::memory;
 use crate::prof::{self, Count};
 use core::sync::atomic::Ordering;
@@ -44,6 +44,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_below_an_ended_one_run_until_they_are_counted),
     ktest_case!(an_end_that_promotes_a_cell_goes_by_parts),
     ktest_case!(cpu_time_of_what_ends_with_a_cell_is_its_parents),
+    ktest_case!(an_end_is_paid_by_the_parent, 30),
     ktest_case!(a_kill_beside_a_stream_of_small_ends),
 ];
 
@@ -1818,4 +1819,87 @@ fn a_kill_beside_a_stream_of_small_ends() {
     WALK_NS.store(ns, Ordering::Relaxed);
     assert_eq!(beside, alone);
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Ends count as the parent's CPU time": what it takes
+/// to free a cell, on the CPU it ran on or for a kill, and to apply its end to
+/// the tree, at once or by parts, is its parent's; a root's end is nobody's.
+fn an_end_is_paid_by_the_parent() {
+    const TOOK: u64 = 200 * MS;
+    let mut host = looking_host();
+    let capped = super::answers::keep_weights(&mut host);
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = |mib: u64| Quota {
+        memory: mib << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota(48), 128));
+    let used = |h: &mut Host, id: u32| h.count_cpu(id).map_or(0, |c| c.ns);
+    run_until(&mut host, "both sleep", |h| {
+        h.asleep(parent) && h.asleep(capped)
+    });
+    let _ = [parent, capped].map(|id| used(&mut host, id)); // counted from here on
+
+    // It goes past its CPU time, and the CPU that ran it frees it.
+    let spins = spawn(&mut host, "spin", &[]);
+    let short = Limits {
+        cpu_ns: 20 * MS,
+        ..limits(1, 0)
+    };
+    place_to_end(&mut host, spins, parent, short);
+    drag_work_for(spins, TOOK);
+    run_until(&mut host, "it ends", |h| h.finished(spins).is_some());
+    let ending = host.finished(spins).map(|f| f.ending);
+    assert_eq!(ending, Some(Ending::OutOfCpu));
+    let mut paid = used(&mut host, parent);
+    assert!(paid >= TOOK, "freed where it ran: {paid} ns");
+
+    // Killed: what it took to free, then what its end took in the tree.
+    for dragged in [None, Some(parent)] {
+        let id = spawn(&mut host, "idle", &[]);
+        place(&mut host, id, parent, 1);
+        drag_work_for(dragged.unwrap_or(id), TOOK);
+        assert!(host.kill(id));
+        let now = used(&mut host, parent);
+        let took = now - paid;
+        assert!(took >= TOOK, "the tree's: {}, {took} ns", dragged.is_some());
+        paid = now;
+    }
+
+    // By parts: each of them, whoever's children end.
+    host.end_by_parts();
+    let top = spawn(&mut host, "idle", &[]);
+    place_to_end(&mut host, top, parent, limits(40, 64));
+    let cells = place_many(&mut host, top);
+    drag_work_for(parent, TOOK);
+    assert!(host.kill(top));
+    // A part ran if the next is due at another time, and the last one did.
+    let (mut parts, mut due) = (1, 0);
+    while let Some(next) = host.go_on_walks() {
+        parts += u64::from(next != due);
+        due = next;
+    }
+    assert!(parts > 1 && left(&host, &cells) == 0, "{parts} parts");
+    let now = used(&mut host, parent);
+    // Beside the end of the top.
+    assert!(
+        now - paid >= (parts + 1) * TOOK,
+        "{parts} parts, {} ns",
+        now - paid
+    );
+
+    let before = used(&mut host, capped);
+    assert!(host.kill(parent));
+    drag_work_for(0, 0);
+    assert!(used(&mut host, capped) - before < TOOK, "a root's end");
+    assert!(host.kill(capped));
+}
+
+/// Enters root `id` below `parent` with `limits`, to end with it.
+fn place_to_end(host: &mut Host, id: u32, parent: u32, limits: Limits) {
+    let spec = Spec {
+        limits,
+        ..Spec::default()
+    };
+    host.adopt(id, parent, spec, Actor::Host).expect("placed");
 }
