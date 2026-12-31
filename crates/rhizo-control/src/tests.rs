@@ -698,7 +698,7 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-18 code (`354c2e9`) wrote: a placed and watched
+/// Frames the version-19 code (`5c2c936`) wrote: a placed and watched
 /// `run` with an accelerator handle, a `fork`, a subtree `kill`, a placed
 /// `load` with a cell and an accelerator binding, a `reparent` with a CPU
 /// set, an `answer` naming what was shown, the host's grant of an
@@ -706,57 +706,60 @@ fn unhex(s: &str) -> Vec<u8> {
 /// reply, a `list` reply with a place in the tree, a `list` from a number
 /// on, a part of a listing, an `unwatch`, a signal from the host, an
 /// accelerator with its key, the adds waiting for the operator, a `policy`
-/// that opens the deny floor and a scoped `kill`.
-const V18_RUN: &str = "015a120107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V18_POLICY: &str = "015a1211160000001500000003000000010100000080c0a8010520901f901f0100";
-const V18_SCOPED: &str = "015a1213170000000f000000090000000106050000000400000000";
-const V18_FORK: &str = "015a1205080000000a00000003000000020000000000";
-const V18_KILL_TREE: &str = "015a120609000000050000000400000001";
-const V18_LOAD: &str = "015a120f0a000000a90000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c73020000000100010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V18_REPARENT: &str = "015a12100c0000001000000005000000000000000c00000000000000";
-const V18_ANSWER: &str = "015a121b0d00000085000000020000000107000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
-const V18_GRANT: &str = "015a12170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
-const V18_SAVE: &str = "015a120e0f00000012000000050000000202000a89130900000000000000";
-const V18_SAVED: &str = "015a12810f000000110000000700000000000000030000100000000000";
-const V18_SAVE_DIFF: &str =
-    "015a120e100000001c000000050000000202000a8913090000000000000000030300000000000000";
-const V18_SAVED_DIFF: &str =
-    "015a128110000000190000000700000000000000030000100000000000edfe000000000000";
-const V18_LIST: &str = "015a12810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
+/// that opens the deny floor, a scoped `kill`, an image that stays loaded and
+/// a `run` of one with budgets.
+const V19_RUN: &str = "015a130107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V19_POLICY: &str = "015a1311160000001500000003000000010100000080c0a8010520901f901f0100";
+const V19_SCOPED: &str = "015a1313170000000f000000090000000106050000000400000000";
+const V19_FORK: &str = "015a1305080000000a00000003000000020000000000";
+const V19_KILL_TREE: &str = "015a130609000000050000000400000001";
+const V19_LOAD: &str = "015a130f0a000000a90000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c73020000000100010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V19_REPARENT: &str = "015a13100c0000001000000005000000000000000c00000000000000";
+const V19_ANSWER: &str = "015a131b0d00000085000000020000000107000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
+const V19_GRANT: &str = "015a13170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
+const V19_SAVE: &str = "015a130e0f00000012000000050000000202000a89130900000000000000";
+const V19_SAVED: &str = "015a13810f000000110000000700000000000000030000100000000000";
+const V19_SAVE_DIFF: &str =
+    "015a130e100000001c000000050000000202000a8913090000000000000000030300000000000000";
+const V19_SAVED_DIFF: &str =
+    "015a138110000000190000000700000000000000030000100000000000edfe000000000000";
+const V19_LIST: &str = "015a13810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-const V18_FROM: &str = "015a12221100000009000000030000000200000000";
-const V18_UNWATCH: &str = "015a1223120000001000000078563412020000000300000009000000";
-const V18_SIGNAL: &str = "015a1206130000000600000007000000000f";
-const V18_ACCEL: &str = "015a121c14000000640000000400000066616b65010000000303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000000000000000000abababababababababababababababababababababababababababababababab";
-const V18_APPROVALS: &str = "015a12811500000091000000090000000000000007010000000300000007000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
-const V18_PART: &str = "015a1281110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
+const V19_FROM: &str = "015a13221100000009000000030000000200000000";
+const V19_UNWATCH: &str = "015a1323120000001000000078563412020000000300000009000000";
+const V19_SIGNAL: &str = "015a1306130000000600000007000000000f";
+const V19_ACCEL: &str = "015a131c14000000640000000400000066616b65010000000303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000000000000000000abababababababababababababababababababababababababababababababab";
+const V19_APPROVALS: &str = "015a13811500000091000000090000000000000007010000000300000007000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
+const V19_PART: &str = "015a1381110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
 
-const V18_CONNECT: &str = "015a12241800000006000000030000005000";
-const V18_BYTES: &str = "015a1225180000000f000000090000000700000001020000006869";
-const V18_VOLUMES: &str = "015a122b1a00000000000000";
-const V18_VOLUME_CREATE: &str = "015a122c1b000000140000000400000064617461000200004000000000010000";
-const V18_VOLUME_CREATE_MOST: &str =
-    "015a122c1b00000018000000040000006461746100020000400000000001000000100000";
-const V18_VOLUME_GROW: &str = "015a122f220000001000000004000000646174610004000000000000";
-const V18_VOLUME_ROOM: &str = "015a12811a000000380000000900000000000000110100000004000000646174610002000040000000000100000103000000010010000000800000010500000002000000";
-const V18_VOLUME_REMOVE: &str = "015a122d1c000000080000000400000064617461";
-const V18_LOAD_VOLUME: &str = "015a120f1d0000005f00000009000000000000000000000000000000000000000000000000000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000010000000400000064617461040000006461746100";
-const V18_RUN_VOLUME: &str = "015a12011e000000850000000700000063707974686f6e0d00000063707974686f6e2d66696c657303000000100000002f7573722f62696e2f707974686f6e33020000002d63080000007072696e742831290100000006000000484f4d453d2f01000000070000002f6272616e63680100000031010002010000000400000064617461050000002f646174610100000000";
-const V18_GRANT_VOLUME: &str =
-    "015a12171f0000002000000003000000030400000064617461050000002f6461746100040400000064617461";
-const V18_VOLUMES_HELD: &str = "015a12811a0000002600000009000000000000000e0100000004000000646174610002000040000000000100000103000000";
-const V18_NEWER: &str =
-    "015a12811d0000001d00000009000000000000000f0100000001000000010000000400000064617461";
-const V18_VOLUME_GRANTS: &str = "015a128120000000290000000900000000000000060100000001000000020000000303000000000404000000646174610000000000";
-const V18_USAGE: &str = "015a122e21000000080000000500000000000000";
-const V18_USAGE_ROW: &str = "015a1281210000005800000009000000000000001001000000010000000102000000000000000300000000000000001000000000000000000010000000000105000000000000000300000000040000010000004000000001000000010600000000000000";
-const V18_BYTES_BACK: &str = "015a1286180000000b000000070000000002000000796f";
+const V19_CONNECT: &str = "015a13241800000006000000030000005000";
+const V19_BYTES: &str = "015a1325180000000f000000090000000700000001020000006869";
+const V19_VOLUMES: &str = "015a132b1a00000000000000";
+const V19_VOLUME_CREATE: &str = "015a132c1b000000140000000400000064617461000200004000000000010000";
+const V19_VOLUME_CREATE_MOST: &str =
+    "015a132c1b00000018000000040000006461746100020000400000000001000000100000";
+const V19_VOLUME_GROW: &str = "015a132f220000001000000004000000646174610004000000000000";
+const V19_VOLUME_ROOM: &str = "015a13811a000000380000000900000000000000110100000004000000646174610002000040000000000100000103000000010010000000800000010500000002000000";
+const V19_VOLUME_REMOVE: &str = "015a132d1c000000080000000400000064617461";
+const V19_LOAD_VOLUME: &str = "015a130f1d0000005f00000009000000000000000000000000000000000000000000000000000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000010000000400000064617461040000006461746100";
+const V19_RUN_VOLUME: &str = "015a13011e000000850000000700000063707974686f6e0d00000063707974686f6e2d66696c657303000000100000002f7573722f62696e2f707974686f6e33020000002d63080000007072696e742831290100000006000000484f4d453d2f01000000070000002f6272616e63680100000031010002010000000400000064617461050000002f646174610100000000";
+const V19_GRANT_VOLUME: &str =
+    "015a13171f0000002000000003000000030400000064617461050000002f6461746100040400000064617461";
+const V19_VOLUMES_HELD: &str = "015a13811a0000002600000009000000000000000e0100000004000000646174610002000040000000000100000103000000";
+const V19_NEWER: &str =
+    "015a13811d0000001d00000009000000000000000f0100000001000000010000000400000064617461";
+const V19_VOLUME_GRANTS: &str = "015a138120000000290000000900000000000000060100000001000000020000000303000000000404000000646174610000000000";
+const V19_USAGE: &str = "015a132e21000000080000000500000000000000";
+const V19_USAGE_ROW: &str = "015a1381210000005800000009000000000000001001000000010000000102000000000000000300000000000000001000000000000000000010000000000105000000000000000300000000040000010000004000000001000000010600000000000000";
+const V19_LOAD_IMAGE: &str = "015a1330220000003600000000100000000000000202000a881307000000000000000707070707070707070707070707070707070707070707070707070707070707";
+const V19_RUN_IMAGE: &str = "015a13012300000053000000000000000000000000000000000000000000000000000c070707070707070707070707070707070707070707070707070707070707070703020000040000000000100000000000001a71180200000000000000";
+const V19_BYTES_BACK: &str = "015a1386180000000b000000070000000002000000796f";
 
-/// The host speaks version 18 as the version-18 code did (design D20 of
+/// The host speaks version 19 as the version-19 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames. Version 19 writes them alike.
+/// that code's frames. Version 20 writes them alike.
 #[test]
-fn the_host_speaks_version_18() {
+fn the_host_speaks_version_19() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -776,10 +779,10 @@ fn the_host_speaks_version_18() {
         request: Box::new(Request::Kill(4)),
     };
     let requests = [
-        (V18_LOAD, 10, load),
-        (V18_SCOPED, 23, scoped),
+        (V19_LOAD, 10, load),
+        (V19_SCOPED, 23, scoped),
         (
-            V18_RUN,
+            V19_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -793,10 +796,10 @@ fn the_host_speaks_version_18() {
                 ..Run::default()
             }),
         ),
-        (V18_FORK, 8, Request::fork(3, 2)),
-        (V18_KILL_TREE, 9, Request::KillTree(4)),
+        (V19_FORK, 8, Request::fork(3, 2)),
+        (V19_KILL_TREE, 9, Request::KillTree(4)),
         (
-            V18_POLICY,
+            V19_POLICY,
             22,
             Request::Policy {
                 cell: 3,
@@ -812,7 +815,7 @@ fn the_host_speaks_version_18() {
             },
         ),
         (
-            V18_REPARENT,
+            V19_REPARENT,
             12,
             Request::Reparent {
                 cell: 5,
@@ -821,7 +824,7 @@ fn the_host_speaks_version_18() {
             },
         ),
         (
-            V18_ANSWER,
+            V19_ANSWER,
             13,
             Request::Answer {
                 id: 2,
@@ -829,12 +832,12 @@ fn the_host_speaks_version_18() {
                 shown: Some(Box::new(net_add())),
             },
         ),
-        (V18_ACCEL, 20, fake_accel()),
-        (V18_GRANT, 14, accel_handle()),
-        (V18_SAVE, 15, save(false, None)),
-        (V18_SAVE_DIFF, 16, save(true, Some(3))),
+        (V19_ACCEL, 20, fake_accel()),
+        (V19_GRANT, 14, accel_handle()),
+        (V19_SAVE, 15, save(false, None)),
+        (V19_SAVE_DIFF, 16, save(true, Some(3))),
         (
-            V18_FROM,
+            V19_FROM,
             17,
             Request::From {
                 from: 3,
@@ -842,7 +845,7 @@ fn the_host_speaks_version_18() {
             },
         ),
         (
-            V18_UNWATCH,
+            V19_UNWATCH,
             18,
             Request::Unwatch {
                 id: 0x1234_5678,
@@ -850,7 +853,7 @@ fn the_host_speaks_version_18() {
             },
         ),
         (
-            V18_SIGNAL,
+            V19_SIGNAL,
             19,
             Request::Signal {
                 cell: 7,
@@ -859,10 +862,20 @@ fn the_host_speaks_version_18() {
                 tree: false,
             },
         ),
-        (V18_USAGE, 33, Request::Usage { from: 5, cell: 0 }),
-        (V18_CONNECT, 24, Request::Connect { cell: 3, port: 80 }),
+        (V19_USAGE, 33, Request::Usage { from: 5, cell: 0 }),
+        (V19_LOAD_IMAGE, 34, load_image()),
         (
-            V18_BYTES,
+            V19_RUN_IMAGE,
+            35,
+            Request::Run(Run {
+                digest: Some([7; 32]),
+                budgets: BUDGETS,
+                ..Run::default()
+            }),
+        ),
+        (V19_CONNECT, 24, Request::Connect { cell: 3, port: 80 }),
+        (
+            V19_BYTES,
             24,
             Request::Bytes {
                 connection: 9,
@@ -880,7 +893,7 @@ fn the_host_speaks_version_18() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 19: the same frame.
+        // Version 20: the same frame.
         let mut same = unhex(hex);
         same[2] = VERSION;
         assert_eq!(request.encode(*id), same, "{request:?}");
@@ -905,17 +918,17 @@ fn the_host_speaks_version_18() {
         ns: 9,
         body: Body::Usage(vec![usage_row()]),
     };
-    let found = host_frames(&unhex(V18_USAGE_ROW));
+    let found = host_frames(&unhex(V19_USAGE_ROW));
     assert_eq!(Message::decode(&found[0]).as_ref(), Ok(&usage));
-    assert_eq!(usage.encode_as(PREVIOUS, 33), unhex(V18_USAGE_ROW));
+    assert_eq!(usage.encode_as(PREVIOUS, 33), unhex(V19_USAGE_ROW));
     let back = Message::Bytes(Piece {
         taken: 7,
         end: End::Open,
         data: b"yo".to_vec(),
     });
-    let found = host_frames(&unhex(V18_BYTES_BACK));
+    let found = host_frames(&unhex(V19_BYTES_BACK));
     assert_eq!(Message::decode(&found[0]), Ok(back.clone()));
-    assert_eq!(back.encode_as(PREVIOUS, 24), unhex(V18_BYTES_BACK));
+    assert_eq!(back.encode_as(PREVIOUS, 24), unhex(V19_BYTES_BACK));
     let ended = Message::Ended {
         cell: 4,
         state: State::Killed,
@@ -933,19 +946,19 @@ fn the_host_speaks_version_18() {
         },
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V18_SAVED_DIFF))[0]),
+        Message::decode(&host_frames(&unhex(V19_SAVED_DIFF))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V18_SAVED_DIFF));
+    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V19_SAVED_DIFF));
     let saved = Message::Done {
         ns: 7,
         body: Body::Bytes(1 << 20),
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V18_SAVED))[0]),
+        Message::decode(&host_frames(&unhex(V19_SAVED))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V18_SAVED));
+    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V19_SAVED));
     let list = Message::Done {
         ns: 1500,
         body: Body::List(vec![
@@ -971,9 +984,9 @@ fn the_host_speaks_version_18() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V18_LIST));
+    let found = host_frames(&unhex(V19_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V18_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V19_LIST));
     let part = Message::Done {
         ns: 9,
         body: Body::Part {
@@ -988,16 +1001,16 @@ fn the_host_speaks_version_18() {
             }])),
         },
     };
-    let found = host_frames(&unhex(V18_PART));
+    let found = host_frames(&unhex(V19_PART));
     assert_eq!(Message::decode(&found[0]), Ok(part.clone()));
-    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V18_PART));
+    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V19_PART));
     let waiting = Message::Done {
         ns: 9,
         body: Body::Approvals(vec![(3, net_add())]),
     };
-    let found = host_frames(&unhex(V18_APPROVALS));
+    let found = host_frames(&unhex(V19_APPROVALS));
     assert_eq!(Message::decode(&found[0]), Ok(waiting.clone()));
-    assert_eq!(waiting.encode_as(PREVIOUS, 21), unhex(V18_APPROVALS));
+    assert_eq!(waiting.encode_as(PREVIOUS, 21), unhex(V19_APPROVALS));
 }
 
 /// Design D6 of `floor-openings-per-cell`: a rule that opens the deny
@@ -1165,7 +1178,7 @@ const V7_REPARENT: &str = "015a07100c0000001000000005000000000000000c00000000000
 const V7_ANSWER: &str = "015a071b0d000000050000000200000001";
 
 /// Version 7 is refused as a whole (design D20 of `add-cell-hierarchy`:
-/// the host speaks 17 and 18): nothing is written in it, and none of its
+/// the host speaks 19 and 20): nothing is written in it, and none of its
 /// frames is read, the version-7 code's own nor one of any kind of a
 /// later version, request or reply.
 #[test]
@@ -1275,7 +1288,7 @@ fn bound_load(bind: Vec<Bind>) -> Request {
     }
 }
 
-/// A request of each kind that names a volume, as version 18 wrote it.
+/// A request of each kind that names a volume, as version 19 wrote it.
 fn volume_requests() -> [(&'static str, u32, Request); 8] {
     let mut load = bound_load(Vec::new());
     if let Request::Load { bind_volume, .. } = &mut load {
@@ -1306,14 +1319,14 @@ fn volume_requests() -> [(&'static str, u32, Request); 8] {
     };
     let remove = Request::VolumeRemove(b"data".to_vec());
     [
-        (V18_VOLUMES, 26, Request::Volumes),
-        (V18_VOLUME_CREATE, 27, create(None)),
-        (V18_VOLUME_CREATE_MOST, 27, create(Some(4096))),
-        (V18_VOLUME_GROW, 34, grow),
-        (V18_VOLUME_REMOVE, 28, remove),
-        (V18_LOAD_VOLUME, 29, load),
-        (V18_RUN_VOLUME, 30, run),
-        (V18_GRANT_VOLUME, 31, grant),
+        (V19_VOLUMES, 26, Request::Volumes),
+        (V19_VOLUME_CREATE, 27, create(None)),
+        (V19_VOLUME_CREATE_MOST, 27, create(Some(4096))),
+        (V19_VOLUME_GROW, 34, grow),
+        (V19_VOLUME_REMOVE, 28, remove),
+        (V19_LOAD_VOLUME, 29, load),
+        (V19_RUN_VOLUME, 30, run),
+        (V19_GRANT_VOLUME, 31, grant),
     ]
 }
 
@@ -1342,7 +1355,7 @@ fn with_room() -> VolumeInfo {
     }
 }
 
-/// A reply of each kind that names one, as version 18 wrote it.
+/// A reply of each kind that names one, as version 19 wrote it.
 fn volume_replies() -> [(&'static str, u32, Message); 4] {
     let held = GrantInfo {
         id: 1,
@@ -1359,10 +1372,10 @@ fn volume_replies() -> [(&'static str, u32, Message); 4] {
     };
     let done = |body| Message::Done { ns: 9, body };
     [
-        (V18_VOLUMES_HELD, 26, done(Body::Volumes(vec![volume()]))),
-        (V18_VOLUME_ROOM, 26, done(Body::Volumes(vec![with_room()]))),
-        (V18_NEWER, 29, done(newer)),
-        (V18_VOLUME_GRANTS, 32, done(Body::Grants(vec![held]))),
+        (V19_VOLUMES_HELD, 26, done(Body::Volumes(vec![volume()]))),
+        (V19_VOLUME_ROOM, 26, done(Body::Volumes(vec![with_room()]))),
+        (V19_NEWER, 29, done(newer)),
+        (V19_VOLUME_GRANTS, 32, done(Body::Grants(vec![held]))),
     ]
 }
 
@@ -1437,20 +1450,8 @@ const BUDGETS: Budgets = Budgets {
     deadline: Some(Some((9_000_000_000, OnDeadline::Kill))),
 };
 
-/// Images that stay loaded and budgets in `run` are version 19's (design D7
-/// of `add-images` and of `add-budgets-v2`): the version before cannot ask
-/// for them, whole or wrapped by a scope, nor read them. Cut short, or with
-/// files from elsewhere too, that is refused.
-#[test]
-fn a_run_of_an_image_needs_version_19() {
-    let run = |digest, budgets| {
-        Request::Run(Run {
-            digest,
-            budgets,
-            ..Run::default()
-        })
-    };
-    let load = Request::LoadImage {
+fn load_image() -> Request {
+    Request::LoadImage {
         size: 4096,
         host: Host {
             ip: [10, 0, 2, 2],
@@ -1458,16 +1459,29 @@ fn a_run_of_an_image_needs_version_19() {
             token: 7,
         },
         digest: [7; 32],
+    }
+}
+
+/// The files of a cell are version 20's (design D8 of `add-web-chat`): the
+/// version before cannot ask for them, whole or wrapped by a scope, nor read
+/// them. Cut short, that is refused.
+#[test]
+fn reading_files_needs_version_20() {
+    let files = Request::Files {
+        cell: 3,
+        path: b"/work".to_vec(),
+        after: b"a".to_vec(),
     };
-    for (request, refused) in [
-        (load, Error::UnknownKind),
-        (run(Some([7; 32]), Budgets::NONE), Error::Malformed),
-        (run(None, BUDGETS), Error::Malformed),
-        (run(Some([7; 32]), BUDGETS), Error::Malformed),
-    ] {
+    let read = Request::ReadFile {
+        cell: 3,
+        path: b"/work/a".to_vec(),
+        at: 1 << 40,
+        len: 9,
+    };
+    for request in [files, read] {
         let scoped = Request::Scoped {
             root: 9,
-            save: false,
+            save: true,
             request: Box::new(request.clone()),
         };
         for request in [request, scoped] {
@@ -1477,12 +1491,39 @@ fn a_run_of_an_image_needs_version_19() {
             assert_eq!(request.encode_as(PREVIOUS, 1), Err(Error::Version));
             old[2] = PREVIOUS;
             let read = Request::decode(&host_frames(&old)[0]);
-            assert_eq!(read, Err(refused));
+            assert_eq!(read, Err(Error::UnknownKind));
             let mut cut = good;
             cut.payload.pop();
             assert_eq!(Request::decode(&cut), Err(Error::Malformed));
         }
     }
+}
+
+/// Names of a directory and bytes of a file, cut short or with a kind or a
+/// flag that is none, are refused.
+#[test]
+fn malformed_files_are_refused() {
+    let rows = vec![FileInfo {
+        name: b"a".to_vec(),
+        kind: FileKind::Dir,
+    }];
+    let good = |body| frames(&Message::Done { ns: 1, body }.encode(1))[0].clone();
+    // After the time and the tag; after the count and the name.
+    malformed(&good(Body::Files { rows, more: true }), &[9]);
+    let rows = vec![FileInfo {
+        name: b"a".to_vec(),
+        kind: FileKind::Mount,
+    }];
+    let mut bad = good(Body::Files { rows, more: false });
+    *bad.payload.last_mut().unwrap() = 5;
+    assert_eq!(Message::decode(&bad), Err(Error::Malformed));
+    let data = b"hi".to_vec();
+    malformed(&good(Body::File { size: 7, data }), &[]);
+}
+
+/// A run of an image that also takes files from elsewhere is refused.
+#[test]
+fn a_run_of_an_image_has_its_files_only() {
     let both = Request::Run(Run {
         digest: Some([7; 32]),
         files_from: b"cpython-files".to_vec(),
@@ -1769,7 +1810,7 @@ fn pieces_of_a_published_connection_are_checked() {
     assert_eq!(Request::decode(&long), refused);
 }
 
-/// Frames of other versions than 17 and 18 are read only as far as naming
+/// Frames of other versions than 19 and 20 are read only as far as naming
 /// the kernel goes: version 7 is no longer spoken (spec `control-plane`,
 /// protocol versions on both sides).
 #[test]
@@ -2669,9 +2710,9 @@ fn request_v18() -> impl Strategy<Value = Request> {
     ]
 }
 
-/// Requests of the current version: images that stay loaded among them, and
-/// runs of one, with budgets or without.
-fn request() -> impl Strategy<Value = Request> {
+/// Requests of version 19: images that stay loaded among them, and runs of
+/// one, with budgets or without.
+fn request_v19() -> impl Strategy<Value = Request> {
     let load =
         any::<(u64, [u8; 4], u16, u64, [u8; 32])>().prop_map(|(size, ip, port, token, digest)| {
             Request::LoadImage {
@@ -2692,6 +2733,42 @@ fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
         8 => request_v18().boxed(),
         2 => maybe_scoped(prop_oneof![load, run].boxed()),
+    ]
+}
+
+/// Requests of the current version: the files of a cell among them.
+fn request() -> impl Strategy<Value = Request> {
+    let files = (any::<u32>(), bytes(), bytes());
+    let files = files.prop_map(|(cell, path, after)| Request::Files { cell, path, after });
+    let read = (any::<u32>(), bytes(), any::<(u64, u32)>());
+    let read = read.prop_map(|(cell, path, (at, len))| Request::ReadFile {
+        cell,
+        path,
+        at,
+        len,
+    });
+    prop_oneof![
+        8 => request_v19().boxed(),
+        2 => maybe_scoped(prop_oneof![files, read].boxed()),
+    ]
+}
+
+/// Names of a directory of a cell, or bytes of a file (version 20).
+fn file_bodies() -> impl Strategy<Value = Body> {
+    let kind = prop_oneof![
+        any::<u64>().prop_map(FileKind::File),
+        prop::sample::select(vec![
+            FileKind::Dir,
+            FileKind::Link,
+            FileKind::Other,
+            FileKind::Mount
+        ]),
+    ];
+    let row = (bytes(), kind).prop_map(|(name, kind)| FileInfo { name, kind });
+    let rows = proptest::collection::vec(row, 0..4);
+    prop_oneof![
+        (rows, any::<bool>()).prop_map(|(rows, more)| Body::Files { rows, more }),
+        (any::<u64>(), bytes()).prop_map(|(size, data)| Body::File { size, data }),
     ]
 }
 
@@ -3272,7 +3349,7 @@ proptest! {
     }
 
     #[test]
-    fn version_17_requests_round_trip(request in request_v17(), id in any::<u32>()) {
+    fn version_19_requests_round_trip(request in request_v19(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -3280,7 +3357,7 @@ proptest! {
     }
 
     #[test]
-    fn version_17_messages_round_trip(
+    fn version_19_messages_round_trip(
         message in prop_oneof![
             3 => message(),
             1 => piece().prop_map(Message::Bytes),
@@ -3326,6 +3403,7 @@ proptest! {
                     ns,
                     body: Body::Part { next, end, left_out, body: Box::new(body) },
                 }),
+            1 => (any::<u64>(), file_bodies()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), module_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
@@ -3544,7 +3622,7 @@ fn list_modules_keep_tag_4_without_them() {
     assert_eq!(Message::decode(&found[0]), Ok(delegated));
 }
 
-/// What version 6 added, written alike in versions 17 and 18 and read in
+/// What version 6 added, written alike in versions 19 and 20 and read in
 /// both: the host still speaks it (design D20 of `add-cell-hierarchy`).
 fn in_both_versions(request: &Request) {
     let mut old = request.encode(1);
