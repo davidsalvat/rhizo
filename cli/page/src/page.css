@@ -20,6 +20,8 @@
   --color-chart-4: light-dark(#f2a600, #d28e05);
   --color-chart-5: light-dark(#ee7fac, #e24d8b);
   --color-chart-6: light-dark(#008a17, #0aac23);
+  /* Only for who asks for it by its name. */
+  --color-chart-7: light-dark(#d1242f, #f04b4b);
   --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
 }
 

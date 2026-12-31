@@ -1853,6 +1853,7 @@ fn a_page_asks_for_more_than_a_terminal() {
             && last.contains("```figure")
             && last.contains("```mermaid")
             && last.contains("never boxes joined by arrows")
+            && last.contains("If they speak of a drawing of yours")
             && last.contains("[reply]")
     );
     assert!(last.contains(r#""It is 5.""#), "{last}");

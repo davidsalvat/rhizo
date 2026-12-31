@@ -1,7 +1,26 @@
-import { memo, type MouseEvent, useLayoutEffect, useRef, useState } from "react";
-import { axis, change, type Chart, chart, short, shown, spans, standing } from "./chart.ts";
+import { memo, type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  axes,
+  axis,
+  change,
+  type Chart,
+  chart,
+  colours,
+  indexed,
+  isIndexed,
+  isParted,
+  seen,
+  short,
+  shown,
+  spans,
+  standing,
+  times,
+  type Way,
+  wayOf,
+} from "./chart.ts";
 import { named, picture, save, table } from "./saved.ts";
 import { tieOf } from "./tied.ts";
+import { useVersions } from "./versions.tsx";
 
 /** Of each series by its place, never by its value: `page.css` has them. */
 const COLOURS = [
@@ -11,6 +30,7 @@ const COLOURS = [
   ["bg-chart-4", "fill-chart-4", "stroke-chart-4"],
   ["bg-chart-5", "fill-chart-5", "stroke-chart-5"],
   ["bg-chart-6", "fill-chart-6", "stroke-chart-6"],
+  ["bg-chart-7", "fill-chart-7", "stroke-chart-7"],
 ] as const;
 
 /** Height of a chart that does not grow with its rows. */
@@ -70,13 +90,29 @@ function Plot({
 }) {
   const [pointed, setPointed] = useState<number>();
   const names = of.x.map((x) => (typeof x === "number" ? shown(x) : x));
-  const ends = spans(of);
-  const values = ends.flatMap((s) => s.flatMap((v) => (v ? [v[1]] : [])));
+  const paint = colours(of);
+  const ends = of.index
+    ? of.series.map((s) =>
+        indexed(s.y).map((v): [number, number] | undefined => (v === null ? undefined : [0, v])),
+      )
+    : spans(of);
+  const valuesOf = (right: boolean) =>
+    ends.flatMap((s, i) =>
+      !!of.series[i]!.right === right ? s.flatMap((v) => (v ? [v[1]] : [])) : [],
+    );
+  const values = valuesOf(false);
   const bars = of.type === "bar";
-  const scale = axis(values, bars || !!of.stack, 3);
+  // The series that have a scale of their own, at the right.
+  const others = valuesOf(true);
+  const [scale, second] = others.length
+    ? axes(values, bars || !!of.stack, others, 3)
+    : [axis(values, bars || !!of.stack, 3)];
   const most = Math.max(Math.abs(scale.from), Math.abs(scale.to));
   const marks = scale.at.map((v) => short(v, most));
   const side = Math.max(...marks.map(wide)) + 10;
+  const seconds = second?.at.map((v) =>
+    short(v, Math.max(Math.abs(second.from), Math.abs(second.to))),
+  );
   const count = names.length;
   const all = of.series.length;
   /** How many bars there are beside each other, and which each series is. */
@@ -118,7 +154,7 @@ function Plot({
     ? { left: nameRoom, right: width - Math.max(tagRoom, 12), top: 4, bottom: 4 + row * count }
     : {
         left: plain ? 0 : side,
-        right: width - 8,
+        right: width - 8 - (seconds ? Math.max(...seconds.map(wide)) + 6 : 0),
         top: tags.length ? 20 : 8,
         bottom: HEIGHT - 24,
       };
@@ -131,18 +167,25 @@ function Plot({
       ? box.left + part(v) * (box.right - box.left)
       : box.bottom - part(v) * (box.bottom - box.top);
 
+  /** Where value `v` of series `s` is. */
+  const up = (v: number, s: number) =>
+    second && of.series[s]!.right
+      ? box.bottom - ((v - second.from) / (second.to - second.from)) * (box.bottom - box.top)
+      : along(v);
+
   // Lines are named where they end, if there they are apart.
   const lasts = ends.map((s) => {
     const last = s.at(-1);
     return last && along(of.stack ? (last[0] + last[1]) / 2 : last[1]);
   });
-  const named = namesAtEnds(of) && width > 480 && apart(lasts);
+  const named = namesAtEnds(of) && !second && width > 480 && apart(lasts);
   if (named) box.right -= Math.max(...of.series.map((s) => wide(cut(s.name, 120)))) + 4;
   useLayoutEffect(() => legend(!named), [legend, named]);
 
   /** Where each x is, across the chart. */
   const numbers = typeof of.x[0] === "number" ? (of.x as number[]) : undefined;
   const across = numbers && axis(numbers, false);
+  const time = of.type === "line" && !numbers ? times(names) : undefined;
   const inner = box.right - box.left - 12;
   const slot = down ? row : (box.right - box.left) / count;
   const at = (i: number) => {
@@ -150,6 +193,7 @@ function Plot({
     if (bars) return box.left + (i + 0.5) * slot;
     if (across)
       return box.left + 6 + ((numbers![i]! - across.from) / (across.to - across.from)) * inner;
+    if (time) return box.left + 6 + ((time[i]! - time[0]!) / (time.at(-1)! - time[0]!)) * inner;
     return box.left + 6 + (count === 1 ? inner / 2 : (i / (count - 1)) * inner);
   };
   const places = names.map((_, i) => at(i));
@@ -165,7 +209,13 @@ function Plot({
       const x = box.left + 6 + ((v - across.from) / (across.to - across.from)) * inner;
       below.push({ text, at: x });
     }
-  else if (!down) {
+  else if (time) {
+    // The last one has its name, and those before it that have room.
+    const room = Math.max(...names.map(wide)) + 12;
+    for (let i = count - 1; i >= 0; i--)
+      if (!below[0] || below[0].at - places[i]! >= room)
+        below.unshift({ text: names[i]!, at: places[i]! });
+  } else if (!down) {
     const room = Math.min(Math.max(...names.map(wide)), 90) + 12;
     const every = Math.max(1, Math.ceil((room * count) / inner));
     names.forEach((name, i) => {
@@ -236,6 +286,21 @@ function Plot({
             </text>
           </g>
         ))}
+        {second?.at.map((v, i) => (
+          <text
+            key={i}
+            className="fill-muted"
+            x={width}
+            y={up(
+              v,
+              of.series.findIndex((s) => s.right),
+            )}
+            dy="0.35em"
+            textAnchor="end"
+          >
+            {seconds![i]}
+          </text>
+        ))}
         {[...new Set([open, pointed])].map(
           (i) =>
             i !== undefined &&
@@ -292,8 +357,8 @@ function Plot({
           .map((series, s) => ({ series, s }))
           .sort((a, b) => Number(!!a.series.line) - Number(!!b.series.line))
           .map(({ series, s }) => {
-            const [, fill, stroke] = COLOURS[s]!;
-            const ys = ends[s]!.map((v) => v && along(v[1]));
+            const [, fill, stroke] = COLOURS[paint[s]!]!;
+            const ys = ends[s]!.map((v) => v && up(v[1], s));
             const from = ends[s]!.map((v) => along(v?.[0] ?? 0));
             const lined = of.type === "line" || !!series.line;
             if (bars && !lined)
@@ -428,8 +493,13 @@ function Plot({
             <p className="font-semibold">{names[pointed]}</p>
             {of.series.map((series, s) => (
               <p key={s} className="flex items-baseline gap-1.5">
-                {all > 1 && <span className={`size-2 shrink-0 rounded-full ${COLOURS[s]![0]}`} />}
-                <span className="tabular-nums">{value(series.y[pointed]!, of.unit)}</span>
+                {all > 1 && (
+                  <span className={`size-2 shrink-0 rounded-full ${COLOURS[paint[s]!]![0]}`} />
+                )}
+                <span className="tabular-nums">
+                  {of.index && ends[s]![pointed] && `${shown(ends[s]![pointed]![1])}: `}
+                  {value(series.y[pointed]!, series.unit ?? of.unit)}
+                </span>
                 <span className="text-muted">{series.name}</span>
               </p>
             ))}
@@ -590,6 +660,7 @@ const total = (of: Chart, at: number) => {
 /** What there is to know of place `at`, under the chart. */
 function Opened({ of, at, close }: { of: Chart; at: number; close: () => void }) {
   const x = of.x[at]!;
+  const paint = colours(of);
   return (
     <section
       aria-label="Detail"
@@ -605,9 +676,9 @@ function Opened({ of, at, close }: { of: Chart; at: number; close: () => void })
           return (
             <p key={s} className="flex flex-wrap items-baseline gap-x-1.5">
               {of.series.length > 1 && (
-                <span className={`size-2 shrink-0 rounded-full ${COLOURS[s]![0]}`} />
+                <span className={`size-2 shrink-0 rounded-full ${COLOURS[paint[s]!]![0]}`} />
               )}
-              <span className="tabular-nums">{value(series.y[at]!, of.unit)}</span>
+              <span className="tabular-nums">{value(series.y[at]!, series.unit ?? of.unit)}</span>
               <span className="text-muted">
                 {[series.name, ...more].filter(Boolean).join(" · ")}
               </span>
@@ -640,7 +711,7 @@ function Values({ of }: { of: Chart }) {
             {of.series.map((s, i) => (
               <th key={i} className={`${cell} font-semibold`}>
                 {s.name || "Value"}
-                {of.unit && ` (${of.unit})`}
+                {(s.unit ?? of.unit) && ` (${s.unit ?? of.unit})`}
               </th>
             ))}
           </tr>
@@ -688,13 +759,57 @@ export const Charted = memo(function Charted({
   text: string;
   otherwise: React.ReactNode;
 }) {
-  const of = chart(text);
-  return of ? <Whole of={of} /> : otherwise;
+  const of = useMemo(() => chart(text), [text]);
+  return of ? <Changed of={of} /> : otherwise;
 });
 
-function Whole({ of }: { of: Chart }) {
+/** A chart, and what it was before an answer changed it, a press away. */
+function Changed({ of }: { of: Chart }) {
+  const [at, versions] = useVersions(of);
+  const [back, setBack] = useState(0);
+  const last = versions.length - 1;
+  const seen = last - Math.min(back, last);
+  const button = "button disabled:invisible";
+  return (
+    <div ref={at}>
+      <Whole key={seen} of={versions[seen]!} />
+      {last > 0 && (
+        <div
+          role="group"
+          aria-label="Versions of the chart"
+          className="flex items-center gap-1 text-[13px] text-muted tabular-nums"
+        >
+          <button
+            className={button}
+            aria-label="Version before"
+            disabled={seen === 0}
+            onClick={() => setBack(last - seen + 1)}
+          >
+            ‹
+          </button>
+          <span role="status">
+            Version {seen + 1} of {last + 1}
+          </span>
+          <button
+            className={button}
+            aria-label="Version after"
+            disabled={seen === last}
+            onClick={() => setBack(last - seen - 1)}
+          >
+            ›
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Whole({ of: written }: { of: Chart }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
+  const [way, setWay] = useState(() => wayOf(written));
+  const of = seen(written, way);
+  const paint = colours(of);
   // A few values are read sooner than they are seen.
   const few = of.x.length * of.series.length < FEW;
   const [asTable, setAsTable] = useState(few);
@@ -703,7 +818,9 @@ function Whole({ of }: { of: Chart }) {
   // What the values are, unless the title says it.
   const [, valued = ""] = of.axes ?? [];
   const told = of.title.toLowerCase().includes(valued.toLowerCase());
-  const values = [told ? "" : valued, of.unit].filter(Boolean).join(", ");
+  const values = of.index
+    ? `the first of each is 100`
+    : [told ? "" : valued, of.unit].filter(Boolean).join(", ");
   const rows = () =>
     table([
       [of.axes?.[0] ?? "", ...of.series.map((s) => s.name || of.axes?.[1] || "Value")],
@@ -734,15 +851,32 @@ function Whole({ of }: { of: Chart }) {
               {of.series.map((s, i) => (
                 <li key={i} data-tied={tieOf(s.name)} className="flex items-baseline gap-1.5">
                   <span
-                    className={`shrink-0 rounded-full ${s.line ? "h-0.5 w-3 self-center" : "size-2"} ${COLOURS[i]![0]}`}
+                    className={`shrink-0 rounded-full ${s.line ? "h-0.5 w-3 self-center" : "size-2"} ${COLOURS[paint[i]!]![0]}`}
                   />
                   {s.name || `Series ${i + 1}`}
+                  {(s.right || s.unit) && (
+                    <span className="text-muted">
+                      {[s.unit, s.right && "right axis"].filter(Boolean).join(", ")}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
           )}
         </div>
         <div className="tools absolute top-0 right-0 flex gap-1 rounded-md bg-bg pl-2">
+          {!asTable && isParted(of) && (
+            <select
+              className="button"
+              aria-label="Scale"
+              value={way}
+              onChange={(event) => setWay(event.target.value as Way)}
+            >
+              <option value="one">One scale</option>
+              <option value="two">Two scales</option>
+              {isIndexed(of) && <option value="index">Each from 100</option>}
+            </select>
+          )}
           {!few && (
             <button className="button" onClick={() => setAsTable(!asTable)}>
               {asTable ? "Chart" : "Table"}
