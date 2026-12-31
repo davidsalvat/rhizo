@@ -93,10 +93,18 @@ does, so what snippets kept in the module, variables and files, is gone, which
 the page says too. `rhizo chat` makes no copies.
 
 With no room for the copy the message goes all the same, and the page says
-that this answer can only be deleted. A task that starts or is woken goes before a
-way to stop another: when it finds the VM full, the copies are ended and it is
-tried once more. An agent whose tools run in a cell of their own is not copied
-yet (task 2.5 of `add-chat-tools`).
+that this answer can only be deleted. A task that starts goes before a way to stop
+another: when it finds the VM full, the copies are ended and it is tried once
+more. One that is woken needs none of this: a suspended cell keeps its limit. An agent
+whose tools run in a cell of their own (`--tools bun`) is copied with that cell
+(D4 of `add-chat-tools`), so there the variables and files of its snippets come
+back too, and are in each idea. That sets aside 160 MiB while it answers, and
+128 more for a moment, and takes 3 ms with KVM (D9 there). Fetching Bun is
+asked for at the terminal of `rhizo web`, as `rhizo chat` does, before the page
+is served: the page never asks for it. A new task
+takes the place of such a copy as of any other. The VM of 1024 MiB that `rhizo`
+names for Bun has room for a task and its copy, not for two ideas: the page
+says that a larger one has.
 
 A copy is forgotten once it ended, so `rhizo ps` lists none, but the audit log
 has its start and its end; the summary of a group counts none. The copy of an
@@ -118,10 +126,29 @@ conversation. **Considered: a sleeping copy that gives its limit back**, and
 is woken if the limit fits again. It is work in the kernel, for when tasks
 that answer at once are short of memory.
 
-**Set aside** is only not shown: an idle cell waits for its input and shares
-its memory with its origin. At most 16 are kept; the oldest ends to make room
-for another, or when the kernel has no memory for a fork or a start, which is
-then tried once more. The page says before "Use this one" that they can go.
+**Ideas.** Each is a task of its own, under the one it is of, with a copy of
+what was said there; what Python snippets kept is not in it, as after Stop.
+They are tried from a task that is idle, all at once or none, and what is
+written to it meanwhile waits. From an idea no others are tried until one is
+gone on with. "Use this one" gives that idea the name and the place of the
+task. The task it was tried from is set aside with the others, as "(before the
+ideas)". An agent that only proposes cells has no ideas.
+
+**Set aside** is only not in the list: the task that went on names them, and
+they can be read. An idle cell waits for its input and shares its memory with
+its origin, but its limit stays set aside. At most 16 are kept. The oldest
+ends to make room for another, or when the kernel has no memory for a fork or a
+start. Then the server counts what is free, what the copies for Stop have set
+aside and what these have, ends as many as that takes, in this order and the
+oldest first, and tries once more. If all would not be enough it ends none. A
+copy for Stop ends none either. The page says before "Use this one" that they can go.
+
+**Copies have one model** (`add-web-models`, D1). Changing it changes it for
+all, those set aside too, so the page names them first, and it is refused while
+one answers. All count as users when a model is unloaded.
+
+**From a terminal** a cell may be suspended or resumed: the server looks every
+two seconds, and a message wakes one that is suspended.
 
 **Considered: suspending tasks nobody uses.** The kernel already parks a cell
 that waits (`park-idle-cells`), and a snapshot copies its memory. It would add

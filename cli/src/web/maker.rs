@@ -593,7 +593,7 @@ impl Work {
             let there = (work.board).with(|t| match way {
                 Some((path, model)) => {
                     t.model(id, &model, Instant::now());
-                    t.started(id, cell, &path, true, Instant::now())
+                    t.started(id, cell, &path, tasks::Tools::None, Instant::now())
                 }
                 None => t.is_made(id, cell, Instant::now()),
             });
