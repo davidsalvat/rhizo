@@ -8,7 +8,9 @@ publish = false
 
 [dependencies]
 # JSON for benchmark results and the stored baseline (bench/baseline.json).
-serde_json = "1"
+# `raw_value`: the relay of `questions` passes on what it does not change as
+# it was written.
+serde_json = { version = "1", features = ["raw_value"] }
 # The cell file system, to encode the files a CPython cell starts with.
 rhizo-fs = { path = "../crates/rhizo-fs" }
 # The control protocol, to talk to a control kernel (`rhizo`, benchmarks).

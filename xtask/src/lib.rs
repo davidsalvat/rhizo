@@ -24,6 +24,7 @@ pub mod hostnet;
 mod packages;
 mod parts;
 mod profile;
+pub mod questions;
 mod refguest;
 pub mod report;
 pub mod tools;
@@ -148,6 +149,10 @@ Commands:
                              shown live: `rhizo up`, `rhizo run
                              python-agent`, `rhizo down`; needs
                              RHIZO_CPYTHON_SRC (docs/demo.md)
+  questions --llm <url> --model <name> [--words <file>]... [--tools <name>]...
+                             Ask a model fixed tasks through `rhizo chat` and
+                             compare two texts of instructions, or Bun with
+                             Python (docs/demo.md)
   mutants                    Mutation testing of rhizo-mm and rhizo-core
                              (needs cargo-mutants; slow, runs weekly in CI)
   opencode [--check]         Bring the newest instructions the chat agent takes
@@ -200,6 +205,7 @@ pub fn main() -> ExitCode {
         Some("profile") => profile::ProfileArgs::parse(rest).and_then(|a| profile::cmd(&a)),
         Some("ci") => RunArgs::parse_ci(rest).and_then(|a| cmd_ci(&a)),
         Some("demo") => demo::cmd(rest),
+        Some("questions") => questions::cmd(rest),
         Some("compare") => versus::Options::parse(rest).and_then(|o| versus::cmd(&o)),
         Some("mutants") => cmd_mutants(),
         Some("opencode") => words::cmd(rest),

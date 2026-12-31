@@ -137,6 +137,46 @@ static int edge_triggered(void) {
     return 0;
 }
 
+/// Edge-triggered entries of both ends of a loopback connection.
+static int edges_of_sockets(void) {
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof at;
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(l, (struct sockaddr *)&at, len) || listen(l, 1) ||
+        getsockname(l, (struct sockaddr *)&at, &len) || connect(c, (struct sockaddr *)&at, len))
+        return fail("a connection");
+    int s = accept4(l, NULL, NULL, SOCK_NONBLOCK);
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    edges = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLET, .data.fd = s};
+    if (s < 0 || epoll_ctl(edges, EPOLL_CTL_ADD, s, &ev)) return fail("a socket's edges");
+    waits("edges of a socket: idle");
+    write(c, "x", 1);
+    waits("a byte");
+    write(c, "x", 1);
+    waits("another");
+    // Room after a full queue, for the end that wrote.
+    epoll_ctl(edges, EPOLL_CTL_DEL, s, NULL);
+    ev.data.fd = c;
+    epoll_ctl(edges, EPOLL_CTL_ADD, c, &ev);
+    waits("the other end");
+    static char some[4096];
+    while (write(c, some, sizeof some) > 0) {}
+    struct epoll_event got;
+    if (epoll_wait(edges, &got, 1, 0)) return fail("a full queue has room");
+    // What was on its way comes too.
+    for (int i = 0; i < 50; i++) {
+        while (read(s, some, sizeof some) > 0) {}
+        usleep(1000);
+    }
+    waits("room");
+    close(c);
+    close(s);
+    close(l);
+    printf("\n");
+    return 0;
+}
+
 int main(void) {
     char buf[256];
     signal(SIGPIPE, SIG_IGN);
@@ -173,7 +213,7 @@ int main(void) {
     printf("drained: %zd errno %d\n", got, errno);
     struct pollfd t = {e, POLLIN, 0};
     printf("poll timeout: %d\n", poll(&t, 1, 20));
-    if (edge_triggered()) return 1;
+    if (edge_triggered() || edges_of_sockets()) return 1;
 
     // A TCP echo over loopback, with epoll.
     int l = socket(AF_INET, SOCK_STREAM, 0);
