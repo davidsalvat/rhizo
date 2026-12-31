@@ -115,11 +115,11 @@ pub trait Sockets {
     /// (`rhizo_net::Net::hold`): [`output`](Self::output) has somewhere to
     /// go from now on.
     fn observing(&mut self) {}
-    /// A signal for another cell (change `add-signals`, design D8), filed
+    /// A signal of cell `from` for another (change `add-signals`, design D8), filed
     /// for the kernel to post: whether it was (`false` past the bounds of
     /// `rhizo_cell::signals::Notices`, or where the kernel keeps none).
-    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        let _ = notice;
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice, from: u32) -> bool {
+        let _ = (notice, from);
         false
     }
 }
