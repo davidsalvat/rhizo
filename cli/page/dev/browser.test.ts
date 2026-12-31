@@ -299,6 +299,58 @@ test("a step's long lines are seen whole", async () => {
     expect(await pre.evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("a formula is drawn once it has ended", async () => {
+  await using at = await open("conversation", { viewport: { width: 320, height: 700 } });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "Tasks" }).click();
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = (text: string) => pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const begun = "The sum is \\(\\frac{1}{2";
+  text(begun);
+  await log(page).getByText(begun).waitFor();
+  text(`${begun}}\\).`);
+  const formula = log(page).locator("math");
+  await formula.waitFor();
+  expect(await log(page).getByText(begun).count()).toBe(0);
+  // Drawn as a fraction: one number over the other, in its own letters.
+  const drawn = log(page).locator("[aria-hidden=true]");
+  const top = async (text: string) => (await drawn.getByText(text).boundingBox())!.y;
+  expect(await top("1")).toBeLessThan(await top("2"));
+  const loaded = () => page.evaluate(() => document.fonts.check("1em KaTeX_Main"));
+  await expect.poll(loaded).toBe(true);
+  // A wide one moves by itself, and nothing else is wider for it.
+  const wide = Array.from({ length: 40 }, (_, i) => `x_{${i}}`).join(" + ");
+  pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: `\\[${wide}\\]` } });
+  const all = log(page).locator("math[display=block]");
+  await all.waitFor();
+  const view = await all.evaluate((e) => {
+    const { scrollWidth, clientWidth } = e.closest(".block")!;
+    return scrollWidth > clientWidth;
+  });
+  expect(view).toBe(true);
+  text(`${begun}}\\). Within a line, $${wide}$ too.`);
+  await expect.poll(() => log(page).locator("math:not([display])").count()).toBe(2);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+  // One that goes back draws nothing over the words before it.
+  pretend.tell({
+    said: { task: 1, n: 1003, kind: "text", text: "- before $\\hspace{-9em}\\rule{9em}{1em}x$" },
+  });
+  const line = log(page).locator("li").last();
+  await line.locator(".katex-rule").waitFor();
+  const over = await line.evaluate((e) => {
+    const { left, top } = e.getBoundingClientRect();
+    return document.elementFromPoint(left + 20, top + 12)!.className;
+  });
+  expect(over).not.toContain("katex");
+  // A very large one is as large as the page lets it, and moves by itself.
+  pretend.tell({ said: { task: 1, n: 1004, kind: "text", text: "\n$\\rule{900em}{900em}$" } });
+  const large = log(page).locator(".katex-rule").last();
+  await expect.poll(async () => (await large.boundingBox())!.height).toBeGreaterThan(300);
+  expect((await large.boundingBox())!.height).toBeLessThan(1000);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;

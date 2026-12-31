@@ -358,7 +358,7 @@ fn every_reply_has_the_policy() {
     for reply in [page, site.ask("GET /events", "", "")] {
         for header in [
             "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
-             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+             font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
              require-trusted-types-for 'script'; trusted-types 'none'",
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
@@ -385,6 +385,7 @@ fn the_whole_page_is_served() {
     served.sort();
     assert_eq!(served[0], "", "the page itself");
     served[0] = "index.html";
+    served.sort();
     assert_eq!(built, served);
 }
 
@@ -779,6 +780,21 @@ fn a_hostile_cell_only_shows_text() {
             "```\"onload=alert(14)\n</pre><script>alert(15)</script>\n```".into(),
             "```sh\na\n```",
             "</pre><script>alert(15)</script>".into(),
+        ),
+        (
+            format!(r"$\href{{{evil}/i}}{{x}}$ \(\includegraphics{{{evil}/j}}\)"),
+            r"$\nothing$ \(\nothing\)",
+            format!(r"$\href{{{evil}/i}}{{x}}$ \(\includegraphics{{{evil}/j}}\)"),
+        ),
+        (
+            r"$\htmlClass{a}{x}$ $\htmlStyle{color:red}{x}$ $\def\a{\a\a}\a$".into(),
+            r"$\nothing$ $\nothing$ $\nothing$",
+            r"$\htmlClass{a}{x}$ $\htmlStyle{color:red}{x}$ $\def\a{\a\a}\a$".into(),
+        ),
+        (
+            r"$\text{<img src=x onerror=alert(16)>}$".into(),
+            r"$\text{a}$",
+            "<img\u{a0}src=x\u{a0}onerror=alert(16)>".into(),
         ),
     ];
     let board = Arc::new(Board::default());

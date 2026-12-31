@@ -44,6 +44,17 @@ const MAX_GUESTS: usize = 64;
 /// A file of the page: its path, its type and what it holds.
 type File = (&'static str, &'static str, &'static [u8]);
 
+/// A font of formulas.
+macro_rules! font {
+    ($name:literal) => {
+        (
+            concat!("/KaTeX_", $name, ".woff2"),
+            "font/woff2",
+            include_bytes!(concat!("../page/dist/KaTeX_", $name, ".woff2")),
+        )
+    };
+}
+
 /// The page, as `cli/page/build.ts` built it.
 const PAGE: &[File] = &[
     (
@@ -66,6 +77,26 @@ const PAGE: &[File] = &[
         "text/plain; charset=utf-8",
         include_bytes!("../page/dist/licences.txt"),
     ),
+    font!("AMS-Regular"),
+    font!("Caligraphic-Bold"),
+    font!("Caligraphic-Regular"),
+    font!("Fraktur-Bold"),
+    font!("Fraktur-Regular"),
+    font!("Main-Bold"),
+    font!("Main-BoldItalic"),
+    font!("Main-Italic"),
+    font!("Main-Regular"),
+    font!("Math-BoldItalic"),
+    font!("Math-Italic"),
+    font!("SansSerif-Bold"),
+    font!("SansSerif-Italic"),
+    font!("SansSerif-Regular"),
+    font!("Script-Regular"),
+    font!("Size1-Regular"),
+    font!("Size2-Regular"),
+    font!("Size3-Regular"),
+    font!("Size4-Regular"),
+    font!("Typewriter-Regular"),
 ];
 
 /// What a request that proved its session asks. Only [`Asked::Do`] may
