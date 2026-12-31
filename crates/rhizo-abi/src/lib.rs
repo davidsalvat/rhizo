@@ -22,6 +22,7 @@ mod packets;
 mod pages;
 mod poll;
 mod proc;
+mod process;
 mod services;
 mod signals;
 mod sockets;
@@ -115,6 +116,7 @@ pub enum Outcome {
     Signaled(u8),
 }
 
+pub use process::Fork;
 pub use signals::Delivered;
 
 pub use rhizo_cell::memory::NoPager;
@@ -232,6 +234,8 @@ const PIECE: i64 = BLOCK + 3;
 const OWN_PIECE: i64 = BLOCK + 4;
 /// As [`BLOCK`]: a read of a device, which [`Abi::read_device`] makes.
 const DEVICE: i64 = BLOCK + 5;
+/// As [`BLOCK`], for the host's answer to a [`Fork`] ([`Wait::Reply`]).
+const REPLY: i64 = BLOCK + 6;
 /// Bytes copied per step when moving data between a cell and the kernel.
 const CHUNK: usize = 256;
 
@@ -364,6 +368,7 @@ impl Abi {
         A: Frames,
         S: Kernel<F, M, A>,
     {
+        cx.fs.begins();
         let outcome = self.call(cell, cx);
         end_turns(cell, cx.fs);
         outcome
@@ -472,6 +477,8 @@ impl Abi {
                 let args = threads::clone_args(a, self.arch == Arch::X86_64);
                 threads::clone(cell, cx, args)
             }
+            Some(Sys::Fork) => process::ask(cell, cx.services, Fork::plain(false)),
+            Some(Sys::Vfork) => process::ask(cell, cx.services, Fork::plain(true)),
             Some(Sys::Clone3) => match threads::clone3_args(cx, a[0], a[1]) {
                 Ok(args) => threads::clone(cell, cx, args),
                 Err(e) => e,
@@ -515,11 +522,13 @@ impl Abi {
             Some(Sys::EpollCreate) if (a[0] as i32) <= 0 => -EINVAL,
             Some(Sys::EpollCreate) => poll::epoll_create(cx, 0),
             Some(Sys::EpollCtl) => poll::epoll_ctl(cx, self.arch, a[0], a[1], a[2], a[3]),
-            Some(Sys::EpollWait) => poll::epoll_wait(cx, self.arch, a[0], a[1], a[2], a[3]),
+            Some(Sys::EpollWait) => {
+                poll::epoll_wait(cx, cell.id, self.arch, a[0], a[1], a[2], a[3])
+            }
             Some(Sys::EpollPwait) => {
-                let arch = self.arch;
+                let (arch, id) = (self.arch, cell.id);
                 match signals::masked(cell, cx, a[4], a[5], |cx| {
-                    poll::epoll_wait(cx, arch, a[0], a[1], a[2], a[3])
+                    poll::epoll_wait(cx, id, arch, a[0], a[1], a[2], a[3])
                 }) {
                     Ok(r) => r,
                     Err(interrupted) => return interrupted,
@@ -825,6 +834,7 @@ impl Abi {
                 return outcome;
             }
             cell.regs_mut().pc -= self.arch.syscall_len();
+            cx.fs.waits();
             cell.threads.block(Wait::Io { until: cx.deadline });
             return Outcome::Block;
         }
@@ -839,7 +849,7 @@ impl Abi {
     }
 
     /// The calling thread waits for the disk, as `result` says ([`VOLUME`]
-    /// or [`COMMIT`]), or can run and stopped between two pieces ([`PIECE`]
+    /// or [`COMMIT`]), or for the host ([`REPLY`]), or can run and stopped between two pieces ([`PIECE`]
     /// or [`OWN_PIECE`]).
     #[cold]
     #[inline(never)]
@@ -849,12 +859,17 @@ impl Abi {
             cell.regs_mut().pc -= self.arch.syscall_len();
             return Outcome::Yield;
         }
-        debug_assert!(matches!(result, VOLUME | COMMIT), "no such wait: {result}");
+        debug_assert!(
+            matches!(result, VOLUME | COMMIT | REPLY),
+            "no such wait: {result}"
+        );
         let thread = cell.threads.current_mut();
-        if result == VOLUME {
-            thread.wait = Wait::Volume;
+        match result {
+            VOLUME => thread.wait = Wait::Volume,
+            REPLY => thread.wait = Wait::Reply,
+            _ => {}
         }
-        if result == VOLUME || thread.done != 0 {
+        if result != COMMIT || thread.done != 0 {
             thread.regs.pc -= self.arch.syscall_len(); // made again
         }
         Outcome::Block
@@ -1339,6 +1354,8 @@ mod hostile;
 mod names_tests;
 #[cfg(test)]
 mod net_tests;
+#[cfg(test)]
+mod process_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]

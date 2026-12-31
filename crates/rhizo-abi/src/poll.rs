@@ -307,15 +307,62 @@ fn events_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
 ) -> Result<u32, Error> {
-    // The sockets are locked only if `fd` is one, or an `epoll` instance
-    // holding one.
-    let net = core::cell::RefCell::new(&mut *cx.net);
-    cx.fs.look(|t| {
+    let events = |t: &rhizo_fs::Tables, socket: &dyn Fn(u32) -> u32| {
         if t.status_flags(fd)? & rhizo_fs::O_PATH_FLAG != 0 {
             return Ok(POLLNVAL);
         }
-        let ev = t.poll(fd, &|h| net.borrow_mut().net().poll(h))?;
-        Ok(with_normal(ev))
+        Ok(with_normal(t.poll(fd, socket)?))
+    };
+    if cx.fs.alone().is_none() {
+        return ask(cx, |t, socket| events(t, socket), |_, _| ());
+    }
+    // The sockets are locked only if `fd` is one, or an `epoll` instance
+    // holding one.
+    let net = core::cell::RefCell::new(&mut *cx.net);
+    cx.fs
+        .look(|t| events(t, &|h| net.borrow_mut().net().poll(h)))
+}
+
+/// What `walk` finds in a crew's files, which gives the events of the sockets
+/// it asks for. They are locked before the files and never while those are
+/// held (design D5 of `add-cell-processes`): a first walk tells which to
+/// ask, and a second is given what they said. A socket that is new to the
+/// second has no events: the files changed, so the call looks again
+/// ([`Files::waits`]). `note` is given what is found before the files are let go
+/// of.
+#[inline(never)]
+fn ask<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>, R>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    walk: impl Fn(&rhizo_fs::Fs, &dyn Fn(u32) -> u32) -> R,
+    note: impl Fn(&mut rhizo_fs::Fs, &R),
+) -> R {
+    let asked = core::cell::RefCell::new(Vec::new());
+    let found = cx.fs.whole(|fs| {
+        let found = walk(fs, &|h| {
+            asked.borrow_mut().push((h, 0));
+            0
+        });
+        if asked.borrow().is_empty() {
+            note(fs, &found);
+        }
+        found
+    });
+    let mut asked = asked.into_inner();
+    if asked.is_empty() {
+        return found;
+    }
+    asked.sort_unstable();
+    asked.dedup();
+    for (h, events) in &mut asked {
+        *events = cx.net.net().poll(*h);
+    }
+    cx.fs.whole(|fs| {
+        let found = walk(fs, &|h| {
+            let i = asked.binary_search_by_key(&h, |&(h, _)| h);
+            i.map_or(0, |i| asked[i].1)
+        });
+        note(fs, &found);
+        found
     })
 }
 
@@ -525,11 +572,112 @@ impl Arch {
             Arch::Aarch64 => (16, 8),
         }
     }
+
+    /// Entries and their events as `struct epoll_event`s.
+    fn epoll_events(self, out: &[(u32, rhizo_fs::Interest)]) -> Vec<u8> {
+        let (size, at) = self.epoll_event();
+        let mut bytes = vec![0u8; out.len() * size];
+        for (slot, (events, e)) in bytes.chunks_exact_mut(size).zip(out) {
+            slot[..4].copy_from_slice(&events.to_le_bytes());
+            slot[at..at + 8].copy_from_slice(&e.data.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+/// [`epoll_wait`] in a crew: the event of a one-shot entry goes to one of
+/// those that wait for it, and another process may close what is listed.
+#[inline(never)]
+fn epoll_wait_in_crew<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
+    arch: Arch,
+    epfd: u64,
+    addr: u64,
+    max: usize,
+    timeout_ms: u64,
+) -> i64 {
+    let epfd = epfd as u32;
+    let once = |e: &rhizo_fs::Interest| e.events & EPOLLONESHOT != 0;
+    let ms = timeout_ms as i32;
+    let timeout = (ms >= 0).then(|| ms as u64 * 1_000_000);
+    let out = loop {
+        let walk = |fs: &rhizo_fs::Fs, socket: &dyn Fn(u32) -> u32| {
+            let (mut out, mut unseen) = (Vec::new(), 0);
+            for (i, e) in fs.epoll_interests(epfd)?.iter().enumerate() {
+                if out.len() == max {
+                    unseen = i;
+                    break;
+                }
+                // A one-shot entry that already fired asks for nothing.
+                if e.events & !EPOLL_FLAGS != 0 && !fs.edge_is_old(epfd, e) {
+                    let ev = with_normal(fs.poll_listed(e, socket, true));
+                    let hit = ev & (e.events | POLLERR | POLLHUP) & !EPOLL_FLAGS;
+                    if hit != 0 {
+                        out.push((hit, *e));
+                    }
+                }
+            }
+            Ok((out, unseen))
+        };
+        // An edge is taken in the hold that saw it, so no other has it too.
+        let found = ask(cx, walk, |fs, found| {
+            let changes = fs.changes();
+            for (_, e) in found.iter().flat_map(|(out, _)| out) {
+                fs.edge_told(epfd, e, changes);
+            }
+        });
+        let (mut out, unseen) = match found {
+            Ok(found) => found,
+            Err(e) => return err(e),
+        };
+        let found = out.len();
+        if unseen > 0 || out.iter().any(|(_, e)| once(e)) {
+            let claimed = cx.copying(|cx| {
+                cx.fs.on(|t| {
+                    t.own_epoll(epfd)?;
+                    out.retain(|(_, e)| !once(e) || t.epoll_claim(epfd, e, EPOLL_FLAGS));
+                    t.epoll_rotate(epfd, unseen)
+                })
+            });
+            if let Err(e) = claimed {
+                cx.fs.on(|t| t.tell_edges_again());
+                return err(e);
+            }
+        }
+        // If others took all of them, it looks again.
+        if found == 0 || !out.is_empty() {
+            break out;
+        }
+        // Others may ask for the same events again and take them, over and
+        // over: only the end of this slice ends that. It is woken at once.
+        if cx.services.wanted(cell) {
+            cx.fs.on(|t| t.tell_edges_again());
+            return block(cx, timeout.filter(|&t| t != 0)).unwrap_or(0);
+        }
+    };
+    if out.is_empty() {
+        return match timeout {
+            Some(0) => 0,
+            _ => block(cx, timeout).unwrap_or(0),
+        };
+    }
+    if cx.write(addr, &arch.epoll_events(&out)).is_err() {
+        cx.fs.on(|t| {
+            for (_, e) in out.iter().filter(|(_, e)| once(e)) {
+                t.epoll_unclaim(epfd, e, EPOLL_FLAGS);
+            }
+            t.tell_edges_again();
+        });
+        return -EFAULT;
+    }
+    out.len() as i64
 }
 
 /// `epoll_wait`/`epoll_pwait` (the signal mask is ignored).
 pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
     arch: Arch,
     epfd: u64,
     addr: u64,
@@ -539,6 +687,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     let max = max as i32;
     if max <= 0 {
         return -EINVAL;
+    }
+    if cx.fs.alone().is_none() {
+        return epoll_wait_in_crew(cx, cell, arch, epfd, addr, max as usize, timeout_ms);
     }
     // Read before anything is looked at: a change after this is a new edge.
     let changes = cx.fs.look(|t| t.changes());
@@ -587,13 +738,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
             return err(e);
         }
     }
-    let (size, at) = arch.epoll_event();
-    let mut bytes = vec![0u8; out.len() * size];
-    for (slot, (events, e)) in bytes.chunks_exact_mut(size).zip(&out) {
-        slot[..4].copy_from_slice(&events.to_le_bytes());
-        slot[at..at + 8].copy_from_slice(&e.data.to_le_bytes());
-    }
-    if cx.write(addr, &bytes).is_err() {
+    if cx.write(addr, &arch.epoll_events(&out)).is_err() {
         return -EFAULT;
     }
     if unseen > 0 {

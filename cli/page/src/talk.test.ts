@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { recording } from "../dev/serve.ts";
 import type { Said } from "./server.ts";
-import { blocks, MOST, type Part, Talk, time } from "./talk.ts";
+import { blocks, failed, MOST, type Part, Talk, time } from "./talk.ts";
 
 const events = (await recording("conversation")).map(({ event }) => event);
 const whole = new Talk();
@@ -15,11 +15,18 @@ const said = events.flatMap((e) =>
 );
 
 function part(p: Part): string {
-  if ("steps" in p)
-    return p.steps.map((s) => `${s.tool}(${s.args.length}) ${s.result.join()}`).join();
+  if ("work" in p)
+    return p.work
+      .map((w) =>
+        "tool" in w
+          ? `${w.tool}(${w.args.length}) ${w.result.join()}`
+          : `thought ${w.thought.length}`,
+      )
+      .join();
+  if ("notice" in p) return `notice ${p.notice}`;
   if ("written" in p) return `written ${p.written.length}`;
   if ("proposed" in p) return `proposed ${p.proposed.text}`;
-  return "text" in p ? `${p.text.length}` : `thought ${p.thought.length}`;
+  return `${p.text.length}`;
 }
 
 /** What the page shows of `lines`, shortened. */
@@ -118,15 +125,44 @@ test("an answer is in the order it came", () => {
   expect(only).toMatchObject({
     answer: {
       parts: [
-        { thought: ["a", "a"], from: 100, to: 400 },
+        { work: [{ thought: ["a", "a"], from: 100, to: 400 }] },
         { text: ["a"] },
-        { steps: [{ result: ["a"] }, { result: [] }] },
-        { thought: ["a"], from: 500, to: 900 },
+        { work: [{ result: ["a"] }, { result: [] }, { thought: ["a"], from: 500, to: 900 }] },
       ],
       end: { n: 8 },
     },
   });
-  expect(shown(lines)).toEqual(["answer: thought 2 | 1 | a(0) a,a(0)  | thought 1"]);
+  expect(shown(lines)).toEqual(["answer: thought 2 | 1 | a(0) a,a(0) ,thought 1"]);
+});
+
+test("only what the agent itself says is a notice", () => {
+  const line = (n: number, text: string): Said => ({ task: 1, n, kind: "text", text });
+  const lines = ["Hello", "[agent] the model failed: cut", "[agent] is a word", "[agent] stopped"];
+  expect(shown(lines.map((text, n) => line(n, text)))).toEqual([
+    "answer: 1 | notice the model failed: cut | 2",
+  ]);
+  const failure =
+    'HTTP/1.1 502 Bad Gateway: {"error":{"message":"no \\"tokens\\" left","type":"x"}}';
+  for (const [raw, words] of [
+    [failure, 'no "tokens" left'],
+    // The agent shows so much of it and no more.
+    [failure.slice(0, 60), 'no "tokens"'],
+    ['HTTP/1.1 404 Not Found: {"error":"no such model"}', "no such model"],
+    ["HTTP/1.1 500 Internal Server Error: <html>", "Internal Server Error (500)"],
+    ["HTTP/1.1 503 Service Unavailable", "Service Unavailable (503)"],
+  ] as const) {
+    const [only] = blocks([line(1, `[agent] the model failed: ${raw}`)]);
+    const notice = `the model's server failed: ${words}`;
+    expect(only).toMatchObject({ answer: { parts: [{ notice, raw, failed: true }] } });
+  }
+});
+
+test("a step that ended in an error has failed", () => {
+  const step = (...result: string[]) => ({ tool: "run_js", args: [], result });
+  expect(failed(step("error: no file"))).toBe(true);
+  expect(failed(step("Traceback (most recent call last):", "  x"))).toBe(true);
+  expect(failed(step("no error: 3"))).toBe(false);
+  expect(failed(step())).toBe(false);
 });
 
 test("what is stopped ends its answer, and the next is another", () => {
