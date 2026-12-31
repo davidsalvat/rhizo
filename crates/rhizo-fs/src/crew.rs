@@ -681,17 +681,18 @@ impl<L: CrewLock> Process<L> {
     }
 
     /// Closes all the process has open, before it [leaves](Self::leave).
-    /// `NoMemory`, and nothing closed, without [room](Tables::grant) for
-    /// what that copies.
-    pub fn close_all(&mut self) -> Result<()> {
+    /// What that copies is not asked for: nothing refuses an end.
+    pub fn close_all(&mut self) {
         self.end_turns(|_| false);
         self.on(|fs| {
-            fs.close_range(0, Fd::MAX)?;
-            fs.leave_view_cwd();
-            fs.own.cwd = ROOT;
-            fs.leave_program();
-            Ok(())
-        })
+            fs.unasked(|fs| {
+                let closed = fs.close_range(0, Fd::MAX);
+                debug_assert_eq!(closed, Ok(()), "not asked for");
+                fs.leave_view_cwd();
+                fs.own.cwd = ROOT;
+                fs.leave_program();
+            });
+        });
     }
 
     /// The process ended, with nothing open any more, and those its closes

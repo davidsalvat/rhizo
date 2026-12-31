@@ -791,7 +791,7 @@ proptest! {
         prop_assert!(second.process.leave().is_none());
         m.call(436, [0, u64::from(u32::MAX), 0, 0, 0, 0]); // close_range
         let mut first = m.process.take().unwrap();
-        first.close_all().unwrap();
+        first.close_all();
         let fs = first.leave().expect("the last");
         let signals = m.cell.signals.as_ref().map_or(0, |s| s.bytes());
         let counted = (m.frames.kernel - signals) as i64 - START as i64 + second.counted;

@@ -84,6 +84,10 @@ impl Host {
             // The control kernel audits the refusal as a tree denial.
             return Err(TreeError::Invalid);
         }
+        let crew = match spec.procs {
+            true => Some(Crew::new(id).ok_or(TreeError::NoMemory)?),
+            false => None,
+        };
         let old = n.parent();
         // Not numbered yet: its promotion's walk goes on over it.
         let rhizo_cap::Standing {
@@ -206,11 +210,19 @@ impl Host {
         // copy it came from, keeps its thread's, which its program may hold
         // (`Cell::ran`): neither its CPU time, which counts only under a
         // quota, nor the CPUs it ran on here tell.
-        let pid = self.tree.get().pid(id).unwrap_or(0);
+        // A lead is number 1 of its crew instead.
+        let pid = match crew {
+            Some(_) => LEAD,
+            None => self.tree.get().pid(id).unwrap_or(0),
+        };
         self.with_live(id, |live| {
             let t = &live.cell.threads;
             if t.len() == 1 && t.current().tid == old_pid && !live.cell.ran {
                 live.cell.renumber(pid);
+            }
+            if crew.is_some() {
+                live.cell.pid = pid;
+                live.rare.crew = crew;
             }
         });
         Ok(())

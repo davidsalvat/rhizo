@@ -266,7 +266,7 @@ impl Host {
             }
         }
         let (mut heap, mut queues) = (0, 0);
-        let mut uncounted = None;
+        let (mut uncounted, mut crew) = (None, None);
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
             debug_assert!(
@@ -275,6 +275,7 @@ impl Host {
             );
             if let Some(s) = held {
                 (heap, queues, uncounted) = (s.heap, s.queues, s.uncounted);
+                crew = s.crew;
             }
         }
         // Restored once and dropped: the frames it alone holds come back
@@ -316,6 +317,10 @@ impl Host {
         // `incremental-suspend`).
         let limit = core::mem::replace(&mut cell.quota.memory, u64::MAX);
         let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
+        if let Some(crew) = crew {
+            crew.with(|c| c.lead_is(id));
+            live.rare.crew = Some(crew);
+        }
         if limit / FRAME_SIZE < Quota::NONE.frames() {
             lazy.count_in(&live.frames);
         }

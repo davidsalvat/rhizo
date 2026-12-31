@@ -153,8 +153,9 @@ impl Host {
         let siblings = own.is_none();
         let (mut parent, wake) = self.take_cell(id)?;
         // Not of a crew: what it took counts for nobody else (design D5 of
-        // `add-cell-processes`).
-        if parent.frames.account().is_some() || parent.fs.one().is_none() {
+        // `add-cell-processes`). Nor of a lead yet: what it draws next, its
+        // copy would draw.
+        if parent.rare.crew.is_some() {
             self.requeue(parent, wake);
             return None;
         }
@@ -331,8 +332,7 @@ impl Host {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
-        let undone =
-            live.frames.account().is_none() && live.fs.one().is_some() && undo_cut(&mut live);
+        let undone = live.rare.crew.is_none() && undo_cut(&mut live);
         let lazy = live.demand.lazy.as_mut();
         if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);

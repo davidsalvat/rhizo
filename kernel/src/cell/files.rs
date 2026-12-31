@@ -21,8 +21,35 @@ pub(super) type CrewFiles = rhizo_fs::Process<CrewLock>;
 #[derive(Debug)]
 pub(super) struct CrewLock(Global<rhizo_fs::Crew>);
 
+/// In-kernel tests: whether each CPU holds the lock of a crew's files.
+#[cfg(feature = "ktest")]
+static HOLDS_FILES: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// In-kernel tests: this CPU is to take `lock`, which with a crew's files held
+/// must be neither the scheduler's nor the sockets' (design D5 of
+/// `add-cell-processes`): those are held as input is put in the files.
+#[cfg(feature = "ktest")]
+pub fn takes_lock(lock: u64) {
+    if HOLDS_FILES[crate::arch::cpu::index()].load(Ordering::Relaxed) {
+        let before = [
+            sched::RUNNING.load(Ordering::Acquire),
+            &raw const NET as u64,
+        ];
+        assert!(!before.contains(&lock), "taken with a crew's files held");
+    }
+}
+
 impl rhizo_fs::CrewLock for CrewLock {
     fn with<R>(&self, f: impl FnOnce(&mut rhizo_fs::Crew) -> R) -> R {
+        #[cfg(feature = "ktest")]
+        return self.0.with(|crew| {
+            let here = &HOLDS_FILES[crate::arch::cpu::index()];
+            here.store(true, Ordering::Relaxed);
+            let r = f(crew);
+            here.store(false, Ordering::Relaxed);
+            r
+        });
+        #[cfg(not(feature = "ktest"))]
         self.0.with(f)
     }
 

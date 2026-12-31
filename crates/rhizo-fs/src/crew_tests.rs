@@ -68,7 +68,7 @@ fn read_pipe(p: &mut Member, fd: Fd) -> Result<Vec<u8>> {
 }
 
 fn ends(mut p: Member) -> Option<Fs> {
-    p.close_all().unwrap();
+    p.close_all();
     p.leave()
 }
 

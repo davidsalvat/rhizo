@@ -116,7 +116,7 @@ pub enum Outcome {
     Signaled(u8),
 }
 
-pub use process::Fork;
+pub use process::{Fork, put_number};
 pub use signals::Delivered;
 
 pub use rhizo_cell::memory::NoPager;

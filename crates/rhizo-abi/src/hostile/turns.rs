@@ -370,7 +370,7 @@ fn a_turn_ends_with_its_call() {
             // Its process ends.
             5 => {
                 let mut process = m.process.take().unwrap();
-                process.close_all().unwrap();
+                process.close_all();
                 assert!(process.take_woken().contains(&2));
                 assert!(process.leave().is_none());
             }

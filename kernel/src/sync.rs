@@ -23,6 +23,8 @@ impl<T> Global<T> {
     /// # Panics
     /// If called again from inside `f` on the same CPU.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(feature = "ktest")]
+        crate::cell::takes_lock(&raw const *self as u64);
         // Profile builds account the time a CPU waits here (spec
         // `profiling`); the hook runs only when the lock is held elsewhere.
         #[cfg(feature = "profile")]
@@ -53,6 +55,8 @@ impl<T> Global<T> {
     /// If this CPU holds it already.
     #[cfg(feature = "cells")]
     pub fn lock(&self) -> rhizo_core::sync::Guard<'_, T> {
+        #[cfg(feature = "ktest")]
+        crate::cell::takes_lock(&raw const *self as u64);
         #[cfg(feature = "profile")]
         return self.0.lock_waiting(
             crate::arch::cpu::index(),
