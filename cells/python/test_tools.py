@@ -80,9 +80,22 @@ class Tools(unittest.TestCase):
         self.assertIn("RecursionError", deep)
 
     def test_output_is_cut(self):
+        def left(n):
+            return f"\n[{n} characters left out: this is not the whole output]\n"
+
+        a, b = "a" * 2000, "b" * 2000
+        self.assertEqual(py("print('a' * 2000 + 'b' * 2000, end='')"), a + b)
         self.assertEqual(
-            py("print('x' * 5000)"), "x" * 4000 + "\n[1001 more characters dropped]"
+            py("print('a' * 2000 + 'x' + 'b' * 2000, end='')"), a + left(1) + b
         )
+        # In many parts, more than is held meanwhile, and the error at the end.
+        long = py("print('first')\nfor i in range(10 ** 5): print(i)\n1 / 0")
+        self.assertTrue(long.startswith("first\n0\n1\n"), long)
+        self.assertIn("\n99999\nTraceback", long)
+        self.assertTrue(long.endswith("ZeroDivisionError: division by zero\n"), long)
+        # Characters of several bytes are cut between them.
+        wide = py("print('\U0001f600' * 4001, end='')")
+        self.assertEqual(wide, "\U0001f600" * 2000 + left(1) + "\U0001f600" * 2000)
 
     def test_a_snippet_without_end_is_stopped_and_variables_are_kept(self):
         py("kept = 7")
