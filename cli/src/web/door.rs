@@ -160,12 +160,13 @@ impl Door {
     }
 
     /// Ends the session that [`list`](Self::list) has as `id`, whatever it has
-    /// open; whether there was one.
-    pub fn end(&self, id: &str) -> bool {
+    /// open, and says whose it was; `None` if there is none, or it is here
+    /// and who asks is not: the owner would be left out.
+    pub fn end(&self, id: &str, by_here: bool) -> Option<Option<Guest>> {
         let mut sessions = lock(&self.sessions);
-        let before = sessions.len();
-        sessions.retain(|s| self::id(&s.cookie) != id);
-        sessions.len() < before
+        let of = sessions.iter().position(|s| self::id(&s.cookie) == id)?;
+        let may = by_here || sessions[of].guest.is_some();
+        may.then(|| sessions.remove(of).guest)
     }
 
     /// Whether the session with this `cookie` has not ended: a stream of it
@@ -239,14 +240,18 @@ mod tests {
         let list = door.list(now);
         let guests: Vec<_> = list.iter().map(|row| row.guest.clone()).collect();
         assert_eq!(guests, [None, Some(guest("Ana"))]);
-        assert!(!door.end(""));
-        assert!(door.end(&list[1].id));
-        assert!(!door.end(&list[1].id));
+        assert_eq!(door.end("", true), None);
+        // A guest does not end the owner's.
+        assert_eq!(door.end(&list[0].id, false), None);
+        assert_eq!(door.end(&list[1].id, false), Some(Some(guest("Ana"))));
+        assert_eq!(door.end(&list[1].id, true), None);
         assert!(visit(&ana).is_none());
         assert!(!door.has(&there.cookie));
         assert!(door.has(&here.cookie));
         drop(there);
         assert!(visit(&own).is_some());
         assert_eq!(door.list(now).len(), 1);
+        assert_eq!(door.end(&list[0].id, true), Some(None));
+        assert!(!door.has(&here.cookie));
     }
 }

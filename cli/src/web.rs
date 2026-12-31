@@ -3,6 +3,8 @@
 //! VM: nothing is done for a request that did not prove its session, and
 //! everything a stranger can make it hold is bounded.
 
+#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
+mod commands;
 mod confirm;
 #[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
 mod door;
@@ -14,6 +16,8 @@ mod lan;
 mod maker;
 mod models;
 mod tasks;
+#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
+mod wire;
 
 use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;

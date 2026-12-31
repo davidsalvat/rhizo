@@ -352,7 +352,7 @@ of them can have an agent say what it knows.
 with the model of the arguments, writes in all, stops, tries ideas, goes on
 with one, has a suspended cell go on, and deletes tasks. What makes, grants,
 keeps, answers a card or takes away what is not a task is only for a session
-that is here: `make`, `keep`, `forget`, `answer`, `start-group`,
+that is here: `design`, `make`, `keep`, `forget`, `answer`, `start-group`,
 `stop-group`, the models, and what only serves those (`choices`, `sheet`,
 `groups`, `rules`, `summary`). One table has every command and who may ask it.
 `/do` takes those for all and `/administer` the others, which it refuses to the
