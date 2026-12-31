@@ -18,6 +18,9 @@ use rhizo_cell::quota::Quota;
 use rhizo_snapshot::Session;
 
 /// This area's tests, in execution order.
+pub(super) const BEATS: &[TestCase] = &[ktest_case!(beats, 600)];
+
+#[allow(dead_code)]
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(a_turn_is_paid_by_its_cell, 30),
@@ -122,6 +125,70 @@ fn a_cell_chats_through_its_accelerator() {
     assert_eq!(lines[3], "second 122", "over its accel.sessions: EDQUOT");
     assert!(lines[4].starts_with("after "), "{a}");
     assert!(host.tree().is_empty());
+}
+
+fn beats() {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    if no_broker() {
+        return;
+    }
+    let (mut host, _) = fake_host();
+    let terms = AccelTerms {
+        models: 1,
+        budget: AccelBudget {
+            mem: 30 << 20,
+            kv_host: 0,
+            time: 0,
+            sessions: 1,
+        },
+    };
+    let capped = super::answers::keep_weights(&mut host);
+    let one = mode_cell(&mut host, terms, b"beat");
+    let two = mode_cell(&mut host, terms, b"beats");
+    host.run(|h| {
+        [one, two].iter().all(|&i| h.output(i) == Some(b"ready\n")) && Host::accel_settled()
+    });
+    let part = |id: u32| crate::cell::PARTS[id as usize % 64].load(Relaxed);
+    let mut dots = [6, 6];
+    for round in 0..4 {
+        for both in [false, true] {
+            let mut took: Vec<u64> = Vec::new();
+            for _ in 0..30 {
+                Host::hold_accel_turns(true);
+                go(&mut host, one);
+                dots[0] += 1;
+                if both {
+                    go(&mut host, two);
+                    dots[1] += 1;
+                }
+                host.run_until(now_ns() + 3_000_000, |_| false);
+                let was = part(one);
+                Host::hold_accel_turns(false);
+                host.run(|h| {
+                    h.output(one).is_some_and(|o| o.len() >= dots[0])
+                        && h.output(two).is_some_and(|o| o.len() >= dots[1])
+                });
+                host.run_until(now_ns() + 2_000_000, |_| false);
+                took.push(part(one) - was);
+            }
+            took.sort_unstable();
+            let mut console = rhizo_hal::ConsoleWriter(&mut arch::console::BootConsole);
+            let _ = writeln!(
+                console,
+                "\nWORK beat {round} {}: {} {} {} {} {}",
+                u32::from(both),
+                took[0],
+                took[7],
+                took[15],
+                took[22],
+                took[29]
+            );
+        }
+    }
+    for id in [one, two, capped] {
+        assert!(host.kill(id));
+    }
 }
 
 /// Spec `accelerators`, "Turns count as the cell's CPU time": what the

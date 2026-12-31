@@ -67,6 +67,8 @@ fn drag(id: u32) {
     }
 }
 
+pub static PARTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
 impl Host {
     /// Moving bytes, or pages, for live cell `id` took this CPU `ns`: its CPU
     /// time, as a slice's is, against its limit from its next slice on.
@@ -94,6 +96,7 @@ impl Host {
     /// `ns` of the host's work were for cell `id`, among others: its CPU time,
     /// and of no one whose work it was done in.
     pub(super) fn charge_part(&mut self, id: u32, ns: u64) {
+        PARTS[id as usize % 64].fetch_add(ns, Ordering::Relaxed);
         #[cfg(feature = "ktest")]
         let from = now_ns();
         #[cfg(feature = "ktest")]

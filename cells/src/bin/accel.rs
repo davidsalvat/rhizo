@@ -250,6 +250,27 @@ fn opened(label: &[u8]) {
     turns(fd as usize, 1, Wait::No, Before::Nothing, 8, IDS);
 }
 
+/// A turn of `n` tokens at each line, `.` once answered.
+fn beat(label: &[u8], n: usize) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    let mut out = [0u32; 1024];
+    let context = [7u32; TURN_MAX];
+    check(
+        turn(fd as usize, 0, &context[..1], &mut out) == Ok(0),
+        "first",
+    );
+    print(b"ready\n");
+    loop {
+        line();
+        check(
+            turn(fd as usize, 0, &context[..n], &mut out) == Ok(0),
+            "a turn",
+        );
+        print(b".");
+    }
+}
+
 /// Waits for a line on standard input.
 fn line() {
     let mut line = [0u8; 8];
@@ -614,6 +635,8 @@ fn main() -> i32 {
         Some(b"long") => context(label, 2, Wait::Line, Before::Nothing),
         Some(b"huge") => context(label, 65, Wait::Line, Before::Nothing),
         Some(b"parts") => context(label, 9, Wait::Line, Before::Again),
+        Some(b"beat") => beat(label, 1),
+        Some(b"beats") => beat(label, TURN_MAX),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"whole") => whole(label),
