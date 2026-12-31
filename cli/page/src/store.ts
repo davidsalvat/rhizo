@@ -42,8 +42,11 @@ export class Store {
   /** The last answer of each task that was shown in this browser. */
   private seen: Record<number, number>;
   private keys = 0;
-  /** What was sent to the new task that is shown, while it begins. */
-  private later?: string[];
+  /** Tasks that begin. The server has given them no number yet: here theirs
+   * are below `NEW`. */
+  private begins = new Map<number, Task>();
+  /** Whether a narrow page shows its tasks, in the place of one of them. */
+  list = false;
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -150,7 +153,7 @@ export class Store {
       // Something may have been said in between.
       for (const open of this.opens.values()) open.asked = "no";
       if (this.current === NEW && !this.fresh) this.current = event.tasks[0]?.id ?? NEW;
-      this.ask(this.current);
+      void this.ask(this.current);
     } else if ("task" in event) {
       const { task } = event;
       this.since.set(task.id, now - (task.busy_ms ?? 0));
@@ -172,11 +175,11 @@ export class Store {
   }
 
   /** Asks for the conversation of task `id`, unless it is here. */
-  ask(id: number): void {
+  async ask(id: number): Promise<void> {
     const open = this.open(id);
-    if (id === NEW || open.asked !== "no") return;
+    if (id <= NEW || open.asked !== "no") return;
     open.asked = "now";
-    void this.server.task(id).then(
+    await this.server.task(id).then(
       (said) => {
         // What came meanwhile goes on from it; what is older may have a gap.
         const since = open.talk.lines().filter((l) => l.n > (said.at(-1)?.n ?? 0));
@@ -187,15 +190,19 @@ export class Store {
       },
       () => {
         if (open.asked === "now") open.asked = "no";
-        setTimeout(() => this.current === id && this.ask(id), RETRY);
+        setTimeout(() => this.current === id && void this.ask(id), RETRY);
       },
     );
   }
 
   go(id: number) {
     this.current = id;
-    this.later = undefined;
-    this.ask(id);
+    void this.ask(id);
+    this.setList(false);
+  }
+
+  setList(list: boolean) {
+    this.list = list;
     this.look();
     this.changed();
   }
@@ -207,7 +214,7 @@ export class Store {
   }
 
   task(id: number): Task | undefined {
-    return this.tasks.find((t) => t.id === id);
+    return this.begins.get(id) ?? this.tasks.find((t) => t.id === id);
   }
 
   /** How long task `id` has worked, in milliseconds. */
@@ -223,7 +230,7 @@ export class Store {
   /** What the open task has to say is seen, if the page is. */
   private look() {
     const task = this.task(this.current);
-    if (!task || !this.visible() || !this.news(task)) return;
+    if (!task || this.list || !this.visible() || !this.news(task)) return;
     this.seen[task.id] = task.answer;
     this.kept.setItem("seen", JSON.stringify(this.seen));
     this.changed();
@@ -240,55 +247,74 @@ export class Store {
     const text = open.draft.trim();
     if (!text) return;
     open.draft = "";
-    if (!this.later) return void this.say(this.current, text);
-    this.later.push(text);
-    this.changed();
+    void this.say(this.current, text);
   }
 
-  /** Begins a task with `text`, and shows it if nothing else was since. */
-  private async begin(text: string) {
-    const open = this.open(NEW);
-    const later: string[] = [];
-    this.later = later;
+  /** Begins a task with `text`, and shows it while the server starts it. */
+  private async begin(text: string, again?: Mine) {
+    const box = this.open(NEW);
+    const id = Math.min(NEW, ...this.begins.keys()) - 1;
+    const name = text.split("\n")[0]!;
+    this.begins.set(id, { id, name, state: "working", busy_ms: 0, answer: 0, cut: false });
+    this.since.set(id, Date.now());
+    const first: Mine = { key: again?.key ?? ++this.keys, text };
+    const open = this.open(id);
+    Object.assign(open, { mine: [first], draft: box.draft });
+    box.mine = box.mine.filter((m) => m !== again);
+    box.draft = "";
+    this.current = id;
+    this.changed();
+    const over = (to: number, lines: string[]) => {
+      const { draft } = this.open(to);
+      this.open(to).draft = [...lines, open.draft, draft].filter(Boolean).join("\n");
+      this.begins.delete(id);
+      this.opens.delete(id);
+      if (this.current === id) this.current = to;
+    };
     try {
       const task = await this.server.start(text);
-      if (this.later === later) {
-        this.open(task).draft = open.draft;
-        open.draft = "";
-        this.go(task);
-      }
+      // Its first message is in what the server has of it.
+      await this.ask(task);
+      const later = open.mine.slice(1);
+      this.open(task).mine.push(...later);
+      over(task, []);
+      this.look();
+      this.changed();
       // One by one, as they were sent; whether each arrived shows in the task.
-      void later.reduce((sent, text) => sent.then(() => this.say(task, text)), Promise.resolve());
+      for (const mine of later) await this.say(task, mine.text, mine);
     } catch (e) {
-      open.draft = [...later, open.draft].filter(Boolean).join("\n");
-      if (this.later === later) this.later = undefined;
-      throw e;
+      box.mine.push({ ...first, failed: why(e) });
+      over(
+        NEW,
+        open.mine.slice(1).map((m) => m.text),
+      );
+      this.changed();
     }
   }
 
   /** Sends `text`, or `again` what did not arrive. */
-  say(id: number, text: string, again?: Mine): Promise<void> {
+  async say(id: number, text: string, again?: Mine): Promise<void> {
+    if (id === NEW) return this.begin(text, again);
     const open = this.open(id);
     const mine: Mine = { key: again?.key ?? ++this.keys, text };
-    open.mine = [...open.mine.filter((m) => m !== again), mine];
-    this.changed();
-    const sent =
-      id === NEW
-        ? this.begin(text).then(() => {
-            open.mine = open.mine.filter((m) => m !== mine);
-          })
-        : this.server.say(id, text).then((n) => {
-            open.mine = open.mine.flatMap((m) =>
-              m !== mine ? [m] : open.talk.has(n) ? [] : [{ ...mine, n }],
-            );
-          });
-    return sent.then(
-      () => this.changed(),
-      (e: unknown) => {
-        const failed = e instanceof Refused ? e.message : "it may not have arrived";
-        open.mine = open.mine.map((m) => (m === mine ? { ...mine, failed } : m));
-        this.changed();
-      },
-    );
+    const change = (old: Mine | undefined, now: Mine[]) => {
+      open.mine = open.mine.flatMap((m) => (m === old ? now : [m]));
+      this.changed();
+    };
+    if (!again) open.mine = [...open.mine, mine];
+    change(again, [mine]);
+    // It is sent when its task has begun.
+    if (id < NEW) return;
+    try {
+      const n = await this.server.say(id, text);
+      change(mine, open.talk.has(n) ? [] : [{ ...mine, n }]);
+    } catch (e) {
+      change(mine, [{ ...mine, failed: why(e) }]);
+    }
   }
+}
+
+/** Why what was sent is not there. */
+function why(e: unknown): string {
+  return e instanceof Refused ? e.message : "it may not have arrived";
 }

@@ -92,11 +92,20 @@ compact shows tasks, conversation and changes at once, with single-key
 shortcuts that never work while one types. Both are the same parts with other
 measures.
 
+**A narrow page** (under 48 rem, as a phone) shows the tasks or one of them,
+with a bar that goes from one to the other and says that there is an answer.
+An answer behind the list is not taken for shown. Nothing is wider than 320
+pixels but what scrolls by itself.
+
+**By keyboard** the list is one stop of the Tab key, in both modes, and arrows
+move in it: with 256 tasks the box would be 256 stops away.
+
 **It must feel immediate.** The first state comes with the event stream's
 first line. A task's conversation is asked for when the pointer is over it,
 and kept. A shape of what comes shows only after 0.15 s. A message is drawn
 before the server has it, and says so with a way to send it again if it does
-not arrive. What an agent is doing is its real step and the seconds it takes,
+not arrive. A new task is shown as one from its first message on, before the
+server has given it a number. What an agent is doing is its real step and the seconds it takes,
 never an invented bar. Movement takes 0.12 to 0.22 s, and none where the
 system asks for less. A draft stays with its task.
 
