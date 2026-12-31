@@ -64,12 +64,20 @@ pub(super) struct Suspended {
     pub(super) heap: u64,
     /// How many of them are for queues (`Meter::queue`).
     pub(super) queues: u64,
-    /// The file data among what it has that is not in `heap`.
+    /// The file data among what it has that is not in `heap`, which counts
+    /// this note of it.
     pub(super) uncounted: Option<Box<rhizo_fs::Uncounted>>,
     /// The sockets it holds.
     pub(super) sockets: u32,
     /// Its limits changed since: the snapshot has the old ones.
     pub(super) resized: bool,
+}
+
+impl Suspended {
+    /// The bytes of `heap` for the note in `uncounted`.
+    pub(super) fn note(&self) -> u64 {
+        self.uncounted.as_ref().map_or(0, |u| u.bytes())
+    }
 }
 
 /// How often an idle boot CPU looks at a run's stop condition in in-kernel

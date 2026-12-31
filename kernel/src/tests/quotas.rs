@@ -92,6 +92,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_resume_without_room_for_its_files_is_refused),
     ktest_case!(a_template_without_room_for_its_files_is_refused),
     ktest_case!(a_suspend_without_room_for_its_files_is_refused),
+    ktest_case!(a_copy_short_of_memory_is_suspended_or_goes_on, 240),
+    ktest_case!(a_note_is_no_reason_to_refuse_a_resume, 240),
     ktest_case!(a_resumed_cell_holds_its_files_once),
     ktest_case!(a_copy_counts_the_file_data_it_writes),
     ktest_case!(a_suspended_copy_counts_its_file_data_once),
@@ -3578,5 +3580,83 @@ fn a_suspended_copy_counts_its_file_data_once() {
         assert!(host.write_file(id, b"/data", b""));
         let less = full - count(&mut host, id);
         assert!(less.abs_diff(wrote) <= SLACK, "{step}: {less} given back");
+    }
+}
+
+/// Spec `snapshots`, "A copy is suspended short of memory": wherever memory
+/// runs out the copy is suspended or goes on, and the kernel stays within its
+/// reserve (looked at as the test ends).
+fn a_copy_short_of_memory_is_suspended_or_goes_on() {
+    let mut host = Host::new();
+    let mut id = copy_with_data(&mut host, LimitedAs::Copy, (4 * DATA) << 20);
+    let mut tried = |keep: u64| {
+        let snapshot = super::fork::short_of_frames(keep as usize, || host.suspend(id));
+        aside_is_free();
+        let done = snapshot.is_some();
+        if let Some(snapshot) = snapshot {
+            let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+            id = resumed.unwrap_or_else(|_| panic!("not resumed"));
+        }
+        let data = host.read_file(id, b"/data").expect("live");
+        assert_eq!(data.map(|d| d.len() as u64), Ok(DATA << 20));
+        done
+    };
+    // About the fewest frames free with which it is suspended: the pages the
+    // heap keeps idle move it by a few.
+    let (mut no, mut yes) = (0, 6 * (DATA << 20) / FRAME_SIZE);
+    assert!(!tried(no) && tried(yes), "refused, and done");
+    while yes - no > 1 {
+        let keep = (no + yes) / 2;
+        match tried(keep) {
+            true => yes = keep,
+            false => no = keep,
+        }
+    }
+    for keep in no.saturating_sub(8)..yes + 8 {
+        tried(keep);
+    }
+}
+
+/// Spec `snapshots`, "A copy at its limit is resumed": beside a cell that took
+/// all it could, with no more set aside than its files take as they come
+/// back but for the note of them.
+fn a_note_is_no_reason_to_refuse_a_resume() {
+    for mode in [Resume::Lazy, Resume::Eager] {
+        let mut host = Host::new();
+        let mut id = copy_with_data(&mut host, LimitedAs::Copy, (6 * DATA) << 20);
+        // Names until the note takes a frame that nothing else does.
+        let mut names = 0;
+        let (snapshot, aside) = loop {
+            let snapshot = host.suspend(id).expect("suspended");
+            let (note, aside) = host.noted_and_aside(id).expect("suspended");
+            assert!(note <= 1, "{note} frames");
+            if note == 1 {
+                break (snapshot, aside);
+            }
+            names += 1;
+            assert!(names < 200, "its note never took a frame");
+            let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+            id = resumed.unwrap_or_else(|_| panic!("not resumed"));
+            assert!(host.write_file(id, alloc::format!("/{names}").as_bytes(), b""));
+        };
+        let uses = host.charged_frames(id).expect("suspended");
+        let limits = host.tree().get(id).expect("a cell").limits();
+        let limited = |host: &mut Host, frames: u64| {
+            let memory = frames * FRAME_SIZE;
+            let limits = rhizo_cap::Limits { memory, ..limits };
+            host.set_tree_limits(id, limits, rhizo_cap::Actor::Host)
+        };
+        assert!(limited(&mut host, uses - 1).is_err(), "less than it holds");
+        // What it needs, less what the kernel's reserve gives, less the note.
+        let needs = (snapshot.restore_room() - (64 << 10)).div_ceil(FRAME_SIZE) - 1;
+        let limit = limits.memory / FRAME_SIZE - (aside - needs);
+        assert!(limited(&mut host, limit).is_ok(), "it fits");
+        assert_eq!(host.noted_and_aside(id), Some((1, needs)));
+        let hog = refused_hog(&mut host, &[b"hold"]);
+        let resumed = host.resume(snapshot, mode, true, false);
+        id = resumed.unwrap_or_else(|_| panic!("a note refused it"));
+        aside_is_free();
+        assert!(host.kill(hog));
+        assert!(host.kill(id));
     }
 }
