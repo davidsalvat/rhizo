@@ -137,14 +137,14 @@ pub(super) fn tested(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: 
     let out = ok(&words)?;
     must(out.contains("1 of 1 checks passed"), "a good one", &out)?;
     // What it says of itself is no result, and the others run all the same.
-    let bad = "[[check]]\nname = \"says so\"\nargs = [\"1\"]\nprints = \"3\"\n\
-               [[check]]\nname = \"no end\"\nargs = [\"1\", \"hold\"]\nwithin = \"1s\"\n";
+    let bad = "[[check]]\nname = \"says-so\"\nargs = [\"1\"]\nprints = \"3\"\n\
+               [[check]]\nname = \"no-end\"\nargs = [\"1\", \"hold\"]\nwithin = \"1s\"\n";
     write(&checks, &format!("{good}{bad}{data}"))?;
     let (passed, out) = run(&words)?;
     for says in [
         "ok twice",
-        "FAILED says so: it printed something else",
-        "FAILED no end: it did not end within 1 s",
+        "FAILED says-so: it printed something else",
+        "FAILED no-end: it did not end within 1 s",
         "2 of 3 checks failed",
     ] {
         must(!passed && out.contains(says), says, &out)?;
