@@ -177,6 +177,7 @@ fn main() -> ExitCode {
                 }
                 None => Ok(()),
             },
+            Command::Test { sheet, checks } => sheet::check::test(&dir, &sheet, &checks),
             Command::GroupStart { file, code, check } => {
                 sheet::group::start(&dir, &file, code.as_deref(), check)
             }

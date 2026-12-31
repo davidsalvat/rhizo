@@ -19,6 +19,7 @@ use std::net::SocketAddrV4;
 use std::path::Path;
 use std::time::Duration;
 
+pub mod check;
 pub mod group;
 pub mod skill;
 pub mod summary;
@@ -127,7 +128,7 @@ pub struct File {
 }
 
 /// A sheet with its files read.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Resolved {
     pub sheet: Sheet,
     /// Of each of its files, in order.
@@ -929,6 +930,15 @@ impl Approved {
     }
 }
 
+/// The text of `file`, or enough of it to see that it is too long.
+fn source(file: &Path) -> Result<String, String> {
+    let mut source = String::new();
+    (std::fs::File::open(file))
+        .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(source)
+}
+
 /// `rhizo create FILE [CODE]`: its cell, once the owner has seen
 /// the sheet and said yes, or given the code of what they saw; `None` with
 /// `check`, which only shows it. Of a sheet for a `group`, only what is
@@ -941,10 +951,7 @@ pub fn approved(
     check: bool,
 ) -> Result<Option<Approved>, String> {
     let at = |e: String| format!("{}: {e}", file.display());
-    let mut source = String::new();
-    (std::fs::File::open(file))
-        .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
-        .map_err(|e| at(e.to_string()))?;
+    let source = source(file)?;
     let folder = file.parent().unwrap_or(Path::new(""));
     let it = Proposal::read(dir, &source, folder, group).map_err(at)?;
     let outside = group::said(&it.outside);

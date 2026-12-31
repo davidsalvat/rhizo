@@ -31,8 +31,9 @@ there is works.
 
 ## 5. Builder and tester
 
-- [ ] 5.1 The checks, run and compared by `rhizo` (D9). Verify: host tests of a wrong code, text and file, and of a check without end; the `control` step has a tester's opinion that says yes and a check that fails, and the result is a failure.
-- [ ] 5.2 The two agents. Verify: the `control` step goes from a request to a tested cell with the fake model; a known word in the owner's file is found in no message, file or memory of the builder or the tester.
+- [x] 5.1 The checks, run and compared by `rhizo` (D9): how a cell ends and what it prints. Verify: host tests of a wrong code, a wrong text and made-up data; the `control` step has a program that says that it works and a check that fails, one that does not end, and the result is a failure.
+- [ ] 5.1b A file that a check expects, once the host can read a cell's files (a protocol version of the coordinator's). Verify: a host test of a wrong file; the `control` step has one right and one wrong.
+- [ ] 5.2 The two agents, and in a group's summary the checks passed and failed. Verify: the `control` step goes from a request to a tested cell with the fake model; a known word in the owner's file is found in no message, file or memory of the builder or the tester.
 
 ## 6. Keeping one
 
