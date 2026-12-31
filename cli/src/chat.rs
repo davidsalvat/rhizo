@@ -335,6 +335,7 @@ impl<'a> Chat<'a> {
                 }
                 // Only the page has a form for it.
                 Event::Proposed { .. } => {}
+                Event::Lost { .. } => {} // the session sees to it
                 Event::Ready { cell } | Event::Turn { cell, .. } => {
                     if *cell == self.current && done(&event) {
                         return Ok(Some(event));
@@ -442,13 +443,11 @@ impl<'a> Chat<'a> {
     }
 
     fn fork(&mut self, k: u32) -> Result<Option<String>, String> {
-        let (children, reply) = self.session.fork(self.current, k)?;
+        let (children, took) = self.session.fork(self.current, k)?;
         Ok(Some(rhizo(&format!(
-            "forked cell {} into {children:?} (copy-on-write, the conversation shared) in {}; \
+            "forked cell {} into {children:?} (copy-on-write, the conversation shared) in {took}; \
              still on {}",
-            self.current,
-            reply.timing(),
-            self.current
+            self.current, self.current
         ))))
     }
 

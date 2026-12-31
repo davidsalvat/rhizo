@@ -82,6 +82,10 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 `rhizo chat --cell` and `rhizo web`, before they use an agent, **settle** it: its limits set as a new chat's, each tools' cell under it that shares no channel with it ended, and one made if none is left. The first conversation goes on with its own. A branch left without a channel starts with new tools, and its model is told.
 
+**One at a time.** Who settles an agent, forks it or replaces its tools' cell holds a lock, a file in the state directory (`tools/lock`), so none ends what another is making. Making the warm Bun has a lock of its own: a chat that waits for it then finds it.
+
+**Channels.** A cell's entry for a channel stays after the channel's end, counts as one of its sockets, and is copied with it. Both programs remove the entries of older channels when they take a newer one. The newest stays, so that its label is not given again; a label already taken makes the host try the next. A new tools' cell gets one CPU whatever the first one had: the kernel's list does not say how many that was.
+
 **`/suspend`** and resume act on the agent's subtree. Both cells came back and answered, with variables and files kept.
 
 ## D5. A snippet that does not end (B)
@@ -105,7 +109,7 @@ Tried in a cell: the first stops `while (true) {}`, and the second an endless `a
 - a result is cut as today: 4,000 characters of output, 16,000 of a file;
 - control characters are written out before a terminal sees them.
 
-The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it.
+The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it. A call takes 30 s in all at most, with the 10 s it may wait for a new channel.
 
 A snippet can still answer its own call, or one to come, with a lie. It was the model's own code.
 

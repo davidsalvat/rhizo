@@ -1,13 +1,17 @@
 //! The tools' cell of `--tools bun` (change `add-chat-tools`, design D2 to
 //! D5): a child of the agent's cell, from a warm Bun that every chat of the
 //! VM copies, and the channel between the two.
+//!
+//! What changes an agent's tools holds [`locked`], so that no two of them,
+//! in one `rhizo` or in several, are half way at once. One that is killed
+//! lets go of it, and the next to join the agent [settles](settle) it.
 
 use crate::client::{Client, duration};
 use crate::image::{ask, host, name::Name, pull, run, saved::Saved};
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
-use crate::{args, audit, proxy, size};
-use rhizo_control::{Body, CellInfo, Grantable, Limits, Placement, TreeInfo};
+use crate::{args, audit, proxy, screen, size};
+use rhizo_control::{Body, Budgets, CellInfo, Grantable, Held, Limits, Placement, TreeInfo};
 use rhizo_control::{Request, Run, State, rights};
 use std::fs::File;
 use std::path::PathBuf;
@@ -63,6 +67,8 @@ pub const SIZE: Size = Size {
 /// The VM, as what changes an agent's tools needs it.
 pub trait Kernel {
     fn ask(&mut self, request: &Request) -> Result<Body, String>;
+    /// The template of the warm Bun, for a tools' cell of this memory.
+    fn warm(&mut self, memory: u64) -> Result<u32, String>;
 }
 
 impl Kernel for Client {
@@ -72,6 +78,10 @@ impl Kernel for Client {
             _ => self.call(request),
         };
         reply.map(|r| r.body)
+    }
+
+    fn warm(&mut self, memory: u64) -> Result<u32, String> {
+        template(self, memory, unasked, screen::warn)
     }
 }
 
@@ -92,6 +102,11 @@ pub fn agent_limits(memory: u64, cells: u32) -> Limits {
         cells,
         ..AGENT
     }
+}
+
+/// Held while an agent's tools change in the VM of `dir`.
+pub fn locked(dir: &Dir) -> Result<File, String> {
+    lock(dir, "tools")
 }
 
 fn lock(dir: &Dir, name: &str) -> Result<File, String> {
@@ -334,6 +349,24 @@ fn connect(kernel: &mut impl Kernel, agent: u32, tools: u32, number: u64) -> Res
 /// How the kernel says so.
 const LABEL_TAKEN: &str = "has that label taken";
 
+/// An agent and its tools as the kernel has them.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    limits: Limits,
+    /// What a tools' cell of its takes.
+    memory: u64,
+    /// The number of its newest channel, 0 for none.
+    number: u64,
+    /// Its tools' cells, and whether it shares a channel with each.
+    tools: Vec<(u32, bool)>,
+}
+
+impl Found {
+    fn own(&self) -> Option<u32> {
+        self.tools.iter().find(|(_, shares)| *shares).map(|t| t.0)
+    }
+}
+
 /// Whether the tools of `agent` are in a cell of their own: it is the static
 /// agent, with room for children and no module to add.
 fn has(agent: &CellInfo) -> bool {
@@ -346,9 +379,471 @@ pub fn are_apart(kernel: &mut impl Kernel, agent: u32) -> Result<bool, String> {
     Ok(cells(kernel)?.iter().any(|c| c.id == agent && has(c)))
 }
 
+/// What there is of `agent` and its tools, if they [are apart](are_apart).
+fn look(kernel: &mut impl Kernel, agent: u32) -> Result<Option<Found>, String> {
+    let cells = cells(kernel)?;
+    let found = cells.iter().find(|c| c.id == agent && has(c));
+    let Some(tree) = found.and_then(|c| c.tree.as_ref()) else {
+        return Ok(None);
+    };
+    let room = tree.limits.cells;
+    let children = cells.iter().filter(|c| {
+        let lives = matches!(c.state, State::Running | State::Suspended { .. });
+        lives && c.tree.as_ref().is_some_and(|t| t.parent == agent)
+    });
+    let mut ends = |cell| -> Result<Vec<(u32, u64)>, String> {
+        let Body::Grants(rows) = kernel.ask(&Request::Grants(cell))? else {
+            return Err("unexpected reply to `grants`".into());
+        };
+        let rows = rows.into_iter().filter(|g| g.holder == cell);
+        let end = rows.filter_map(|g| {
+            let Held::Endpoint(end) = g.object else {
+                return None;
+            };
+            let number = std::str::from_utf8(&g.label).ok()?.strip_prefix("tools-")?;
+            Some((end, number.parse().ok()?))
+        });
+        Ok(end.collect())
+    };
+    let own = ends(agent)?;
+    let tools = children.map(|c| {
+        let theirs = ends(c.id)?;
+        let shares = |(end, _): &(u32, u64)| own.iter().any(|(e, _)| e ^ 1 == *end);
+        Ok((c.id, theirs.iter().any(shares)))
+    });
+    Ok(Some(Found {
+        limits: tree.limits,
+        memory: (tree.limits.memory.saturating_sub(AGENT.memory)) / u64::from(room),
+        number: own.iter().map(|(_, n)| *n).max().unwrap_or(0),
+        tools: tools.collect::<Result<_, String>>()?,
+    }))
+}
+
+fn set_limits(kernel: &mut impl Kernel, cell: u32, limits: Limits) -> Result<(), String> {
+    kernel
+        .ask(&Request::Limits {
+            cell,
+            limits,
+            budgets: Budgets::NONE,
+        })
+        .map(drop)
+}
+
+/// Puts right what a `rhizo` that was killed left of `agent`'s tools (design
+/// D4): one tools' cell, which shares a channel with it, and a new chat's
+/// limits. A new cell, of `cpus`, comes with a channel numbered above `used`.
+pub fn settle(kernel: &mut impl Kernel, agent: u32, cpus: u32, used: u64) -> Result<(), String> {
+    let Some(found) = look(kernel, agent)? else {
+        return Ok(());
+    };
+    let own = found.own();
+    for &(cell, _) in found.tools.iter().filter(|(id, _)| Some(*id) != own) {
+        kernel.ask(&Request::Kill(cell))?;
+    }
+    let limits = agent_limits(found.memory, 1);
+    if found.limits != limits {
+        set_limits(kernel, agent, limits)?;
+    }
+    if own.is_none() {
+        let memory = found.memory;
+        let template = kernel.warm(memory)?;
+        let size = Size { memory, cpus };
+        give(kernel, agent, template, size, found.number.max(used) + 1)?;
+    }
+    Ok(())
+}
+
+/// Ends the tools' cell of `agent` that it gave up on channel `number`, and
+/// gives it another; nothing if somebody did since.
+pub fn renew(kernel: &mut impl Kernel, agent: u32, cpus: u32, number: u64) -> Result<(), String> {
+    match look(kernel, agent)? {
+        Some(found) if found.number <= number => {
+            for (cell, _) in found.tools {
+                kernel.ask(&Request::Kill(cell))?;
+            }
+            settle(kernel, agent, cpus, number)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Makes `k` branches of `agent`, each with a copy of its tools' cell, in the
+/// order of design D4. If a step is refused nothing of it stays.
+pub fn fork(kernel: &mut impl Kernel, agent: u32, k: u32) -> Result<Vec<u32>, String> {
+    let found = look(kernel, agent)?.ok_or("its tools are gone")?;
+    let tools = found.own().ok_or("its tools' cell is gone")?;
+    let made = match kernel.ask(&Request::fork(agent, k))? {
+        Body::Cells(made) => made,
+        other => return Err(format!("unexpected reply {other:?}")),
+    };
+    // Each in turn: the first agent never has room for more than one more.
+    let mut copy = || -> Result<(), String> {
+        set_limits(kernel, agent, agent_limits(found.memory, 2))?;
+        for &to in &made {
+            let copy = one(kernel.ask(&Request::fork(tools, 1))?)?;
+            let cell = copy;
+            kernel.ask(&Request::Reparent { cell, to, cpus: 0 })?;
+            connect(kernel, to, copy, found.number + 1)?;
+        }
+        set_limits(kernel, agent, found.limits)
+    };
+    let Err(why) = copy() else {
+        return Ok(made);
+    };
+    for &branch in &made {
+        let _ = kernel.ask(&Request::KillTree(branch));
+    }
+    let undone = settle(kernel, agent, SIZE.cpus, found.number);
+    Err(match undone {
+        Ok(()) => why,
+        Err(undone) => format!("{why}; and undoing it: {undone}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::tests::temp;
+    use rhizo_control::{Error, GrantInfo, cell::Modules};
+    use std::sync::{Arc, Mutex};
+
+    const TEMPLATE: u32 = 1;
+
+    /// The cells of a VM, as far as chats with tools need them.
+    #[derive(Debug, Clone, Default)]
+    struct Vm {
+        cells: Vec<CellInfo>,
+        grants: Vec<GrantInfo>,
+        next: u32,
+        /// Labels each cell has had: a copy keeps its source's.
+        labels: Vec<(u32, Vec<u8>)>,
+        /// Requests that change something yet to come before `then`.
+        left: Option<u32>,
+        /// The next one alone is refused, or it and all after it: `rhizo` is
+        /// killed.
+        killed: bool,
+    }
+
+    impl Vm {
+        /// With an agent and its tools.
+        fn new() -> (Self, u32) {
+            let mut vm = Vm {
+                next: TEMPLATE + 1,
+                ..Vm::default()
+            };
+            vm.cell(TEMPLATE, &name(), State::Template, Placement::root());
+            let limits = agent_limits(SIZE.memory, 1);
+            let agent = vm.made(
+                b"chat",
+                Placement {
+                    limits,
+                    ..Placement::root()
+                },
+            );
+            give(&mut vm, agent, TEMPLATE, SIZE, 1).unwrap();
+            (vm, agent)
+        }
+
+        fn cell(&mut self, id: u32, image: &[u8], state: State, p: Placement) {
+            self.cells.push(CellInfo {
+                id,
+                image: image.to_vec(),
+                state,
+                tree: Some(TreeInfo {
+                    parent: p.parent,
+                    root: 0,
+                    label: p.label,
+                    limits: p.limits,
+                    egress: p.egress,
+                    module: false,
+                    modules: None,
+                }),
+            });
+        }
+
+        fn made(&mut self, image: &[u8], p: Placement) -> u32 {
+            let id = self.next;
+            self.next += 1;
+            self.cell(id, image, State::Running, p);
+            id
+        }
+
+        fn tree(&mut self, id: u32) -> &mut TreeInfo {
+            let cell = self.cells.iter_mut().find(|c| c.id == id).unwrap();
+            cell.tree.as_mut().unwrap()
+        }
+
+        fn kill(&mut self, id: u32) {
+            self.cells.retain(|c| c.id != id);
+            self.grants.retain(|g| g.holder != id);
+            let under = |c: &CellInfo| c.tree.as_ref().is_some_and(|t| t.parent == id);
+            while let Some(child) = self.cells.iter().find(|c| under(c)).map(|c| c.id) {
+                self.kill(child);
+            }
+        }
+
+        /// Whether `parent` has room for one more child of `limits`.
+        fn room(&mut self, parent: u32, limits: Limits) -> bool {
+            let all = self.tree(parent).limits;
+            let under = self.cells.iter().filter_map(|c| c.tree.as_ref());
+            let under: Vec<_> = under.filter(|t| t.parent == parent).collect();
+            let taken: u64 = under.iter().map(|t| t.limits.memory).sum();
+            under.len() < all.cells as usize && taken + limits.memory <= all.memory
+        }
+
+        /// Asserts that `agent` is as a new chat's, with one tools' cell.
+        fn whole(&mut self, agent: u32) {
+            assert_eq!(self.tree(agent).limits, agent_limits(SIZE.memory, 1));
+            let found = look(self, agent).unwrap().unwrap();
+            assert_eq!(found.tools, [(found.own().unwrap(), true)], "{self:?}");
+        }
+    }
+
+    impl Kernel for Vm {
+        fn ask(&mut self, request: &Request) -> Result<Body, String> {
+            match request {
+                Request::List if !(self.killed && self.left == Some(0)) => {
+                    return Ok(Body::List(self.cells.clone()));
+                }
+                Request::Grants(cell) if !(self.killed && self.left == Some(0)) => {
+                    let of = self.grants.iter().filter(|g| g.holder == *cell);
+                    return Ok(Body::Grants(of.cloned().collect()));
+                }
+                _ => {}
+            }
+            match &mut self.left {
+                Some(0) if self.killed => return Err("killed".into()),
+                Some(0) => {
+                    self.left = None;
+                    return Err(Error::NoMemory.as_str().into());
+                }
+                Some(left) => *left -= 1,
+                None => {}
+            }
+            match request.clone() {
+                Request::Fork {
+                    cell, n, placement, ..
+                } => {
+                    let from = self.cells.iter().find(|c| c.id == cell).unwrap().clone();
+                    let tree = from.tree.unwrap();
+                    let placement = match from.state {
+                        State::Template => placement,
+                        _ => Placement {
+                            parent: tree.parent,
+                            label: tree.label,
+                            limits: tree.limits,
+                            ..Placement::root()
+                        },
+                    };
+                    let mut made = Vec::new();
+                    for _ in 0..n {
+                        let parent = placement.parent;
+                        if parent != 0 && !self.room(parent, placement.limits) {
+                            return Err("no room under the parent".into());
+                        }
+                        let id = self.made(&from.image, placement.clone());
+                        let had = self.labels.iter().filter(|(of, _)| *of == cell);
+                        let had: Vec<_> = had.map(|(_, l)| (id, l.clone())).collect();
+                        self.labels.extend(had);
+                        made.push(id);
+                    }
+                    Ok(Body::Cells(made))
+                }
+                Request::Limits { cell, limits, .. } => {
+                    self.tree(cell).limits = limits;
+                    Ok(Body::None)
+                }
+                Request::Reparent { cell, to, .. } => {
+                    let limits = self.tree(cell).limits;
+                    assert!(self.room(to, limits), "no room under {to}");
+                    self.tree(cell).parent = to;
+                    Ok(Body::None)
+                }
+                Request::Grant {
+                    to,
+                    object: Grantable::Channel(other),
+                    rights,
+                    label,
+                } => {
+                    if self.labels.contains(&(to, label.clone())) {
+                        return Err("the holder has that label taken".into());
+                    }
+                    self.labels.push((to, label.clone()));
+                    let end = self.next * 2;
+                    self.next += 1;
+                    for (holder, end) in [(to, end), (other, end + 1)] {
+                        self.grants.push(GrantInfo {
+                            id: end + 100,
+                            holder,
+                            object: Held::Endpoint(end),
+                            rights,
+                            label: label.clone(),
+                            grantor: 0,
+                            parent: None,
+                        });
+                    }
+                    Ok(Body::None)
+                }
+                Request::Kill(id) | Request::KillTree(id) => {
+                    self.kill(id);
+                    Ok(Body::None)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn warm(&mut self, _: u64) -> Result<u32, String> {
+            Ok(TEMPLATE)
+        }
+    }
+
+    /// The cells and limits, without the order.
+    fn all(vm: &Vm) -> Vec<(u32, u32, Limits)> {
+        let tree = |c: &CellInfo| (c.id, c.tree.as_ref().unwrap().clone());
+        let mut all: Vec<_> = vm.cells.iter().map(tree).collect();
+        all.sort_by_key(|(id, _)| *id);
+        all.into_iter()
+            .map(|(id, t)| (id, t.parent, t.limits))
+            .collect()
+    }
+
+    #[test]
+    fn each_branch_has_its_own_tools() {
+        let (mut vm, agent) = Vm::new();
+        let made = fork(&mut vm, agent, 3).unwrap();
+        assert_eq!(made.len(), 3);
+        for branch in made.iter().chain([&agent]) {
+            vm.whole(*branch);
+        }
+        let number = |vm: &mut Vm, agent| look(vm, agent).unwrap().unwrap().number;
+        assert_eq!([number(&mut vm, agent), number(&mut vm, made[0])], [1, 2]);
+        // A branch of a branch: never a number its agent has used.
+        let again = fork(&mut vm, made[0], 1).unwrap();
+        assert_eq!(number(&mut vm, again[0]), 3);
+        // Settling what is whole changes nothing.
+        let before = all(&vm);
+        settle(&mut vm, agent, 1000, 0).unwrap();
+        assert_eq!(all(&vm), before);
+    }
+
+    /// A branch that plain `rhizo fork` made has no tools until a chat joins it.
+    #[test]
+    fn a_branch_without_tools_gets_them() {
+        let (mut vm, agent) = Vm::new();
+        let branch = one(vm.ask(&Request::fork(agent, 1)).unwrap()).unwrap();
+        settle(&mut vm, branch, 1000, 0).unwrap();
+        vm.whole(branch);
+        assert_eq!(look(&mut vm, branch).unwrap().unwrap().number, 2);
+    }
+
+    /// Two branches take 9 requests: whichever is refused, nothing of the
+    /// fork stays.
+    #[test]
+    fn a_fork_refused_leaves_nothing() {
+        let (whole, agent) = Vm::new();
+        for left in 0..9 {
+            let mut vm = whole.clone();
+            vm.left = Some(left);
+            let why = fork(&mut vm, agent, 2).unwrap_err();
+            assert!(why.starts_with(Error::NoMemory.as_str()), "{left}: {why}");
+            assert_eq!(all(&vm), all(&whole), "request {left} refused");
+            vm.whole(agent);
+        }
+        let mut vm = whole.clone();
+        vm.left = Some(9);
+        assert!(fork(&mut vm, agent, 2).is_ok(), "it takes 9 requests");
+    }
+
+    /// `rhizo` is killed after each request of a fork, and another one joins
+    /// each agent that is left.
+    #[test]
+    fn a_fork_cut_short_is_settled() {
+        let (whole, agent) = Vm::new();
+        for left in 0..9 {
+            let mut vm = whole.clone();
+            (vm.left, vm.killed) = (Some(left), true);
+            assert!(fork(&mut vm, agent, 2).is_err());
+            (vm.left, vm.killed) = (None, false);
+            let own = look(&mut vm, agent).unwrap().unwrap().own();
+            let agents = vm.cells.iter().filter(|c| c.image == b"chat");
+            let agents: Vec<_> = agents.map(|c| c.id).collect();
+            for &a in &agents {
+                settle(&mut vm, a, 1000, 0).unwrap();
+            }
+            for &a in &agents {
+                vm.whole(a);
+            }
+            let after = look(&mut vm, agent).unwrap().unwrap().own();
+            assert_eq!(after, own, "the first one keeps its tools");
+            // Nothing beside the agents, their tools and the template.
+            assert_eq!(vm.cells.len(), 1 + 2 * agents.len(), "killed after {left}");
+        }
+    }
+
+    /// Another `rhizo`, or `rhizo web`, joins the agent while one forks it.
+    #[test]
+    fn who_settles_waits_for_a_fork() {
+        struct Slow(Arc<Mutex<Vm>>);
+        impl Kernel for Slow {
+            fn ask(&mut self, request: &Request) -> Result<Body, String> {
+                std::thread::sleep(Duration::from_millis(5));
+                self.0.lock().unwrap().ask(request)
+            }
+            fn warm(&mut self, memory: u64) -> Result<u32, String> {
+                self.0.lock().unwrap().warm(memory)
+            }
+        }
+        let (vm, agent) = Vm::new();
+        let vm = Arc::new(Mutex::new(vm));
+        let dir = Dir(temp("chat-tools"));
+        let held = locked(&dir).unwrap();
+        std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let _held = locked(&dir).unwrap();
+                settle(&mut Slow(Arc::clone(&vm)), agent, 1000, 0)
+            });
+            let made = fork(&mut Slow(Arc::clone(&vm)), agent, 2).unwrap();
+            drop(held);
+            other.join().unwrap().unwrap();
+            for a in made.into_iter().chain([agent]) {
+                vm.lock().unwrap().whole(a);
+            }
+        });
+    }
+
+    #[test]
+    fn a_lost_cell_is_replaced_once() {
+        let (mut vm, agent) = Vm::new();
+        let first = look(&mut vm, agent).unwrap().unwrap().own();
+        renew(&mut vm, agent, 1000, 1).unwrap();
+        vm.whole(agent);
+        let found = look(&mut vm, agent).unwrap().unwrap();
+        assert_eq!(found.number, 2);
+        assert_ne!(found.own(), first);
+        // A second `rhizo` heard it too.
+        renew(&mut vm, agent, 1000, 1).unwrap();
+        assert_eq!(look(&mut vm, agent).unwrap().unwrap(), found);
+        // The kernel forgot the channels of a copy: the agent's number counts.
+        vm.grants.clear();
+        renew(&mut vm, agent, 1000, 7).unwrap();
+        assert_eq!(look(&mut vm, agent).unwrap().unwrap().number, 8);
+    }
+
+    #[test]
+    fn other_agents_have_no_tools_cell() {
+        let (mut vm, agent) = Vm::new();
+        assert_eq!(are_apart(&mut vm, agent), Ok(true));
+        vm.tree(agent).modules = Some(Box::new(Modules::default()));
+        assert_eq!(
+            are_apart(&mut vm, agent),
+            Ok(false),
+            "its Python is a module"
+        );
+        vm.tree(agent).modules = None;
+        vm.tree(agent).limits.cells = 0;
+        assert_eq!(are_apart(&mut vm, agent), Ok(false), "without tools");
+        assert_eq!(are_apart(&mut vm, 99), Ok(false));
+    }
 
     /// The figures of design D3, with a VM's own use before it.
     #[test]

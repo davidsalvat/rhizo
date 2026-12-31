@@ -89,17 +89,19 @@ impl Far {
         if let Some((number, channel)) = (self.newest)(self.number) {
             (self.number, self.channel) = (number, Some(channel));
         }
+        // All of it, a wait for a new channel included, ends by then.
+        let until = Instant::now() + self.times.0 + self.times.1;
         // One that ended is found out here: a copy of this cell reads its
         // source's channels as ended. What was sent is never sent again.
-        if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, self.times.0)) {
+        if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, until)) {
             self.wait_for_channel()?;
-            if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, self.times.0)) {
+            if !(self.channel.as_ref()).is_some_and(|c| sent(c, &call, until)) {
                 (self.channel, self.lost) = (None, true);
                 return Err(b"the tools' cell is gone".into());
             }
         }
         self.calls = id;
-        let answer = self.answer(id);
+        let answer = self.answer(id, until);
         if let Err(Gone(why)) = &answer {
             (self.channel, self.lost) = (None, true);
             let why = format!("{why}, and its variables and files are lost");
@@ -137,13 +139,14 @@ impl Far {
         }
     }
 
-    /// The answer to call `id`. The time counts from here, whatever comes.
-    fn answer(&self, id: u64) -> Result<Json, Gone> {
+    /// The answer to call `id`. The time counts from here, whatever comes, and
+    /// ends at `until` at the latest.
+    fn answer(&self, id: u64, until: Instant) -> Result<Json, Gone> {
         let Some(channel) = &self.channel else {
             return Err(Gone("the tools' cell ended".into()));
         };
         let number = id.to_string();
-        let until = Instant::now() + self.times.0;
+        let until = until.min(Instant::now() + self.times.0);
         let mut message = vec![0; MESSAGE + 1];
         let mut dropped = 0;
         while dropped < DROPPED {
@@ -176,9 +179,11 @@ impl Far {
     }
 }
 
-/// Whether `call` went out, which a server that reads nothing holds up for
-/// `time` at most.
-fn sent(channel: &UnixDatagram, call: &[u8], time: Duration) -> bool {
+/// Whether `call` went out, which a server that reads nothing holds up to
+/// `until` at most.
+fn sent(channel: &UnixDatagram, call: &[u8], until: Instant) -> bool {
+    let left = until.saturating_duration_since(Instant::now());
+    let time = left.max(Duration::from_millis(1));
     channel.set_write_timeout(Some(time)).is_ok() && channel.send(call).is_ok()
 }
 

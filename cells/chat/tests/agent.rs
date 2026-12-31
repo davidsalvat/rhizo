@@ -1030,3 +1030,27 @@ fn a_designer_proposes_and_is_answered() {
     assert!(last(1).contains("error: no") && last(2).contains("shown"));
     assert!(last(3).contains("too long") && last(4).contains("no tool named"));
 }
+
+/// Every wait of a call counts together: here two cells that read nothing.
+#[test]
+fn a_call_has_one_bound() {
+    let full = |_| {
+        let (ours, theirs) = UnixDatagram::pair().expect("a pair");
+        ours.set_nonblocking(true).expect("no wait");
+        while ours.send(b"x").is_ok() {}
+        ours.set_nonblocking(false).expect("a wait");
+        (ours, theirs)
+    };
+    let (ours, _theirs): (Vec<_>, Vec<_>) = (0..2).map(full).unzip();
+    let mut ours = (1..).zip(ours);
+    let mut far = Far::on(
+        Box::new(move |_| ours.next()),
+        Duration::from_millis(1000),
+        Duration::from_millis(100),
+    );
+    let started = Instant::now();
+    assert!(far.call("run_js", &[]).is_err());
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1700), "{took:?}");
+    assert_eq!(far.take_lost(), Some(2));
+}

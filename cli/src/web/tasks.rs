@@ -631,6 +631,7 @@ impl Tasks {
                         designer.proposed = Some(sheet);
                     }
                 }
+                Event::Lost { .. } => {} // the session sees to it
                 // Any cell can print this line again: it says nothing then.
                 Event::Ready { .. } => {
                     free |= std::mem::take(&mut self.at(id).starting);
