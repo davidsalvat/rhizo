@@ -286,10 +286,13 @@ fn children_a_cell_asks_for_share_its_part() {
             (charged(h, id), roots)
         };
         let before = all(&mut host);
-        let slices = 100 * cpus as u64;
+        // A hundred slices as they are counted, and twenty of the longest one:
+        // what a domain has not paid of such a one is then little.
         host.run(|h| {
-            let (now, longest) = (all(h), h.longest_slice_ns().expect("shared"));
-            now.0 + now.1 - before.0 - before.1 > slices * longest.max(SLICE_NS)
+            let counted = h.counted_slice_ns().expect("shared").max(SLICE_NS);
+            let longest = h.longest_slice_ns().expect("shared");
+            let now = all(h);
+            now.0 + now.1 - before.0 - before.1 > cpus as u64 * (100 * counted + 20 * longest)
         });
         let now = all(&mut host);
         let (a, rest) = (now.0 - before.0, now.1 - before.1);

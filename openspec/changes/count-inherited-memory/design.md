@@ -476,8 +476,7 @@ by reading; task 3.1 tests it).
   a second pot, in whole frames, made at the first fork that shares some. It
   is an object of its own: a cell that leaves the family of its pages (a move
   into another domain copies them) still shares its file blocks.
-- It is not exact: a block from a template looks like one from a cell. So it
-  never goes below zero. An error there can refuse a file write, never a
+- It never goes below zero. An error there can refuse a file write, never a
   write to memory. What is left in it goes with its last member.
 - The file system says how many blocks a change gave up that another holder
   keeps, and whether a write left the block it copied to one. The drop
@@ -507,11 +506,8 @@ by reading; task 3.1 tests it).
 - Bytes no copy can hold (thread records, queued signals, channel rooms,
   lockfiles) and blocks nobody shares are credited as today, at once. A
   cell that never forks sees no difference.
-- A limited cell that never forked, made from a template, copies its blocks
-  uncounted as before (known gaps of `bound-file-copies`).
-
-What stays open is in the proposal: blocks inherited from a template and
-from a cell look alike.
+- Blocks a cell got and does not count, from a template or from a cell without
+  a limit, are told apart by `count-written-blocks`.
 
 ## D8. What was considered
 

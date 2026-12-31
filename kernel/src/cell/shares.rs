@@ -788,6 +788,12 @@ impl Host {
         self.locked(|s| Some(s.sched.shares().as_ref()?.longest_slice_ns()))
     }
 
+    /// The same as the domains count it: two ticks at most.
+    #[cfg(feature = "ktest")]
+    pub fn counted_slice_ns(&mut self) -> Option<u64> {
+        self.locked(|s| Some(s.sched.shares().as_ref()?.counted_slice_ns()))
+    }
+
     /// Adds `n` plain roots to the tree that are no cells, for a test of
     /// what a change of the tree needs with that many; `n` 0 removes them.
     #[cfg(feature = "ktest")]

@@ -260,13 +260,16 @@ impl Host {
             }
         }
         let (mut heap, mut queues) = (0, 0);
+        let mut uncounted = None;
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
             debug_assert!(
                 held.as_ref().is_some_and(|s| s.id == origin),
                 "another's record"
             );
-            (heap, queues) = held.map_or((0, 0), |s| (s.heap, s.queues));
+            if let Some(s) = held {
+                (heap, queues, uncounted) = (s.heap, s.queues, s.uncounted);
+            }
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
@@ -275,6 +278,15 @@ impl Host {
         let deadlines = snapshot.deadlines(now);
         let (mut fs, tables) = files_of(snapshot, &self.lent);
         heap += tables;
+        match back {
+            true => {
+                if let Some(uncounted) = uncounted {
+                    fs.set_uncounted_data(&uncounted);
+                }
+            }
+            false if self.tree.get().get(origin).is_some() => fs.count_what_it_writes(),
+            false => {}
+        }
         // Before its memory: refused, the snapshot is still whole.
         if let Some(binds) = binds.as_deref_mut()
             && !binds.volumes.is_empty()
