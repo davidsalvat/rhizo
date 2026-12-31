@@ -2023,6 +2023,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 ok(&["kill", &cell])?;
             }
         }
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+        web::a_page_makes_a_cell(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a cell made on the page"))?;
+        web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
+            .map_err(|e| fail(&e, "a cell designed on the page"))?;
+        web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
+            .map_err(|e| fail(&e, "a group on the page"))?;
+        web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
+            .map_err(|e| fail(&e, "a page in a full VM"))?;
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;

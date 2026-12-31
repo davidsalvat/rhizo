@@ -627,6 +627,33 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
     )
 }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+/// What the user says to a designer whose first sheet has a memory that is
+/// none, which it corrects once it is told, or never.
+pub const CORRECTED: &str = "A cell to correct";
+pub const NEVER_RIGHT: &str = "A cell that is never right";
+/// Before the memory the user wants, as the last words.
+pub const SIZED: &str = "A cell with ";
+
+/// The designer of cells: it proposes a cell for each message of the user, and
+/// says a sentence once it is told to propose no more.
+fn design_answer(text: &str, last: &str) -> String {
+    if last.starts_with(r#"tool""#) && !last.contains("Propose it again") {
+        return r#""content": "It prints a line.""#.into();
+    }
+    let user = text.rfind(r#""role": "user""#).map_or("", |at| &text[at..]);
+    let again = last.starts_with(r#"tool""#);
+    let memory = match user.contains(NEVER_RIGHT) || user.contains(CORRECTED) && !again {
+        true => "lots",
+        false => (user.split_once(SIZED)).map_or("16M", |(_, size)| json_string(size)),
+    };
+    format!(
+        r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
+    )
+}
+
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 /// The body of the JSON string literal `rest` starts inside, escapes kept:
 /// up to its closing quote.
 fn json_string(rest: &str) -> &str {

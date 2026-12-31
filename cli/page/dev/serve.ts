@@ -4,7 +4,12 @@
 // `rhizo`.
 
 import page from "../index.html";
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+import type { Card, Event, Group, Rules, RulesCard, Said, Sheet, Task } from "../src/server.ts";
+import { BLANK } from "../src/store.ts";
+=======
 import type { Event, Said, Task } from "../src/server.ts";
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 
 /** A line of a recording: an event, and how long after the one before. */
 type Step = { after: number; event: Event };
@@ -17,7 +22,21 @@ export async function recording(name: string): Promise<Step[]> {
     .map((line) => JSON.parse(line) as Step);
 }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+type Asked = {
+  do: string;
+  task?: number;
+  text: string;
+  sheet: Sheet;
+  group: string;
+  code: string;
+  n?: number;
+  answer?: string;
+  rules?: Rules;
+};
+=======
 type Asked = { do: string; task?: number; text: string };
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 
 export class Pretend {
   readonly token = "pretend";
@@ -26,6 +45,9 @@ export class Pretend {
   private said: Said[] = [];
   private listeners = new Set<(event: Event) => void>();
   private n = 0;
+  private groups: Group[] = [
+    { name: "team", code: "c0de", rows: [["all", "256 MiB"]], cells: null, most: 4 },
+  ];
   /** The last turn of each task: a message waits for the one before. */
   private turns = new Map<number, Promise<void>>();
   /** How long an agent takes for each part of its answer, in milliseconds. */
@@ -85,8 +107,124 @@ export class Pretend {
     this.stands(task, { state: "idle", busy_ms: null, answer });
   }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+  /** Its card: what the real server reads in a sheet is not here. */
+  private card(asked: Asked): Card {
+    const { sheet, group } = asked;
+    const outside = group ? [{ what: "memory", asks: sheet.memory, allowed: "64 MiB" }] : [];
+    const rows: Card["rows"] = [
+      ["code", "c0de"],
+      ["program", sheet.program || sheet.image],
+      ["memory", sheet.memory || "128 MiB"],
+      ["network", sheet.network || "none"],
+      ...sheet.files.map((f): [string, string] => ["  a copy of", f.from]),
+      ["it says", sheet.purpose],
+    ];
+    const code = Bun.hash(JSON.stringify([sheet, group])).toString(16);
+    return { name: sheet.name || "cell", code, rows, outside, asked: true };
+  }
+
+  private ofGroups(asked: Asked): Response {
+    const { rules } = asked;
+    if (rules?.memory === "lots")
+      return Response.json({ why: "`memory` is a size such as 256M" }, { status: 409 });
+    if (rules) {
+      const code = Bun.hash(JSON.stringify(rules)).toString(16);
+      const rows: RulesCard["rows"] = [
+        ["code", code],
+        ["all", rules.memory || "512 MiB"],
+        ["programs", rules.programs.join("\n") || "none"],
+      ];
+      const card = { name: rules.name, code, rows };
+      if (asked.do === "rules") return Response.json(card);
+      if (asked.code !== code) return Response.json({ why: "changed" }, { status: 409 });
+      this.groups.push({ ...card, cells: 0, most: Number(rules.cells || 4) });
+    }
+    for (const group of this.groups) {
+      if (group.name !== asked.group) continue;
+      group.cells = asked.do === "start-group" ? 0 : null;
+    }
+    return Response.json({ groups: this.groups });
+  }
+
+  private make(asked: Asked): Response {
+    if (asked.code !== this.card(asked).code)
+      return Response.json({ why: "something in it changed" }, { status: 409 });
+    const id = this.tasks.size + 1;
+    this.stands(id, { name: this.card(asked).name, made: true });
+    this.says(id, "text", "This is what a pretend cell prints.");
+    return Response.json({ task: id });
+  }
+
+  private answered(asked: Asked): Response {
+    if (asked.answer === "always" && !asked.code)
+      return Response.json({ code: "c0de", rows: [["each", "64 MiB", "128 MiB"]] });
+    const id = Math.max(0, ...this.tasks.keys()) + 1;
+    const line = this.said.find((s) => s.n === asked.n)!;
+    const yes = asked.answer !== "no";
+    this.tell({ said: { ...line, answer: yes ? id : "no" } });
+    if (yes) {
+      this.stands(id, { name: line.text, made: true });
+      this.says(id, "text", "This is what a pretend cell prints.");
+    }
+    return Response.json({});
+  }
+
+  private command(asked: Asked): Response {
+    if (asked.do === "choices")
+      return Response.json({
+        images: ["oven/bun:1.5.0-distroless"],
+        skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
+        groups: this.groups.map((g) => g.name),
+      });
+    if (asked.do === "sheet") {
+      if (asked.sheet.memory === "lots")
+        return Response.json({ why: "`memory` is a size such as 256M" }, { status: 409 });
+      return Response.json(this.card(asked));
+    }
+    if (asked.do === "make") return this.make(asked);
+    if (asked.do === "answer") return this.answered(asked);
+    if (/group|rules/.test(asked.do)) return this.ofGroups(asked);
+    let id = asked.task ?? 0;
+    if (asked.do === "delete") {
+      this.tell({ gone: id });
+      return Response.json({});
+    }
+    if (this.tasks.get(id)?.state === "unstarted" && !this.full) {
+      this.stands(id, { state: "working", busy_ms: 0, why: undefined });
+      const waits = this.said.filter((s) => s.task === id && s.kind === "waiting");
+      const all = waits.reduce(
+        (before, { text, n }) => before.then(() => this.answer(id, text, n)),
+        Promise.resolve(),
+      );
+      this.turns.set(id, all);
+    }
+    if (asked.do === "start") return Response.json({});
+    if (asked.do === "design") {
+      id = Math.max(0, ...this.tasks.keys()) + 1;
+      const { group } = asked;
+      this.stands(id, { name: asked.text.split("\n")[0]!, designer: true, group });
+      const purpose = "Prints the first hundred primes";
+      const sheet = { ...BLANK, name: "primes", purpose, image: "oven/bun:1.5.0-distroless" };
+      this.says(id, "you", asked.text);
+      if (group) {
+        const outside = [{ what: "memory", asks: "128 MiB", allowed: "64 MiB" }];
+        this.says(id, "sheet", "within", { sheet, made: 1 });
+        this.says(id, "sheet", "first", { sheet, outside });
+        this.says(id, "sheet", "second", { sheet, outside });
+        return Response.json({ task: id });
+      }
+      this.says(id, "sheet", "primes", { sheet: { ...sheet, args: ["-e", "1"] }, why: null });
+      const wrong = "`memory` is a size such as 256M";
+      this.says(id, "sheet", "primes", { sheet: { ...sheet, memory: "lots" }, why: wrong });
+      const answer = this.says(id, "turn", "", { total_ns: 2e9, model_ns: 2e9, agent_ns: 2e9 });
+      this.stands(id, { answer });
+      return Response.json({ task: id });
+    }
+=======
   private command(asked: Asked): Response {
     let id = asked.task ?? 0;
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
     if (asked.do === "new") {
       id = this.tasks.size + 1;
       this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });

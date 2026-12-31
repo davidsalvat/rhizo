@@ -363,10 +363,28 @@ impl Work {
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+                    (Some("design"), _) => self.design(command),
+                    (Some("say"), Some(id)) => self.say(id, text),
+                    (Some("start"), Some(id)) => self.start_again(id),
+                    (Some("delete"), Some(id)) => self.delete(id),
+                    (Some("answer"), Some(id)) => self.answer_card(id, command),
+                    (Some("say" | "start" | "delete" | "answer"), None) => {
+                        return Reply::status(404);
+                    }
+                    (Some("choices"), _) => Ok(maker::choices(&self.dir)),
+                    (Some("sheet"), _) => maker::card(&self.dir, command),
+                    (Some("make"), _) => self.make(command),
+                    (Some("groups"), _) => maker::groups(&self.dir),
+                    (Some("rules"), _) => maker::rules_card(&self.dir, command),
+                    (Some("start-group"), _) => maker::start_group(&self.dir, command),
+                    (Some("stop-group"), _) => maker::stop_group(&self.dir, command),
+=======
                     (Some("say"), Some(id)) if lock(&self.board.tasks).has(id) => {
                         self.say(id, text)
                     }
                     (Some("say"), _) => return Reply::status(404),
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
                     _ => return Reply::status(400),
                 }
             }
@@ -394,10 +412,75 @@ impl Work {
         Ok(json!({ "task": id }))
     }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+    /// Starts an agent for task `id`, which waits for one.
+    fn start(self: &Arc<Self>, id: u32) {
+        let Some((llm, model, agent)) = self.agent.clone() else {
+            return;
+        };
+        self.listen(id, move |work, client| {
+            let one = lock(&work.starting);
+            let (designs, group) = work.board.with(|t| (t.designs(id), t.group(id)));
+            let there = designs.then(|| {
+                let python = *work.python.get_or_init(|| maker::has_python(client));
+                maker::there(&work.dir, python, group.as_deref())
+            });
+            let mut session = Session::new(client);
+            let started = match there {
+                Some(there) => (session.design(&llm, &model, &there, screen::say))
+                    .map(|cell| (cell, args::Agent::Bare)),
+                None => session.start(&llm, &model, agent, screen::say),
+            };
+            drop(one);
+            let (cell, agent) = started.map_err(|e| e.words(tasks::DELETE))?;
+            let bare = agent == args::Agent::Bare;
+            let there = (work.board).with(|t| t.started(id, cell, bare, Instant::now()));
+            match there {
+                true => Ok(()),
+                // It was deleted meanwhile.
+                false => session.end(cell).map(|_| ()),
+            }
+        });
+    }
+
+    fn start_again(self: &Arc<Self>, id: u32) -> Result<Value, String> {
+        if self.board.with(|t| t.start(id, Instant::now())) {
+            self.start(id);
+        }
+        Ok(json!({}))
+    }
+
+    /// Ends the agent of task `id`, and forgets it.
+    fn delete(&self, id: u32) -> Result<Value, String> {
+        let ended = self.board.with(|t| t.cell(id));
+        ended.map_or(Ok(()), |cell| self.kill(cell))?;
+        // One that started meanwhile has no task any more.
+        let left = self.board.with(|t| t.delete(id));
+        let left = left.filter(|_| ended.is_none());
+        left.map_or(Ok(()), |cell| self.kill(cell))?;
+        Ok(json!({}))
+    }
+
+    fn kill(&self, cell: u32) -> Result<(), String> {
+        match Client::connect(&self.dir)?.call(&Request::Kill(cell)) {
+            // Somebody may have ended it from a terminal.
+            Err(why) if !why.starts_with(Error::NoCell.as_str()) => Err(why),
+            _ => Ok(()),
+        }
+    }
+
+    fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
+        let (n, then) = self.board.with(|t| t.say(id, text, Instant::now()))?;
+        match then {
+            Then::Wait => {}
+            Then::Give(give) => self.give(give),
+            Then::Start => self.start(id),
+=======
     fn say(&self, id: u32, text: &str) -> Result<Value, String> {
         let (n, give) = self.board.with(|t| t.say(id, text, Instant::now()))?;
         if let Some(give) = give {
             self.give(give);
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
         }
         Ok(json!({ "n": n }))
     }

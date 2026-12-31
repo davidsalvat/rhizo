@@ -1,6 +1,7 @@
 import { type KeyboardEvent as Press, useEffect, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
+import { Groups } from "./groups.tsx";
 import { Logo } from "./logo.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
@@ -14,7 +15,11 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
   const news = store.news(task);
   const is = news ? "news" : task.state === "working" ? "working" : "";
   const said = { news: ", new answer", working: ", working", "": "" }[is];
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+  const current = store.current === task.id && store.view === "task";
+=======
   const current = store.current === task.id;
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
   return (
     <li>
       <button
@@ -111,6 +116,25 @@ function Side({ store }: { store: Store }) {
         <Logo />
         <Fresh store={store} />
       </div>
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+      <div className="mx-2.5 mb-1 flex gap-1.5 max-md:mt-2.5 compact:mx-1.5">
+        <button
+          className="button flex-1"
+          aria-current={store.view === "cell"}
+          onClick={() => store.show("cell")}
+        >
+          New cell
+        </button>
+        <button
+          className="button flex-1"
+          aria-current={store.view === "groups"}
+          onClick={() => store.show("groups")}
+        >
+          Groups
+        </button>
+      </div>
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
       <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
         {store.tasks.map((task) => (
           <Row key={task.id} store={store} task={task} stop={task === stop} />
@@ -224,6 +248,26 @@ export function App({ store }: { store: Store }) {
           <Side store={store} />
           <main
             className={`flex min-h-0 min-w-0 flex-1 flex-col ${store.list ? "max-md:hidden" : ""} ${
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+              task || store.view !== "task" ? "" : "justify-center compact:justify-end"
+            }`}
+          >
+            {store.view === "cell" ? (
+              <Maker store={store} />
+            ) : store.view === "groups" ? (
+              <Groups store={store} />
+            ) : task ? (
+              <>
+                <Head key={`head ${task.id}`} store={store} task={task} />
+                {task.designer && (
+                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
+                    {task.group
+                      ? `It makes cells within the rules of ${task.group}, and asks you for anything else.`
+                      : "It proposes a cell for what you say. It makes none: you do, once you have seen what the cell gets."}
+                  </p>
+                )}
+                {task.bare && !task.designer && (
+=======
               task ? "" : "justify-center compact:justify-end"
             }`}
           >
@@ -233,6 +277,7 @@ export function App({ store }: { store: Store }) {
                   {task.name}
                 </h1>
                 {task.bare && (
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.
                   </p>
@@ -244,7 +289,13 @@ export function App({ store }: { store: Store }) {
                 {store.fresh ? "What should we do?" : "There is no task."}
               </h1>
             )}
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
+            {store.view === "task" && !task?.made && (task || store.fresh) && (
+              <Box store={store} task={task} />
+            )}
+=======
             {(task || store.fresh) && <Box store={store} task={task} />}
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
           </main>
         </div>
       )}
