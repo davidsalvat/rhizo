@@ -168,9 +168,11 @@ impl Page {
 
     /// Deletes `task`: its cell and the copy of it have ended after that, so
     /// the next test has their room.
-    fn deletes(&self, task: &Value) -> Result {
-        self.does(&json!({ "do": "delete", "task": task }))
-            .map(drop)
+    fn deletes(&mut self, task: &Value) -> Result {
+        self.does(&json!({ "do": "delete", "task": task }))?;
+        // The end of its cell may be told before, and is of no other task.
+        while self.event()?["gone"] != *task {}
+        Ok(())
     }
 
     /// What is said in the agent's task until `turns` answers ended, as the
@@ -1073,7 +1075,7 @@ pub(super) fn a_page_in_a_full_vm(
     }
     page.said(1)?;
     for task in [slow, third] {
-        page.does(&json!({ "do": "delete", "task": task }))?;
+        page.deletes(&task)?;
     }
     ok(&["kill", &rest])?;
 
@@ -1104,7 +1106,7 @@ pub(super) fn a_page_in_a_full_vm(
     }
     // The other idea ends with the one that went on.
     for task in [&ideas[0], &fourth] {
-        page.does(&json!({ "do": "delete", "task": task }))?;
+        page.deletes(task)?;
     }
     ok(&["kill", &rest]).map(drop)
 }
