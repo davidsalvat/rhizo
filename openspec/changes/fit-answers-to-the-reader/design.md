@@ -31,14 +31,16 @@ account of what was done. Detail comes after a blank line.
 The page does not judge words. **The first paragraph is what comes before the
 first blank line**, and the page folds the rest only if all of these hold:
 
-- the level is Quick;
-- the answer has ended, so that nothing being read moves away;
-- the first paragraph is text, of 400 characters at most, and what follows is
-  longer than 200.
+- the level of whoever reads is Quick: two people see one answer each their way;
+- the first paragraph is text, of 400 characters at most.
+
+The rest begins folded as it is written, and its line says that it is being
+written: nothing that was on the screen is taken away. If the rest ends at under
+200 characters it opens by itself, which only adds below.
 
 Otherwise the answer is whole, as today. So a model that ignores the instruction
 costs its reader nothing. What is folded says how much it is ("12 lines more"),
-is found by the browser's search, and is copied with the rest.
+is found by the browser's search (in Chromium; others not tried), and is copied with the rest.
 
 ## D2. Three levels, in plain words
 
@@ -53,6 +55,7 @@ is found by the browser's search, and is copied with the rest.
   has read already stays as it was, and the level can change at every message.
 - The sentence is added by the agent and is marked as not from the user. The page
   shows the user's message without it.
+- Ideas are messages too, and carry it.
 - It is remembered in the browser. A guest of the local network has their own.
 - Quick must not make an answer less true. Whole sentences, with their "not" and
   their "unless": a style that drops words saves little and is harder to read for
@@ -76,7 +79,8 @@ its own kind, as it prints a review. The page:
 
 - shows it over the answer, with a word and a symbol, not by colour alone:
   "Correction", what was said struck through, what is right after it;
-- puts "Corrected below" with a link on the answer before it in the task;
+- puts "Something said up to here is corrected below" with a link on the answer
+  before it: what was wrong may have been said earlier, and the page cannot know;
 - marks the task in the list until somebody has seen it;
 - leaves the earlier text as it was. What was said was said.
 
@@ -99,7 +103,7 @@ At every level, outside the fold:
 ## D6. Reading after being away
 
 A task that ended while nobody looked shows its first paragraph under its name
-in the list, two lines at most: often that is all there is to read. It is the
+in the list, two lines at most and in the comfortable mode only: often that is all there is to read. It is the
 same paragraph as in D1 and asks no model.
 
 ## D7. How it is known to help
@@ -109,15 +113,68 @@ words read before the outcome, whether the first paragraph has the right result
 alone, whether what was assumed is still there, tokens and time. Quick stays only
 if it gives as many right answers as Normal. And the owner uses it for some days.
 
+## D8. What to explain, one press away
+
+The owner: an answer at the quick level leaves the reader with two or three
+things they may want to know, offered below it, without getting in the way.
+
+- **The model writes them, at the end of the same answer**, as lines
+  `[explain] How it got there`: no second request, so they cost what 20 to 40
+  tokens cost. The sentence of the quick level asks for them: two or three, of
+  this answer and not general ones, and none if nothing is worth it.
+- The agent takes the lines that begin so at the end of an answer, 3 at most and
+  60 characters each, and prints each as a line of its own kind. They go out of
+  the conversation the model reads: kept there it learns to write them always,
+  and their tokens are paid at every turn.
+- The page shows them as one quiet row under the answer, once it has ended.
+  Those of older answers show only when pointed at or reached with the keyboard.
+- **The explanation comes beside the thread, not in it.** Pressing one makes a
+  copy of the task's cell, as an idea is made, and asks the copy. Its answer
+  comes in a block under the answer it explains, which folds. The copy ends with
+  its answer. The task's agent knows nothing of it and can be written to
+  meanwhile.
+- **Pinned**, it counts: the block stays open, is marked as part of the thread,
+  and its question and answer go with the user's next message, marked as an
+  explanation they read, 4 KiB at most, the end cut and said. Unpinned before
+  that message, nothing goes. After it, it is in what the model read and the
+  mark stays.
+- Without room in the VM for a copy, the page says so and offers to ask it in
+  the thread. It never does that by itself.
+
+The copy is what makes this cheap here: the model's server has read the same
+conversation, and a copy takes milliseconds. A second request with a list of
+"related questions", as other pages do, was looked at and left out: it costs a
+turn of the model each time, read or not.
+
+## D9. What to say next
+
+- At every level the model may end with one line `[reply] ...`: what the user is
+  likely to write next, in the user's words, when there is one likely thing.
+  The agent takes it as in D8, 120 characters.
+- It shows in the empty message box where "Write a message" stands, dimmer than
+  text, with "Tab" beside it. **Tab writes it, Enter sends it**: two presses, so
+  nothing is sent by who only meant to leave the box.
+- Tab takes it only while the box is empty and has the focus. Escape puts it
+  away, and Tab then moves on as always; Shift+Tab always moves back. A screen
+  reader hears it as the box's description. On a phone a button writes it.
+- It is a cell's text: one line, without control characters. It goes to its own
+  task only. It is never offered where a card waits for an answer: a cell must
+  not put words of consent in its owner's box.
+- It goes with the next message, whatever that is, and is not in the
+  conversation the model reads.
+
 ## Risks
 
 - **A small model ignores the form.** Then the page shows all (D1).
 - **A false correction** is shown as strongly as a true one. It says what it
   replaces, so the reader can judge, and the first answer is still there.
+- **Poor options or suggestions** are worse than none. 4.1 counts how many of 20
+  are of use, and each goes out on its own if they are not.
 - **Quick hides what mattered.** D5, and the fold says that there is more.
 
 ## Order
 
 1. The words, the level and the mark of a correction in the agent. 2. The page:
-levels, fold, actions, corrections. 3. The list. 4. The comparison.
+levels, fold, actions, corrections. 3. What to say next, then what to explain.
+4. The list. 5. The comparison.
 It waits for the second part of `add-web-chat` 5.1, which changes the same files.
