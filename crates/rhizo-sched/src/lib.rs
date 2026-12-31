@@ -361,9 +361,6 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// back. Entries of a subtree that used its cap sleep until the cap's
     /// period ends, the ones in queues at once and this one when it is put
     /// back.
-    ///
-    /// Also for work the kernel did on `cpu` for an entry, wherever that is:
-    /// one in a queue keeps its place among its domain's until it ran.
     pub fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         if self.takers & COUNT != 0 {
             self.count_slice(key, ns, now);
@@ -371,12 +368,30 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.charge_share(cpu, key, ns, now);
     }
 
+    /// [`charge`](Self::charge) for work the kernel did on `cpu` for an entry,
+    /// wherever that is: one in a queue keeps its place among its domain's
+    /// until it ran. It is no slice, however long it took.
+    pub fn charge_work(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
+        if self.takers & COUNT != 0 {
+            self.count_slice(key, ns, now);
+        }
+        self.refresh();
+        if self.share.charge_work(cpu, key, ns, now) {
+            self.hold_spent();
+        }
+    }
+
     fn charge_share(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         self.refresh();
         if self.share.charge(cpu, key, ns, now) {
-            while let Some(node) = self.share.spent() {
-                self.hold(node);
-            }
+            self.hold_spent();
+        }
+    }
+
+    #[cold]
+    fn hold_spent(&mut self) {
+        while let Some(node) = self.share.spent() {
+            self.hold(node);
         }
     }
 

@@ -870,9 +870,11 @@ impl Host {
 
     /// Answers waiting add `p`: approved, it is made if it still may be,
     /// of the module its approver was shown; denied, refused with `EACCES`.
+    /// Making it is at the cost of the cell that asked for it.
     fn decide(&mut self, p: &Pending, approve: bool) {
+        let make = |h: &mut Self| h.add_for(p.cell, &p.add, Some(p));
         let made = match approve {
-            true => self.add_for(p.cell, &p.add, Some(p)).map_err(|e| match e {
+            true => (self.at_cost_of(rhizo_cap::Actor::Cell(p.cell), make)).map_err(|e| match e {
                 Refused::No(e) => e,
                 Refused::Ask(..) => unreachable!("approved"),
             }),
