@@ -2038,6 +2038,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         web::words_come_as_they_are_sent(rhizo, &state, &llm)
             .and_then(|()| chat::words_come_as_they_are_sent(rhizo, &state, &llm))
             .map_err(|e| fail(&e, "the first words before the last is sent"))?;
+        web::two_models_at_once(rhizo, &state, &llm, &|| ok(&["ps"]), &|| {
+            ok(&["audit", "tail"])
+        })
+        .map_err(|e| fail(&e, "a model for each task, and another in its place"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;

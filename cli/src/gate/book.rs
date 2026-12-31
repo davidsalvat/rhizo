@@ -90,6 +90,22 @@ impl Book {
         Ok(path)
     }
 
+    /// Gives `path` another model, from its next request on: `path`.
+    pub fn change(&mut self, path: String, model: Model) -> Result<String, String> {
+        let digest = digest(&path);
+        let at = self.entries.iter().position(|e| e.path == digest);
+        let at = at.ok_or("the model gate does not know that agent any more")?;
+        if self.entries[at].open > 0 {
+            return Err("its model is answering: wait until it ends".into());
+        }
+        let before = std::mem::replace(&mut self.entries[at].model, model);
+        self.write()
+            .inspect_err(|_| self.entries[at].model = before)?;
+        // Another server may have another name for it.
+        self.entries[at].thinking = None;
+        Ok(path)
+    }
+
     /// Replaces the file whole: a stop in between leaves one or the other.
     fn write(&self) -> Result<(), String> {
         let (file, new) = (self.dir.join("gate.json"), self.dir.join("gate.json.new"));

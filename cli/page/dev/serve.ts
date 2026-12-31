@@ -293,9 +293,16 @@ export class Pretend {
     const { models } = this;
     if (!models) return new Response(null, { status: 403 });
     if (asked.do === "models") return Response.json(models);
-    if (models.models.some((m) => m.name === asked.model && !m.hosted)) return this.command(asked);
-    const why = "the model server does not have that model now";
-    return Response.json({ why }, { status: 409 });
+    const refuse = (why: string) => Response.json({ why }, { status: 409 });
+    if (!models.models.some((m) => m.name === asked.model && !m.hosted))
+      return refuse("the model server does not have that model now");
+    if (asked.do === "new") return this.command(asked);
+    const id = asked.task!;
+    if (this.tasks.get(id)?.state === "working")
+      return refuse("it is answering: wait until it ends");
+    this.says(id, "model", asked.model!);
+    this.stands(id, { model: asked.model });
+    return Response.json({});
   }
 
   private events(over: AbortSignal): Response {

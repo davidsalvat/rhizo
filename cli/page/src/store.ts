@@ -291,6 +291,14 @@ export class Store {
     this.changed();
   }
 
+  /** Has `model` answer in task `id` from now on: why not, if so. */
+  async change(id: number, model: string): Promise<string | undefined> {
+    return this.server.change(id, model).then(
+      () => undefined,
+      (e) => why(e),
+    );
+  }
+
   /** Has an agent propose the cell for `text`, and goes to it. */
   async design(text: string, group: string): Promise<void> {
     this.go(await this.server.design(text, group));

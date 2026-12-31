@@ -1,10 +1,9 @@
 // The models there are, and the one of a new task (design D3 to D5 of
 // `add-web-models`).
 
-import { type KeyboardEvent as Press, useEffect, useRef, useState } from "react";
-import type { Model, Models } from "./server.ts";
+import { type KeyboardEvent as Press, type ReactNode, useEffect, useRef, useState } from "react";
+import type { Model, Models, Task } from "./server.ts";
 import type { Store } from "./store.ts";
-import type { Task } from "./server.ts";
 
 /** How often the open list is asked for, in milliseconds. */
 const EACH = 5000;
@@ -51,7 +50,7 @@ const named = (models: Models | undefined, name: string) =>
   models?.models.find((m) => m.name === name || m.name === `${name}:latest`);
 
 /** What is known of a model, in the order one asks. */
-function known(model: Model, models: Models): string[] {
+function known(model: Model, models: Models, said: number): string[] {
   const { size, parameters, quantization, hosted, tools, loaded } = model;
   if (hosted) return ["does not run on this computer: it cannot be chosen yet"];
   if (models.kind === "names") return [];
@@ -64,6 +63,7 @@ function known(model: Model, models: Models): string[] {
           models.models.filter((m) => m !== model),
         ),
     loaded?.context ? `${loaded.context.toLocaleString("en")} tokens of context` : "",
+    loaded?.context && said > loaded.context ? "this conversation may be longer than that" : "",
     tools === false ? "does not call tools, which most agents need" : "",
   ].filter(Boolean);
 }
@@ -79,8 +79,19 @@ function arrows(e: Press) {
   rows[rows.indexOf(e.target as HTMLElement) + by]?.focus();
 }
 
-function List({ store, models, over }: { store: Store; models: Models; over: () => void }) {
-  const now = store.model ?? models.given;
+/** The models to choose from: `now` is the one there is, and `pick` takes
+ * another, which reads some `said` tokens first. */
+function List({
+  models,
+  now,
+  said,
+  pick,
+}: {
+  models: Models;
+  now: string;
+  said: number;
+  pick: (model: Model) => void;
+}) {
   const chosen = named(models, now);
   // The one of the arguments may not be in what the server says.
   const given: Model[] = named(models, models.given)
@@ -102,7 +113,7 @@ function List({ store, models, over }: { store: Store; models: Models; over: () 
   if (models.kind === "none")
     return (
       <p>
-        The model server does not answer. A new task asks it for{" "}
+        The model server does not answer. The model is{" "}
         <strong className="wrap-anywhere">{now}</strong>.
       </p>
     );
@@ -117,10 +128,7 @@ function List({ store, models, over }: { store: Store; models: Models; over: () 
               disabled={model.hosted}
               tabIndex={model === stop ? 0 : -1}
               autoFocus={model === stop}
-              onClick={() => {
-                store.setModel(model === named(models, models.given) ? undefined : model.name);
-                over();
-              }}
+              onClick={() => pick(model)}
             >
               <span className="flex items-baseline gap-2">
                 <span className="min-w-0 flex-1 font-medium wrap-anywhere">{model.name}</span>
@@ -128,13 +136,14 @@ function List({ store, models, over }: { store: Store; models: Models; over: () 
                   <span className="shrink-0 text-[13px] font-medium text-accent">chosen</span>
                 )}
               </span>
-              {(model === given[0] ? ["the server does not list it"] : known(model, models)).map(
-                (line) => (
-                  <span key={line} className="block text-[13px] wrap-anywhere text-muted">
-                    {line}
-                  </span>
-                ),
-              )}
+              {(model === given[0]
+                ? ["the server does not list it"]
+                : known(model, models, said)
+              ).map((line) => (
+                <span key={line} className="block text-[13px] wrap-anywhere text-muted">
+                  {line}
+                </span>
+              ))}
             </button>
           </li>
         ))}
@@ -152,8 +161,20 @@ function List({ store, models, over }: { store: Store; models: Models; over: () 
   );
 }
 
-/** The model of a new task, and the list to choose another from. */
-export function Choose({ store }: { store: Store }) {
+/** The button with a model's name, and the list it opens to pick another. */
+function Picker({
+  store,
+  now,
+  said = 0,
+  pick,
+  children,
+}: {
+  store: Store;
+  now?: string;
+  said?: number;
+  pick: (model: Model, models: Models) => void;
+  children?: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const { models } = store;
@@ -164,14 +185,15 @@ export function Choose({ store }: { store: Store }) {
     return () => clearInterval(timer);
   }, [store, open]);
   // Not known yet, or this browser may not choose.
-  if (!models) return <div className="mb-1.5 h-7.5" />;
+  if (!models) return <p className="h-7.5 truncate text-sm text-muted">{now}</p>;
+  const name = now ?? models.given;
   const over = () => {
     setOpen(false);
     // The list goes away with what had the focus.
     button.current?.focus();
   };
   return (
-    <div className="mb-1.5" onKeyDown={(e) => e.key === "Escape" && over()}>
+    <div onKeyDown={(e) => e.key === "Escape" && over()}>
       <button
         ref={button}
         type="button"
@@ -192,7 +214,7 @@ export function Choose({ store }: { store: Store }) {
           <path d="M4.5 4.5h7v7h-7zM6.5 4.5v-2M9.5 4.5v-2M6.5 13.5v-2M9.5 13.5v-2M4.5 6.5h-2M4.5 9.5h-2M13.5 6.5h-2M13.5 9.5h-2" />
         </svg>
         <span className="sr-only">Model: </span>
-        <span className="truncate">{store.model ?? models.given}</span>
+        <span className="truncate">{name}</span>
       </button>
       {open && (
         <div
@@ -200,8 +222,63 @@ export function Choose({ store }: { store: Store }) {
           role="group"
           aria-label="Models"
         >
-          <List store={store} models={models} over={over} />
+          {children && <div className="px-2.5 pt-1 pb-1.5 compact:px-2">{children}</div>}
+          <List
+            models={models}
+            now={name}
+            said={said}
+            pick={(model) => {
+              pick(model, models);
+              over();
+            }}
+          />
         </div>
+      )}
+    </div>
+  );
+}
+
+/** The model of a new task. */
+export function Choose({ store }: { store: Store }) {
+  return (
+    <div className="mb-1.5">
+      <Picker
+        store={store}
+        now={store.model}
+        pick={(model, models) =>
+          store.setModel(model === named(models, models.given) ? undefined : model.name)
+        }
+      />
+    </div>
+  );
+}
+
+/** The model of a task, which another may take the place of. */
+export function Change({ store, task, model }: { store: Store; task: Task; model: string }) {
+  const [failed, setFailed] = useState<string>();
+  if (task.state === "ended") return null;
+  const lines = store.open(task.id).talk.lines();
+  // Some three characters a token: an estimate.
+  const said = lines.reduce((all, line) => all + line.text.length, 0) / 3;
+  return (
+    <div className="mt-1.5 max-w-3xl">
+      <Picker
+        store={store}
+        now={model}
+        said={said}
+        pick={(to) => {
+          if (to.name === model) return;
+          setFailed(undefined);
+          void store.change(task.id, to.name).then(setFailed);
+        }}
+      >
+        Another model goes on from the next question, with the same files and tools. It reads the
+        whole conversation again, so its first answer is slower.
+      </Picker>
+      {failed && (
+        <p className="mt-1 text-sm text-danger" role="alert">
+          Not changed: {failed}.
+        </p>
       )}
     </div>
   );

@@ -335,19 +335,18 @@ fn another_computer_has_other_cards() {
     assert!(!models("http://192.0.2.1:1").here);
 }
 
-/// Spec `web-models`, "Choosing a model" and "A record of each action": the
-/// record is there before the agent, and without it there is no task.
-#[test]
-fn a_task_with_a_chosen_model_is_recorded_first() {
+/// A state directory of its own, and what a page there starts tasks with: a
+/// server with two models, `one` and `two`.
+fn work(name: &str) -> (Dir, Arc<Work>) {
     let names = |path: &str| {
         let names = r#"{"data":[{"id":"one"},{"id":"two"}]}"#;
         (path == "/v1/models").then(|| names.to_string())
     };
-    let dir = std::env::temp_dir().join(format!("rhizo-chosen-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rhizo-models-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let dir = Dir(dir);
     dir.create().unwrap();
-    let work = Arc::new(Work {
+    let work = Work {
         dir: dir.clone(),
         board: Arc::new(Board::default()),
         agent: Some((
@@ -356,9 +355,26 @@ fn a_task_with_a_chosen_model_is_recorded_first() {
         )),
         starting: Mutex::default(),
         python: std::sync::OnceLock::new(),
-    });
-    let tasks = || lock(&work.board.tasks).whole(Instant::now()).0;
+    };
+    (dir, Arc::new(work))
+}
 
+/// What pages get of the tasks, and the host's records.
+fn told(work: &Work) -> (String, String) {
+    let logs = std::fs::read_dir(crate::audit::dir(&work.dir.0));
+    let logs = logs.into_iter().flatten().flatten();
+    let text = logs.filter_map(|f| std::fs::read_to_string(f.path()).ok());
+    (
+        lock(&work.board.tasks).whole(Instant::now()).0,
+        text.collect(),
+    )
+}
+
+/// Spec `web-models`, "Choosing a model" and "A record of each action": the
+/// record is there before the agent, and without it there is no task.
+#[test]
+fn a_task_with_a_chosen_model_is_recorded_first() {
+    let (dir, work) = work("chosen");
     assert!(work.new_with("Hi", "three").is_err());
     let audit = crate::audit::dir(&dir.0);
     assert!(!audit.exists(), "nothing was done, nothing is recorded");
@@ -366,16 +382,85 @@ fn a_task_with_a_chosen_model_is_recorded_first() {
     // The log cannot be written: a file is where it goes.
     std::fs::write(&audit, "").unwrap();
     assert!(work.new_with("Hi", "two").is_err());
-    assert!(!tasks().contains("Hi"), "{}", tasks());
+    let (tasks, _) = told(&work);
+    assert!(!tasks.contains("Hi"), "{tasks}");
     std::fs::remove_file(&audit).unwrap();
 
     let id = work.new_with("Hi", "two").unwrap()["task"].clone();
-    assert!(tasks().contains(r#""model":"two""#), "{}", tasks());
-    let logs = std::fs::read_dir(&audit).unwrap().flatten();
-    let text: String = logs
-        .filter_map(|f| std::fs::read_to_string(f.path()).ok())
-        .collect();
+    let (tasks, records) = told(&work);
+    assert!(tasks.contains(r#""model":"two""#), "{tasks}");
     let record = json!({ "kind": "task-model", "task": id, "model": "two" });
-    assert!(text.contains(&record.to_string()), "{text}");
+    assert!(records.contains(&record.to_string()), "{records}");
+    let _ = std::fs::remove_dir_all(&dir.0);
+}
+
+/// Spec `web-models`, "A model changed", "While it answers" and "No room for
+/// the record".
+#[test]
+fn the_model_of_a_task_changes_between_questions() {
+    let (dir, work) = work("changed");
+    // In the place of the gate: it changes one, and refuses the next.
+    let gate = std::os::unix::net::UnixListener::bind(dir.gate_socket()).unwrap();
+    let (say, asked) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for reply in [r#"{"port":1,"path":"a secret"}"#, r#"{"why":"answering"}"#] {
+            let (mut to, _) = gate.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut BufReader::new(&to), &mut line).unwrap();
+            say.send(serde_json::from_str(&line).unwrap()).unwrap();
+            writeln!(to, "{reply}").unwrap();
+        }
+    });
+    let now = Instant::now();
+    let hear = |id, cell, data: &str| {
+        let data = data.as_bytes().to_vec();
+        let message = rhizo_control::Message::Output { cell, data };
+        work.board.with(|t| t.hear(id, message, now));
+    };
+    let ready = "\x1eready\n";
+    let joined = work.board.with(|t| t.join(9, now)).unwrap();
+    hear(joined, 9, ready);
+    let why = work.change(joined, "one").unwrap_err();
+    assert!(why.contains("not started from this page"), "{why}");
+
+    let id = work.board.with(|t| t.new_task("Hi", now)).unwrap();
+    work.board.with(|t| {
+        t.model(id, "a", now);
+        t.started(id, 7, "a secret", false, now)
+    });
+    hear(id, 7, ready);
+    assert!(work.change(id, "two").unwrap_err().contains("answering"));
+    hear(id, 7, "\x1eturn model_ns=1 agent_ns=1\n");
+
+    let audit = crate::audit::dir(&dir.0);
+    std::fs::write(&audit, "").unwrap();
+    assert!(work.change(id, "two").is_err());
+    assert!(asked.try_recv().is_err(), "the gate was asked");
+    assert!(told(&work).0.contains(r#""model":"a""#));
+    std::fs::remove_file(&audit).unwrap();
+
+    assert_eq!(work.change(id, "two"), Ok(json!({})));
+    let ask = asked.recv().unwrap();
+    assert_eq!(
+        [&ask["do"], &ask["path"], &ask["model"]],
+        ["model", "a secret", "two"]
+    );
+    let (tasks, records) = told(&work);
+    assert!(tasks.contains(r#""model":"two""#), "{tasks}");
+    let record = json!({ "kind": "task-model", "task": id, "model": "two", "before": "a" });
+    assert!(records.contains(&record.to_string()), "{records}");
+
+    // The gate knows better: it is said, and recorded.
+    assert_eq!(work.change(id, "one"), Err("answering".into()));
+    let (tasks, records) = told(&work);
+    assert!(tasks.contains(r#""model":"two""#), "{tasks}");
+    let record = json!({ "kind": "task-model-kept", "task": id, "model": "two" });
+    assert!(records.contains(&record.to_string()), "{records}");
+
+    let said = lock(&work.board.tasks).conversation(id).unwrap();
+    assert_eq!(said.matches(r#""kind":"model""#).count(), 1, "{said}");
+    for told in [&tasks, &records, &said] {
+        assert!(!told.contains("a secret"), "{told}");
+    }
     let _ = std::fs::remove_dir_all(&dir.0);
 }
