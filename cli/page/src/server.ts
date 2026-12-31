@@ -4,14 +4,39 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "answered" | "idle" | "ended";
+  state: "working" | "idle" | "ended";
+  /** How long it has worked on what it does, while it does. */
+  busy_ms: number | null;
+  /** The number of its last answer's end, 0 before there is one. */
+  answer: number;
+  /** The first of what was said is not kept any more. */
+  cut: boolean;
 };
 
-/** A line of `GET /events`: all the tasks, first and after each change. */
-export type Event = { tasks: Task[] };
+/** Something said in a task. Numbers go up in the order things were said. */
+export type Said = {
+  task: number;
+  n: number;
+  kind: "waiting" | "you" | "unsent" | "text" | "tool" | "args" | "result" | "turn" | "end";
+  text: string;
+  /** The message that waited, which this takes the place of. */
+  was?: number;
+  /** Why a message was not sent. */
+  why?: string;
+  /** Of a turn: all its time, the model's, and the agent's with the model's. */
+  total_ns?: number;
+  model_ns?: number;
+  agent_ns?: number;
+};
+
+/** A line of `GET /events`: how all stands, first, then each change. */
+export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said: Said };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
+
+/** The server does not do what was asked, and says why. */
+export class Refused extends Error {}
 
 export class Server {
   constructor(
@@ -26,18 +51,48 @@ export class Server {
       method: "POST",
       body: JSON.stringify({ secret }),
     });
-    if (!reply.ok) throw new Outside();
+    if (reply.status === 403) throw new Outside();
+    if (!reply.ok) throw new Error(`status ${reply.status}`);
     const { token } = (await reply.json()) as { token: string };
     this.storage.setItem("token", token);
   }
 
-  /** What happens, until the connection ends. */
-  async *events(): AsyncGenerator<Event> {
-    const reply = await fetch(`${this.at}/events`, {
+  private async ask(path: string, more?: RequestInit): Promise<Response> {
+    const reply = await fetch(this.at + path, {
+      ...more,
       headers: { "X-Rhizo-Token": this.storage.getItem("token") ?? "" },
     });
     if (reply.status === 403) throw new Outside();
-    if (!reply.ok || !reply.body) throw new Error(`status ${reply.status}`);
+    if (reply.status === 409) throw new Refused(((await reply.json()) as { why: string }).why);
+    if (!reply.ok) throw new Error(`status ${reply.status}`);
+    return reply;
+  }
+
+  private async do<Answer>(command: object): Promise<Answer> {
+    const reply = await this.ask("/do", { method: "POST", body: JSON.stringify(command) });
+    return (await reply.json()) as Answer;
+  }
+
+  /** Starts a task with its first message: its number. */
+  async start(text: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "new", text })).task;
+  }
+
+  /** Sends a message to a task: the message's number. */
+  async say(task: number, text: string): Promise<number> {
+    return (await this.do<{ n: number }>({ do: "say", task, text })).n;
+  }
+
+  /** What was said in a task. */
+  async task(id: number): Promise<Said[]> {
+    const reply = await this.ask(`/task?id=${id}`);
+    return ((await reply.json()) as { said: Said[] }).said;
+  }
+
+  /** What happens, until the connection or `signal` ends it. */
+  async *events(signal?: AbortSignal): AsyncGenerator<Event> {
+    const reply = await this.ask("/events", { signal });
+    if (!reply.body) return;
     let rest = "";
     const text = reply.body.pipeThrough(new TextDecoderStream());
     for await (const piece of text) {

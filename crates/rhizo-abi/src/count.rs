@@ -58,7 +58,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// [`settle`](Self::settle) for a queue made, or not, after
     /// [`store_queue`](Self::store_queue) counted `most`.
     pub(super) fn settle_queue(&mut self, most: u64, was: Held) {
-        self.recount(most, most, was, self.held());
+        let is = self.held();
+        self.recount(most, most, was, is);
     }
 
     /// Counts what the cell's files `is` instead of what they `was`, and of
@@ -201,17 +202,19 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// files, but for what [`settle`](Self::settle) finds set aside for it.
     /// The volumes the cell owns count too, and no call takes one from it:
     /// only the host does, between calls.
-    pub(super) fn held(&self) -> Held {
+    pub(super) fn held(&mut self) -> Held {
+        let sums = self.fs.sums();
         // Most cells have none: looked at before the limit.
-        let kept = match self.fs.kept() {
+        let kept = match sums.kept {
             0 => 0,
             _ if self.reserved() && !self.frames.shares_files() => 0,
             kept => kept,
         };
+        let queues = queues_of(sums.sockets, sums.pipes);
         Held {
             kept,
-            all: files_hold(self.fs) + kept,
-            queues: queues_hold(self.fs),
+            all: sums.charged + queues + kept,
+            queues,
         }
     }
 
@@ -246,8 +249,11 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// [`end_copy`](Self::end_copy). `None` if nothing is to be copied, or
     /// for another cell.
     #[inline]
-    pub(super) fn start_copy(&mut self, shared: impl Fn(&rhizo_fs::Fs) -> bool) -> Option<Copying> {
-        if !self.frames.shares_files() || !shared(self.fs) {
+    pub(super) fn start_copy(
+        &mut self,
+        shared: impl Fn(&rhizo_fs::Tables) -> bool,
+    ) -> Option<Copying> {
+        if !self.frames.shares_files() || !self.fs.look(&shared) {
             return None;
         }
         self.services.make_room();
@@ -257,7 +263,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
                 Ok(()) => break Room::Pot,
                 Err(true) => core::hint::spin_loop(),
                 // Whoever took the last had let go of the block before.
-                Err(false) if !shared(self.fs) => return None,
+                Err(false) if !self.fs.look(&shared) => return None,
                 Err(false) if self.store(files::FILE_BLOCK) => break Room::Counted,
                 Err(false) => break Room::None,
             }
@@ -282,10 +288,13 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     pub(super) fn own_tables(&mut self) -> bool {
-        let Some((lent, list)) = self.take_copy(self.fs.own_copies()) else {
+        let copies = self.fs.alone().map(|fs| fs.own_copies());
+        let Some((lent, list)) = copies.and_then(|copies| self.take_copy(copies)) else {
             return false;
         };
-        self.fs.own_lent(lent);
+        if let Some(fs) = self.fs.alone() {
+            fs.own_lent(lent);
+        }
         self.frames.credit(list);
         self.services.release();
         true
@@ -300,7 +309,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
             return None;
         }
         // As a write without memory for a block.
-        let file = self.fs.kind(a[0] as u32) == Ok(rhizo_fs::Kind::File);
+        let file = self.fs.look(|t| t.kind(a[0] as u32)) == Ok(rhizo_fs::Kind::File);
         Some(match sys {
             Sys::Ftruncate if file => -files::ENOSPC,
             _ => -ENOMEM,
@@ -350,7 +359,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     pub(super) fn end_copies(&mut self, list: u64) {
-        self.fs.end_grant();
+        self.fs.on(|t| t.end_grant());
         let back = self.fs.end_lend();
         self.frames.credit(back + list);
         self.services.release();
@@ -361,8 +370,10 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     #[cold]
     #[inline(never)]
     pub(super) fn give_copies(&mut self) -> Option<u64> {
-        let (lent, list) = self.take_copy(self.fs.copies())?;
-        self.fs.grant();
+        let copies = self.fs.look(|t| t.copies());
+        let (lent, list) = self.take_copy(copies)?;
+        let counted = self.fs.on(|t| t.grant());
+        self.frames.credit(counted);
         self.fs.lend(lent);
         Some(list)
     }
@@ -401,15 +412,20 @@ pub const PIPE_BYTES: u64 = rhizo_fs::PIPE_CAP as u64;
 /// Kernel memory the files `fs` hold for their cell: file blocks and names,
 /// each socket it holds at its full size (`rhizo_net::SOCKET_BYTES`) and
 /// each pipe at its capacity ([`PIPE_BYTES`]).
-pub fn files_hold(fs: &rhizo_fs::Fs) -> u64 {
+pub fn files_hold(fs: &rhizo_fs::Tables) -> u64 {
     fs.charged() + queues_hold(fs)
 }
 
 /// The part of [`files_hold`] that is for queues, which take it only as they
 /// fill.
 #[inline(always)]
-pub fn queues_hold(fs: &rhizo_fs::Fs) -> u64 {
-    u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES + u64::from(fs.pipe_count()) * PIPE_BYTES
+pub fn queues_hold(fs: &rhizo_fs::Tables) -> u64 {
+    queues_of(fs.socket_count().into(), fs.pipe_count().into())
+}
+
+#[inline(always)]
+pub(super) fn queues_of(sockets: u64, pipes: u64) -> u64 {
+    sockets * rhizo_net::SOCKET_BYTES + pipes * PIPE_BYTES
 }
 
 /// A copy of a file block about to be made ([`Context::start_copy`]).

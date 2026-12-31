@@ -715,7 +715,7 @@ fn volume_answered(done: &Done<'_, DirectMap>, at: u64) {
 /// `held`, as what a volume asks for costs whoever asks it. Any CPU may: a
 /// volume gives a request that must come after others only once those are
 /// answered.
-pub(super) fn send(now: u64, held: Option<&Fs>) {
+pub(super) fn send(now: u64, held: Option<&Tables>) {
     let now = now / 1_000_000;
     let mut asked = 0;
     loop {

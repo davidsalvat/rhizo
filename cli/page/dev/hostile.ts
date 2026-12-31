@@ -1,0 +1,65 @@
+// The page of the real server in a real browser, with a cell that tries to
+// break it (design D7 of `add-web-chat`). Host test
+// `a_hostile_cell_only_shows_text` starts it with a link.
+
+import { chromium } from "playwright";
+import { MOST } from "../src/talk.ts";
+
+const link = process.argv[2]!;
+const { origin } = new URL(link);
+const browser = await chromium.launch();
+const page = await browser.newPage();
+page.setDefaultTimeout(30_000);
+
+const wrong: string[] = [];
+page.on("dialog", (d) => (wrong.push(`a dialog: ${d.message()}`), void d.dismiss()));
+page.on("popup", (p) => wrong.push(`a window: ${p.url()}`));
+page.on("console", (m) => wrong.push(`the console: ${m.text()}`));
+page.on("pageerror", (e) => wrong.push(`an error: ${e.message}`));
+page.on("request", (r) => r.url().startsWith(`${origin}/`) || wrong.push(`asked ${r.url()}`));
+page.on(
+  "framenavigated",
+  (f) => [link, `${origin}/`].includes(f.url()) || wrong.push(`went to ${f.url()}`),
+);
+
+/** The elements of the page, with the names of their attributes. */
+const elements = () =>
+  page.evaluate(() =>
+    [...document.querySelectorAll("*")].map((e) => `${e.tagName} ${e.getAttributeNames().join()}`),
+  );
+const log = page.getByRole("log");
+const show = async (task: string) => {
+  await page.getByRole("navigation").getByRole("button", { name: task }).click();
+  await log.getByText("the last line").waitFor();
+  await log.locator("summary").click();
+};
+
+await page.goto(link);
+await show("Cell 1");
+const plain = await elements();
+await show("Cell 2");
+const hostile = await elements();
+// As many lines of each kind, so nothing else may differ.
+if (JSON.stringify(plain) !== JSON.stringify(hostile))
+  wrong.push(`other elements: ${hostile.filter((e) => !plain.includes(e)).join("; ")}`);
+const shown = await log.innerText();
+for (const text of JSON.parse(process.argv[3]!) as string[])
+  if (!shown.includes(text)) wrong.push(`not shown: ${text}`);
+
+// A cell that prints as fast as it can, from this message on.
+const box = page.getByRole("textbox", { name: "Message" });
+await box.fill("print without end");
+await box.press("Enter");
+await page.getByText("What was said first is not kept.").waitFor();
+await box.fill("are you there?");
+await box.press("Enter");
+await page.waitForFunction(() => !document.querySelector("textarea")?.value);
+await page.waitForTimeout(3000);
+const length = await log.evaluate((e) => e.textContent!.length);
+if (length > MOST) wrong.push(`the page keeps ${length} characters`);
+
+await browser.close();
+if (wrong.length) {
+  console.error([...new Set(wrong)].join("\n"));
+  process.exit(1);
+}

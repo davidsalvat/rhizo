@@ -94,7 +94,7 @@ pub enum Reply {
         body: Cow<'static, [u8]>,
     },
     /// Lines of JSON, each sent as it comes, until there are no more.
-    Lines(Box<dyn Iterator<Item = String>>),
+    Lines(Box<dyn Iterator<Item = String> + Send>),
 }
 
 impl Reply {
@@ -166,6 +166,7 @@ fn words(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         _ => "Service Unavailable",

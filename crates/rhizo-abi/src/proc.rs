@@ -30,7 +30,7 @@ pub(crate) fn exe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, 
     if flags & (O_ACCMODE | O_TRUNC) != 0 {
         return Err(err(Error::TextBusy));
     }
-    let opened = cx.fs.open_program((flags & O_PATH) as u32);
+    let opened = cx.fs.on(|t| t.open_program((flags & O_PATH) as u32));
     descriptor(cx, opened, flags)
 }
 
@@ -52,7 +52,7 @@ pub(crate) fn maps<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F,
         return Err(-ENOMEM);
     }
     let opened = match text(cx, cell) {
-        Some(text) => cx.fs.open_data(&text.0, (flags & O_PATH) as u32),
+        Some(text) => cx.fs.on(|t| t.open_data(&text.0, (flags & O_PATH) as u32)),
         None => Err(Error::NoMemory),
     };
     cx.settle(most, before);
@@ -66,7 +66,7 @@ fn descriptor<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
 ) -> Result<i64, i64> {
     let fd = opened.map_err(err)?;
     if flags & O_CLOEXEC != 0 {
-        let _ = cx.fs.cloexec(fd, Some(true));
+        let _ = cx.fs.on(|t| t.cloexec(fd, Some(true)));
     }
     Ok(fd.into())
 }

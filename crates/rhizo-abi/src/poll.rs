@@ -82,7 +82,9 @@ pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     if !cx.store_queue(crate::PIPE_BYTES) {
         return -ENOMEM;
     }
-    let made = cx.fs.pipe(flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
+    let made = cx
+        .fs
+        .on(|t| t.pipe(flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0));
     cx.settle_queue(crate::PIPE_BYTES, before);
     let (r, w) = match made {
         Ok(ends) => ends,
@@ -93,8 +95,8 @@ pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     out[4..].copy_from_slice(&w.to_le_bytes());
     if cx.write(addr, &out).is_err() {
         let before = cx.held();
-        let _ = cx.fs.close(r);
-        let _ = cx.fs.close(w);
+        let _ = cx.fs.on(|t| t.close(r));
+        let _ = cx.fs.on(|t| t.close(w));
         cx.settle(0, before);
         return -EFAULT;
     }
@@ -111,12 +113,14 @@ pub(crate) fn eventfd2<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, 
         return -EINVAL;
     }
     let semaphore = flags & EFD_SEMAPHORE != 0;
-    match cx.fs.eventfd(
-        u64::from(count as u32),
-        semaphore,
-        flags & O_NONBLOCK != 0,
-        flags & O_CLOEXEC != 0,
-    ) {
+    match cx.fs.on(|t| {
+        t.eventfd(
+            u64::from(count as u32),
+            semaphore,
+            flags & O_NONBLOCK != 0,
+            flags & O_CLOEXEC != 0,
+        )
+    }) {
         Ok(fd) => fd as i64,
         Err(e) => err(e),
     }
@@ -137,18 +141,19 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     let (mut done, mut faulted) = (0u64, false);
     let got = cx.copying(|cx| {
         let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
-        cx.fs
-            .read_pipe(fd, len.min(usize::MAX as u64) as usize, &mut |piece| {
+        cx.fs.on(|t| {
+            t.read_pipe(fd, len.min(usize::MAX as u64) as usize, &mut |piece| {
                 faulted = memory::write(pt, mem, pager, addr.wrapping_add(done), piece).is_err();
                 done += piece.len() as u64;
                 !faulted
             })
+        })
     });
     match got {
         Ok(0) if faulted => -EFAULT,
         Ok(n) => n as i64,
         Err(Error::Again) => {
-            let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+            let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
             would_wait(cx, nonblocking, None)
         }
         Err(e) => err(e),
@@ -176,10 +181,10 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         return -ENOBUFS;
     }
     with_user_bytes(cx, addr, len as usize, |cx, bytes| {
-        match cx.copying(|cx| cx.fs.write_pipe(fd, bytes)) {
+        match cx.copying(|cx| cx.fs.on(|t| t.write_pipe(fd, bytes))) {
             Ok(n) => n as i64,
             Err(Error::Again) => {
-                let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+                let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
                 would_wait(cx, nonblocking, None)
             }
             Err(e) => err(e),
@@ -199,13 +204,13 @@ pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     if cx.fs.is_shared() && !cx.own_tables() {
         return -ENOMEM;
     }
-    match cx.fs.read_event(fd) {
+    match cx.fs.on(|t| t.read_event(fd)) {
         Ok(value) => match put(cx, addr, &value.to_le_bytes()) {
             0 => 8,
             e => e,
         },
         Err(Error::Again) => {
-            let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+            let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
             would_wait(cx, nonblocking, None)
         }
         Err(e) => err(e),
@@ -228,10 +233,10 @@ pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ke
     if cx.fs.is_shared() && !cx.own_tables() {
         return -ENOMEM;
     }
-    match cx.fs.write_event(fd, u64::from_le_bytes(value)) {
+    match cx.fs.on(|t| t.write_event(fd, u64::from_le_bytes(value))) {
         Ok(()) => 8,
         Err(Error::Again) => {
-            let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+            let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
             would_wait(cx, nonblocking, None)
         }
         Err(e) => err(e),
@@ -244,14 +249,16 @@ fn events_of<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
 ) -> Result<u32, Error> {
-    if cx.fs.status_flags(fd)? & rhizo_fs::O_PATH_FLAG != 0 {
-        return Ok(POLLNVAL);
-    }
     // The sockets are locked only if `fd` is one, or an `epoll` instance
     // holding one.
     let net = core::cell::RefCell::new(&mut *cx.net);
-    let ev = cx.fs.poll(fd, &|h| net.borrow_mut().net().poll(h))?;
-    Ok(with_normal(ev))
+    cx.fs.look(|t| {
+        if t.status_flags(fd)? & rhizo_fs::O_PATH_FLAG != 0 {
+            return Ok(POLLNVAL);
+        }
+        let ev = t.poll(fd, &|h| net.borrow_mut().net().poll(h))?;
+        Ok(with_normal(ev))
+    })
 }
 
 /// `ev`, with `POLLRDNORM` beside `POLLIN` and `POLLWRNORM` beside `POLLOUT`.
@@ -401,7 +408,7 @@ pub(crate) fn epoll_create<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F,
     if flags & !O_CLOEXEC != 0 {
         return -EINVAL;
     }
-    match cx.fs.epoll_create(flags != 0) {
+    match cx.fs.on(|t| t.epoll_create(flags != 0)) {
         Ok(fd) => fd as i64,
         Err(e) => err(e),
     }
@@ -441,7 +448,10 @@ pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     if most > 0 && !cx.store(most) {
         return -ENOMEM;
     }
-    let done = cx.copying(|cx| cx.fs.epoll_ctl(epfd as u32, op, fd as u32, events, data));
+    let done = cx.copying(|cx| {
+        cx.fs
+            .on(|t| t.epoll_ctl(epfd as u32, op, fd as u32, events, data))
+    });
     cx.settle(most, before);
     match done {
         Ok(()) => 0,
@@ -472,8 +482,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     if max <= 0 {
         return -EINVAL;
     }
-    let interests: Vec<rhizo_fs::Interest> = match cx.fs.epoll_interests(epfd as u32) {
-        Ok(list) => list.to_vec(),
+    let listed = |t: &rhizo_fs::Tables| t.epoll_interests(epfd as u32).map(<[_]>::to_vec);
+    let interests = match cx.fs.look(listed) {
+        Ok(list) => list,
         Err(e) => return err(e),
     };
     let mut out = Vec::new();
@@ -488,7 +499,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         }
         let net = core::cell::RefCell::new(&mut *cx.net);
         let socket = |h| net.borrow_mut().net().poll(h);
-        let ev = with_normal(cx.fs.poll_listed(&e, &socket, true));
+        let ev = with_normal(cx.fs.look(|t| t.poll_listed(&e, &socket, true)));
         let hit = ev & (e.events | POLLERR | POLLHUP) & !EPOLL_FLAGS;
         if hit != 0 {
             out.push((hit, e));
@@ -509,7 +520,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         if cx.fs.is_shared() && !cx.own_tables() {
             return -ENOMEM;
         }
-        if let Err(e) = cx.copying(|cx| cx.fs.own_epoll(epfd as u32)) {
+        if let Err(e) = cx.copying(|cx| cx.fs.on(|t| t.own_epoll(epfd as u32))) {
             return err(e);
         }
     }
@@ -523,11 +534,11 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         return -EFAULT;
     }
     if unseen > 0 {
-        let _ = cx.fs.epoll_rotate(epfd as u32, unseen);
+        let _ = cx.fs.on(|t| t.epoll_rotate(epfd as u32, unseen));
     }
     for (_, e) in &out {
         if e.events & EPOLLONESHOT != 0 {
-            let _ = cx.fs.epoll_mask(epfd as u32, e, EPOLL_FLAGS);
+            let _ = cx.fs.on(|t| t.epoll_mask(epfd as u32, e, EPOLL_FLAGS));
         }
     }
     out.len() as i64

@@ -116,8 +116,8 @@ rhizo down
 ## Talk to an agent
 
 `rhizo chat` puts you in a conversation with an agent running in a cell:
-by default the static agent `cells/c/chat.c` (a C program of about
-800 KiB), with `--agent python` CPython with `cells/python/agent_chat.py`;
+by default the static agent `cells/chat` (a Rust program of about
+470 KiB), with `--agent python` CPython with `cells/python/agent_chat.py`;
 both hold the same conversation. The agent keeps the whole conversation
 in the cell and gives the model four tools that run inside it: a Python
 snippet (its output capped at 4000 characters, stopped after
@@ -134,7 +134,7 @@ $ rhizo up
 $ rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:1.5b
 [rhizo] loaded module python 3.13 (unsigned) as template 1, for the agent's snippets
 [rhizo] chat cell 2: the static agent, model `qwen2.5:1.5b` at http://10.0.2.2:11434 as the guest sees it; started in 3481 us (round trip 10.4 ms)
-[rhizo] ready 586.2 ms after the request; type a message, /help for commands
+[rhizo] ready 586.2 ms after the request; type a message, /help for commands; Ctrl-C leaves the cell running (`rhizo kill 2` ends it)
 [1]> How many primes are there below 10000?
   [tool] run_python
       print(sum(all(n % d for d in range(2, int(n**0.5) + 1)) for n in range(2, 10000)))
@@ -170,6 +170,15 @@ rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:1.5b
 
 llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf --jinja --port 8080 &
 rhizo chat --llm http://127.0.0.1:8080 --model qwen2.5
+```
+
+To talk to a model without giving it any tool, add `--tools none`. This
+needs no CPython in the kernel, so nothing is built but Rhizo itself; it is
+also what a chat gets, and says, when the kernel holds no Python:
+
+```bash
+rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:1.5b --tools none
+rhizo web --llm http://127.0.0.1:11434 --model qwen2.5:1.5b --tools none
 ```
 
 Inside a chat:

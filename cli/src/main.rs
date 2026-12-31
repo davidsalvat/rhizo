@@ -38,13 +38,6 @@ mod turns;
 mod unfinished;
 mod volume;
 mod watch;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "`rhizo web` comes with its page: task 3.2 of `add-web-chat`"
-    )
-)]
 mod web;
 
 use args::{Command, FileValue};
@@ -163,6 +156,7 @@ fn main() -> ExitCode {
             }
             Command::Run(run) => cmd_run(&dir, &run),
             Command::Chat(chat) => chat::run(&mut Client::connect(&dir)?, &chat),
+            Command::Web(web) => web::run(&dir, web),
             Command::Ps => cmd_ps(&dir, false),
             Command::PsTree => cmd_ps(&dir, true),
             Command::Stats { id, json } => stats::run(&dir, id, json),

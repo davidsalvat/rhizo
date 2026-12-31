@@ -258,9 +258,10 @@ def answer(model, messages):
         messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
         for call in calls:
             name, args, result = call_tool(call)
-            print("  [tool] %s" % name)
+            # Neither name may start one of this agent's own lines.
+            print("  [tool] %s" % str(name).replace("\x1e", ""))
             for key, value in args.items():
-                print(indented(value) if len(args) == 1 else "    %s:\n%s" % (key, indented(value)))
+                print(indented(value) if len(args) == 1 else "    %s:\n%s" % (key.replace("\x1e", ""), indented(value)))
             print("  [tool] ->")
             print(indented(result))
             messages.append({"role": "tool", "tool_call_id": call.get("id", "call"), "content": result})
