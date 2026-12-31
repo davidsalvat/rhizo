@@ -693,6 +693,35 @@ fn moves_across_domains_are_the_hosts() {
     t.check().unwrap();
 }
 
+/// Spec `cell-hierarchy`, "CPU caps per subtree": a cell that names no cap
+/// has its parent's, one that names a wider one is refused, and one that
+/// moves has the lower of its own and its new parent's from then on.
+#[test]
+fn a_child_without_a_cap_has_its_parents() {
+    let mut t = Tree::new();
+    let capped = |memory, cells, cpu_max| Spec {
+        cpu_max,
+        ..spec(limits(memory * MIB, cells))
+    };
+    for (root, cap) in [(1, 250), (2, 100), (3, 500)] {
+        t.add_root(root, capped(64, 8, cap), 0).unwrap();
+    }
+    let none_named = u32::MAX;
+    let mut add = |id, parent, spec| t.add_child(id, parent, spec, Actor::Host, &none);
+    add(4, 1, capped(16, 2, none_named)).unwrap();
+    add(5, 4, capped(1, 0, none_named)).unwrap();
+    add(6, 4, capped(1, 0, 200)).unwrap();
+    assert_eq!(add(7, 1, capped(1, 0, 251)), Err(Error::Denied), "wider");
+    let caps = |t: &Tree| [4, 5, 6].map(|id| t.get(id).unwrap().cpu_max());
+    assert_eq!(caps(&t), [250, 250, 200]);
+    for (to, expected) in [(3, [250, 250, 200]), (2, [100; 3]), (3, [100; 3])] {
+        t.reparent(4, to, Actor::Host, &none, 0, &mut fresh())
+            .unwrap();
+        assert_eq!(caps(&t), expected, "below {to}");
+        t.check().unwrap();
+    }
+}
+
 #[test]
 fn labels_and_weights_are_checked() {
     assert!(Label::new(b"tools.v1_a-b").is_ok());

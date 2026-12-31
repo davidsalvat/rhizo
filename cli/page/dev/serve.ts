@@ -62,7 +62,15 @@ export class Pretend {
   }
 
   private stands(id: number, change: Partial<Task>) {
-    const none: Task = { id, name: "", state: "idle", busy_ms: null, answer: 0, cut: false };
+    const none: Task = {
+      id,
+      name: "",
+      state: "idle",
+      busy_ms: null,
+      answer: 0,
+      cut: false,
+      bare: false,
+    };
     this.tell({ task: { ...none, ...this.tasks.get(id), ...change } });
   }
 

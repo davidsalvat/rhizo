@@ -22,7 +22,7 @@ function Lost({ store, mine }: { store: Store; mine: Mine }) {
 export function Unsent({ why, again }: { why?: string; again?: () => void }) {
   if (why === undefined) return null;
   return (
-    <p className="text-sm text-danger compact:text-xs">
+    <p className="text-sm text-danger">
       Not sent: {why}.{" "}
       {again && (
         <button className="cursor-pointer underline" onClick={again}>
@@ -41,10 +41,10 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
   }, [store]);
   if (task?.state === "ended") return null;
   return (
-    <div className="mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-none compact:px-2">
+    <div className="mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-[52rem]">
       {!task && open.mine.map((mine) => <Lost key={mine.key} store={store} mine={mine} />)}
       <form
-        className="flex items-end gap-1.5 rounded-xl border border-line p-1.5 focus-within:border-edge compact:rounded-md compact:p-0.5"
+        className="flex items-end gap-1.5 rounded-xl border border-line p-1.5 focus-within:border-edge compact:rounded-lg compact:p-1"
         onSubmit={(e) => {
           e.preventDefault();
           store.send();
@@ -54,8 +54,9 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
         <textarea
           ref={text}
           id="message"
-          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none px-2.5 py-1.5 outline-none placeholder:text-muted compact:min-h-6.5 compact:px-2 compact:py-0.5"
+          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none px-2.5 py-1.5 outline-none placeholder:text-muted max-md:text-base compact:min-h-7.5 compact:px-2 compact:py-1"
           rows={1}
+          enterKeyHint="send"
           aria-label="Message"
           placeholder="Message"
           value={open.draft}
@@ -67,7 +68,7 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
           }}
         />
         <button
-          className="grid size-9 cursor-pointer place-items-center rounded-lg bg-accent text-on-accent compact:size-6.5 compact:rounded"
+          className="grid size-9 cursor-pointer place-items-center rounded-lg bg-accent text-on-accent compact:size-7.5 compact:rounded-md"
           aria-label="Send"
         >
           <svg

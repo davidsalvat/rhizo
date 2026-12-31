@@ -21,3 +21,45 @@ cell.
 #### Scenario: Tools that cannot be
 - **WHEN** `--tools` names something unknown, or `none` beside `--agent python`
 - **THEN** `rhizo` refuses it with a message
+
+### Requirement: Tools in a cell from an image
+`rhizo chat` and `rhizo web` SHALL take `--tools bun`, which gives the agent
+a tools' cell: a child of the agent's cell, started from an image named by a
+digest that `rhizo` holds, with no network and no descendants.
+`rhizo` SHALL fetch nothing without the person's yes, and SHALL say before
+it fetches when the VM has too little memory, with the command that starts
+one large enough. It SHALL publish no image that a user names.
+
+#### Scenario: Files and code in one place
+- **WHEN** the model writes a file with one tool and a snippet reads it, in this message or a later one
+- **THEN** the snippet finds what was written
+
+#### Scenario: No way out
+- **WHEN** a snippet connects to the model's server, or to any other address
+- **THEN** the connection is refused
+
+#### Scenario: Too little memory
+- **WHEN** `--tools bun` runs in a VM too small for it
+- **THEN** nothing is fetched, and the message holds the whole `rhizo up` line to use
+
+### Requirement: Forking and suspending a chat with tools
+A fork SHALL give each new branch its own copy of the tools' cell, with its
+variables and files, between turns only. A fork that fails SHALL leave the
+first conversation, its limits and its tools as they were, and no cell of
+its own. Suspending and resuming a branch SHALL act on both cells.
+
+#### Scenario: Two branches
+- **WHEN** a chat with a variable and a file is forked and both branches change them
+- **THEN** each branch reads its own
+
+#### Scenario: A step refused
+- **WHEN** the kernel refuses any request of a fork
+- **THEN** the cells and limits are those from before it, and the first conversation answers
+
+#### Scenario: `rhizo` killed in a fork
+- **WHEN** `rhizo` is killed between two requests of a fork and `rhizo chat --cell` joins either agent
+- **THEN** that agent has one tools' cell and a new chat's limits, and answers a snippet
+
+#### Scenario: After a resume
+- **WHEN** a branch is suspended and resumed
+- **THEN** a snippet reads the variables and files from before

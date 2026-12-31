@@ -233,14 +233,15 @@ impl<'a> Session<'a> {
     }
 
     /// Starts an agent in a cell of its own: the new branch, which is
-    /// [`Event::Ready`] later. `say` gets what is done meanwhile.
+    /// [`Event::Ready`] later, and the agent it is. `say` gets what is done
+    /// meanwhile.
     pub fn start(
         &mut self,
         llm: &str,
         model: &str,
         agent: Agent,
         say: fn(&str),
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, Agent), String> {
         let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
         let url = format!("http://{endpoint}");
         let placement = agent::agent_placement(self.client, &endpoint)?;
@@ -318,7 +319,7 @@ impl<'a> Session<'a> {
         ));
         self.branches.push(id);
         self.watch(id)?;
-        Ok(id)
+        Ok((id, agent))
     }
 
     /// Makes cell `id` a branch that listens, resuming it if suspended;
