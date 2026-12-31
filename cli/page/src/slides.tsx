@@ -96,7 +96,7 @@ function OneByOne({ slides, going }: { slides: Slides["slides"]; going: boolean 
       <div
         ref={names}
         role="tablist"
-        className="relative flex gap-1 overflow-x-auto border-b border-line text-[13px]"
+        className="relative flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line text-[13px] [scrollbar-width:none]"
         onKeyDown={(e) => {
           const to = {
             ArrowLeft: at - 1,
@@ -119,8 +119,9 @@ function OneByOne({ slides, going }: { slides: Slides["slides"]; going: boolean 
             aria-controls={`${id}s${i}`}
             aria-selected={i === at}
             tabIndex={i === at ? 0 : -1}
+            title={name}
             onClick={() => go(i)}
-            className={`shrink-0 cursor-pointer border-b-2 px-2.5 py-1.5 whitespace-nowrap ${i === at ? "border-accent font-semibold" : "border-line text-muted hover:text-text"}`}
+            className={`cursor-pointer truncate border-b-2 px-2.5 py-1.5 ${i === at ? "shrink-0 border-accent font-semibold" : "min-w-16 border-line text-muted hover:text-text"}`}
           >
             {i + 1} {name}
           </button>

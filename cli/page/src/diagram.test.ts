@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { diagram, type Flow, MOST_DIAGRAM, type Sequence } from "./diagram.ts";
-import { type Box, flowAt, type Point, sequenceAt, spread, wrap } from "./layout.ts";
+import { type Box, flowAt, isChain, type Point, sequenceAt, spread, wrap } from "./layout.ts";
 
 const flow = (text: string) => diagram(`flowchart TD\n${text}`) as Flow | undefined;
 const edges = (text: string) =>
@@ -295,4 +295,14 @@ test("nothing makes the reader throw or go on without end", () => {
     diagram(`sequenceDiagram\n${line}`);
     expect(performance.now() - began).toBeLessThan(2_000);
   }
+});
+
+test("a chain is told from what has ways to tell apart, and is lower", () => {
+  const chain = flow("A[One] --> B[A name of several words] --> C[Three]")!;
+  expect(isChain(chain)).toBe(true);
+  for (const other of ["A --> B\nA --> C", "A -->|then| B", "A --> B\nC", "A --> B --> A"])
+    expect(isChain(flow(other)!)).toBe(false);
+  // The same with a word at an arrow is none, and is higher.
+  const told = flow("A[One] -->|a| B[A name of several words] --> C[Three]")!;
+  expect(flowAt(chain, false, measure).h).toBeLessThan(flowAt(told, false, measure).h);
 });
