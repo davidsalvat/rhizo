@@ -4,7 +4,9 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "idle" | "ended";
+  state: "working" | "idle" | "unstarted" | "ended";
+  /** Why its agent did not start, while none has. */
+  why?: string;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -32,7 +34,8 @@ export type Said = {
 };
 
 /** A line of `GET /events`: how all stands, first, then each change. */
-export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said: Said };
+export type Event =
+  { tasks: Task[]; fresh: boolean } | { task: Task } | { gone: number } | { said: Said };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
@@ -83,6 +86,16 @@ export class Server {
   /** Sends a message to a task: the message's number. */
   async say(task: number, text: string): Promise<number> {
     return (await this.do<{ n: number }>({ do: "say", task, text })).n;
+  }
+
+  /** Tries again to start the agent of a task. */
+  async startAgain(task: number): Promise<void> {
+    await this.do({ do: "start", task });
+  }
+
+  /** Ends the agent of a task, and forgets all that was said in it. */
+  async delete(task: number): Promise<void> {
+    await this.do({ do: "delete", task });
   }
 
   /** What was said in a task. */

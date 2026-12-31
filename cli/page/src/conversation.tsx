@@ -109,6 +109,26 @@ function Live({ store, task, step }: { store: Store; task: Task; step: string })
   );
 }
 
+/** Why there is no agent yet, and a way to try again. */
+function Unstarted({ store, task }: { store: Store; task: Task }) {
+  const [failed, setFailed] = useState<string>();
+  return (
+    <div className="mb-6 rounded-lg border border-line px-3.5 py-2.5 compact:mb-2" role="status">
+      <p className="font-semibold">No agent has started. Your message is kept.</p>
+      <div className="first-letter:uppercase">
+        <Formatted text={task.why ?? ""} />
+      </div>
+      <button
+        className="button mt-2"
+        onClick={async () => setFailed(await store.startAgain(task.id))}
+      >
+        Try again
+      </button>
+      {failed && <p className="mt-1 text-sm text-danger">Not tried: {failed}.</p>}
+    </div>
+  );
+}
+
 /** The shape of what comes, seen only when it is late. */
 function Shape() {
   return (
@@ -189,6 +209,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
             <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
           </You>
         ))}
+        {task.state === "unstarted" && <Unstarted store={store} task={task} />}
         {task.state === "working" && !begun && (
           <Turn who="Agent">
             <Live store={store} task={task} step={step} />

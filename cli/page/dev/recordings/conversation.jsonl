@@ -28,6 +28,4 @@
 {"after":0,"event":{"task":{"answer":18,"bare":false,"busy_ms":null,"cut":false,"id":1,"name":"The checkout test fails about one time in five.","state":"idle"}}}
 {"after":500,"event":{"task":{"answer":0,"bare":false,"busy_ms":0,"cut":false,"id":2,"name":"Look for a race","state":"working"}}}
 {"after":0,"event":{"said":{"kind":"waiting","n":22,"task":2,"text":"Look for a race"}}}
-{"after":300,"event":{"said":{"kind":"unsent","n":23,"task":2,"text":"Look for a race","was":22,"why":"its agent has ended"}}}
-{"after":0,"event":{"said":{"kind":"end","n":24,"task":2,"text":"out of memory"}}}
-{"after":0,"event":{"task":{"answer":0,"bare":false,"busy_ms":null,"cut":false,"id":2,"name":"Look for a race","state":"ended"}}}
+{"after":300,"event":{"task":{"answer":0,"bare":false,"busy_ms":null,"cut":false,"id":2,"name":"Look for a race","state":"unstarted","why":"the VM has no memory for one more agent: each takes 64 MiB, and 10 MiB are free. Delete a task you no longer need, or have a larger VM: `rhizo down`, which ends every conversation, and then `rhizo up --memory 2048` with the options it had"}}}

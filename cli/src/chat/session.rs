@@ -111,6 +111,42 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<bool, String> {
 /// as a line, and so is what follows.
 const MAX_LINE: usize = 64 << 10;
 
+/// Why no agent started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unstarted {
+    /// The VM, of `vm` MiB, has `free` bytes left of the `needs` an agent has
+    /// set aside for it.
+    Full {
+        needs: u64,
+        free: u64,
+        vm: u32,
+    },
+    Other(String),
+}
+
+impl Unstarted {
+    /// In words for people, `end` being how one of the others is ended.
+    pub fn words(&self, end: &str) -> String {
+        match self {
+            Unstarted::Full { needs, free, vm } => format!(
+                "the VM has no memory for one more agent: each takes {} MiB, and {} MiB are \
+                 free. {end}, or have a larger VM: `rhizo down`, which ends every conversation, \
+                 and then `rhizo up --memory {}` with the options it had",
+                needs >> 20,
+                free >> 20,
+                2 * vm
+            ),
+            Unstarted::Other(why) => why.clone(),
+        }
+    }
+}
+
+impl From<String> for Unstarted {
+    fn from(why: String) -> Self {
+        Unstarted::Other(why)
+    }
+}
+
 /// What a branch, named by its cell, did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -241,7 +277,7 @@ impl<'a> Session<'a> {
         model: &str,
         agent: Agent,
         say: fn(&str),
-    ) -> Result<(u32, Agent), String> {
+    ) -> Result<(u32, Agent), Unstarted> {
         let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
         let url = format!("http://{endpoint}");
         let placement = agent::agent_placement(self.client, &endpoint)?;
@@ -304,9 +340,13 @@ impl<'a> Session<'a> {
                 }
             }
         };
-        let reply = self.client.call(&Request::Run(run))?;
+        let needs = run.placement.limits.memory;
+        let reply = match self.client.call(&Request::Run(run)) {
+            Ok(reply) => reply,
+            Err(why) => return Err(self.unstarted(needs, why)),
+        };
         let &Body::Cell(id) = &reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
+            return Err(format!("unexpected reply {:?}", reply.body).into());
         };
         say(&format!(
             "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
@@ -320,6 +360,20 @@ impl<'a> Session<'a> {
         self.branches.push(id);
         self.watch(id)?;
         Ok((id, agent))
+    }
+
+    /// Why an agent that has `needs` bytes set aside did not start, which the
+    /// kernel refused with `why`.
+    fn unstarted(&mut self, needs: u64, why: String) -> Unstarted {
+        let vm = self.client.info.memory_mib;
+        match self.client.call(&Request::Stats).map(|r| r.body) {
+            Ok(Body::Stats(s)) if needs != u64::MAX && s.memory_free < needs => Unstarted::Full {
+                needs,
+                free: s.memory_free,
+                vm,
+            },
+            _ => Unstarted::Other(why),
+        }
     }
 
     /// Makes cell `id` a branch that listens, resuming it if suspended;

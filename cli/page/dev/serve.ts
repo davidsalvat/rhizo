@@ -34,12 +34,15 @@ export class Pretend {
   held?: Promise<void>;
   /** What a new task waits for, and fails with. */
   begins?: Promise<void>;
+  /** Whether there is no room for an agent that did not start. */
+  full = false;
   /** Whether every request fails. */
   down = false;
 
   /** Something happens. */
   tell(event: Event) {
     if ("tasks" in event) this.tasks = new Map(event.tasks.map((t) => [t.id, t]));
+    else if ("gone" in event) this.tasks.delete(event.gone);
     else if ("task" in event) this.tasks.set(event.task.id, event.task);
     else {
       const { said } = event;
@@ -87,11 +90,26 @@ export class Pretend {
 
   private command(asked: Asked): Response {
     let id = asked.task ?? 0;
+    if (asked.do === "delete") {
+      this.tell({ gone: id });
+      return Response.json({});
+    }
+    if (this.tasks.get(id)?.state === "unstarted" && !this.full) {
+      this.stands(id, { state: "working", busy_ms: 0, why: undefined });
+      const waits = this.said.filter((s) => s.task === id && s.kind === "waiting");
+      const all = waits.reduce(
+        (before, { text, n }) => before.then(() => this.answer(id, text, n)),
+        Promise.resolve(),
+      );
+      this.turns.set(id, all);
+    }
+    if (asked.do === "start") return Response.json({});
     if (asked.do === "new") {
-      id = this.tasks.size + 1;
+      id = Math.max(0, ...this.tasks.keys()) + 1;
       this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
     }
     const n = this.says(id, "waiting", asked.text);
+    if (this.tasks.get(id)?.state === "unstarted") return Response.json({ n });
     const before = this.turns.get(id) ?? Promise.resolve();
     this.turns.set(
       id,
