@@ -3,7 +3,7 @@ commit 8610528310d1033fefdaa2a27bd6b7443680229b
 6439474beed8e0271df9862eff97ffd70ec2464c LICENSE
 c688bbe38c40ef2f2fc94bf86163a8e5ec028b0f packages/core/src/plugin/optimize.ts
 be5abbfc841321693f88dbd4b3a6aa026f2cad79 packages/core/src/plugin/system-prompt/AGENTS.md
-774a7369c0105da9d1f6cbdfc76264df4d07031f packages/core/src/plugin/system-prompt/anthropic.txt
+0000000000000000000000000000000000000001 packages/core/src/plugin/system-prompt/anthropic.txt
 fd90032587d21e954f8fe7df20198201068e6142 packages/core/src/plugin/system-prompt/gpt-6.2.txt
 e55557c99f00e6e629808937f719faeb5a7bb2da packages/core/src/plugin/system-prompt/gpt-astra-6.3.txt
 82072a295e7e5735c3d70fca00eed78e5303c779 packages/core/src/plugin/system-prompt/gpt-astra.txt
