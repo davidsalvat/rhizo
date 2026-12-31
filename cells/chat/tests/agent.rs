@@ -165,17 +165,294 @@ fn after_kept(answer: Vec<u8>) -> String {
 }
 
 #[test]
-fn a_lost_connection_is_opened_again_once() {
-    let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{".to_vec();
+fn a_connection_lost_before_the_answer_is_opened_again_once() {
+    let none = Vec::new();
     let scripts = vec![
-        vec![say(r#""a""#), cut.clone()],
-        vec![cut],
+        vec![say(r#""a""#), none.clone()],
+        vec![none],
         vec![say(r#""fine""#)],
     ];
     let (out, seen) = talk("one\ntwo\nthree\n", scripts);
     let failed = "[agent] the model failed: the model closed the connection";
     assert_eq!(out, format!("\x1eready\na\n{failed}\nfine"));
     assert_eq!(seen[0][1], seen[1][0], "the same request again");
+}
+
+const EVENTS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n";
+
+/// `data` as an event in a chunk of its own.
+fn event(data: &str) -> String {
+    format!("{:x}\r\ndata: {data}\n\n\r\n", data.len() + 8)
+}
+
+/// An answer in pieces, as Ollama sends them: each the members of a `delta`.
+fn stream(deltas: &[String], finish: &str) -> Vec<u8> {
+    let mut all = EVENTS.to_string();
+    for delta in deltas {
+        let choice = r#"{"index": 0, "finish_reason": null, "delta": {"role": "assistant", "#;
+        all += &event(&format!(
+            r#"{{"id": "x", "choices": [{choice}{delta}}}}}]}}"#
+        ));
+    }
+    let choice = format!(r#"{{"index": 0, "delta": {{}}, "finish_reason": "{finish}"}}"#);
+    all += &event(&format!(r#"{{"choices": [{choice}]}}"#));
+    all += &event(r#"{"choices": [], "usage": {"total_tokens": 7}}"#);
+    (all + &event("[DONE]") + "0\r\n\r\n").into()
+}
+
+/// `text` in pieces of `size` characters, each as member `name`.
+fn pieces(name: &str, text: &str, size: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let piece = |c: &[char]| format!(r#""{name}": {}"#, rhizo_text(&c.iter().collect::<String>()));
+    chars.chunks(size).map(piece).collect()
+}
+
+const LIST: &str = r#""tool_calls": [{"id": "c1", "index": 0, "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\": \"/none\"}"}}]"#;
+
+/// Spec `streamed-answers`, "Any cut": the thinking as lines of its own, then
+/// the text, the same in whatever pieces they come and as one whole.
+#[test]
+fn an_answer_in_pieces_is_the_same() {
+    let (thought, text) = (
+        " So \u{e9}:\n\n  \u{1f331}\x1e.\n ",
+        "\n Two  words\n\nand `one`. \n\n",
+    );
+    let shown = "\x1eready\n\x1ethink So \u{e9}:\n\x1ethink \n\x1ethink   \u{1f331}.\n\
+                 Two  words\n\nand `one`.\nfine";
+    for size in [1, 2, 3, 100] {
+        let parts = [
+            pieces("reasoning", thought, size),
+            pieces("content", text, size),
+        ];
+        let answers = vec![stream(&parts.concat(), "stop"), say(r#""fine""#)];
+        let (out, seen) = talk("one\ntwo\n", vec![answers]);
+        assert_eq!(out, shown, "in pieces of {size}");
+        let next = String::from_utf8(seen[0][1].clone()).expect("text");
+        assert!(
+            next.contains(&rhizo_text(text)) && !next.contains("reasoning"),
+            "{next}"
+        );
+    }
+}
+
+/// The first words are out while the server still holds the last.
+#[test]
+fn words_are_shown_as_they_come() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    let (mut shown, out) = std::io::pipe().expect("a pipe");
+    let agent = thread::spawn(move || {
+        let model = Model::at(&url).expect("a model");
+        agent::run(model, b"m", TOOLS, Skills::default(), &b"one\n"[..], out).expect("written");
+    });
+    let mut from = BufReader::new(listener.accept().expect("a connection").0);
+    request(&mut from).expect("a request");
+    let all = stream(
+        &[
+            pieces("reasoning", "Let me see", 6),
+            pieces("content", "Two words", 3),
+        ]
+        .concat(),
+        "stop",
+    );
+    let mut wants = |sent: &[u8], wanted: &str| {
+        from.get_mut().write_all(sent).expect("sent");
+        let mut got = vec![0; wanted.len()];
+        shown.read_exact(&mut got).expect("words");
+        assert_eq!(String::from_utf8_lossy(&got), wanted);
+    };
+    wants(EVENTS.as_bytes(), "\x1eready\n");
+    let mut rest = &all[EVENTS.len()..];
+    for wanted in ["\x1ethink Let me", " see", "\nTwo", " wo", "rds"] {
+        let end = rest
+            .windows(4)
+            .position(|w| w == b"\n\n\r\n")
+            .expect("an event")
+            + 4;
+        wants(&rest[..end], wanted);
+        rest = &rest[end..];
+    }
+    wants(rest, "\n\x1eturn ");
+    drop(from);
+    agent.join().expect("the agent ends");
+}
+
+/// Wherever an answer is cut, it is said, no part of a call runs, the model
+/// is not asked again and does not see what came of it in the next question.
+#[test]
+fn an_answer_cut_short_is_not_asked_for_again() {
+    let parts = [pieces("content", "Some words", 5), vec![LIST.into()]].concat();
+    let whole = stream(&parts, "tool_calls");
+    let sized = ok(r#"{"choices": []}"#);
+    let events = EVENTS.len();
+    // Up to where the server says why it stopped.
+    let said = whole
+        .windows(12)
+        .position(|w| w == b"\"tool_calls\"")
+        .expect("a call")
+        + 200;
+    for cut in [
+        &sized[..1],
+        &sized[..sized.len() - 1],
+        &whole[..events],
+        &whole[..events + 40],
+        &whole[..said - 100],
+        &whole[..said],
+    ] {
+        let scripts = vec![vec![cut.to_vec()], vec![say(r#""fine""#)]];
+        let (out, seen) = talk("one\ntwo\n", scripts);
+        let failed = "[agent] the model failed: the answer was cut\nfine";
+        assert!(out.ends_with(failed) && !out.contains("[tool]"), "{out}");
+        if cut.len() > events + 200 {
+            assert!(out.starts_with("\x1eready\nSome words\n[agent]"), "{out}");
+        }
+        assert_eq!((seen[0].len(), seen[1].len()), (1, 1), "asked once each");
+        let next = String::from_utf8(seen[1][0].clone()).expect("text");
+        assert!(next.contains("two") && !next.contains("one\"") && !next.contains("Some"));
+    }
+}
+
+/// Spec `streamed-answers`, "A tool call and another question".
+#[test]
+fn thinking_goes_back_until_the_answer() {
+    let call = |thought: &str| {
+        let parts = [pieces("reasoning", thought, 4), vec![LIST.into()]].concat();
+        stream(&parts, "tool_calls")
+    };
+    let mut answers = vec![call("I look"), call("again"), say(r#""done""#)];
+    answers.extend([
+        call("a third time"),
+        "HTTP/1.1 500 No\r\n\r\n".into(),
+        say(r#""fine""#),
+    ]);
+    let (out, seen) = talk("one\ntwo\nthree\n", vec![answers]);
+    assert!(
+        out.starts_with("\x1eready\n\x1ethink I look\n  [tool] list_dir\n"),
+        "{out}"
+    );
+    let thoughts = |n: usize| {
+        let request = parse(&seen[0][n]).expect("JSON");
+        assert_eq!(request.get("stream"), Some(&Json::Bool(true)));
+        let Some(Json::List(messages)) = request.get("messages") else {
+            panic!("{request:?}")
+        };
+        let thoughts = messages.iter().filter_map(|m| m.get("reasoning")?.text());
+        let thoughts = thoughts.map(|t| String::from_utf8_lossy(t).into_owned());
+        (messages.len(), thoughts.collect::<Vec<_>>())
+    };
+    let words = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    assert_eq!(thoughts(1), (4, words(&["I look"])));
+    assert_eq!(thoughts(2), (6, words(&["I look", "again"])));
+    assert_eq!(thoughts(3), (8, words(&[])), "the turn ended");
+    assert_eq!(thoughts(4), (10, words(&["a third time"])));
+    assert_eq!(thoughts(5), (8, words(&[])), "the turn failed");
+}
+
+/// A call written in the text is made. One at its start is shown as a call
+/// alone; words before another stay.
+#[test]
+fn a_call_in_a_text_in_pieces_is_made() {
+    let call = r#"{"name": "list_dir", "arguments": {"path": "/none"}}"#;
+    let made = "  [tool] list_dir\n      /none\n  [tool] ->\n";
+    for (text, shown) in [
+        (call.to_string(), String::new()),
+        (format!("```json\n{call}\n```"), String::new()),
+        (format!("<tool_call>{call}</tool_call>"), String::new()),
+        (format!("I look: {call}"), format!("I look: {call}\n")),
+    ] {
+        for size in [1, 5, 500] {
+            let answers = vec![
+                stream(&pieces("content", &text, size), "stop"),
+                say(r#""done""#),
+            ];
+            let (out, _) = talk("go\n", vec![answers]);
+            assert!(
+                out.starts_with(&format!("\x1eready\n{shown}{made}")),
+                "{size}: {out}"
+            );
+        }
+    }
+    for text in ["{x} is a set", "<b>", "`x`", "``", "```\ncode\n```"] {
+        let (out, _) = talk(
+            "go\n",
+            vec![vec![stream(&pieces("content", text, 1), "stop")]],
+        );
+        assert_eq!(
+            out,
+            format!("\x1eready\n{text}"),
+            "held, and shown at the end"
+        );
+    }
+}
+
+#[test]
+fn what_ends_an_answer_in_pieces_is_said() {
+    let words = pieces("content", "Some words", 5);
+    let begins = String::from_utf8(stream(&words, "stop")).expect("text");
+    let begins = &begins[..begins
+        .find(r#"data: {"choices": [{"index": 0, "delta": {}"#)
+        .expect("its end")];
+    let begins = &begins[..begins.trim_end().rfind("\r\n").expect("a chunk") + 2];
+    let part = r#""tool_calls": [{"index": 0, "function": {"arguments": "th\": 1}"}}]"#;
+    let failed = "Some words\n[agent] the model failed:";
+    let long = pieces("reasoning", &"x".repeat(BODY), 64 << 10);
+    for (answer, said) in [
+        (
+            stream(&words, "length"),
+            "Some words\n[agent] the answer reached the model's limit".into(),
+        ),
+        (
+            [
+                begins,
+                &event(r#"{"error": {"message": "out of\nmemory"}}"#),
+            ]
+            .concat()
+            .into(),
+            format!("{failed} out of memory"),
+        ),
+        (
+            [begins, &event("{")].concat().into(),
+            format!("{failed} the answer is not JSON"),
+        ),
+        (
+            stream(&[words.clone(), vec![part.into()]].concat(), "tool_calls"),
+            format!("{failed} its server sends tool calls in parts"),
+        ),
+        (
+            stream(&[words.clone(), long].concat(), "stop"),
+            "[agent] the model failed: the answer is longer than 1 MiB".into(),
+        ),
+        (
+            [
+                begins,
+                "100000\r\ndata: ",
+                &"x".repeat((1 << 20) - 6),
+                "\r\n1\r\nx\r\n1\r\n",
+            ]
+            .concat()
+            .into(),
+            format!("{failed} the answer is longer than 1 MiB"),
+        ),
+        (stream(&[], "stop"), "(no answer)".into()),
+        (
+            stream(&pieces("reasoning", "hm", 1), "stop"),
+            "(no answer)".into(),
+        ),
+    ] {
+        let keeps = said.contains("limit") || said.contains("no answer");
+        let fine = say(r#""fine""#);
+        let scripts = match keeps {
+            true => vec![vec![answer, fine]],
+            false => vec![vec![answer], vec![fine]],
+        };
+        let (out, _) = talk("one\ntwo\n", scripts);
+        assert!(
+            out.ends_with(&format!("{said}\nfine")),
+            "{said}: {}",
+            &out[out.len().saturating_sub(300)..]
+        );
+    }
 }
 
 #[test]
@@ -203,11 +480,13 @@ fn a_long_conversation_fails_a_turn_and_the_rest_goes_on() {
     let input = "one\ntwo\nthree\n";
     let (out, seen) = talk(input, vec![vec![long.clone(), long, say(r#""fine""#)]]);
     let lines: Vec<&str> = out.lines().collect();
+    // It was shown before it was too long to go on with.
+    assert_eq!(lines[2], lines[1]);
     assert_eq!(
-        lines[2],
+        lines[3],
         "[agent] the model failed: the conversation is longer than 4 MiB"
     );
-    assert_eq!(lines[3], "fine");
+    assert_eq!(lines[4], "fine");
     let last = &seen[0][2];
     assert!(last.len() < WRITTEN + 4096 && parse(last).is_ok());
     assert!(!last.windows(3).any(|w| w == b"two"));
@@ -327,8 +606,8 @@ fn a_call_in_the_text_is_made() {
     let text = r#""I run {it}: {\"name\": \"list_dir\", \"arguments\": {\"path\": \"/none\"}}""#;
     let (out, seen) = talk("go\n", vec![vec![say(text), say(r#"" done\n""#)]]);
     assert!(
-        out.starts_with("\x1eready\n  [tool] list_dir\n      /none\n  [tool] ->\n"),
-        "{out}"
+        out.contains("}}\n  [tool] list_dir\n      /none\n  [tool] ->\n"),
+        "what was said stays above the call: {out}"
     );
     assert!(out.ends_with("\ndone"));
     let sent = String::from_utf8(seen[0][1].clone()).expect("text");

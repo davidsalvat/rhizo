@@ -158,9 +158,17 @@ beside other work, so times are longer than on a user's machine.
 | Words 5 ms apart | one by one, 5.1 ms apart; 8.1 ms |
 
 A model that writes 50 words a second leaves 20 ms between two. So the cell adds
-nothing that is seen, and nothing needs to be gathered on the way. What it costs
-from the model's server to the page, gate and agent included, is measured by
-task 1.3 and said here.
+nothing that is seen, and nothing needs to be gathered on the way.
+
+From the model's server to the reader, the agent included and the gate not yet,
+on the same machine (task 1.3): 1000 words, each seen by itself.
+
+| How late a word is | Middle | 99th in a hundred | Longest |
+|---|---|---|---|
+| Words 20 ms apart, `rhizo chat` | 0.7 ms | 3.0 ms | 5.9 ms |
+| Words 20 ms apart, events of `rhizo web` | 0.9 ms | 2.5 ms | 4.8 ms |
+| Words 5 ms apart, `rhizo chat` | 0.5 ms | 1.4 ms | 3.8 ms |
+| Words 5 ms apart, events of `rhizo web` | 0.6 ms | 1.0 ms | 4.5 ms |
 
 ## Considered
 

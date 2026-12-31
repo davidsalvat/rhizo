@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -484,6 +484,12 @@ fn serve_model(mut stream: TcpStream, delay: Duration) {
         let request: Vec<u8> = pending.drain(..end).collect();
         served += 1;
         thread::sleep(delay);
+        if let Some(pieces) = streamed(&request, served) {
+            if stream_pieces(&mut stream, &pieces).is_err() || close {
+                return;
+            }
+            continue;
+        }
         let (kind, body) = index_answer(&request).unwrap_or_else(|| {
             (
                 "application/json",
@@ -503,6 +509,84 @@ fn serve_model(mut stream: TcpStream, delay: Duration) {
         {
             return;
         }
+    }
+}
+
+/// How a request for an answer in pieces ends.
+const STREAM: &[u8] = b", \"stream\": true}";
+
+/// The pieces of the answer to `request`, if it asks for them: words, and
+/// calls whole, as Ollama sends them. `None` is a wait for [`go_on`].
+fn streamed(request: &[u8], served: u32) -> Option<Vec<Option<String>>> {
+    // The answer is the one that the same request gets whole.
+    let whole = [request.strip_suffix(STREAM)?, b"}"].concat();
+    let answer = model_answer(&whole, served);
+    let (_, message) = answer.split_once(r#""role": "assistant", "#)?;
+    let message = message.split_once(r#"}}], "x_requests"#)?.0;
+    let mut pieces = Vec::new();
+    if whole.windows(SLOWLY.len()).any(|w| w == SLOWLY.as_bytes()) {
+        pieces.extend(["I ", r"think\nof it."].map(|t| Some(format!(r#""reasoning": "{t}""#))));
+    }
+    match message.strip_prefix(r#""content": ""#) {
+        Some(text) => {
+            let text = json_string(text);
+            for word in text.split_inclusive(' ') {
+                if word == HELD {
+                    pieces.push(None);
+                }
+                pieces.push(Some(format!(r#""content": "{word}""#)));
+            }
+        }
+        None => pieces.push(Some(message.into())),
+    }
+    Some(pieces)
+}
+
+fn stream_pieces(to: &mut TcpStream, pieces: &[Option<String>]) -> std::io::Result<()> {
+    let head = "Content-Type: text/event-stream\r\nTransfer-Encoding: chunked";
+    to.write_all(format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n").as_bytes())?;
+    let mut chunk = |data: &str| {
+        let event = format!("data: {data}\n\n");
+        to.write_all(format!("{:x}\r\n{event}\r\n", event.len()).as_bytes())
+    };
+    let choice = |delta: &str, end: &str| {
+        format!(
+            r#"{{"object": "chat.completion.chunk", "choices": [{{"index": 0, "delta": {{"role": "assistant"{delta}}}, "finish_reason": {end}}}]}}"#
+        )
+    };
+    for piece in pieces {
+        match piece {
+            Some(delta) => chunk(&choice(&format!(", {delta}"), "null"))?,
+            None => wait_to_go_on(),
+        }
+    }
+    chunk(&choice("", r#""stop""#))?;
+    chunk("[DONE]")?;
+    to.write_all(b"0\r\n\r\n")
+}
+
+/// A message with this gets [`SLOW_ANSWER`] in pieces, whose last word waits
+/// for [`go_on`].
+pub const SLOWLY: &str = "Answer slowly";
+pub const SLOW_ANSWER: &str = "One two three.";
+const HELD: &str = "three.";
+
+static HOLDS: (Mutex<u32>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Lets one answer that waits go on, or the next that will.
+pub fn go_on() {
+    if let Ok(mut free) = HOLDS.0.lock() {
+        *free += 1;
+    }
+    HOLDS.1.notify_all();
+}
+
+fn wait_to_go_on() {
+    let Ok(free) = HOLDS.0.lock() else { return };
+    // Whoever asked is told by what is missing if nobody lets it.
+    let most = Duration::from_secs(120);
+    if let Ok((mut free, _)) = HOLDS.1.wait_timeout_while(free, most, |free| *free == 0) {
+        *free = free.saturating_sub(1);
     }
 }
 
@@ -571,6 +655,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// for a "square root" is answered with a snippet whose last line is an
 /// expression, one asking for a call "as text" with that call written into
 /// the answer's text, as a small model may, instead of `tool_calls`.
+/// One that asks for it slowly gets words that come apart (change
+/// `stream-answers`).
 /// Two more get what ends a turn only when the agent prints it (change
 /// `add-web-chat`), in an answer and in the names of a tool and its argument.
 /// One without tools (change `add-chat-tools`) gets the number of the user's
@@ -589,6 +675,7 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
     // A quote within a message is escaped.
     let tools = text.contains(r#"], "tools": ["#);
     let message = match last {
+        _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
             let n = text.matches(r#"{"role": "user""#).count();
             format!(r#""content": "No tools: message {n}.""#)
@@ -970,6 +1057,40 @@ mod tests {
             message["content"],
             r#"Sure {"name": "run_python", "arguments": {"code": "6 * 7"}}"#
         );
+    }
+
+    #[test]
+    fn an_answer_in_pieces_is_the_whole_one() {
+        let port = llm_server("127.0.0.1", 0).unwrap();
+        let ask = |words: &str, more: &str| {
+            format!(
+                r#"{{"messages": [{{"role": "system", "content": "You are an agent inside an isolated Rhizo cell."}}, {{"role": "user", "content": "{words}"}}], "tools": [{{}}]{more}}}"#
+            )
+        };
+        for words in ["hello", "a marker line", "Answer slowly", "a strange tool"] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let whole = chat(&mut s, &ask(words, ""), false);
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let body = ask(words, r#", "stream": true"#);
+            let head = format!("Connection: close\r\nContent-Length: {}", body.len());
+            write!(s, "POST / HTTP/1.1\r\n{head}\r\n\r\n{body}").unwrap();
+            go_on();
+            let mut got = String::new();
+            s.read_to_string(&mut got).unwrap();
+            let (mut text, mut calls) = (String::new(), serde_json::Value::Null);
+            for data in got.lines().filter_map(|l| l.strip_prefix("data: {")) {
+                let piece: serde_json::Value = serde_json::from_str(&format!("{{{data}")).unwrap();
+                let delta = &piece["choices"][0]["delta"];
+                text += delta["content"].as_str().unwrap_or_default();
+                if delta["tool_calls"].is_array() {
+                    calls = delta["tool_calls"].clone();
+                }
+            }
+            assert!(got.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"), "{got}");
+            let message = &whole["choices"][0]["message"];
+            assert_eq!(text, message["content"].as_str().unwrap_or_default());
+            assert_eq!(calls, message["tool_calls"]);
+        }
     }
 
     #[test]

@@ -2023,6 +2023,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         let before = cells(ok(&["ps"])?);
         web::a_page_without_tools(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a page without tools"))?;
+        web::words_come_as_they_are_sent(rhizo, &state, &llm)
+            .and_then(|()| chat::words_come_as_they_are_sent(rhizo, &state, &llm))
+            .map_err(|e| fail(&e, "the first words before the last is sent"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;
@@ -2617,10 +2620,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .filter(|l| !l.starts_with("[rhizo]") && !l.starts_with("> /"))
                 .map(|l| format!("{l}\n"))
                 .collect();
+            // The static agent shows the words around a call that is written
+            // in them, as they came before it was one (design D2 of
+            // `stream-answers`); `agent_chat.py`, whose transcript it is, does
+            // not.
+            let call = "  [tool] run_python\n      6 * 7\n";
+            let text = r#"Sure {"name": "run_python", "arguments": {"code": "6 * 7"}}"#;
+            let recorded = expected::CHAT_TRANSCRIPT.replace(call, &format!("{text}\n{call}"));
             must(
-                transcript == expected::CHAT_TRANSCRIPT,
+                transcript == recorded,
                 "the chat prints the recorded transcript",
-                expected::CHAT_TRANSCRIPT,
+                &recorded,
             )?;
             must(
                 log.borrow().matches("chat| [rhizo] model ").count()
