@@ -3,7 +3,7 @@ import { Unsent } from "./box.tsx";
 import { Formatted } from "./formatted.tsx";
 import type { Said, Task } from "./server.ts";
 import type { Store } from "./store.ts";
-import { type Answer, blocks, time } from "./talk.ts";
+import { type Answer, blocks, type Step, type Thought, time } from "./talk.ts";
 
 /** What a task is doing: a ring while it works, a dot when it has news. */
 export function Mark({ is }: { is: "working" | "news" | "" }) {
@@ -63,18 +63,21 @@ function Fold() {
   );
 }
 
-/** What the agent did, folded in one line. */
-function Steps({ answer }: { answer: Answer }) {
-  const { steps, end } = answer;
-  if (!steps.length && !end) return null;
-  const { total_ns: total = 0, model_ns: model = 0 } = end ?? {};
-  const did = steps.length ? `${steps.length} ${steps.length === 1 ? "step" : "steps"}` : "";
+/** The line that opens what it folds. */
+function Folded({ children }: { children: ReactNode }) {
   return (
-    <details className="group mb-2 text-sm text-muted compact:mb-1">
-      <summary className="-mx-1 flex w-fit cursor-pointer items-center gap-1 px-1 hover:text-text">
-        <Fold />
-        {[end && `Worked ${time(total)}`, did].filter(Boolean).join(" · ")}
-      </summary>
+    <summary className="-mx-1 flex w-fit cursor-pointer items-center gap-1 px-1 hover:text-text">
+      <Fold />
+      {children}
+    </summary>
+  );
+}
+
+/** What the agent did, folded in one line. */
+function Steps({ steps }: { steps: Step[] }) {
+  return (
+    <details className="group text-sm text-muted">
+      <Folded>{`${steps.length} ${steps.length === 1 ? "step" : "steps"}`}</Folded>
       {steps.map((step, i) => (
         // They are only added to.
         <pre
@@ -84,28 +87,94 @@ function Steps({ answer }: { answer: Answer }) {
           {[step.tool, ...step.args.map((l) => `  ${l}`), ...step.result].join("\n")}
         </pre>
       ))}
-      {end && (
-        <p className="tabular-nums">
-          model {time(model)} · rhizo {time(Math.max(0, total - model))}
-        </p>
+    </details>
+  );
+}
+
+/** What the model wrote before it answered: as it was written, and only for
+ * who opens it. `now` is how long it has worked, while it thinks. */
+function Thinking({ of, now }: { of: Thought; now?: () => number }) {
+  const [open, setOpen] = useState(false);
+  const { from, to } = of;
+  const took = from !== undefined && to !== undefined ? time((to - from) * 1e6) : "";
+  return (
+    <details className="group text-sm text-muted" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <Folded>
+        {now ? (
+          <>
+            Thinking <Seconds of={() => now() - (from ?? 0)} />
+          </>
+        ) : (
+          ["Thought", took].filter(Boolean).join(" for ")
+        )}
+      </Folded>
+      {open && (
+        <div className="mt-1 mb-2 border-l-2 border-line pl-3">
+          <p className="mb-1.5">
+            What the model wrote before answering. It may be wrong, and it is not the answer.
+          </p>
+          <p className="wrap-anywhere whitespace-pre-wrap">{of.thought.join("\n")}</p>
+        </div>
       )}
     </details>
   );
 }
 
-/** What the agent is at, and for how long. */
-function Live({ store, task, step }: { store: Store; task: Task; step: string }) {
+/** How long an answer took, and what of it was the model's. */
+function Worked({ end }: { end: Said }) {
+  const { total_ns: total = 0, model_ns: model = 0 } = end;
+  return (
+    <details className="group text-sm text-muted">
+      <Folded>Worked {time(total)}</Folded>
+      <p className="tabular-nums">
+        model {time(model)} · rhizo {time(Math.max(0, total - model))}
+      </p>
+    </details>
+  );
+}
+
+/** Milliseconds that go on, in seconds. */
+function Seconds({ of }: { of: () => number }) {
   const [, tick] = useState(0);
   useEffect(() => {
     const timer = setInterval(() => tick((n) => n + 1), 1000);
     return () => clearInterval(timer);
   }, []);
+  return <time className="tabular-nums">{Math.max(0, Math.floor(of() / 1000))} s</time>;
+}
+
+/** What the agent is at, and for how long. */
+function Live({ step, busy }: { step: string; busy: () => number }) {
   return (
     <p className="flex items-center gap-2 text-sm text-muted">
       <Mark is="working" />
       {step}
-      <time className="tabular-nums">{Math.floor(store.busy(task.id) / 1000)} s</time>
+      <Seconds of={busy} />
     </p>
+  );
+}
+
+/** What the agent said and did, in its order. `busy` is how long it has
+ * worked, while it goes on. */
+function Agent({ answer, busy }: { answer: Answer; busy?: () => number }) {
+  const { parts, end } = answer;
+  const last = parts.at(-1);
+  return (
+    <Turn who="Agent">
+      <div className="space-y-2 compact:space-y-1">
+        {parts.map((part, i) => {
+          // They are only added to.
+          if ("thought" in part)
+            return <Thinking key={i} of={part} now={part === last ? busy : undefined} />;
+          if ("steps" in part) return <Steps key={i} steps={part.steps} />;
+          return <Formatted key={i} text={part.text.join("\n").trim()} />;
+        })}
+        {busy && !(last && "thought" in last) && (
+          <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
+        )}
+        {end && <Worked end={end} />}
+      </div>
+    </Turn>
   );
 }
 
@@ -154,19 +223,20 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
     );
   const all = blocks(lines);
   const open = all.findLast((b) => "answer" in b && !b.answer.end);
-  const last = open && "answer" in open ? open.answer : undefined;
   const begun = lines.some((l) => l.kind !== "waiting");
-  const step = !begun ? "Starting" : last?.text.length ? "Writing" : "Thinking";
+  const working = task.state === "working";
+  const busy = () => store.busy(task.id);
   const again = (line: Said) =>
     task.state === "ended" ? undefined : () => store.say(task.id, line.text);
   const waiting = all.filter((b) => "line" in b && b.line.kind === "waiting");
   const show = (block: (typeof all)[number]) => {
     if ("answer" in block)
       return (
-        <Turn key={block.answer.n} who="Agent">
-          <Steps answer={block.answer} />
-          <Formatted text={block.answer.text.join("\n").trim()} />
-        </Turn>
+        <Agent
+          key={block.answer.n}
+          answer={block.answer}
+          busy={working && block === open ? busy : undefined}
+        />
       );
     const { line } = block;
     if (line.kind === "end")
@@ -192,15 +262,17 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       tabIndex={0}
       role="log"
       aria-label="Conversation"
+      // Read out once it is whole, not at each word.
+      aria-busy={working}
     >
       <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
         {(task.cut || talk.cut) && (
           <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
         )}
         {all.filter((b) => !waiting.includes(b)).map(show)}
-        {task.state === "working" && begun && (
+        {working && begun && !open && (
           <Turn who="Agent">
-            <Live store={store} task={task} step={step} />
+            <Live step="Thinking" busy={busy} />
           </Turn>
         )}
         {waiting.map(show)}
@@ -210,9 +282,9 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           </You>
         ))}
         {task.state === "unstarted" && <Unstarted store={store} task={task} />}
-        {task.state === "working" && !begun && (
+        {working && !begun && (
           <Turn who="Agent">
-            <Live store={store} task={task} step={step} />
+            <Live step="Starting" busy={busy} />
           </Turn>
         )}
       </div>

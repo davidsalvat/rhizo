@@ -78,8 +78,14 @@ export class Talk {
 /** A tool the agent used, as the agent printed it. */
 export type Step = { tool: string; args: string[]; result: string[] };
 
-/** What an agent said and did after a message. */
-export type Answer = { n: number; steps: Step[]; text: string[]; end?: Said };
+/** What a model wrote before it answered, and when it began and ended, in
+ * milliseconds after the message. */
+export type Thought = { thought: string[]; from?: number; to?: number };
+
+/** What an agent said and did after a message, in the order it came. */
+export type Answer = { n: number; parts: Part[]; end?: Said };
+
+export type Part = Thought | { text: string[] } | { steps: Step[] };
 
 export type Block = { line: Said } | { answer: Answer };
 
@@ -95,18 +101,29 @@ export function blocks(lines: Said[]): Block[] {
     }
     // It waits for the end of an answer, wherever it was written.
     if (line.kind === "waiting") continue;
-    // Not shown yet: `stream-answers`, 1.4.
-    if (line.kind === "thought") continue;
     if (!answer) {
-      answer = { n: line.n, steps: [], text: [] };
+      answer = { n: line.n, parts: [] };
       all.push({ answer });
     }
-    const step = answer.steps.at(-1);
-    if (line.kind === "tool") answer.steps.push({ tool: line.text, args: [], result: [] });
-    else if (line.kind === "args") step?.args.push(line.text);
+    const { parts } = answer;
+    const last = parts.at(-1);
+    if (line.kind === "thought") {
+      if (last && "thought" in last) last.thought.push(line.text);
+      else parts.push({ thought: [line.text], from: line.at_ms });
+      continue;
+    }
+    if (last && "thought" in last) last.to = line.at_ms;
+    const steps = last && "steps" in last ? last.steps : [];
+    const step = steps.at(-1);
+    if (line.kind === "tool") {
+      if (!step) parts.push({ steps });
+      steps.push({ tool: line.text, args: [], result: [] });
+    } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);
-    else if (line.kind === "text") answer.text.push(line.text);
-    else {
+    else if (line.kind === "text") {
+      if (last && "text" in last) last.text.push(line.text);
+      else parts.push({ text: [line.text] });
+    } else {
       answer.end = line;
       answer = null;
     }

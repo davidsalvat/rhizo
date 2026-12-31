@@ -3,6 +3,7 @@
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright";
+import type { Said } from "../src/server.ts";
 import { Pretend, recording } from "./serve.ts";
 
 let browser: Browser;
@@ -55,8 +56,10 @@ test("a conversation shows what was said and done", async () => {
   await log(page).getByText("Ten of ten pass.").waitFor();
   const step = log(page).getByText("wrote 61 bytes");
   expect(await step.isVisible()).toBe(false);
-  await log(page).getByText("Worked 3.5 s · 1 step").click();
+  await log(page).getByText("1 step").click();
   await step.waitFor();
+  await log(page).getByText("Worked 3.5 s").click();
+  await log(page).getByText("model 2 ms · rhizo 3.5 s").waitFor();
   await log(page).getByText("Not sent: not running: the cell is suspended.").waitFor();
   await log(page).getByRole("button", { name: "Send again" }).click();
   await log(page).getByText("This is a pretend answer").waitFor();
@@ -159,6 +162,79 @@ test("what is written while a task fails to begin stays in the box", async () =>
   await expect
     .poll(() => box(page).inputValue())
     .toBe("And the tests\nAnd the build\nThen the code");
+});
+
+test("thinking opens while it comes, and stays open", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  pretend.slow = 60_000;
+  await send(page, "How long?");
+  await log(page).getByText("How long?").waitFor();
+  const says = (n: number, kind: Said["kind"], text: string, at_ms?: number) =>
+    pretend.tell({ said: { task: 1, n: 1000 + n, kind, text, at_ms } });
+  const more = (n: number, at: number, text: string) =>
+    pretend.tell({ more: { task: 1, n: 1000 + n, at, text } });
+  says(1, "thought", "The user", 0);
+  const thinking = log(page).getByText(/^Thinking \d+ s$/);
+  await thinking.waitFor();
+  expect(await log(page).getByText("The user").count()).toBe(0);
+  await thinking.click();
+  await log(page).getByText("The user").waitFor();
+  await log(page).getByText("It may be wrong, and it is not the answer.").waitFor();
+  // What it holds is text, whatever it looks like.
+  more(1, 8, " asks **how** <b>long</b>.");
+  await log(page).getByText("The user asks **how** <b>long</b>.").waitFor();
+  says(2, "text", "It takes **ten", 12_300);
+  await log(page).getByText("Thought for 12.3 s").waitFor();
+  await log(page).getByText("It takes **ten").waitFor();
+  more(2, 14, " minutes**.");
+  await log(page).getByText("ten minutes", { exact: true }).waitFor();
+  expect(await log(page).getByText("The user asks").isVisible()).toBe(true);
+  // The agent goes on in the order it says.
+  says(3, "tool", "list_dir");
+  says(4, "thought", "Done.", 13_000);
+  says(5, "text", "[agent] the model failed: the answer was cut", 14_000);
+  says(6, "turn", "");
+  await log(page).getByText("the answer was cut").waitFor();
+  const order = ["Thought for 12.3 s", "It takes", "1 step", "Thought for 1.0 s", "was cut"];
+  const text = await log(page).innerText();
+  const found = order.map((t) => text.lastIndexOf(t));
+  expect(found).toEqual(found.toSorted((a, b) => a - b));
+  expect(found).not.toContain(-1);
+});
+
+test("who reads above stays there while an answer comes", async () => {
+  await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const lines = (from: number, n: number) =>
+    Array.from({ length: n }, (_, i) => `- line ${from + i}\n`).join("");
+  let text = lines(0, 40);
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const last = (n: number) => log(page).getByText(`line ${n}`, { exact: true });
+  await last(39).waitFor();
+  const grow = (n: number) => {
+    const add = lines(n, 20);
+    pretend.tell({ more: { task: 1, n: 1001, at: text.length, text: add } });
+    text += add;
+  };
+  const inView = (n: number) =>
+    last(n).evaluate((e) => {
+      const { top, bottom } = e.getBoundingClientRect();
+      const view = e.closest("[role=log]")!.getBoundingClientRect();
+      return top >= view.top && bottom <= view.bottom;
+    });
+  grow(40);
+  await expect.poll(() => inView(59)).toBe(true);
+  await last(20).evaluate((e) => e.scrollIntoView({ block: "center" }));
+  const before = await last(20).boundingBox();
+  grow(60);
+  await last(79).waitFor();
+  await page.waitForTimeout(100);
+  expect((await last(20).boundingBox())!.y).toBeCloseTo(before!.y, 0);
 });
 
 test("a slow conversation has a shape, and what is sent shows at once", async () => {
@@ -435,7 +511,7 @@ for (const width of [360, 1280])
     await keys.press("Enter");
     await log(page).getByText("Ten of ten pass.").waitFor();
     await reach("Conversation");
-    await reach("Worked 3.5 s");
+    await reach("1 step");
     await keys.press("Enter");
     await log(page).getByText("wrote 61 bytes").waitFor();
     await reach("Message");
