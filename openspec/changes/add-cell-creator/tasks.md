@@ -18,7 +18,7 @@ there is works.
 
 ## 3. By talking
 
-- [ ] 3.1 The designer (D8). Verify: the `control` step with the fake model: a good sheet, one corrected, one that never is, which opens the form; its cell reaches nothing but its model.
+- [x] 3.1 The designer (D8). Verify: the `control` step with the fake model: a good sheet, one corrected, one that never is, which opens the form; its cell reaches nothing but its model.
 - [ ] 3.2 Tried by the owner: 20 requests on their model, and each skill with and without. Verify: the table is in the pull request, and D8's rule is followed.
 
 ## 4. Groups and their rules
