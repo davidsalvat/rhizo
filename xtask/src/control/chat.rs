@@ -151,6 +151,68 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
     }
 }
 
+/// Asks the gate for each path it is given: how many answers there are, and
+/// the first line of one.
+const ASKS: &str = "import socket, sys
+body = b'{\"messages\": []}'
+said = set()
+for path in sys.argv[3:]:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+    head = 'POST /%s/v1/chat/completions HTTP/1.1\\r\\nHost: a\\r\\n' % path
+    head += 'Content-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n' % len(body)
+    s.sendall(head.encode() + body)
+    got = b''
+    while more := s.recv(4096):
+        got += more
+    said.add(got)
+print(len(said), 'answer:', said.pop().split(b'\\r\\n')[0].decode())
+";
+
+/// Spec `web-models`, "Another task's path": a cell that reaches the gate
+/// gets the same for a path that is nobody's and for all that the host's
+/// files say of the paths there are.
+pub(super) fn others_paths_say_nothing(
+    state: &Path,
+    host: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let read = |name: &str| {
+        let file = state.join(name);
+        std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))
+    };
+    let port = read("gate.port")?;
+    let port = port.trim();
+    let paths: serde_json::Value =
+        serde_json::from_str(&read("gate/gate.json")?).map_err(|e| format!("gate.json: {e}"))?;
+    let kept = paths[0]["path"].as_str().ok_or("no path is kept")?;
+    let gate = format!("http://{host}:{port}");
+    let file = format!("/app/asks.py={ASKS}");
+    let nobody = "0".repeat(32);
+    let out = ok(&[
+        "run",
+        "python",
+        "--egress",
+        "model",
+        "--llm",
+        &gate,
+        "--file",
+        &file,
+        "--",
+        "/app/asks.py",
+        host,
+        port,
+        &nobody,
+        kept,
+        &kept[..32],
+        &kept[..1],
+        "",
+    ])?;
+    match out.contains("1 answer: HTTP/1.1 404 ") {
+        true => Ok(()),
+        false => Err(format!("a path is told from another: {out}")),
+    }
+}
+
 /// `rhizo chat --tools none`, which needs no CPython in the kernel: the
 /// conversation goes on over a fork, the agent may add nothing, and no
 /// module is loaded for it. With no CPython, a chat with no `--tools` is
