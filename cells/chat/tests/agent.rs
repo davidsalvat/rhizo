@@ -1002,12 +1002,11 @@ fn a_designer_proposes_and_is_answered() {
     ];
     let server = thread::spawn(move || {
         let mut from = BufReader::new(listener.accept().expect("a connection").0);
-        let seen = answers.map(|answer| {
+        answers.map(|answer| {
             let seen = request(&mut from).expect("a request");
             from.get_mut().write_all(&answer).expect("sent");
             String::from_utf8(seen).expect("text")
-        });
-        seen
+        })
     });
     let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
