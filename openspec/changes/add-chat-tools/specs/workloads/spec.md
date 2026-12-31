@@ -55,6 +55,20 @@ returns. A snippet that does not end SHALL be stopped after 10 s, and the model 
 - **WHEN** two chats, or two branches of a fork, draw random numbers and identifiers
 - **THEN** they differ
 
+### Requirement: The two ends of a long output
+Of an output of more than 4,000 characters the tools' cell SHALL answer with
+the first 2,000 and the last 2,000, no character cut in two, and between them
+how many are left out and that this is not the whole output. A snippet that
+prints nothing and has no value SHALL be answered with words that say so.
+
+#### Scenario: A total after a long list
+- **WHEN** a snippet prints 100,000 numbers, one a line, and then a total
+- **THEN** the model reads the first numbers, how much is left out, the last numbers and the total
+
+#### Scenario: An error after a long list
+- **WHEN** a snippet prints 5,000 characters and then fails
+- **THEN** the model reads the error and the last characters printed
+
 ### Requirement: Snippets of Python in a tools' cell
 The tools' cell SHALL run a Python snippet in the state the last one left and
 answer with what it printed and the value of its last expression, or the one
