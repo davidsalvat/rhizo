@@ -4,7 +4,7 @@ What is said of OpenCode was read in its git at commit `8610528310d1033fefdaa2a2
 
 ## D1. A copy that knows where it is from, not a submodule
 
-`cells/chat/words/opencode/` holds the files we use as they are there, its `LICENSE`, and `SOURCE`: the repository, the commit, and the path and SHA-256 of each file.
+`cells/chat/words/opencode/` holds the files we use as they are there, its `LICENSE`, and `SOURCE`: the repository, the commit, and the path and git object of each file, of those beside them that we do not use too.
 
 `cargo xtask opencode` reads the newest commit of its default branch, writes those files and `SOURCE`, and shows what changed. `--check` changes nothing and fails if there is something new, a new file beside the ones we use included. The weekly job runs it and opens an issue with the difference.
 
@@ -20,7 +20,7 @@ What it must not do is change by itself in what a user runs. These words tell an
 
 OpenCode writes for an agent that programs in a user's folder. Of `gpt.txt` and `system.txt` some parts are of tools and messages that we do not have, and a small model that reads of a tool calls it.
 
-`cells/chat/words/rules.toml` says for each file which sections are taken, by their headings, and which words are replaced:
+The command (`xtask/src/words.rs`) holds for each file which sections are taken, by their headings, and which words are replaced:
 
 | Section | In Rhizo |
 |---|---|
@@ -29,7 +29,8 @@ OpenCode writes for an agent that programs in a user's folder. Of `gpt.txt` and 
 | Communication, Final Answer | taken |
 | Intermediate Commentary | left out: what the agent prints between calls is no channel of ours |
 | Working in codebases, Delegation | left out |
-| Destructive actions, Autonomy | taken where they are not of git |
+| Autonomy | taken |
+| Destructive actions | left out: it is about a user's files and git, and a cell holds copies |
 
 After it come our own words: the tools of the cell, how to go about a task (`HOW`), and what the page shows, formulas between `$$` included.
 
@@ -39,7 +40,7 @@ The agent chooses as OpenCode does, by the name of the model: one that holds "gp
 
 **Bound**: 3 KiB each, our words included. Ollama gives a model 4,096 tokens by default on cards under 24 GiB, and these words are read with every message.
 
-**They stay if they help.** The comparison of `add-chat-tools` (varied tasks that a program checks, three times each, per model) runs with the words of before and with these. A section that makes it worse is taken out in `rules.toml`, with the figures here.
+**They stay if they help.** The comparison of `add-chat-tools` (varied tasks that a program checks, three times each, per model) runs with the words of before and with these. A section that makes it worse is taken out there, with the figures here.
 
 ## D3. Repeated calls
 
