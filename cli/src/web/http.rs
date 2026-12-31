@@ -59,29 +59,13 @@ impl Head {
         Some((method, path, query))
     }
 
-    /// The status, of the head of a reply.
-    pub fn status(&self) -> Option<u16> {
-        let (version, rest) = self.0.lines().next()?.split_once(' ')?;
-        let status = rest.split(' ').next()?.parse().ok()?;
-        version.starts_with("HTTP/1.").then_some(status)
-    }
-
     /// The value of header `name`, if it is there once.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let mut values = self.headers(name);
-        values.next().filter(|_| values.next().is_none())
-    }
-
-    /// Whether header `name` is there, once or more.
-    pub fn has(&self, name: &str) -> bool {
-        self.headers(name).next().is_some()
-    }
-
-    fn headers(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.0.lines().skip(1).filter_map(move |line| {
+        let mut values = self.0.lines().skip(1).filter_map(|line| {
             let (of, value) = line.split_once(':')?;
             of.eq_ignore_ascii_case(name).then(|| value.trim())
-        })
+        });
+        values.next().filter(|_| values.next().is_none())
     }
 }
 
@@ -175,7 +159,7 @@ impl Reply {
     }
 }
 
-pub fn words(status: u16) -> &'static str {
+fn words(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
@@ -185,7 +169,6 @@ pub fn words(status: u16) -> &'static str {
         409 => "Conflict",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
-        502 => "Bad Gateway",
         _ => "Service Unavailable",
     }
 }

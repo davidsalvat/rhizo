@@ -67,19 +67,6 @@ time ends with it, and the answer to that message comes after, with no time of
 its own and no green dot. No message is lost, and all is in step again once the
 agent has nothing left to answer.
 
-**A full VM.** The kernel sets the memory limit of each agent aside when it
-starts (32 MiB without tools, 64 with), so a VM of the usual size takes some
-ten to thirty tasks. When a start is refused the session asks `stats`: less
-free than the limit means a full VM, whatever the refusal's words. No agent
-was there, so none has "ended": the task keeps its messages and says why it
-waits, how to make room and "Try again". So it does for any other reason a
-start fails. It does not start by itself when a task is deleted, as its user
-may want the room for another. A message written there tries again too.
-
-"Delete task" is the page's way to give memory back. A task deleted while its
-agent starts has that agent ended as soon as it is there. Numbers go up for as
-long as `rhizo web` runs, so what comes late for a deleted task finds nobody.
-
 **Stop.** A turn cannot be interrupted, so the way out of one is another cell.
 The session forks the cell before each message it gives it, and ends that copy
 when the turn ends. Stop ends the stuck cell instead, and the task goes on in

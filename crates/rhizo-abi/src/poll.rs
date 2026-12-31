@@ -482,8 +482,6 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
     if max <= 0 {
         return -EINVAL;
     }
-    // Read before anything is looked at: a change after this is a new edge.
-    let changes = cx.fs.look(|t| t.changes());
     let listed = |t: &rhizo_fs::Tables| t.epoll_interests(epfd as u32).map(<[_]>::to_vec);
     let interests = match cx.fs.look(listed) {
         Ok(list) => list,
@@ -498,9 +496,6 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         }
         if e.events & !EPOLL_FLAGS == 0 {
             continue; // a one-shot entry that already fired
-        }
-        if (cx.fs.alone()).is_some_and(|fs| fs.edge_is_old(epfd as u32, &e)) {
-            continue;
         }
         let net = core::cell::RefCell::new(&mut *cx.net);
         let socket = |h| net.borrow_mut().net().poll(h);
@@ -542,9 +537,6 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         let _ = cx.fs.on(|t| t.epoll_rotate(epfd as u32, unseen));
     }
     for (_, e) in &out {
-        if let Some(fs) = cx.fs.alone() {
-            fs.edge_told(epfd as u32, e, changes);
-        }
         if e.events & EPOLLONESHOT != 0 {
             let _ = cx.fs.on(|t| t.epoll_mask(epfd as u32, e, EPOLL_FLAGS));
         }

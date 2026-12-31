@@ -424,7 +424,6 @@ go. The rules of this one:
   | `getdents` after a seek into the middle | 16,384 names walked | 0.35 ms |
   | `getcwd`, the whole call | 16,384 names walked | 36 µs |
   | A path resolved | 4,095 bytes, and 16 KiB of links' targets followed | 0.45 ms |
-  | A file cut or removed, its blocks put aside | 65,536 blocks, a file of 256 MiB | 0.4 ms |
   | The tables copied for a copy of the crew | 16,384 names, 1,000 descriptors | 0.1 ms |
 
   The first two are of the release kernel, counted under `-icount`; the others are of
@@ -432,8 +431,9 @@ go. The rules of this one:
   for the name of the next one, but a cell has at most 16,384 names in all, so many
   directories cannot each be full. A path is one hold, so no directory moves while it
   is resolved; a call with two paths holds the lock for both
-  (`rename` of a directory at the end of two such paths: 0.21 ms). What takes longer
-  goes after the lock: freeing 250 MiB of blocks takes 10 ms.
+  (`rename` of a directory at the end of two such paths: 0.21 ms). What takes longer goes after the lock: the blocks
+  of a file that was truncated or removed leave the table in one step, and freeing
+  250 MiB of them takes 10 ms.
 - **It is held for one piece of one call, never across a wait** or a return to
   the scheduler.
 
@@ -463,32 +463,6 @@ an operation asks to copy, the room it is given and the bytes counted for it are
 process's own. If another process has made a copy by the time a piece begins, this one
 makes none, and its bytes go back. So do those of names that both counted. One copy is
 counted once.
-
-**No file block is allocated or freed under the lock.** A piece that may add or copy
-a block finds one set aside by its process before the lock was taken. The blocks, the
-records of files and the descriptors of volumes that it lets go of are put aside too,
-and freed after it. Only without memory for a place in that list are they freed under
-the lock. A cell that is no crew sets nothing aside.
-
-**What a process lets go of is its own to release**: the sockets and the entries of
-`/run/rhizo` whose last reference its piece took. So they are released when its call
-ends, whatever other processes do meanwhile.
-
-**A check in one piece and what it decides in another.** `write` and `ftruncate` count
-a block, or its copy, before they change the file. In a crew the change looks again,
-and if it needs more than was counted it changes nothing and the call starts over. A
-name made for a socket that then refuses it is removed only if it is still that
-socket's. The rest are harmless:
-
-- The room for a file lock is the most any lock takes.
-- `F_SETLK` from the offset or the end takes it as it was when the call began, as Linux
-  does.
-- An entry of `/run/rhizo` is only a name: the handle is looked for in the cell's
-  grants when it is opened, with its rights.
-- What a number names, and its kind, asked before most calls act: the numbers are the
-  process's own, and a description keeps what it is open on. Only a view that is
-  revoked changes it, and then the act itself answers `EIO`.
-- Close-on-exec of a new descriptor, for the same reason.
 
 **A copy of a crew's files has tables of its own.** A cell alone is copied by
 reference: source and copy share the tables until one changes them, and that one makes

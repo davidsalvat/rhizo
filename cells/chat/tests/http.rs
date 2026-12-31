@@ -1,8 +1,8 @@
 //! The HTTP reader against anything a server may send, however it is split.
 
 use proptest::prelude::*;
-use rhizo_chat::http::{BODY, Failure, HEAD, Head, head};
-use std::io::{self, BufRead, BufReader, Read};
+use rhizo_chat::http::{Answer, BODY, Failure, HEAD, read};
+use std::io::{self, BufReader, Read};
 
 /// Gives `bytes` in pieces of the sizes `cuts` names in turn, then the end.
 struct Pieces<'a> {
@@ -20,20 +20,6 @@ impl Read for Pieces<'_> {
         self.bytes = &self.bytes[n..];
         Ok(n)
     }
-}
-
-/// An answer read whole.
-#[derive(Debug, PartialEq, Eq)]
-struct Answer {
-    head: Head,
-    body: Vec<u8>,
-}
-
-fn read(from: &mut impl BufRead) -> Result<Answer, Failure> {
-    let (head, mut rest) = head(from)?;
-    let mut body = Vec::new();
-    while rest.more(from, &mut body)? {}
-    Ok(Answer { head, body })
 }
 
 fn answer(bytes: &[u8]) -> Result<Answer, Failure> {
@@ -59,15 +45,15 @@ fn lost(bytes: &[u8]) -> bool {
 fn both_forms_are_read() {
     let sized = b"HTTP/1.1 200 OK\r\nno colon\r\ncontent-LENGTH: \t5 \r\n\r\nhelloHTTP/1.1";
     let whole = answer(sized).expect("an answer");
-    assert!(whole.head.ok());
+    assert!(whole.ok());
     assert_eq!(
-        (&whole.head.status[..], &whole.body[..]),
+        (&whole.status[..], &whole.body[..]),
         (&b"HTTP/1.1 200 OK"[..], &b"hello"[..])
     );
     let chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n3;x=y\r\nhel\r\n0002 \r\nlo\r\n0\r\nT: 1\r\n\r\nrest";
     assert_eq!(body(chunks), b"hello");
     let none = answer(b"HTTP/1.1 503 Busy\r\n\r\n").expect("an answer");
-    assert!(!none.head.ok() && none.body.is_empty());
+    assert!(!none.ok() && none.body.is_empty());
 }
 
 #[test]

@@ -283,18 +283,13 @@ pub(super) fn hold_next(bytes: u64) -> bool {
 /// the limit leaves it, out of the kernel's reserve: at its limit it still
 /// is, beside a cell that took all it could (design D1 of
 /// `resume-files-once`).
-pub(super) const SPARE: u64 = 64 << 10;
+const SPARE: u64 = 64 << 10;
 
 /// [`hold`] for a cell for which a memory limit has `left` bytes set aside,
 /// `None` without one.
 pub(super) fn hold_own(bytes: u64, left: Option<u64>) -> Option<Aside> {
-    hold_sparing(bytes, left, SPARE)
-}
-
-/// [`hold_own`] with at most `spare` out of the kernel's reserve.
-pub(super) fn hold_sparing(bytes: u64, left: Option<u64>, spare: u64) -> Option<Aside> {
     let own = left.map_or(0, |left| bytes.min(left));
-    let spare = left.map_or(0, |_| (bytes - own).min(spare));
+    let spare = left.map_or(0, |_| (bytes - own).min(SPARE));
     match bytes {
         0 => Some(Aside::NONE),
         _ => hold_beside(bytes - own - spare, own, spare),

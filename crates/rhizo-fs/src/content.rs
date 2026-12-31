@@ -190,7 +190,6 @@ impl Tables {
             return Err(Error::NoSpace);
         }
         self.may_grow(ino, b)?;
-        let mut changing = self.changing();
         let Node::File(file) = &mut self.inode_mut(ino).node else {
             return Err(Error::IsDir);
         };
@@ -199,29 +198,29 @@ impl Tables {
             file.blocks.resize(b + 1, None);
         }
         let slot = index::get_mut(&mut file.blocks, b).expect("resized to hold it");
-        let block = slot.get_or_insert_with(|| changing.fresh(account));
-        let mut taken = 0;
+        let block = slot.get_or_insert_with(|| Content::new([0; BLOCK], account));
+        let (mut copied, mut taken) = (0, 0);
         if block.account() != account {
-            counted::take_over(block, account, &mut changing);
+            counted::take_over(block, account);
             taken = 1; // written or not
         }
-        let filled = fill(&mut to_change(block, &mut changing)[off..off + n]);
+        let filled = fill(&mut to_change(block, &mut copied)[off..off + n]);
         if new || taken > 0 {
             file.count_by(account);
         }
         if !filled {
             if new {
                 // Nothing was written: no block, and no block list past the end.
-                changing.spare = file.blocks[b].take();
-                file.cut(slots, account, &mut None);
+                file.blocks[b] = None;
+                file.cut(slots, account);
             }
-            self.changed_block(changing);
+            self.copied += copied;
             self.take_blocks(taken);
             return Ok(None);
         }
         file.size = file.size.max(end);
         file.public = false;
-        self.changed_block(changing);
+        self.copied += copied;
         self.take_blocks(taken);
         if new {
             self.used += 1;
@@ -317,9 +316,10 @@ impl Tables {
     /// `ftruncate`.
     pub fn truncate(&mut self, fd: Fd, size: u64) -> Result<()> {
         if self.views.is_some()
-            && let Some((file, own)) = self.file_to_write(fd)?
+            && let Some(file) = self.through(fd)?
         {
-            let done = file.change(own, |t, fd| match t.disk() {
+            self.may_write(fd, file)?;
+            let done = file.change(self.own.room, |t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
             });
@@ -334,15 +334,12 @@ impl Tables {
         }
         self.may_change(&[ino])?;
         let account = self.account;
-        let mut changing = self.changing();
-        let mut aside = self.own.aside.take();
         let Node::File(file) = &mut self.inode_mut(ino).node else {
-            self.own.aside = aside;
             return Err(Error::IsDir);
         };
         let blocks = (size as usize).div_ceil(BLOCK);
-        let (gone, kept) = file.cut(blocks, account, &mut aside);
-        let mut taken = 0;
+        let (gone, kept) = file.cut(blocks, account);
+        let (mut copied, mut taken) = (0, 0);
         // Bytes past the new end of its last block must read as zero later.
         let keep = size as usize % BLOCK;
         if keep != 0
@@ -351,10 +348,10 @@ impl Tables {
             && last[keep..].iter().any(|&b| b != 0)
         {
             if last.account() != account {
-                counted::take_over(last, account, &mut changing);
+                counted::take_over(last, account);
                 taken = 1;
             }
-            to_change(last, &mut changing)[keep..].fill(0);
+            to_change(last, &mut copied)[keep..].fill(0);
             if taken > 0 {
                 file.count_by(account);
             }
@@ -364,8 +361,7 @@ impl Tables {
         self.let_go(gone);
         self.take_blocks(taken);
         self.kept += kept;
-        self.own.aside = aside;
-        self.changed_block(changing);
+        self.copied += copied;
         Ok(())
     }
 

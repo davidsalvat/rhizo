@@ -304,7 +304,7 @@ pub fn size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("--mem {text}: a size such as 256M or 2G"))
 }
 
-/// `90s`, `500ms`, `2m` or `24h`, in nanoseconds.
+/// `90s`, `500ms` or `2m`, in nanoseconds.
 pub fn time(text: &str) -> Result<u64, String> {
     let bad = || format!("--cpu-time {text}: a time such as 90s or 500ms");
     let (digits, ns) = if let Some(d) = text.strip_suffix("ms") {
@@ -313,8 +313,6 @@ pub fn time(text: &str) -> Result<u64, String> {
         (d, 1_000_000_000)
     } else if let Some(d) = text.strip_suffix('m') {
         (d, 60_000_000_000)
-    } else if let Some(d) = text.strip_suffix('h') {
-        (d, 3_600_000_000_000)
     } else {
         return Err(bad());
     };
@@ -344,7 +342,7 @@ pub fn cpu_set(text: &str) -> Result<u64, String> {
 }
 
 /// `1.5` CPUs, in thousandths.
-pub fn cpu_max(text: &str) -> Result<u32, String> {
+fn cpu_max(text: &str) -> Result<u32, String> {
     text.parse::<f64>()
         .ok()
         .filter(|c| *c > 0.0 && *c <= 4_000_000.0)

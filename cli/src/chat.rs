@@ -19,7 +19,6 @@ use crate::{args, describe, screen};
 use rhizo_control::MAX_INPUT;
 use session::{Event, Session};
 pub use session::{PYTHON_MEMORY, PYTHON_SOCKETS};
-use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -183,6 +182,7 @@ fn typed_lines(queue: Arc<Mutex<Queue>>) -> Receiver<Result<Option<String>, Stri
     rx
 }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
 /// What the branches say, as it is written: the current one's words as they
 /// come, the lines of others whole.
 #[derive(Default)]
@@ -254,10 +254,11 @@ impl Words {
     }
 }
 
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 /// The conversation on the terminal.
 struct Chat<'a> {
     session: Session<'a>,
-    words: Words,
     /// The branch receiving input.
     current: u32,
 }
@@ -268,9 +269,8 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     match chat {
         args::Chat::New { llm, model, agent } => {
             let t0 = Instant::now();
-            let started = session.start(llm, model, *agent, say);
-            let (current, _) = started.map_err(|e| e.words("End one with `rhizo kill N`"))?;
-            let mut chat = Chat::new(session, current);
+            let (current, _) = session.start(llm, model, *agent, say)?;
+            let mut chat = Chat { session, current };
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
                 return Err(format!(
                     "the agent in cell {current} ended before it was ready"
@@ -288,24 +288,12 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
             say(&format!(
                 "talking to cell {current}{resumed}; /help for commands"
             ));
-            Chat::new(session, current).talk()
+            Chat { session, current }.talk()
         }
     }
 }
 
-impl<'a> Chat<'a> {
-    fn new(session: Session<'a>, current: u32) -> Self {
-        let words = Words {
-            terminal: screen::stdout(),
-            ..Words::default()
-        };
-        Chat {
-            session,
-            words,
-            current,
-        }
-    }
-
+impl Chat<'_> {
     /// Shows what the branches do until the current one does what `done`
     /// looks for, which is returned; `None` if it ended first. Lines of
     /// other branches are shown with their cell.
@@ -314,26 +302,22 @@ impl<'a> Chat<'a> {
         loop {
             let event = self.session.next()?;
             match &event {
-                Event::Said {
-                    cell,
-                    thought,
-                    text,
-                    end,
-                } => {
-                    let own = *cell == self.current;
-                    let shown = self.words.of(*cell, own, *thought, text, *end);
-                    let _ = write!(out, "{shown}");
+                Event::Line { cell, text } => {
+                    let name = (*cell != self.current).then(|| format!("[cell {cell}]"));
+                    let line = screen::line(name.as_deref(), text, screen::stdout());
+                    let _ = writeln!(out, "{line}");
                     let _ = out.flush();
                 }
                 Event::Ended { cell, state } => {
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
                     print!("{}", self.words.ended(*cell));
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
                     say(&format!("cell {cell} {}", describe(*state)));
                     if *cell == self.current {
                         return Ok(None);
                     }
                 }
-                // Only the page has a form for it.
-                Event::Proposed { .. } => {}
                 Event::Ready { cell } | Event::Turn { cell, .. } => {
                     if *cell == self.current && done(&event) {
                         return Ok(Some(event));
@@ -498,6 +482,7 @@ mod tests {
         assert!(parse_line(&"a".repeat(MAX_INPUT - 1)).is_ok());
     }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
     /// The words of the current branch come as they are, thinking is only
     /// told of, and another branch's line breaks none.
     #[test]
@@ -534,6 +519,8 @@ mod tests {
         assert!(without_end.len() > 70_000 && words.lines.is_empty());
     }
 
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
     #[test]
     fn lines_typed_while_the_chat_works_wait_without_a_prompt() {
         let mut queue = Queue::default();

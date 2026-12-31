@@ -4,9 +4,7 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "idle" | "unstarted" | "ended";
-  /** Why its agent did not start, while none has. */
-  why?: string;
+  state: "working" | "idle" | "ended";
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -15,6 +13,7 @@ export type Task = {
   cut: boolean;
   /** Its agent is known to have no tools. */
   bare: boolean;
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
   /** It is a cell made from a sheet: it prints, and nothing is written to it. */
   made?: boolean;
   /** Its agent only proposes cells. */
@@ -56,6 +55,8 @@ export type Choices = {
   images: string[];
   skills: { name: string; description: string; asks: string }[];
   groups: string[];
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
 };
 
 /** What a group's cells may have without asking, as its form has it. */
@@ -85,21 +86,11 @@ export type Group = RulesCard & { cells: number | null; most: number };
 export type Said = {
   task: number;
   n: number;
-  kind:
-    | "waiting"
-    | "you"
-    | "unsent"
-    | "thought"
-    | "text"
-    | "tool"
-    | "args"
-    | "result"
-    | "sheet"
-    | "turn"
-    | "end";
+  kind: "waiting" | "you" | "unsent" | "text" | "tool" | "args" | "result" | "turn" | "end";
   text: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
   /** Why a message was not sent, or what of a sheet is wrong. */
   why?: string | null;
   /** What the form has of a cell that the agent proposes. */
@@ -110,25 +101,18 @@ export type Said = {
   outside?: Beyond[];
   /** What its owner said: the task of its cell, or no; or nobody in a day. */
   answer?: number | "no" | "late";
+=======
+  /** Why a message was not sent. */
+  why?: string;
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
   /** Of a turn: all its time, the model's, and the agent's with the model's. */
   total_ns?: number;
   model_ns?: number;
   agent_ns?: number;
-  /** How long after its message a thought came that begins the thinking, or
-   * what ends it. */
-  at_ms?: number;
 };
 
-/** What goes on line `n` of a task, after the first `at` of its text. */
-export type More = { task: number; n: number; at: number; text: string };
-
 /** A line of `GET /events`: how all stands, first, then each change. */
-export type Event =
-  | { tasks: Task[]; fresh: boolean }
-  | { task: Task }
-  | { gone: number }
-  | { said: Said }
-  | { more: More };
+export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said: Said };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
@@ -181,6 +165,7 @@ export class Server {
     return (await this.do<{ n: number }>({ do: "say", task, text })).n;
   }
 
+<<<<<<< 034c3060311c79314903d5538241a1848ddc55a6
   /** What the form of a cell offers. */
   choices(): Promise<Choices> {
     return this.do({ do: "choices" });
@@ -246,6 +231,8 @@ export class Server {
     await this.do({ do: "delete", task });
   }
 
+=======
+>>>>>>> f97d5e3fcb00200863ee94085a0ce7e1904f987d
   /** What was said in a task. */
   async task(id: number): Promise<Said[]> {
     const reply = await this.ask(`/task?id=${id}`);

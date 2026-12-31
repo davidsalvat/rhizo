@@ -195,9 +195,9 @@ impl Tables {
         match kept {
             Kept::Socket(h) => {
                 self.kept_sockets -= 1;
-                self.own.released.push(h);
+                self.released.push(h);
             }
-            Kept::Grant(g) => self.own.dropped.push((g, name.to_vec())),
+            Kept::Grant(g) => self.dropped.push((g, name.to_vec())),
             Kept::Inbox | Kept::Generation => {}
         }
         let empty =
@@ -367,10 +367,10 @@ impl Tables {
             Some(sub) => self.step(rhizo, sub)?,
         };
         self.may_change(&[rhizo, dir])?;
-        let (released, dropped) = (self.own.released.len(), self.own.dropped.len());
+        let (released, dropped) = (self.released.len(), self.dropped.len());
         let kept = self.remove_kept(dir, name).ok_or(Error::NotFound)?;
-        self.own.released.truncate(released);
-        self.own.dropped.truncate(dropped);
+        self.released.truncate(released);
+        self.dropped.truncate(dropped);
         Ok(kept)
     }
 
@@ -435,7 +435,7 @@ impl Tables {
 
     /// Whether grants wait to be dropped.
     pub fn has_dropped(&self) -> bool {
-        !self.own.dropped.is_empty()
+        !self.dropped.is_empty()
     }
 
     /// The grants of the `/run/rhizo` entries the cell unlinked since the
@@ -443,6 +443,6 @@ impl Tables {
     /// still the cell's under that label (an entry a copy inherited, or
     /// one whose grant was revoked, names none).
     pub fn take_dropped(&mut self) -> Vec<(u32, Vec<u8>)> {
-        core::mem::take(&mut self.own.dropped)
+        core::mem::take(&mut self.dropped)
     }
 }

@@ -32,7 +32,7 @@ pub(super) fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
 
 /// The files of a layout, by name.
 #[derive(Clone, Default)]
-pub(crate) struct Layout(pub Vec<(String, Vec<u8>)>);
+pub(super) struct Layout(pub Vec<(String, Vec<u8>)>);
 
 impl Layout {
     /// Adds a part and returns what names it.
@@ -49,7 +49,7 @@ impl Layout {
     }
 
     /// Adds an image of `layers`, and returns what names its manifest.
-    pub(crate) fn image(&mut self, arch: &str, layers: &[(&str, Vec<u8>)]) -> Value {
+    pub(super) fn image(&mut self, arch: &str, layers: &[(&str, Vec<u8>)]) -> Value {
         self.image_saying(arch, layers, &json!({}))
     }
 
@@ -75,13 +75,13 @@ impl Layout {
         self.json(&json!({"schemaVersion": 2, "config": config, "layers": parts}))
     }
 
-    pub(crate) fn index(&mut self, parts: &[Value]) {
+    pub(super) fn index(&mut self, parts: &[Value]) {
         let index = json!({"schemaVersion": 2, "manifests": parts});
         self.0
             .push(("index.json".into(), index.to_string().into_bytes()));
     }
 
-    pub(crate) fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         let entries = self
             .0
             .iter()
@@ -99,7 +99,7 @@ fn config(arch: &str, ids: &[String]) -> Value {
     })
 }
 
-pub(crate) fn layers() -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn layers() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         (OCI, tar(&[file("etc/motd", "1"), link("bin", "usr/bin")])),
         (
@@ -110,7 +110,7 @@ pub(crate) fn layers() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 /// A layout of one image.
-pub(crate) fn one() -> Layout {
+fn one() -> Layout {
     let mut layout = Layout::default();
     let image = layout.image("amd64", &layers());
     layout.index(&[image]);

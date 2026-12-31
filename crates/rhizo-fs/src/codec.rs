@@ -849,7 +849,7 @@ impl Tables {
                         public: false,
                     };
                     let len = file.blocks.len();
-                    file.cut(len, account, &mut None); // an older one may end in holes
+                    file.cut(len, account); // an older one may end in holes
                     Node::File(file)
                 }
                 2 => Node::Socket(r.u64()?),
@@ -1041,9 +1041,6 @@ impl Tables {
                 room: u64::MAX,
                 copies: Copies::NONE,
                 sharing: Vec::new(),
-                released: Vec::new(),
-                dropped: Vec::new(),
-                aside: None,
             },
             used: held.blocks,
             holes: held.holes,
@@ -1057,9 +1054,11 @@ impl Tables {
             pipes,
             interests,
             objects,
+            released: Vec::new(),
             socket_limit: crate::SOCKETS_DEFAULT,
             input,
             rhizo,
+            dropped: Vec::new(),
             kept_sockets,
             opened: None,
             views: (!views.mounts.is_empty() || !views.detached.is_empty())

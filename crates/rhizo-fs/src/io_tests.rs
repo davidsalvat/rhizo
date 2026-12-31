@@ -500,22 +500,3 @@ fn a_range_closes_as_its_descriptors_do() {
         }
     }
 }
-
-/// An edge that comes between the look at an entry and the note that it was
-/// reported is not lost: the note is of the count read before the look.
-#[test]
-fn an_edge_during_a_report_is_reported_too() {
-    let mut fs = Fs::new();
-    let counter = fs.eventfd(1, false, false, false).unwrap();
-    let ep = fs.epoll_create(false).unwrap();
-    fs.epoll_ctl(ep, EpollOp::Add, counter, IN | 1 << 31, 0)
-        .unwrap();
-    let entry = fs.epoll_interests(ep).unwrap()[0];
-    let seen = fs.changes();
-    fs.write_event(counter, 1).unwrap();
-    fs.edge_told(ep, &entry, seen);
-    assert!(!fs.edge_is_old(ep, &entry));
-    let seen = fs.changes();
-    fs.edge_told(ep, &entry, seen);
-    assert!(fs.edge_is_old(ep, &entry), "nothing came since");
-}

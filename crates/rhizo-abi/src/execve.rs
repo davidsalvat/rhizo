@@ -185,14 +185,12 @@ fn begin<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     } else {
         let dir = files::dirfd(from.dir)?;
         let is_link = |s: rhizo_fs::Stat| s.kind == rhizo_fs::Kind::Link;
-        opened(cx.fs.look(|t| {
-            if from.flags & files::AT_SYMLINK_NOFOLLOW != 0
-                && t.lstat(dir, &path).is_ok_and(is_link)
-            {
-                return Err(rhizo_fs::Error::Loop);
-            }
-            t.held_file(dir, &path)
-        }))?
+        if from.flags & files::AT_SYMLINK_NOFOLLOW != 0
+            && cx.fs.look(|t| t.lstat(dir, &path)).is_ok_and(is_link)
+        {
+            return Err(files::err(rhizo_fs::Error::Loop));
+        }
+        opened(cx.fs.look(|t| t.held_file(dir, &path)))?
     };
     let mut script = Vec::new();
     if let Some(line) = file.page(0).bytes().strip_prefix(b"#!") {
