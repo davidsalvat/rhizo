@@ -3,7 +3,7 @@
 ## D1. The parent pays
 The parent made the cell, or took it in, and gets back what it had. It pays as an
 asker does (`count-answers`, D1 and D2): no slice, to its domain and the caps
-above it. A root's end is charged to nobody: it has no parent.
+above it. A root's end has no parent to pay it (D2).
 
 - **Freeing.** The CPU that ran the cell last frees its memory, outside the
   scheduler's lock, once its last slice was charged. It hands in how
@@ -14,9 +14,11 @@ above it. A root's end is charged to nobody: it has no parent.
 - **Its CPU-time limit.** Both count there as a request's work does.
 
 ## D2. Who asked pays once
-An end inside other work for a cell, such as its request to kill a child, is left
-out of that work's charge, as all nested work is: the parent pays the end, the
-asker the rest.
+An end inside other work for a cell, such as a signal it sent, is left out of that
+work's charge, as all nested work is: the parent pays the end, the asker the rest.
+So the end that a `SIGKILL` brings is no longer the sender's, as D1 of
+`count-signals` had it, unless the sender is the parent. A root has no parent: its
+end stays in the work of the cell that asked for it.
 
 ## D3. Subtrees and parts
 What ends with a top is the work of the top's parent, whatever the depth: the

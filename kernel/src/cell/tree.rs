@@ -246,8 +246,8 @@ impl Host {
             let node = self.tree.get().get(end.id);
             let at = node.map_or((HOST, false), |n| (n.parent(), n.is_module()));
             left |= match at.0 {
-                HOST => self.settle_one(end, at),
-                _ => self.settle_for(end, at),
+                HOST => self.settle_one(&end, at),
+                _ => self.settle_for(&end, at),
             };
         }
         self.settling = false;
@@ -271,7 +271,7 @@ impl Host {
 
     /// [`settle_one`](Self::settle_one), which the parent pays, and what the
     /// cell took to free.
-    fn settle_for(&mut self, end: End, at: (u32, bool)) -> bool {
+    fn settle_for(&mut self, end: &End, at: (u32, bool)) -> bool {
         let (by, freed) = (at.0, end.freed);
         if self.walks.in_part {
             // The part is paid for as a whole.
@@ -285,8 +285,8 @@ impl Host {
 
     /// Applies `end`, of a cell with this parent, a module or not; `false` if
     /// it waits for a walk.
-    fn settle_one(&mut self, end: End, (parent, module): (u32, bool)) -> bool {
-        if self.walks.ends && self.ends_later(&end) {
+    fn settle_one(&mut self, end: &End, (parent, module): (u32, bool)) -> bool {
+        if self.walks.ends && self.ends_later(end) {
             return false;
         }
         let (id, mut used, mut aside) = (end.id, end.cpu_ns, end.aside);

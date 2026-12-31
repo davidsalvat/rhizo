@@ -45,6 +45,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(an_end_that_promotes_a_cell_goes_by_parts),
     ktest_case!(cpu_time_of_what_ends_with_a_cell_is_its_parents),
     ktest_case!(an_end_is_paid_by_the_parent, 30),
+    ktest_case!(who_asks_for_an_end_pays_it_only_for_a_root),
     ktest_case!(a_kill_beside_a_stream_of_small_ends),
 ];
 
@@ -1893,6 +1894,40 @@ fn an_end_is_paid_by_the_parent() {
     drag_work_for(0, 0);
     assert!(used(&mut host, capped) - before < TOOK, "a root's end");
     assert!(host.kill(capped));
+}
+
+/// A cell ends another with a signal: what the end takes is not in its time but
+/// in that of the other's parent, which it is not. A root has none: whoever
+/// asked pays (design D2 of `count-ends`).
+fn who_asks_for_an_end_pays_it_only_for_a_root() {
+    const TOOK: u64 = 200 * MS;
+    let mut host = looking_host();
+    let capped = super::answers::keep_weights(&mut host);
+    let [asks, parent] = [(); 2].map(|()| spawn(&mut host, "idle", &[]));
+    assert!(host.set_limits(parent, Quota::DEFAULT, 4));
+    let used = |h: &mut Host| [asks, parent].map(|id| h.count_cpu(id).map_or(0, |c| c.ns));
+    run_until(&mut host, "all sleep", |h| {
+        [asks, parent, capped].iter().all(|&id| h.asleep(id))
+    });
+    used(&mut host); // counted from here on
+    for (is_child, dragged) in [(true, None), (true, Some(parent)), (false, None)] {
+        let id = spawn(&mut host, "idle", &[]);
+        if is_child {
+            place(&mut host, id, parent, 1);
+        }
+        let before = used(&mut host);
+        drag_work_for(dragged.unwrap_or(id), TOOK);
+        assert!(Host::file_signal_from(asks, id, 9), "sent");
+        host.post_notices();
+        drag_work_for(0, 0);
+        assert!(host.finished(id).is_some());
+        let now = used(&mut host);
+        let took = [0, 1].map(|i| now[i] - before[i] >= TOOK);
+        assert_eq!(took, [!is_child, is_child], "{before:?} {now:?}");
+    }
+    for id in [asks, parent, capped] {
+        assert!(host.kill(id));
+    }
 }
 
 /// Enters root `id` below `parent` with `limits`, to end with it.

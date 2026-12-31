@@ -9,6 +9,7 @@ end to the tree. A cell's requests, turns and signals count as its own time
 - The time the kernel takes to end a cell and to free what it had counts as the
   parent's.
 - For a subtree that ends with its top, it is the top's parent who pays.
+- A cell that ends another's child with a signal no longer pays for that end.
 
 ## Impact
 - Specs: `cell-hierarchy` (one requirement added).
