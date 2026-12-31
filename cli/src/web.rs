@@ -3,38 +3,39 @@
 //! VM: nothing is done for a request that did not prove its session, and
 //! everything a stranger can make it hold is bounded.
 
+mod commands;
 mod confirm;
-#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
 mod door;
 mod files;
 pub(crate) mod http;
 mod kept;
-#[cfg_attr(not(test), allow(dead_code, reason = "`--lan` comes next"))]
 mod lan;
 mod maker;
 mod models;
 mod tasks;
+mod wire;
 
 use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
 use crate::image::ask;
-use crate::proxy::Until;
 use crate::sheet::unused;
 use crate::state::Dir;
 use crate::{args, screen};
-use door::{Door, Visit};
+use commands::Who;
+use door::{Door, Guest, Visit};
 use http::{Head, Reply, body};
 use models::Models;
 use rhizo_control::{Body, CellInfo, Error, Message, Request, State};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
-use tasks::{Give, Tasks, Then, Tools};
+use std::time::{Duration, Instant, SystemTime};
+use tasks::{Give, Tasks, Then, Tools, Words};
+use wire::Wire;
 use xtask::vmm::Vmm;
 
 /// How long a request may take to come, and each part of its reply to go.
@@ -114,20 +115,43 @@ enum Asked {
     Task(String),
     /// Files of the task the query names.
     Files(String),
-    /// One of the page's commands.
-    Do(Value),
-    /// One that administers, from this computer, and its session.
-    Administer(Value, door::Digest),
+    /// One of the page's commands, and who asks it, who may.
+    Do(Value, By),
 }
 
+/// Whose session it is.
+#[derive(Debug, Clone, PartialEq)]
+struct By {
+    session: door::Digest,
+    here: bool,
+    name: Option<String>,
+}
+
+/// What a server on a local network has besides (design D5).
+struct Network {
+    /// Whether an address is of it: others are closed unread.
+    has: fn(Ipv4Addr) -> bool,
+    tls: Arc<rustls::ServerConfig>,
+    password: lan::Password,
+    /// Writes down what strangers do, and who comes in.
+    record: Box<Record>,
+}
+type Record = dyn Fn(&Value) -> Result<(), String> + Send + Sync;
+
+/// How often connections from outside the network are written down.
+const OUTSIDE: Duration = Duration::from_secs(60);
+
 struct Server<F> {
-    /// The address served, and the same by name, as `Host` has them. Nobody
-    /// else can have that name: browsers ask no name server for it.
-    hosts: [String; 2],
+    /// The address served, and on this computer the same by name, as `Host`
+    /// has them. Nobody else can have that name: browsers ask no name server
+    /// for it.
+    hosts: Vec<String>,
     /// The cookie's name. Cookies do not look at the port, so it is in it.
     cookie: String,
     limit: Duration,
-    door: Door,
+    /// Its own: what opens it opens no other server's.
+    door: Arc<Door>,
+    network: Option<Network>,
     files: &'static [File],
     /// Answers those inside.
     inside: F,
@@ -209,13 +233,27 @@ fn shown(at: SocketAddrV4, release: &str) -> String {
 }
 
 impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
-    /// The server of the page made of `files`, reached at `at`.
-    fn new(at: SocketAddrV4, files: &'static [File], limit: Duration, inside: F) -> Self {
+    /// The server of the page made of `files`, reached at `at`: on this
+    /// computer, or on a `network`.
+    fn new(
+        at: SocketAddrV4,
+        files: &'static [File],
+        limit: Duration,
+        network: Option<Network>,
+        inside: F,
+    ) -> Self {
+        let cookie = format!("rhizo-{}", at.port());
+        let (hosts, cookie) = match network {
+            None => (vec![at.to_string(), by_name(at)], cookie),
+            // A browser takes such a name from who has TLS only.
+            Some(_) => (vec![at.to_string()], format!("__Host-{cookie}")),
+        };
         Server {
-            hosts: [at.to_string(), by_name(at)],
-            cookie: format!("rhizo-{}", at.port()),
+            hosts,
+            cookie,
             limit,
-            door: Door::default(),
+            door: Arc::default(),
+            network,
             files,
             inside,
             open: Mutex::default(),
@@ -224,12 +262,25 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 
     /// Serves who connects to `listener`, each in a thread.
     fn serve(self: &Arc<Self>, listener: &TcpListener) {
+        let mut outside = Outside::default();
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 // No descriptor left, most likely: some close within `limit`.
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            // One that is gone already has none.
+            let Ok(SocketAddr::V4(from)) = stream.peer_addr() else {
+                continue;
+            };
+            let from = *from.ip();
+            if let Some(network) = &self.network
+                && !(network.has)(from)
+            {
+                drop(stream);
+                outside.one_more(Instant::now(), &network.record);
+                continue;
+            }
             let stream = Arc::new(stream);
             let id = self.admit(&stream);
             let server = Arc::clone(self);
@@ -240,12 +291,19 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
                     guest: None,
                 };
                 let by = Instant::now() + server.limit;
-                let mut from = BufReader::new(Until(&stream, by));
-                if let Some(reply) = server.answer(&mut from, &mut place) {
-                    let _ = reply.send(&stream, server.limit);
+                let tls = server.network.as_ref().map(|n| &n.tls);
+                if let Ok(mut wire) = Wire::new(&stream, tls, by) {
+                    let reply = server.answer(&mut BufReader::new(&mut wire), from, &mut place);
+                    if let Some(reply) = reply {
+                        // What a session has open ends with it.
+                        let session = place.guest.as_ref().map(|visit| visit.cookie);
+                        let goes_on = || session.is_none_or(|s| server.door.has(&s));
+                        let _ = reply.send(&mut wire, server.limit, goes_on);
+                    }
+                    // Its place is free before the client sees the end.
+                    drop(place);
+                    let _ = wire.end();
                 }
-                // Its place is free before the client sees the end.
-                drop(place);
                 let _ = stream.shutdown(Shutdown::Both);
             });
             if thread.is_err() {
@@ -268,10 +326,16 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         id
     }
 
-    /// The reply to the request that comes `from` a connection, `None` if it
-    /// did not come whole. What refuses it is looked at in this order, and
-    /// nothing after it: `Host`, `Origin`, the session, the command.
-    fn answer<'a>(&'a self, from: &mut impl BufRead, place: &mut Place<'a>) -> Option<Reply> {
+    /// The reply to the request that comes by `from`, a connection of
+    /// `address`, `None` if it did not come whole. What refuses it is looked
+    /// at in this order, and nothing after it: `Host`, `Origin`, the session,
+    /// the command.
+    fn answer<'a>(
+        &'a self,
+        from: &mut impl BufRead,
+        address: Ipv4Addr,
+        place: &mut Place<'a>,
+    ) -> Option<Reply> {
         let head = match Head::read(from).ok()? {
             Some(head) => head,
             None => return Some(Reply::status(431)),
@@ -280,6 +344,10 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         if !self.hosts.iter().any(|h| h == host) {
             return Some(Reply::status(403));
         }
+        let scheme = match self.network {
+            None => "http://",
+            Some(_) => "https://",
+        };
         let Some((method, path, query)) = head.request() else {
             return Some(Reply::status(400));
         };
@@ -287,16 +355,12 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             if let Some(&(_, kind, bytes)) = self.files.iter().find(|(at, ..)| *at == path) {
                 return Some(Reply::whole(200, kind, bytes));
             }
-        } else if head
-            .header("origin")
-            .and_then(|o| o.strip_prefix("http://"))
-            != Some(host)
-        {
+        } else if head.header("origin").and_then(|o| o.strip_prefix(scheme)) != Some(host) {
             return Some(Reply::status(403));
         }
         if (method, path) == ("POST", "/enter") {
             return match body(&head, from).ok()? {
-                Ok(asked) => Some(self.enter(host, asked["secret"].as_str().unwrap_or_default())),
+                Ok(asked) => Some(self.enter(host, &asked, address)),
                 Err(status) => Some(Reply::status(status)),
             };
         }
@@ -306,7 +370,11 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         let Some(visit) = self.door.visit(host, &self.cookie, cookies, token, now) else {
             return Some(Reply::status(403));
         };
-        let (here, session) = (visit.here, visit.cookie);
+        let by = By {
+            session: visit.cookie,
+            here: visit.here,
+            name: visit.name.clone(),
+        };
         if !place.enter(visit) {
             return Some(Reply::status(503));
         }
@@ -314,16 +382,21 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             ("GET", "/events") => Asked::Events,
             ("GET", "/task") => Asked::Task(query.into()),
             ("GET", "/files") => Asked::Files(query.into()),
-            ("POST", "/do") => match body(&head, from).ok()? {
-                Ok(command) => Asked::Do(command),
-                Err(status) => return Some(Reply::status(status)),
-            },
             // Refused before what it asks is read.
-            ("POST", "/administer") if !here => return Some(Reply::status(403)),
-            ("POST", "/administer") => match body(&head, from).ok()? {
-                Ok(command) => Asked::Administer(command, session),
-                Err(status) => return Some(Reply::status(status)),
-            },
+            ("POST", "/administer") if !by.here => return Some(Reply::status(403)),
+            ("POST", "/do" | "/administer") => {
+                let command = match body(&head, from).ok()? {
+                    Ok(command) => command,
+                    Err(status) => return Some(Reply::status(status)),
+                };
+                let who = command["do"].as_str().and_then(commands::who);
+                match (who, path) {
+                    (Some(Who::All), "/do") | (Some(Who::Here), "/administer") => {}
+                    (Some(_), _) => return Some(Reply::status(403)),
+                    (None, _) => return Some(Reply::status(400)),
+                }
+                Asked::Do(command, by)
+            }
             (_, "/events" | "/task" | "/files" | "/do" | "/administer") => {
                 return Some(Reply::status(405));
             }
@@ -332,19 +405,96 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         Some((self.inside)(asked))
     }
 
-    /// Lets in, by the name `host`, who has the link's `secret`.
-    fn enter(&self, host: &str, secret: &str) -> Reply {
-        match self.door.enter(host, secret, Instant::now()) {
+    /// Lets in, by the name `host`, who has the link's secret, or on a
+    /// network the password.
+    fn enter(&self, host: &str, asked: &Value, address: Ipv4Addr) -> Reply {
+        let secret = asked["secret"].as_str().unwrap_or_default();
+        let now = Instant::now();
+        let entered = match &self.network {
+            None => self.door.enter(host, secret, now),
+            Some(network) => {
+                let name = asked["name"].as_str().and_then(name);
+                match network.lets_in(secret, name, address, now) {
+                    Ok(guest) => self.door.begin(host, Some(guest), now).map(Some),
+                    Err(status) => return Reply::status(status),
+                }
+            }
+        };
+        match entered {
             Ok(Some(keys)) => {
                 let token = json!({ "token": keys.token }).to_string();
                 let cookie = format!(
-                    "{}={}; Path=/; HttpOnly; SameSite=Strict",
-                    self.cookie, keys.cookie
+                    "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
+                    self.cookie,
+                    keys.cookie,
+                    self.network.as_ref().map_or("", |_| "; Secure")
                 );
                 Reply::whole(200, "application/json", token.into_bytes()).with_cookie(cookie)
             }
             Ok(None) => Reply::status(403),
             Err(()) => Reply::status(503),
+        }
+    }
+}
+
+/// Longest name, in characters.
+const MAX_NAME: usize = 32;
+
+/// `typed` as a name, if it is one.
+fn name(typed: &str) -> Option<String> {
+    let name = crate::shown(typed.trim().as_bytes());
+    (1..=MAX_NAME)
+        .contains(&name.chars().count())
+        .then_some(name)
+}
+
+impl Network {
+    /// Who gives `secret` from `address`, by their `name`, or the status that
+    /// keeps them out.
+    fn lets_in(
+        &self,
+        secret: &str,
+        name: Option<String>,
+        address: Ipv4Addr,
+        now: Instant,
+    ) -> Result<Guest, u16> {
+        let name = name.ok_or(400_u16)?;
+        let record = |kind: &str| json!({ "kind": kind, "address": address.to_string() });
+        let (status, record) = match self.password.tried(address, secret, now) {
+            lan::Tried::Right => {
+                let mut record = record("web-enter");
+                record["name"] = name.as_str().into();
+                (200, record)
+            }
+            lan::Tried::Wrong => (403, record("web-wrong-password")),
+            lan::Tried::Refused { first: true } => (429, record("web-tries-refused")),
+            lan::Tried::Refused { first: false } => return Err(429),
+        };
+        // Nobody comes in unless it is written down.
+        (self.record)(&record).map_err(|_| 503_u16)?;
+        match status {
+            200 => Ok(Guest { name, address }),
+            status => Err(status),
+        }
+    }
+}
+
+/// Connections from outside a network, which were closed.
+#[derive(Default)]
+struct Outside {
+    /// How many since they were last written down, and when that was.
+    many: u64,
+    told: Option<Instant>,
+}
+
+impl Outside {
+    /// Counts one, and has `record` write down how many there were if that
+    /// was not done for a while.
+    fn one_more(&mut self, now: Instant, record: &Record) {
+        self.many += 1;
+        if self.told.is_none_or(|at| now.duration_since(at) >= OUTSIDE) {
+            let _ = record(&json!({ "kind": "web-outside", "connections": self.many }));
+            (self.many, self.told) = (0, Some(now));
         }
     }
 }
@@ -406,6 +556,8 @@ struct Work {
     confirm: confirm::Confirm,
     /// Whether the VM has Python, once a designer was told.
     python: OnceLock<bool>,
+    /// The doors of the servers, whose sessions it lists and ends.
+    doors: Vec<Arc<Door>>,
 }
 
 impl Work {
@@ -425,15 +577,24 @@ impl Work {
                 Some(files) => files,
                 None => return Reply::status(404),
             },
-            Asked::Do(command) => {
+            Asked::Do(command, by) => {
+                let model = command["model"].as_str();
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
                 let task = task.filter(|&id| lock(&self.board.tasks).has(id));
+                let words = |text| Words {
+                    text,
+                    by: by.name.as_deref(),
+                };
                 let texts = command["texts"].as_array().into_iter().flatten();
                 match (command["do"].as_str(), task) {
-                    (Some("new"), _) => self.new_task(text),
+                    (Some("new"), _) => self.new_task(words(text)),
+                    (Some("sessions"), _) => Ok(self.sessions(&by.session)),
+                    (Some("end-session"), _) => {
+                        self.end_session(command["id"].as_str().unwrap_or_default(), by)
+                    }
                     (Some("design"), _) => self.design(command),
-                    (Some("say"), Some(id)) => self.say(id, text),
+                    (Some("say"), Some(id)) => self.say(id, words(text)),
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
                     (Some("wake"), Some(id)) => self.wake(id),
@@ -441,7 +602,7 @@ impl Work {
                     (Some("ideas"), Some(id)) => {
                         // One that is no text is empty, which is refused.
                         let texts = texts.map(|t| t.as_str().unwrap_or_default());
-                        self.ideas(id, &texts.collect::<Vec<_>>())
+                        self.ideas(id, &texts.collect::<Vec<_>>(), by.name.as_deref())
                     }
                     (Some("use"), Some(id)) => {
                         let done = self.board.with(|t| t.use_idea(id, Instant::now()));
@@ -456,10 +617,23 @@ impl Work {
                     (
                         Some(
                             "say" | "start" | "delete" | "answer" | "wake" | "stop" | "ideas"
-                            | "use" | "bring-back",
+                            | "use" | "bring-back" | "model",
                         ),
                         None,
                     ) => return Reply::status(404),
+                    (Some("new-with"), _) => match (command["text"].as_str(), model) {
+                        (Some(text), Some(model)) => self.new_with(text, model),
+                        _ => return Reply::status(400),
+                    },
+                    (Some("models"), _) => self.has_model().map(|(models, _)| models.list()),
+                    (Some("model"), Some(id)) => match model {
+                        Some(model) => self.change(id, model),
+                        None => return Reply::status(400),
+                    },
+                    (Some("unload"), _) => match model {
+                        Some(model) => self.unload(model, command["confirm"].as_str(), by.session),
+                        None => return Reply::status(400),
+                    },
                     (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
@@ -473,25 +647,6 @@ impl Work {
                     _ => return Reply::status(400),
                 }
             }
-            Asked::Administer(command, session) => match command["do"].as_str() {
-                Some("models") => self.has_model().map(|(models, _)| models.list()),
-                Some("new") => match (command["text"].as_str(), command["model"].as_str()) {
-                    (Some(text), Some(model)) => self.new_with(text, model),
-                    _ => return Reply::status(400),
-                },
-                Some("model") => {
-                    let id = command["task"].as_u64().and_then(|id| id.try_into().ok());
-                    match (id, command["model"].as_str()) {
-                        (Some(id), Some(model)) => self.change(id, model),
-                        _ => return Reply::status(400),
-                    }
-                }
-                Some("unload") => match command["model"].as_str() {
-                    Some(model) => self.unload(model, command["confirm"].as_str(), *session),
-                    None => return Reply::status(400),
-                },
-                _ => return Reply::status(400),
-            },
         };
         match done {
             Ok(done) => json_reply(200, done.to_string()),
@@ -505,9 +660,43 @@ impl Work {
         self.agent.as_ref().ok_or(none.into())
     }
 
-    fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
+    /// Who is inside, and which of them is `own`.
+    fn sessions(&self, own: &door::Digest) -> Value {
+        let now = Instant::now();
+        let rows = self.doors.iter().flat_map(|door| door.list(now));
+        let rows = rows.map(|row| {
+            let since = row.since.duration_since(SystemTime::UNIX_EPOCH);
+            json!({
+                "id": row.id,
+                "you": row.id == door::id(own),
+                "name": row.guest.as_ref().map(|g| &g.name),
+                "address": row.guest.as_ref().map(|g| g.address.to_string()),
+                "since_ms": since.map_or(0, |t| t.as_millis() as u64),
+            })
+        });
+        json!({ "sessions": rows.collect::<Vec<_>>() })
+    }
+
+    /// Ends the session that the list has as `id`, as `by` asks.
+    fn end_session(&self, id: &str, by: &By) -> Result<Value, String> {
+        let ended = self.doors.iter().find_map(|door| door.end(id, by.here));
+        let of = ended.ok_or("it ended already, or it is of the server's computer")?;
+        self.record(&json!({
+            "kind": "web-session-end",
+            "name": of.as_ref().map(|g| &g.name),
+            "address": of.as_ref().map(|g| g.address.to_string()),
+            "by": by.name,
+        }))?;
+        let whose = of.map_or("on this computer".into(), |g| {
+            format!("of {} ({})", g.name, g.address)
+        });
+        screen::say(&format!("a session {whose} was ended from the page"));
+        Ok(json!({}))
+    }
+
+    fn new_task(self: &Arc<Self>, words: Words) -> Result<Value, String> {
         self.has_model()?;
-        let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
+        let id = self.board.with(|t| t.new_task(words, Instant::now()))?;
         self.start(id);
         Ok(json!({ "task": id }))
     }
@@ -596,7 +785,7 @@ impl Work {
             let started = work.in_room(needs, || match &there {
                 Some(there) => (session.giver((llm, model), Role::Design, there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
-                None => session.start(llm, model, (*agent, work.steps), screen::say),
+                None => session.start(llm, model, (*agent, work.steps, true), screen::say),
             });
             drop(one);
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
@@ -654,8 +843,8 @@ impl Work {
         Ok(json!({ "text": text }))
     }
 
-    /// Tries each of `texts` in a copy of task `id`.
-    fn ideas(self: &Arc<Self>, id: u32, texts: &[&str]) -> Result<Value, String> {
+    /// Tries each of `texts`, which `by` wrote, in a copy of task `id`.
+    fn ideas(self: &Arc<Self>, id: u32, texts: &[&str], by: Option<&str>) -> Result<Value, String> {
         if self.board.with(|t| t.is_suspended(id)) {
             self.wake(id)?;
         }
@@ -675,7 +864,7 @@ impl Work {
             if noted.is_err() {
                 t.over.append(&mut there);
             }
-            t.tried(id, texts, there, Instant::now())
+            t.tried(id, texts, by, there, Instant::now())
         });
         self.sweep();
         for &(idea, copy) in &ideas {
@@ -756,6 +945,8 @@ impl Work {
         let done = go();
         let Err(why) = &done else { return done };
         let made = || -> Option<bool> {
+            // The copy of an answer that just ended may still have its room.
+            self.sweep();
             let mut client = Client::connect(&self.dir).ok()?;
             let Body::List(cells) = client.list(&Request::List).ok()?.body else {
                 return None;
@@ -854,11 +1045,11 @@ impl Work {
         }
     }
 
-    fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
+    fn say(self: &Arc<Self>, id: u32, words: Words) -> Result<Value, String> {
         if self.board.with(|t| t.is_suspended(id)) {
             self.wake(id)?;
         }
-        let (n, then) = self.board.with(|t| t.say(id, text, Instant::now()))?;
+        let (n, then) = self.board.with(|t| t.say(id, words, Instant::now()))?;
         match then {
             Then::Wait => {}
             Then::Give(give) => self.give(give),
@@ -959,12 +1150,51 @@ fn json_reply(status: u16, body: String) -> Reply {
     Reply::whole(status, "application/json", body.into_bytes())
 }
 
+/// What serves the page on a local network at `at`, and what its users are to
+/// be told.
+fn network(dir: &Dir, at: SocketAddrV4) -> Result<(SocketAddrV4, Network, String), String> {
+    lan::may_serve(*at.ip(), &crate::floor::own_addresses()?)?;
+    let kept = dir.0.join("web.certificate");
+    let certificate = lan::certificate(&kept, *at.ip(), SystemTime::now())?;
+    let (password, shown) = lan::Password::new()?;
+    let words = format!(
+        "on the local network: https://{at}/ with the password {shown}\n\
+         The browser warns of the certificate. Go on only if it shows this SHA-256 for it:\n{}",
+        certificate.fingerprint
+    );
+    let log = crate::audit::dir(&dir.0);
+    let network = Network {
+        has: lan::local,
+        tls: certificate.config,
+        password,
+        record: Box::new(move |of| {
+            let (address, name) = (of["address"].as_str(), of["name"].as_str());
+            let address = address.unwrap_or_default();
+            screen::say(&match of["kind"].as_str() {
+                Some("web-enter") => format!("{} came in from {address}", name.unwrap_or_default()),
+                Some("web-wrong-password") => format!("a wrong password from {address}"),
+                Some("web-tries-refused") => {
+                    format!("too many wrong passwords: tries are refused, {address}'s first")
+                }
+                _ => format!("closed connections from outside: {}", of["connections"]),
+            });
+            crate::audit::append_host(&log, of)
+        }),
+    };
+    Ok((at, network, words))
+}
+
 /// `rhizo web`: serves the page until it is ended.
 pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     let floor = client.info.floor.as_ref();
     let floor = floor.ok_or("the VM's server does not say which of its ports cells reach")?;
     unreached(floor, Vmm::parse(&client.info.vmm)?, web.port)?;
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
+    let network = web
+        .lan
+        .map(|ip| network(dir, SocketAddrV4::new(ip, web.port)));
+    let network = network.transpose()?;
     let board = Arc::new(Board::default());
     let mut work = Work {
         dir: dir.clone(),
@@ -975,6 +1205,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         sweeping: Mutex::default(),
         confirm: confirm::Confirm::default(),
         python: OnceLock::new(),
+        doors: Vec::new(),
     };
     let mut joined = None;
     match web.chat {
@@ -1009,10 +1240,26 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         }
     }
     drop(client);
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
-    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
+    let serve_on = |at| TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"));
+    let listener = serve_on(at)?;
 
+    // What is done inside is known once the doors are.
+    let does = Arc::new(OnceLock::<Arc<Work>>::new());
+    let inside = {
+        let does = Arc::clone(&does);
+        move |asked: Asked| does.get().expect("set before it is served").answer(&asked)
+    };
+    let server = Arc::new(Server::new(at, PAGE, LIMIT, None, inside.clone()));
+    work.doors.push(Arc::clone(&server.door));
+    let mut guests = None;
+    if let Some((at, network, words)) = network {
+        let server = Arc::new(Server::new(at, PAGE, LIMIT, Some(network), inside));
+        work.doors.push(Arc::clone(&server.door));
+        board.with(|t| t.shared = true);
+        guests = Some((server, serve_on(at)?, words));
+    }
     let work = Arc::new(work);
+    let _ = does.set(Arc::clone(&work));
     if let Some((id, cell)) = joined {
         work.listen(id, move |_, client| {
             Session::new(client).join(cell).map(|_| ())
@@ -1030,10 +1277,6 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
             });
         });
     }
-    let server = Arc::new(Server::new(at, PAGE, LIMIT, move |asked| {
-        work.answer(&asked)
-    }));
-
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let host = shown(at, &release);
     let link = {
@@ -1046,6 +1289,10 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         }
     };
     link();
+    if let Some((server, listener, words)) = guests {
+        screen::say(&words);
+        std::thread::spawn(move || server.serve(&listener));
+    }
     std::thread::spawn(move || {
         for _ in std::io::stdin().lines().map_while(Result::ok) {
             link();

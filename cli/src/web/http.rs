@@ -1,11 +1,10 @@
 //! HTTP/1.1 as `rhizo web` needs it (design D3 of `add-web-chat`): one
 //! request per connection, and nothing in it looked at before it is needed.
 
-use crate::proxy::While;
+use super::wire::Wire;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{self, BufRead, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 pub const MAX_HEAD: usize = 16 << 10;
@@ -135,13 +134,17 @@ impl Reply {
         self
     }
 
-    /// Sends it. A client that takes longer than `limit` over a part is
-    /// given up.
-    pub fn send(self, stream: &TcpStream, limit: Duration) -> io::Result<()> {
-        let part = |bytes: &[u8]| {
-            let by = Instant::now() + limit;
-            let left = || Ok(by.saturating_duration_since(Instant::now()));
-            While(stream, limit, left).write_all(bytes)
+    /// Sends it, lines only while it `goes_on`. A client that takes longer
+    /// than `limit` over a part is given up.
+    pub fn send(
+        self,
+        wire: &mut Wire,
+        limit: Duration,
+        goes_on: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let mut part = |bytes: &[u8]| {
+            wire.until(Instant::now() + limit);
+            wire.write_all(bytes)
         };
         match self {
             Reply::Whole {
@@ -166,7 +169,7 @@ impl Reply {
                     )
                     .as_bytes(),
                 )?;
-                for line in lines {
+                for line in lines.take_while(|_| goes_on()) {
                     part(format!("{line}\n").as_bytes())?;
                 }
                 Ok(())
@@ -184,6 +187,7 @@ pub fn words(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
         _ => "Service Unavailable",

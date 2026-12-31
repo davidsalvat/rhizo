@@ -183,6 +183,8 @@ export type Said = {
     | "turn"
     | "end";
   text: string;
+  /** The name of who wrote it, if they came in from a local network. */
+  by?: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
   /** Why a message was not sent, or what of a sheet is wrong. */
@@ -209,11 +211,20 @@ export type More = { task: number; n: number; at: number; text: string };
 
 /** A line of `GET /events`: how all stands, first, then each change. */
 export type Event =
-  | { tasks: Task[]; fresh: boolean }
+  | { tasks: Task[]; fresh: boolean; shared?: boolean }
   | { task: Task }
   | { gone: number }
   | { said: Said }
   | { more: More };
+
+/** Somebody inside: one on the server's computer has no name. */
+export type Session = {
+  id: string;
+  you: boolean;
+  name: string | null;
+  address: string | null;
+  since_ms: number;
+};
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
@@ -222,19 +233,28 @@ export class Outside extends Error {}
 export class Refused extends Error {}
 
 export class Server {
+  /** Whether this browser comes from a local network: only that is served over
+   * TLS. The server knows by itself; this is for what the page shows. */
+  readonly guest: boolean;
+
   constructor(
     /** Where it is: the page's own origin. */
     private at: string,
     private storage: Pick<Storage, "getItem" | "setItem">,
-  ) {}
+  ) {
+    this.guest = at.startsWith("https:");
+  }
 
-  /** Uses up the secret of a link. */
-  async enter(secret: string): Promise<void> {
+  /** Uses up the secret of a link, or comes in as `name` with the password. */
+  async enter(secret: string, name?: string): Promise<void> {
     const reply = await fetch(`${this.at}/enter`, {
       method: "POST",
-      body: JSON.stringify({ secret }),
+      body: JSON.stringify({ secret, name }),
     });
     if (reply.status === 403) throw new Outside();
+    if (reply.status === 429)
+      throw new Refused("Too many wrong passwords were tried. Wait a minute, then try again.");
+    if (reply.status === 400) throw new Refused("A name has 1 to 32 characters.");
     if (!reply.ok) throw new Error(`status ${reply.status}`);
     const { token } = (await reply.json()) as { token: string };
     this.storage.setItem("token", token);
@@ -251,32 +271,51 @@ export class Server {
     return reply;
   }
 
+  /** One that only a browser of the server's computer may ask, by the table of
+   * `cli/src/web/commands.rs`. */
+  private administer<Answer>(command: object): Promise<Answer> {
+    return this.do(command, "/administer");
+  }
+
   private async do<Answer>(command: object, path = "/do"): Promise<Answer> {
     const reply = await this.ask(path, { method: "POST", body: JSON.stringify(command) });
     return (await reply.json()) as Answer;
   }
 
+  /** Who is inside. */
+  async sessions(): Promise<Session[]> {
+    return (await this.do<{ sessions: Session[] }>({ do: "sessions" })).sessions;
+  }
+
+  async endSession(id: string): Promise<void> {
+    await this.do({ do: "end-session", id });
+  }
+
   /** Starts a task with its first message, and with `model` if one was
    * chosen: its number. */
   async start(text: string, model?: string): Promise<number> {
-    const path = model === undefined ? "/do" : "/administer";
-    return (await this.do<{ task: number }>({ do: "new", text, model }, path)).task;
+    const command = { text, model };
+    const { task } =
+      model === undefined
+        ? await this.do<{ task: number }>({ do: "new", ...command })
+        : await this.administer<{ task: number }>({ do: "new-with", ...command });
+    return task;
   }
 
   /** Has `model` answer in a task from its next question on. */
   async change(task: number, model: string): Promise<void> {
-    await this.do({ do: "model", task, model }, "/administer");
+    await this.administer({ do: "model", task, model });
   }
 
   /** Has the model server unload `model`. If tasks may use it, only with the
    * number that the first request got, which names them. */
   unload(model: string, confirm?: string): Promise<Partial<Affected>> {
-    return this.do({ do: "unload", model, confirm }, "/administer");
+    return this.administer({ do: "unload", model, confirm });
   }
 
   /** What there is to choose from, for who may. */
   models(): Promise<Models> {
-    return this.do({ do: "models" }, "/administer");
+    return this.administer({ do: "models" });
   }
 
   /** Sends a message to a task: the message's number. */
@@ -286,12 +325,12 @@ export class Server {
 
   /** What the form of a cell offers. */
   choices(): Promise<Choices> {
-    return this.do({ do: "choices" });
+    return this.administer({ do: "choices" });
   }
 
   /** Starts a task whose agent proposes the cell for `text`: its number. */
   async design(text: string, group: string): Promise<number> {
-    return (await this.do<{ task: number }>({ do: "design", text, group })).task;
+    return (await this.administer<{ task: number }>({ do: "design", text, group })).task;
   }
 
   /** Has the suspended cell of a task go on. */
@@ -301,61 +340,61 @@ export class Server {
 
   /** Answers the sheet in line `n` of a task. */
   async answer(task: number, n: number, answer: "once" | "no"): Promise<void> {
-    await this.do({ do: "answer", task, n, answer });
+    await this.administer({ do: "answer", task, n, answer });
   }
 
   /** What "always" would change of the rules, before and after. */
   widening(task: number, n: number): Promise<Widening> {
-    return this.do({ do: "answer", task, n, answer: "always" });
+    return this.administer({ do: "answer", task, n, answer: "always" });
   }
 
   /** Allows it always: the change seen, which has `code`. */
   async widen(task: number, n: number, code: string): Promise<void> {
-    await this.do({ do: "answer", task, n, answer: "always", code });
+    await this.administer({ do: "answer", task, n, answer: "always", code });
   }
 
   /** The card of `sheet`: nothing is made. */
   card(sheet: Sheet, group: string): Promise<Card> {
-    return this.do({ do: "sheet", sheet, group });
+    return this.administer({ do: "sheet", sheet, group });
   }
 
   /** Makes the cell whose card has `code`: the number of its task. */
   async make(sheet: Sheet, group: string, code: string): Promise<number> {
-    return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
+    return (await this.administer<{ task: number }>({ do: "make", sheet, group, code })).task;
   }
 
   /** Keeps `sheet`, of which one saw the card with `code`. */
   async keep(sheet: Sheet, group: string, code: string): Promise<void> {
-    await this.do({ do: "keep", sheet, group, code });
+    await this.administer({ do: "keep", sheet, group, code });
   }
 
   async forget(name: string): Promise<void> {
-    await this.do({ do: "forget", name });
+    await this.administer({ do: "forget", name });
   }
 
   async groups(): Promise<Group[]> {
-    return (await this.do<{ groups: Group[] }>({ do: "groups" })).groups;
+    return (await this.administer<{ groups: Group[] }>({ do: "groups" })).groups;
   }
 
   /** The card of `rules`: nothing is started. */
   rules(rules: Rules): Promise<RulesCard> {
-    return this.do({ do: "rules", rules });
+    return this.administer({ do: "rules", rules });
   }
 
   /** Starts the group of these rules, or of those kept by its name, whose card
    * has `code`. */
   async startGroup(of: { rules: Rules } | { group: string }, code: string): Promise<void> {
-    await this.do({ do: "start-group", ...of, code });
+    await this.administer({ do: "start-group", ...of, code });
   }
 
   /** What a group did since it started, in rows. */
   async summary(group: string): Promise<Card["rows"]> {
-    return (await this.do<{ rows: Card["rows"] }>({ do: "summary", group })).rows;
+    return (await this.administer<{ rows: Card["rows"] }>({ do: "summary", group })).rows;
   }
 
   /** Ends a group and all its cells. */
   async stopGroup(group: string): Promise<void> {
-    await this.do({ do: "stop-group", group });
+    await this.administer({ do: "stop-group", group });
   }
 
   /** Tries again to start the agent of a task. */
