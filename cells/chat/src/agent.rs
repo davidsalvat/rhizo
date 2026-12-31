@@ -29,6 +29,7 @@ const THINK: &[u8] = b"\x1ethink ";
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
 /// The same with the tools' cell.
 const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help, then answer briefly.";
+const PYTHON: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
@@ -112,7 +113,10 @@ pub fn run(
     let mut system = match (offered, skills.is_empty()) {
         ([], true) => BARE,
         ([], false) => SKILLED,
-        _ if far.is_some() => BUN,
+        ([first, ..], _) if far.is_some() => match first.name {
+            "run_python" => PYTHON,
+            _ => BUN,
+        },
         _ => SYSTEM,
     }
     .to_vec();

@@ -4,7 +4,7 @@ use rhizo_chat::far::Far;
 use rhizo_chat::http::BODY;
 use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
 use rhizo_chat::skills::Skills;
-use rhizo_chat::tools::{BUN, TOOLS, Tool};
+use rhizo_chat::tools::{BUN, PYTHON, TOOLS, Tool};
 use rhizo_chat::{agent, model::Model};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -857,6 +857,43 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
     let (out, _) = talk_with("go\n", BUN, Some(far), Skills::default(), vec![answers]);
     let took = started.elapsed();
     (out, host.join().expect("the cells end"), took)
+}
+
+#[test]
+fn python_in_a_tools_cell_is_told_and_cut_as_javascript_is() {
+    let (ours, theirs) = UnixDatagram::pair().expect("a pair");
+    let mut theirs = Some((1, theirs));
+    let far = Far::on(
+        Box::new(move |_| theirs.take()),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let cell = thread::spawn(move || {
+        let mut call = vec![0; 64 << 10];
+        let n = ours.recv(&mut call).expect("a call");
+        let answer = format!(r#"{{"id": 1, "output": "{}"}}"#, "x".repeat(5_000));
+        ours.send(answer.as_bytes()).expect("an answer");
+        String::from_utf8_lossy(&call[..n]).into_owned()
+    });
+    let answers = vec![
+        call(r#""run_python""#, r#""{\"code\": \"6 * 7\"}""#),
+        say(r#""done""#),
+    ];
+    let (out, seen) = talk_with("go\n", PYTHON, Some(far), Skills::default(), vec![answers]);
+    assert_eq!(
+        cell.join().expect("the cell ends"),
+        r#"{"id": 1, "tool": "run_python", "code": "6 * 7"}"#
+    );
+    let (system, offered) = told(&seen[0][0]);
+    assert_eq!(
+        offered,
+        ["run_python", "read_file", "write_file", "list_dir"]
+    );
+    assert!(system.contains("beside it: Python snippets"), "{system}");
+    assert_eq!(
+        results(&out),
+        [format!("{}\n[truncated]", "x".repeat(4_100))]
+    );
 }
 
 /// The results of the calls in what the agent printed.
