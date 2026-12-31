@@ -1,0 +1,310 @@
+use super::*;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const GIB: u64 = 1 << 30;
+
+/// A model server that gives, to a request for `path`, what `says` has for it.
+/// Returns it, and how many it got.
+fn server(says: impl Fn(&str) -> Option<String> + Send + 'static) -> (Server, Arc<AtomicUsize>) {
+    raw(move |path, to| {
+        let _ = match says(path) {
+            Some(body) => write!(to, "HTTP/1.1 200 OK\r\n\r\n{body}"),
+            None => write!(to, "HTTP/1.1 404 Not Found\r\n\r\n{{}}"),
+        };
+    })
+}
+
+/// One that does `f` with each request's path and connection.
+fn raw(f: impl Fn(&str, &mut TcpStream) + Send + 'static) -> (Server, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::Relaxed);
+            let head = Head::read(&mut BufReader::new(&stream)).unwrap().unwrap();
+            f(head.request().unwrap().1, &mut stream);
+        }
+    });
+    (Server::new(url).unwrap(), asked)
+}
+
+/// A program that tells the cards' memory, as `script` does.
+fn program(name: &str, script: &str) -> &'static str {
+    let name = format!("rhizo-cards-{name}-{}", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    file.to_string_lossy().into_owned().leak()
+}
+
+fn models(server: Server, cards: &'static str) -> Models {
+    Models {
+        cards,
+        ..Models::new(server, String::new(), "a".into())
+    }
+}
+
+fn of<'a>(list: &'a Value, name: &str) -> &'a Value {
+    let mut all = list["models"].as_array().unwrap().iter();
+    all.find(|m| m["name"] == name)
+        .unwrap_or_else(|| panic!("no {name}: {list}"))
+}
+
+/// Ollama's answers as its documentation has them, with a cloud model, one
+/// that does not chat and one that calls no tools.
+fn ollama(path: &str) -> Option<String> {
+    let model = |name: &str, size: u64, more: Value| {
+        let mut model = json!({
+            "name": name, "model": name, "size": size, "digest": "a2af6cc3",
+            "modified_at": "2026-10-03T23:34:03.409490317-07:00",
+            "details": { "format": "gguf", "family": "gemma", "families": ["gemma"],
+                "parameter_size": "4.3B", "quantization_level": "Q4_K_M" },
+        });
+        let more = more.as_object().unwrap().clone();
+        model.as_object_mut().unwrap().extend(more);
+        model
+    };
+    Some(match path {
+        "/api/tags" => json!({ "models": [
+            model("small", 2 * GIB, json!({ "capabilities": ["completion", "tools"] })),
+            model("half", 6 * GIB, json!({ "capabilities": ["completion"] })),
+            model("middle", 8 * GIB, json!({})),
+            model("large", 40 * GIB, json!({})),
+            model("cloud", 384, json!({ "remote_host": "https://ollama.com:443" })),
+            model("odd", 384, json!({ "remote_host": { "at": 1 } })),
+            model("embed", GIB, json!({ "capabilities": ["embedding"] })),
+        ] })
+        .to_string(),
+        "/api/ps" => json!({ "models": [{
+            "name": "half", "model": "half", "size": 8 * GIB, "size_vram": 4 * GIB,
+            "expires_at": "2026-10-17T16:33:17.814722-07:00", "context_length": 4096,
+        }] })
+        .to_string(),
+        _ => return None,
+    })
+}
+
+/// Spec `web-models`, "Ollama" and "Two that do not fit together".
+#[test]
+fn ollama_tells_what_is_there_and_what_is_loaded() {
+    let one = program("one", "echo '0, NVIDIA, RTX, 16384, 6144'");
+    let (server, _) = server(ollama);
+    let list = models(server, one).list();
+    assert_eq!(
+        (&list["kind"], &list["given"]),
+        (&json!("ollama"), &json!("a"))
+    );
+    assert_eq!(list["models"].as_array().unwrap().len(), 6, "{list}");
+    assert_eq!(list["cards"], json!({ "total": 16 * GIB, "free": 6 * GIB }));
+    let small = of(&list, "small");
+    assert_eq!(small["size"], 2 * GIB);
+    assert_eq!(small["parameters"], "4.3B");
+    assert_eq!(small["quantization"], "Q4_K_M");
+    let tools = ["small", "half", "middle"].map(|n| of(&list, n)["tools"].clone());
+    assert_eq!(tools, [json!(true), json!(false), Value::Null]);
+    let loaded = json!({ "size": 8 * GIB, "card": 4 * GIB, "context": 4096,
+        "until": "2026-10-17T16:33:17.814722-07:00" });
+    for (name, fits, is, hosted) in [
+        ("small", "yes", &Value::Null, false),
+        ("half", "unknown", &loaded, false),
+        ("middle", "beside", &Value::Null, false),
+        ("large", "larger", &Value::Null, false),
+        ("cloud", "unknown", &Value::Null, true),
+        ("odd", "unknown", &Value::Null, true),
+    ] {
+        let model = of(&list, name);
+        assert_eq!(model["fits"], fits, "{name}");
+        assert_eq!(&model["loaded"], is, "{name}");
+        assert_eq!(model["hosted"], hosted, "{name}");
+    }
+}
+
+/// What a model took when it was loaded counts more than our guess.
+#[test]
+fn a_model_seen_loaded_is_known_better() {
+    let model = Model {
+        size: Some(2 * GIB),
+        ..Model::default()
+    };
+    let cards = Some(Cards {
+        total: 16 * GIB,
+        free: 6 * GIB,
+    });
+    assert_eq!(fits(&model, None, cards), "yes");
+    assert_eq!(fits(&model, Some(7 * GIB), cards), "beside");
+    assert_eq!(fits(&model, Some(17 * GIB), cards), "larger");
+    assert_eq!(fits(&model, None, None), "unknown");
+    assert_eq!(fits(&Model::default(), None, cards), "unknown", "no size");
+
+    // `half` is loaded in the first answer only.
+    let (server, _) = {
+        let asked = AtomicUsize::new(0);
+        server(move |path| match path {
+            "/api/ps" if asked.fetch_add(1, Ordering::Relaxed) > 0 => {
+                Some(r#"{"models":[]}"#.into())
+            }
+            path => ollama(path),
+        })
+    };
+    // Our guess for it, 8.2 GiB, is more than what it took.
+    let models = models(server, program("took", "echo '0, RTX, 16384, 8192'"));
+    let mut took = HashMap::new();
+    assert_eq!(of(&models.read(&mut took), "half")["fits"], "unknown");
+    assert_eq!(of(&models.read(&mut took), "half")["fits"], "yes");
+}
+
+/// Spec `web-models`, "A server that only tells names". One that answers
+/// Ollama's list and not what is loaded, as `llama-server` may, is such.
+#[test]
+fn a_server_may_only_tell_names() {
+    for also in [false, true] {
+        let (server, _) = server(move |path| match path {
+            "/v1/models" => Some(r#"{"data":[{"id":"one"},{"id":3},{"id":"two"}]}"#.into()),
+            "/api/tags" if also => Some(r#"{"models":[{"name":"one","size":""}]}"#.into()),
+            _ => None,
+        });
+        let list = models(server, "/nowhere").list();
+        assert_eq!(list["kind"], "names");
+        let names = list["models"].as_array().unwrap().iter();
+        assert_eq!(
+            names.map(|m| &m["name"]).collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        assert_eq!(of(&list, "one")["size"], Value::Null);
+        assert_eq!(of(&list, "one")["fits"], "unknown");
+    }
+}
+
+/// Spec `web-models`, "A hostile answer".
+#[test]
+fn a_hostile_answer_is_bounded_text() {
+    let many = |path: &str| {
+        let models: Vec<_> = (0..2000)
+            .map(|i| json!({ "name": format!("m{i}") }))
+            .collect();
+        (path != "/v1/models").then(|| json!({ "models": models }).to_string())
+    };
+    let list = models(server(many).0, "/nowhere").list();
+    assert_eq!(list["models"].as_array().unwrap().len(), MAX_MODELS);
+    assert_eq!(list["cut"], true);
+
+    let odd = |path: &str| {
+        let long = "x".repeat(MAX_NAME + 1);
+        let odd = json!([
+            { "name": "<b>\u{1b}[2J\u{202e}\n", "size": u64::MAX, "details": 5,
+                "capabilities": "completion" },
+            { "name": long }, { "name": "" }, { "name": null }, 7, null,
+            { "name": "neg", "size": -1, "details": { "parameter_size": long } },
+        ]);
+        let loaded = json!([
+            { "name": "neg", "size": 5, "size_vram": 900, "context_length": "x", "expires_at": 1 },
+            { "name": "nobody's", "size": 5 }, { "name": "neg" }, 7,
+        ]);
+        match path {
+            "/api/tags" => Some(json!({ "models": odd }).to_string()),
+            "/api/ps" => Some(json!({ "models": loaded }).to_string()),
+            _ => None,
+        }
+    };
+    let list = models(server(odd).0, "/nowhere").list();
+    assert_eq!(list["models"].as_array().unwrap().len(), 2, "{list}");
+    let odd = of(&list, r"<b>\u{1b}[2J\u{202e}\u{a}");
+    assert_eq!((&odd["size"], &odd["tools"]), (&Value::Null, &Value::Null));
+    let neg = of(&list, "neg");
+    assert_eq!(neg["parameters"].as_str().unwrap().len(), MAX_NAME);
+    let loaded = json!({ "size": 5, "card": 5, "context": null, "until": "" });
+    assert_eq!(neg["loaded"], loaded);
+}
+
+/// A server that sends without end, says nothing or is no server at all has
+/// no models, in the time that all of them have.
+#[test]
+fn a_server_that_does_not_answer_is_left() {
+    let endless = raw(|_, to| {
+        let _ = write!(to, "HTTP/1.1 200 OK\r\n\r\n[");
+        while to.write_all(&[b' '; 1 << 16]).is_ok() {}
+    });
+    let drips = raw(|_, to| {
+        while to.write_all(b"H").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let redirects = raw(|_, to| {
+        let _ = write!(
+            to,
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\n\r\n"
+        );
+    });
+    let closes = raw(|_, _| {});
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = format!("http://{}", nobody.local_addr().unwrap());
+    let nobody = Server::new(nobody).unwrap();
+    for server in [endless.0, drips.0, redirects.0, closes.0, nobody] {
+        let (say, said) = mpsc::channel();
+        std::thread::spawn(move || say.send(models(server, "/nowhere").list()));
+        let list = said.recv_timeout(Duration::from_secs(60)).expect("left");
+        assert_eq!(
+            (&list["kind"], &list["models"]),
+            (&json!("none"), &json!([]))
+        );
+    }
+}
+
+/// Whoever asks again soon gets the same, and the server is not asked.
+#[test]
+fn a_list_is_given_again_for_a_while() {
+    let (server, asked) = server(ollama);
+    let models = models(server, "/nowhere");
+    let first = models.list();
+    assert_eq!(models.list(), first);
+    // A machine that stops for longer asks it again.
+    let fresh = lock(&models.last).read.as_ref().unwrap().0.elapsed() < FRESH;
+    assert!(!fresh || asked.load(Ordering::Relaxed) == 2);
+}
+
+/// Spec `web-models`, "No card that is known".
+#[test]
+fn the_cards_are_added_or_not_known() {
+    let mib = |total: u64, free: u64| {
+        Some(Cards {
+            total: total << 20,
+            free: free << 20,
+        })
+    };
+    for (name, script, said) in [
+        (
+            "two",
+            "printf '0, A, 100, 40\\n1, B, 200, 50\\n'",
+            mib(300, 90),
+        ),
+        ("none", "true", None),
+        ("words", "echo '0, A, [N/A], [N/A]'", None),
+        ("some", "printf '0, A, 100, 40\\n1, B, 200, [N/A]\\n'", None),
+        ("huge", "echo '0, A, 99999999999999999, 1'", None),
+        ("short", "echo '5, 5'", mib(5, 5)),
+        ("one", "echo 5", None),
+        ("endless", "yes '0, A, 100, 40'", None),
+        ("stuck", "echo '0, A, 100, 40'; sleep 600", None),
+    ] {
+        let (say, got) = mpsc::channel();
+        let program = program(name, script);
+        std::thread::spawn(move || say.send(cards(program)));
+        let got = got.recv_timeout(Duration::from_secs(60)).expect("left");
+        assert_eq!(got, said, "{name}");
+    }
+    assert_eq!(cards("/nowhere"), None);
+}
+
+/// The cards of this computer say nothing of another's.
+#[test]
+fn another_computer_has_other_cards() {
+    let models = |url: &str| Models::new(Server::new(url.into()).unwrap(), url.into(), "a".into());
+    assert!(models("http://127.0.0.1:1").here);
+    // An address of documentation: nobody's.
+    assert!(!models("http://192.0.2.1:1").here);
+}

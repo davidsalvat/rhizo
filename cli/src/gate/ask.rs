@@ -2,6 +2,7 @@
 //! the model, and give the agent that. None gives it the model's own address,
 //! whatever happens to the gate.
 
+use super::model::Server;
 use crate::client::Client;
 use crate::state::Dir;
 use serde_json::{Value, json};
@@ -25,13 +26,8 @@ pub struct Way {
 
 /// A way of its own to `model` of the server at `llm`, for an agent of the VM.
 pub fn open(client: &Client, llm: &str, model: &str) -> Result<Way, String> {
-    let vmm = Vmm::parse(&client.info.vmm)?;
-    let seen = xtask::hostnet::host_address(vmm);
-    // On a card of its own that address is this host's too; QEMU's network
-    // stands for this host's loopback.
-    let only_there = xtask::hostnet::guest_address(vmm) == "127.0.0.1";
-    let server = server(llm, only_there.then_some(seen))?;
-    let (port, path) = ask(&client.dir, &server, model, PATIENCE)?;
+    let seen = xtask::hostnet::host_address(Vmm::parse(&client.info.vmm)?);
+    let (port, path) = ask(&client.dir, &server(client, llm)?, model, PATIENCE)?;
     let endpoint = format!("{seen}:{port}");
     let url = format!("http://{endpoint}/{path}");
     Ok(Way { endpoint, url })
@@ -46,9 +42,19 @@ pub fn endpoint(dir: &Dir, vmm: Vmm) -> Result<String, String> {
     Ok(format!("{}:{port}", xtask::hostnet::host_address(vmm)))
 }
 
+/// The server at `llm`, which may also name this host as the VM's cells do.
+pub fn server(client: &Client, llm: &str) -> Result<Server, String> {
+    let vmm = Vmm::parse(&client.info.vmm)?;
+    // On a card of its own that address is this host's too; QEMU's network
+    // stands for this host's loopback.
+    let only_there = xtask::hostnet::guest_address(vmm) == "127.0.0.1";
+    let seen = xtask::hostnet::host_address(vmm);
+    Server::new(on_host(llm, only_there.then_some(seen))?)
+}
+
 /// `llm` as this host has it. `--llm` may also name its `loopback` as cells
 /// see it.
-fn server(llm: &str, loopback: Option<&str>) -> Result<String, String> {
+fn on_host(llm: &str, loopback: Option<&str>) -> Result<String, String> {
     let rest = llm.split_once("://").map_or(llm, |(_, rest)| rest);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let (ip, port) = host
@@ -65,7 +71,7 @@ fn server(llm: &str, loopback: Option<&str>) -> Result<String, String> {
 /// path, within `patience`.
 pub(super) fn ask(
     dir: &Dir,
-    server: &str,
+    server: &Server,
     model: &str,
     patience: Duration,
 ) -> Result<(u16, String), String> {
@@ -137,7 +143,8 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(60));
             });
         }
-        let got = ask(&dir, "http://127.0.0.1:1", "m", Duration::from_secs(2));
+        let server = Server::new("http://127.0.0.1:1".into()).unwrap();
+        let got = ask(&dir, &server, "m", Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir.0);
         got
     }
@@ -184,8 +191,8 @@ mod tests {
             ("http://192.168.1.5:1", qemu, "http://192.168.1.5:1/"),
             ("http://172.16.0.1:1", None, "http://172.16.0.1:1/"),
         ] {
-            assert_eq!(server(llm, loopback).as_deref(), Ok(has), "{llm}");
+            assert_eq!(on_host(llm, loopback).as_deref(), Ok(has), "{llm}");
         }
-        assert!(server("http://127.0.0.1", qemu).is_err(), "no port");
+        assert!(on_host("http://127.0.0.1", qemu).is_err(), "no port");
     }
 }

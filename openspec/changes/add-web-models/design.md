@@ -169,7 +169,7 @@ For the server of `--llm`, asked while the list is open, at most every 5 s:
 | It answers | The page shows |
 |---|---|
 | Ollama: `/api/tags` and `/api/ps` | each model with its size on disk, parameters and quantization; the loaded ones with their size in memory, how much of it on the graphics card (`size_vram` of `size`), their context, and until when |
-| Only `/v1/models`, as `llama-server` | the names, and "this server does not say what is loaded nor its size". The model `llama-server` runs is the one it has: no choice is offered with one name. Its mode with several models has more, left for when somebody uses it |
+| Only `/v1/models`, as `llama-server` | the names, and "this server does not say what is loaded nor its size". The model `llama-server` runs is the one it has: no choice is offered with one name. Its mode with several models has more, left for when somebody uses it. It may answer `/api/tags` too, without sizes: it is Ollama only if `/api/ps` answers as well |
 | Nothing, or something else | "the model server does not answer", and the model of the arguments |
 
 **Some of Ollama's models are not on this computer.** Its cloud models are in
