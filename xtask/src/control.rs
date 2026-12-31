@@ -24,6 +24,7 @@ mod ports;
 mod records;
 mod restart;
 mod scoped;
+mod sheets;
 mod timing;
 mod transfer;
 mod usage;
@@ -1322,6 +1323,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         for root in roots {
             ok(&["kill", &root.to_string()])?;
         }
+        sheets::check(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
         usage::cells_use(rhizo, &state, &ok)
             .map_err(|e| fail(&e, "`rhizo stats` shows what each cell uses"))?;
         usage::copies_use(&ok)
