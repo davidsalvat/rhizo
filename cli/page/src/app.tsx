@@ -5,6 +5,10 @@ import { Logo } from "./logo.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
+/** The green bar of the task one is in. */
+const HERE =
+  "before:absolute before:inset-y-1.5 before:left-0 before:w-0.75 before:rounded-full before:bg-accent";
+
 /** A task. The list is one `stop` of the Tab key, and arrows move in it. */
 function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean }) {
   const news = store.news(task);
@@ -14,8 +18,8 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
   return (
     <li>
       <button
-        className={`flex h-9 w-full items-center gap-2 rounded px-2 text-left hover:bg-hover compact:h-6.5 ${
-          current ? "bg-hover" : news ? "font-semibold" : "text-muted"
+        className={`relative flex h-9 w-full items-center gap-2 rounded px-2 text-left text-sm hover:bg-hover compact:h-7.5 ${
+          current ? `bg-hover font-semibold ${HERE}` : news ? "font-semibold" : "text-muted"
         }`}
         aria-current={current}
         tabIndex={stop ? 0 : -1}
@@ -98,7 +102,7 @@ function Side({ store }: { store: Store }) {
   const stop = store.tasks.find((t) => t.id === store.current) ?? store.tasks[0];
   return (
     <nav
-      className={`flex shrink-0 flex-col bg-panel max-md:min-h-0 max-md:flex-1 md:w-64 md:compact:w-58 ${
+      className={`flex shrink-0 flex-col bg-panel max-md:min-h-0 max-md:flex-1 md:w-64 md:compact:w-62 ${
         store.list ? "" : "max-md:hidden"
       }`}
       aria-label="Tasks"
@@ -125,7 +129,7 @@ function Side({ store }: { store: Store }) {
             </button>
           ))}
         </div>
-        <a className="px-1 text-xs text-muted hover:text-text" href="/licences.txt">
+        <a className="px-1 text-[13px] text-muted hover:text-text" href="/licences.txt">
           Licences
         </a>
       </div>
@@ -206,7 +210,7 @@ export function App({ store }: { store: Store }) {
   return (
     <div
       data-mode={store.mode}
-      className="flex h-dvh flex-col bg-bg text-[15px]/[1.6] text-text compact:text-[13px]/[1.45]"
+      className="flex h-dvh flex-col bg-bg text-[15px]/[1.6] text-text compact:leading-normal"
     >
       <p
         role="status"
@@ -225,18 +229,18 @@ export function App({ store }: { store: Store }) {
           >
             {task ? (
               <>
-                <h1 className="truncate px-6 py-3 text-[17px] max-md:px-4 font-semibold compact:px-3 compact:py-1.5 compact:text-[13px]">
+                <h1 className="truncate px-6 py-3 text-[17px] max-md:px-4 font-semibold compact:px-4 compact:py-2 compact:text-[15px]">
                   {task.name}
                 </h1>
                 {task.bare && (
-                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-3 compact:pb-1 compact:text-xs">
+                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.
                   </p>
                 )}
                 <Conversation key={task.id} store={store} task={task} />
               </>
             ) : (
-              <h1 className="p-4 text-center text-2xl compact:text-[15px]">
+              <h1 className="p-4 text-center text-2xl compact:text-xl">
                 {store.fresh ? "What should we do?" : "There is no task."}
               </h1>
             )}
@@ -245,7 +249,7 @@ export function App({ store }: { store: Store }) {
         </div>
       )}
       {!blank && store.mode === "compact" && (
-        <p className="flex flex-wrap gap-x-4 border-t border-line bg-panel px-3 py-0.5 text-xs text-muted max-md:hidden">
+        <p className="flex flex-wrap gap-x-4 border-t border-line bg-panel px-3 py-1 text-[13px] text-muted max-md:hidden">
           {KEYS.map(([key, does]) => (
             <span key={key}>
               <kbd className="mr-1.5 font-mono text-text">{key.toUpperCase()}</kbd>
