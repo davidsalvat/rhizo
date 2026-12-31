@@ -216,6 +216,7 @@ def answer(message):
 
 def channel_after(last):
     """The newest channel of the host's, once there is one after `last`."""
+    copy, looks = None, 0
     while True:
         try:
             names = os.listdir(f"{RHIZO}/chan")
@@ -229,7 +230,11 @@ def channel_after(last):
                 if n < newest:
                     os.unlink(f"{RHIZO}/chan/tools-{n}")
             return newest
-        time.sleep(0.02)
+        # Often just after a copy, whose channel is on its way; then seldom.
+        now = generation()
+        looks = looks + 1 if now == copy else 0
+        copy = now
+        time.sleep(0.001 if looks < 50 else 0.02)
 
 
 def settle_in():

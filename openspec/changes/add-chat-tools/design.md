@@ -244,3 +244,31 @@ QEMU `microvm`, 1 CPU, 1 GiB, `rhizo` built by `cargo build`, a fake model that 
 `rhizo` asks for 141 MiB before it fetches. The 133 and 108 MiB measured before were of a trial server, emulated. Without the imports, the server also removes modules that snippets then lack, `sqlite3` among them, so that row would need another rule for what stays.
 
 A conversation suspended after a few snippets is a snapshot of 71.6 MiB.
+
+## D16. A copy looks for its channel often at first (C)
+
+A copy of the server starts before the host gives it its channel, finds none and waits to look again. That wait was 20 ms, and nearly all of a chat's first snippet. No event tells of a new channel: the kernel has no `inotify`, and a cell's inbox announces only channels that the other cell opens itself.
+
+So the server looks 1 ms apart for the first 50 looks after a copy, which it knows by `/run/rhizo/generation`, and 20 ms apart after that. The first snippet with each pause, in Python, medians of 18 chats (run 52980538794):
+
+| Pause | EPYC 9V74 | EPYC 9V45 | Xeon 8573C | Xeon 8370C |
+|---|---|---|---|---|
+| 20 ms | 18.8 ms | 18.9 ms | 18.9 ms | 19.3 ms |
+| 5 ms | 3.8 ms | 3.8 ms | 3.8 ms | 4.4 ms |
+| 1 ms | 1.6 ms | 1.5 ms | 2.4 ms | 2.5 ms |
+| 0.2 ms | 1.5 ms | 1.4 ms | 2.4 ms | 2.6 ms |
+
+Before and after, medians of 18 (run 52983069367, commit 9efe4e1; 5b6713f before):
+
+| First snippet | EPYC 7763 (3) | Xeon 8573C |
+|---|---|---|
+| Python, before | 18.2, 18.4, 18.4 ms | 18.8 ms |
+| Python, after | 1.7, 1.7, 1.8 ms | 2.3 ms |
+| Bun, before | 20.6, 20.7, 20.8 ms | 22.3 ms |
+| Bun, after | 1.7, 1.7, 1.7 ms | 2.2 ms |
+
+Later snippets take 0.3 to 0.5 ms before and after.
+
+**What a copy without a channel costs.** Its looks 20 ms apart, fewer than 50 a second, take 1.2 to 3.4 ms of CPU a second in Python and 2.1 to 3.2 in Bun (medians on four machines, run 52983846973). So the 50 quick looks take about as much once: some 2 to 4 ms of CPU (derived, not measured), in the first tenth of a second, and nothing more than before after that. In Python a look takes up to 1.8 times as long as before, as it reads the generation too.
+
+**`rhizo` leaves no copy without one.** The same command that makes a copy gives it its channel, for a new chat, `/fork`, the ideas and the copies for Stop of `rhizo web`. From then on the copy waits in `read` and looks at nothing, however long nobody uses it. Only a copy whose `rhizo` was killed between the two steps goes on looking, until the agent is settled (D4).

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 import tools  # noqa: E402
@@ -96,6 +97,29 @@ class Tools(unittest.TestCase):
         # Characters of several bytes are cut between them.
         wide = py("print('\U0001f600' * 4001, end='')")
         self.assertEqual(wide, "\U0001f600" * 2000 + left(1) + "\U0001f600" * 2000)
+
+    def test_a_copy_looks_for_its_channel_often_at_first(self):
+        with tempfile.TemporaryDirectory() as rhizo:
+            chan, slept = os.path.join(rhizo, "chan"), []
+
+            def write(name, data):
+                with open(os.path.join(rhizo, name), "wb") as f:
+                    f.write(data)
+
+            def sleep(seconds):
+                slept.append(seconds)
+                if len(slept) == 200:
+                    write("generation", b"a copy's")
+                if len(slept) == 210:
+                    for n in (3, 4):
+                        write(f"chan/tools-{n}", b"")
+
+            os.mkdir(chan)
+            write("generation", b"the first")
+            with mock.patch.multiple(tools, RHIZO=rhizo), mock.patch("time.sleep", sleep):
+                self.assertEqual(tools.channel_after(2), 4)
+            self.assertEqual(os.listdir(chan), ["tools-4"])
+            self.assertEqual((slept[0], slept[199], slept[209]), (0.001, 0.02, 0.001))
 
     def test_a_snippet_without_end_is_stopped_and_variables_are_kept(self):
         py("kept = 7")
