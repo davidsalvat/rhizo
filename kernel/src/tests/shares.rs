@@ -40,6 +40,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_moved_cell_pays_where_it_ran, 25),
     ktest_case!(time_used_is_paid_once_all_the_way_round, 25),
     ktest_case!(exclusive_sets_hold, 25),
+    ktest_case!(a_set_follows_the_cells_of_its_domain, 25),
+    ktest_case!(a_set_goes_with_its_root, 25),
     ktest_case!(idle_cpus_outside_a_set_wait, 25),
     ktest_case!(deadlines_in_a_set_are_met, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
@@ -1556,6 +1558,75 @@ fn exclusive_sets_hold() {
     assert_eq!(used(&mine), set, "the domain ran on each of its CPUs");
     assert_eq!(used(&theirs), shared, "the shared CPUs served the others");
     assert!(host.tree().is_empty());
+}
+
+/// Cells that come to a domain with an exclusive CPU set, leave it, are
+/// suspended there and come back, and roots beside it: each is told to the
+/// scheduler alone, with what the whole tree gives (test builds compare),
+/// and the domain keeps to its CPU. Needs a third CPU.
+fn a_set_follows_the_cells_of_its_domain() {
+    let cpus = crate::smp::count();
+    if cpus < 3 {
+        return;
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    let set = 1 << (cpus - 1);
+    let root = spawn(&mut host, "spin", &[]);
+    parent(&mut host, root, 8);
+    let spec = Spec {
+        limits: host.tree().get(root).expect("live").limits(),
+        cpus: set,
+        ..Spec::default()
+    };
+    host.place(root, HOST, spec, 0).expect("its set");
+    let first = spinner_under(&mut host, root, child(8, 1 << 50, 2, u32::MAX));
+    let learnt = host.learnt_whole();
+    let below = spinner_under(&mut host, first, child(1, 1 << 40, 0, u32::MAX));
+    let beside = spawn(&mut host, "spin", &[]);
+    let snapshot = host.suspend(below).expect("suspended");
+    let back = host
+        .resume(snapshot, Resume::Eager, false, false)
+        .expect("resumed");
+    host.run_until(now_ns() + 300_000_000, |_| false);
+    for id in [back, first, beside, root] {
+        assert!(host.kill(id), "cell {id} still ran");
+    }
+    assert_eq!(host.learnt_whole(), learnt, "the whole tree learnt");
+    for (id, inside) in [(back, true), (first, true), (root, true), (beside, false)] {
+        let on = u64::from(host.finished(id).expect("ended").cpus);
+        assert!(on != 0 && (on & !set == 0) == inside, "{id} ran on {on:#b}");
+    }
+}
+
+/// A root with an exclusive CPU set ends: its copy, in its domain, goes on
+/// on the shared CPUs, and another root may have the set. Needs a third CPU.
+fn a_set_goes_with_its_root() {
+    let cpus = crate::smp::count();
+    if cpus < 3 {
+        return;
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    let with = |cpus| Spec {
+        cpus,
+        ..Spec::default()
+    };
+    let set = 1 << (cpus - 1);
+    let root = spawn(&mut host, "spin", &[]);
+    host.place(root, HOST, with(set), 0).expect("its set");
+    host.run_until(now_ns() + 100_000_000, |_| false);
+    // It waits for the CPU of the set, and has not run there.
+    let copy = host.fork(root, 1).expect("copied")[0];
+    assert_eq!(host.tree().domain(copy), host.tree().domain(root));
+    assert!(host.kill(root));
+    let next = spawn(&mut host, "spin", &[]);
+    host.place(next, HOST, with(set), 0).expect("the set again");
+    host.run_until(now_ns() + 200_000_000, |_| false);
+    assert!(host.kill(copy) && host.kill(next));
+    let on = |id| u64::from(host.finished(id).expect("ended").cpus);
+    assert!(on(copy) != 0 && on(copy) & set == 0, "{:#b}", on(copy));
+    assert_eq!(on(next), set);
 }
 
 /// Spec `isolation`, "Exclusive CPU sets per domain" (design D17): a cell
