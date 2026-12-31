@@ -178,6 +178,7 @@ export type Said = {
     | "review"
     | "text"
     | "correction"
+    | "reply"
     | "tool"
     | "args"
     | "result"
