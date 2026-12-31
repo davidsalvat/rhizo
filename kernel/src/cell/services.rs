@@ -129,7 +129,8 @@ pub fn print_said(
 static EPOCH_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Takes the time the VMM's command line gave (`time=`), if it gave one, as
-/// that of now.
+/// that of now. After [`init`](super::init): the first reading of the clock
+/// finds its rate for good, for which some machines need the timer set up.
 pub fn set_time(ms: Option<u64>) {
     let booted = timer::cycles_to_ns(Counter.cycles()).unwrap_or(0);
     let now = ms.map_or(booted, |ms| ms * 1_000_000);
