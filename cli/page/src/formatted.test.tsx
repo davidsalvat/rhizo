@@ -3,9 +3,30 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Formatted } from "./formatted.tsx";
 import { MOST } from "./talk.ts";
 
+const html = (text: string) => renderToStaticMarkup(<Formatted text={text} />);
+
+/** `text` with each formula drawn in it as an element with its source. */
+function sources(text: string): string {
+  const [first, ...rest] = text.split(
+    /<span class="(?=(?:inline-)?block [^"]*"><span class="katex)/,
+  );
+  const formula = (part: string) => {
+    let deep = 1;
+    const all = [...part.matchAll(/<(\/?)span/g)];
+    const { index } = all.find((m) => !(deep += m[1] ? -1 : 1))!;
+    const tag = part.startsWith("block") ? "display" : "formula";
+    const tex = /<annotation[^>]*>([^<]*)</.exec(part.slice(0, index))![1];
+    return `<${tag}>${tex}</${tag}>${part.slice(index + "</span>".length)}`;
+  };
+  return first + rest.map(formula).join("");
+}
+
+/** What is drawn of a formula, without its source. */
+const drawn = (text: string) => html(text).replaceAll(/<annotation[^]*?<\/annotation>/g, "");
+
 /** The elements that `text` is shown as, without their classes. */
 const shown = (text: string) =>
-  renderToStaticMarkup(<Formatted text={text} />)
+  sources(html(text))
     .replaceAll(/ class="[^"]*"/g, "")
     .replace(/^<div>([^]*)<\/div>$/, "$1");
 
@@ -92,6 +113,125 @@ test("lists and quotes go eight deep, and then are text", () => {
   expect(depth(shown("- ".repeat(5000) + "a"), "ul")).toBe(9);
 });
 
+test("formulas between their marks, and nothing else", () => {
+  const x = "<formula>x</formula>";
+  const lines = "<display>x</display>";
+  for (const [text, out] of [
+    ["\\(x\\), $x$; ($x$)", `${x}, ${x}; (${x})`],
+    ["**$x$** and _\\(x\\)_", `<strong>${x}</strong> and <em>${x}</em>`],
+    ["so \\[x\\] and $$x$$ end", `so ${lines} and ${lines} end`],
+    ["`$x$` \\$x$ $x", "<code>$x$</code> $x$ $x"],
+  ] as const)
+    expect(shown(text)).toBe(p(out));
+  for (const text of ["\\[x\\]", "$$\nx\n$$", "  \\[\n  x\n  \\]", "$$x$$"]) {
+    expect(shown(text)).toBe(lines);
+    expect(shown(`a\n${text}\nb`)).toBe(p("a") + lines + p("b"));
+    expect(shown(`- a\n${text.replaceAll(/^/gm, "  ")}`)).toBe(`<ul>${li(p("a") + lines)}</ul>`);
+  }
+  const whole = drawn("\\[\\begin{aligned}a&=\\frac{1}{2}\\\\[4pt]\n- b&=c\\end{aligned}\\].");
+  expect(whole).toContain("<mfrac><mn>1</mn><mn>2</mn></mfrac>");
+  expect(whole).not.toContain("begin");
+  // Those that models write most.
+  for (const tex of [
+    "\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}",
+    "\\begin{cases}x&\\text{if }x\\ge0\\\\-x&\\text{if not}\\end{cases}",
+    "\\begin{array}{l|r}a&b\\\\\\hline c&d\\end{array}",
+    "\\begin{align}a&=b\\\\c&=d\\end{align}",
+    "\\sum_{i=1}^n\\int_0^\\infty\\!e^{-x}\\,dx\\tag{1}",
+    "\\vec a\\hat b\\overline{AB}\\underbrace{a+b}_n\\xrightarrow{f}\\widehat{ABC}",
+    "\\boxed{x}\\cancel{y}\\binom nk\\sqrt[3]{x}\\left(\\frac ab\\right)\\bigl|\\not=",
+    "\\mathbb R\\mathcal L\\mathbf v\\mathrm d\\boldsymbol\\alpha\\operatorname{argmax}_x\\lim_{x\\to0}",
+    "a\\equiv b\\pmod n\\implies\\dots\\quad\\therefore\\color{red}{x}",
+  ])
+    expect(shown(`$$\n${tex}\n$$`)).toStartWith("<display>");
+});
+
+test("money is no formula", () => {
+  for (const text of [
+    "$5 and $10",
+    "$5-$10, $5, or 10$ more",
+    "between $1,000 and $2,000$",
+    "US$ or A$ and 5$ to 10$",
+    "$HOME/$USER and $PATH",
+    "cost in $: a, b in $",
+    "$ x $",
+    "$1.5M$ to",
+  ])
+    expect(shown(text)).toBe(p(text));
+  for (const text of ["$n$", "$0$", "$10^6$ dollars", "$2\\pi r$", "$-x$"])
+    expect(shown(text)).toContain("<formula>");
+});
+
+test("a formula that is not whole, or cannot be read, is as it was written", () => {
+  for (const text of [
+    "\\[x + ",
+    "\\(x",
+    "$$\nx",
+    "$x",
+    "\\[\nx\n\\)",
+    "$\\frac{1$",
+    "$\\nothing{x}$",
+    `$\\sqrt${"{".repeat(3900)}$`,
+    `$${"\\sqrt{".repeat(300)}x${"}".repeat(300)}$`,
+    `$${"x".repeat(5000)}$`,
+  ])
+    expect(shown(text).replaceAll(/<\/?span>/g, "")).toBe(p(text));
+});
+
+test("a formula that comes in pieces is drawn once, and stays", () => {
+  const text =
+    "So $x_1 + y$, and \\(\\frac{1}{2}\\).\n\n$$\n\\begin{cases}a & b \\\\\nc\\end{cases}\n$$\n\n" +
+    "- It is \\[\\sqrt{2}\\] and $$z$$ for $n$.\n";
+  let last = 0;
+  for (let end = 1; end <= text.length; end++) {
+    const now = html(text.slice(0, end)).split('class="katex"').length - 1;
+    expect(now).toBeGreaterThanOrEqual(last);
+    last = now;
+  }
+  expect(last).toBe(6);
+});
+
+test("nothing of a formula leads, loads or defines", () => {
+  for (const tex of [
+    "\\href{javascript:alert(1)}{x}",
+    "\\url{https://x.example}",
+    "\\includegraphics{https://x.example/a.png}",
+    "\\htmlClass{a}{x}",
+    "\\htmlId{a}{x}",
+    "\\htmlStyle{position:fixed}{x}",
+    "\\htmlData{a=b}{x}",
+    "\\class{a}{x}",
+    "\\id{a}{x}",
+    "\\style{color:red}{x}",
+    "\\data{a=b}{x}",
+    "\\label{a}\\ref{a}",
+    "\\def\\a{\\a\\a}\\a",
+    "\\newcommand\\a{x}\\a",
+    "\\let\\a=x\\a",
+    "\\gdef\\a{x}",
+    '\\char"202E x',
+    "\\text{a\u202eb}",
+  ])
+    expect(shown(`$${tex}$`)).toBe(p(`<span>$${tex.replaceAll('"', "&quot;")}$</span>`));
+  // Text in it is text, and colours are the page's.
+  const image = drawn("$\\text{<img src=x onerror=1>}$");
+  expect(image).toContain("&lt;img");
+  expect(image).not.toContain("<img");
+  for (const tex of ["\\color{white}x", "\\colorbox{white}{x}", "\\fcolorbox{white}{white}{x}"]) {
+    expect(shown(`$${tex}$`)).toStartWith("<p><formula>");
+    expect(drawn(`$${tex}$`)).not.toMatch(/white[^s]/);
+  }
+});
+
+test("a text with more formulas than a browser draws at once has them as written", () => {
+  const some = "Then $x_1$ and\n\n\\[\ny\n\\]\n\n";
+  expect(html(some.repeat(500))).toContain("katex");
+  expect(html(some.repeat(5000))).not.toContain("katex");
+  // A price takes the rest of its line and no more.
+  const price = `It costs $5.${" More words.".repeat(20)}\nAnd other words.\n`;
+  expect(html(`${price.repeat(100)}$x$`)).toContain("katex");
+});
+
 const units = ["*", "* ", "*a ", "a*", "**a", "_a_", "`", "`a``b```", "[", "](", "[a](", "[a](b"];
 units.push(">", "> ", "|", "|\n", "|-|\n", "- ", "-\n", "- a\n\n", "  - a\n", "1. ", "#", "\\");
 units.push(
@@ -106,13 +246,27 @@ units.push(
   "a|b\n-|-\n",
   "-",
   "- a\n b\n",
+  "$",
+  "$$",
+  "$$\n",
+  "$x$ ",
+  "$x ",
+  "\\(",
+  "\\(x\\)",
+  "\\[\n",
+  "\\[x\\]\n",
+  `${"\\[\n".repeat(1300)}\\]\n`,
+  `$$${"{".repeat(3000)}$$ `,
+  `$$${"\\frac{".repeat(500)}$$ `,
+  `$$${"a_{".repeat(20)}${"b+".repeat(1500)}b${"}".repeat(20)}$$ `,
+  `$$\\begin{matrix}${"&".repeat(3000)}\\end{matrix}$$ `,
 );
 
 /** The processor's time, not the clock's, to show `size` characters. */
 function cost(unit: string, first: string, last: string, size: number): number {
   const text = first + unit.repeat(size / unit.length) + last;
   const from = process.cpuUsage();
-  expect(shown(text).length).toBeGreaterThan(0);
+  expect(html(text).length).toBeGreaterThan(0);
   const { user, system } = process.cpuUsage(from);
   return user + system;
 }
