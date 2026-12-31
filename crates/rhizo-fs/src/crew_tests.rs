@@ -513,6 +513,33 @@ fn an_epoll_list_of_one_then_two_then_one() {
     assert_eq!(again(&mut a), 0, "alone again");
 }
 
+/// A crew of one has the files that a cell which never was one would have.
+#[test]
+fn a_last_process_has_a_cells_files_back() {
+    let work = |t: &mut Tables| {
+        t.mkdir(None, b"/d")?;
+        let f = t.open(None, b"/d/f", CREATE, 2)?;
+        t.write(f, b"abc", None)?;
+        t.chdir(b"/d")?;
+        t.pipe(false, false)
+    };
+    let mut plain = Fs::new();
+    work(&mut plain).unwrap();
+    let mut a = lead(Fs::new());
+    a.on(work).unwrap();
+    let b = fork(&mut a);
+    let a = Box::new(a).alone().expect_err("another is left");
+    assert!(ends(b).is_none());
+    let mut fs = a.alone().expect("the last");
+    let seen = |fs: &Fs| (fs.getcwd().unwrap(), fs.stat(None, b"f").unwrap());
+    assert_eq!(seen(&fs), seen(&plain));
+    let open = |fs: &Fs| fs.descs.iter().flatten().count();
+    assert_eq!(open(&fs), open(&plain), "nothing held for the others");
+    let copy = fs.clone();
+    fs.mkdir(None, b"/d/only").unwrap();
+    assert!(copy.stat(None, b"/d/only").is_err(), "shared, and then not");
+}
+
 const WHOLE: Range = Range {
     first: 0,
     last: LAST,

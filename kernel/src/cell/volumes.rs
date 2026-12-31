@@ -919,7 +919,7 @@ struct Entries {
 /// on them against its memory and makes room for it in [`PARKED`]. `false`,
 /// having changed nothing, if there is no memory for that.
 pub(super) fn may_park(live: &Live) -> bool {
-    let cost = live.fs.parked_cost();
+    let cost = live.fs.sole().parked_cost();
     if !live.frames.charge(cost) {
         return false;
     }
@@ -988,7 +988,10 @@ impl Live {
         let mut any = false;
         for t in self.cell.threads.iter_mut() {
             if let Wait::Commit { mount, number, .. } = &mut t.wait {
-                (*mount, *number) = self.fs.sync_again(*mount).unwrap_or((u32::MAX, 0));
+                (*mount, *number) = self
+                    .fs
+                    .on(|t| t.sync_again(*mount))
+                    .unwrap_or((u32::MAX, 0));
                 any = true;
             }
         }

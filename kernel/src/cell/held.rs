@@ -242,7 +242,7 @@ impl Host {
                     .any(|(_, x)| matches!(x.object(), Object::View(_)));
             if viewless {
                 for copy in copies.iter_mut() {
-                    copy.fs.unasked(|_| ()); // tables of its own first
+                    copy.fs.sole_mut().unasked(|_| ()); // tables of its own first
                 }
             }
             let made = inherited.unwrap_or_default();
@@ -280,13 +280,14 @@ impl Host {
                 // Its copy of the kernel endpoint reads as reset; a new
                 // one takes its place below.
                 if kernel != 0
-                    && let Ok(Kept::Socket(s)) = copy.fs.unasked(|t| t.rhizo_take(Place::Kernel))
+                    && let Ok(Kept::Socket(s)) =
+                        copy.fs.sole_mut().unasked(|t| t.rhizo_take(Place::Kernel))
                 {
                     net.release(s);
                 }
                 for label in &held {
                     let place = Place::Cell(label.as_bytes());
-                    let _ = copy.fs.unasked(|t| t.rhizo_take(place));
+                    let _ = copy.fs.sole_mut().unasked(|t| t.rhizo_take(place));
                 }
                 for &(_, _, g) in made.iter().filter(|m| m.1 == id) {
                     // Views are its files' mounts already, no entry.
@@ -298,10 +299,13 @@ impl Host {
                     };
                     let label = x.label().clone();
                     let place = Place::Cell(label.as_bytes());
-                    let _ = copy.fs.unasked(|t| t.rhizo_put(place, Kept::Grant(g)));
+                    let _ = copy
+                        .fs
+                        .sole_mut()
+                        .unasked(|t| t.rhizo_put(place, Kept::Grant(g)));
                 }
                 if viewless {
-                    copy.fs.leave_views();
+                    copy.fs.sole_mut().leave_views();
                 }
                 let mut replaced = Vec::new();
                 for &c in &inner {
@@ -386,7 +390,7 @@ impl Host {
                     // endpoints.
                     copy.cell.threads.wake_io();
                 }
-                replace_sockets(net, &mut copy.fs, &replaced);
+                replace_sockets(net, copy.fs.sole_mut(), &replaced);
             }
             (kernel, forked)
         });
@@ -394,11 +398,11 @@ impl Host {
             self.fork_sessions(&forked);
         }
         for copy in copies.iter_mut() {
-            copy.fs.only_read_volumes();
-            copy.fs.is_a_copy();
+            copy.fs.sole_mut().only_read_volumes();
+            copy.fs.sole().is_a_copy();
             // The disk may have answered since the source was frozen, or the
             // copy have no volume. One restored looks once it has them.
-            if !copy.fs.has_detached() {
+            if !copy.fs.sole().has_detached() {
                 copy.disk_answered();
             }
         }
@@ -412,7 +416,7 @@ impl Host {
                 continue;
             };
             let put = |t: &mut rhizo_fs::Tables| t.rhizo_put(Place::Kernel, Kept::Socket(s));
-            if copy.fs.unasked(put).is_err() {
+            if copy.fs.sole_mut().unasked(put).is_err() {
                 self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &[(g, s)]));
             }
         }
@@ -797,7 +801,7 @@ impl Host {
                         }
                     }
                 }
-                replace_sockets(net, &mut live.fs, &replaced);
+                replace_sockets(net, live.fs.sole_mut(), &replaced);
             }
             // A channel no grant took ends now, its room back to its owner.
             for &(_, ch) in &made {
