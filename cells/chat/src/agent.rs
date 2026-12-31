@@ -28,9 +28,13 @@ const THINK: &[u8] = b"\x1ethink ";
 /// The host's fake model (`xtask/src/fake_api.rs`) knows the agent by
 /// "inside an isolated Rhizo cell".
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
-/// The same with the tools' cell.
-const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help. ";
-const PYTHON: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help. ";
+/// With a tools' cell the model reads one of these first, by its name, as
+/// OpenCode chooses: `cargo xtask opencode` makes them of its files.
+const GPT: &[u8] = include_bytes!("../words/gpt.txt");
+const BASE: &[u8] = include_bytes!("../words/base.txt");
+/// Then where its tools are.
+const BUN: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help. ";
+const PYTHON: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help. ";
 /// How to go about it, after either.
 const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly.";
 /// The same without any tool.
@@ -124,18 +128,21 @@ pub fn run(
     out: impl Write,
 ) -> io::Result<()> {
     let mut system = match (offered, skills.is_empty()) {
-        ([], true) => BARE,
-        ([], false) => SKILLED,
-        ([first, ..], _) if far.is_some() => match first.name {
-            "run_python" => PYTHON,
-            _ => BUN,
-        },
-        _ => SYSTEM,
-    }
-    .to_vec();
-    if far.is_some() {
-        system.extend(HOW);
-    }
+        ([], true) => BARE.to_vec(),
+        ([], false) => SKILLED.to_vec(),
+        ([first, ..], _) if far.is_some() => {
+            let words = match has(&name.to_ascii_lowercase(), b"gpt") {
+                true => GPT,
+                false => BASE,
+            };
+            let tools = match first.name {
+                "run_python" => PYTHON,
+                _ => BUN,
+            };
+            [words, b"\n", tools, HOW].concat()
+        }
+        _ => SYSTEM.to_vec(),
+    };
     skills.tell(&mut system);
     let mut offered = offered.to_vec();
     if !skills.is_empty() {

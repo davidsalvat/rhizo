@@ -92,6 +92,19 @@ fn talk_into(
     scripts: Vec<Script>,
     out: impl Write,
 ) -> Vec<Vec<Vec<u8>>> {
+    talk_of("m", input, tools, far, skills, scripts, out)
+}
+
+/// As [`talk_into`], with the model `name`.
+fn talk_of(
+    name: &str,
+    input: &str,
+    tools: &[Tool],
+    far: Option<Far>,
+    skills: Skills,
+    scripts: Vec<Script>,
+    out: impl Write,
+) -> Vec<Vec<Vec<u8>>> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("its address"));
     let server = thread::spawn(move || {
@@ -109,7 +122,16 @@ fn talk_into(
         all
     });
     let model = Model::at(&url).expect("a model");
-    agent::run(model, b"m", tools, far, skills, input.as_bytes(), out).expect("written");
+    agent::run(
+        model,
+        name.as_bytes(),
+        tools,
+        far,
+        skills,
+        input.as_bytes(),
+        out,
+    )
+    .expect("written");
     server.join().expect("the server ends")
 }
 
@@ -855,6 +877,34 @@ fn told(request: &[u8]) -> (String, Vec<String>) {
         text(system.expect("a system prompt")),
         tools.iter().filter_map(name).collect(),
     )
+}
+
+/// A model with a tools' cell is told how to work in the words for its kind,
+/// then where its tools are, and no more than a small context holds.
+#[test]
+fn a_model_gets_the_instructions_for_its_name() {
+    let first = |name: &str| {
+        let far = Far::on(Box::new(|_| None), Duration::ZERO, Duration::ZERO);
+        let script = vec![vec![say(r#""x""#)]];
+        let seen = talk_of(
+            name,
+            "one\n",
+            BUN,
+            Some(far),
+            Skills::default(),
+            script,
+            std::io::sink(),
+        );
+        told(&seen[0][0]).0
+    };
+    let (gpt, any) = (first("some/GPT-oss-x:20b"), first("qwen2.5:7b"));
+    assert!(gpt.contains("lead with the outcome"), "{gpt}");
+    assert!(!any.contains("lead with the outcome"), "{any}");
+    for told in [gpt, any] {
+        assert!(told.contains("inside an isolated Rhizo cell"), "{told}");
+        assert!(told.contains("JavaScript snippets"), "{told}");
+        assert!(told.len() <= 3 << 10, "{} bytes", told.len());
+    }
 }
 
 /// The model is told what each skill is for, and gets the instructions when
