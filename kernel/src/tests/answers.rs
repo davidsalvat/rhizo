@@ -201,12 +201,22 @@ fn a_request_counts_against_the_cap() {
 /// what is left of its domain's time is the work done for it after its end,
 /// and nothing if it ended later, which is only tried again.
 fn a_request_of_a_cell_that_ends_is_its_domains() {
-    if crate::smp::count() == 1 {
-        return; // no other CPU runs the cell meanwhile
+    if crate::smp::count() < 3 {
+        return; // too few CPUs for one that the cell has alone
     }
     let mut host = Host::new();
     let root = spawn(&mut host, "idle", &[]);
-    assert!(host.set_limits(root, ROOT, 4));
+    let place = Spec {
+        cpus: 0b10, // not the one that answers, which would run it after
+        limits: Limits {
+            memory: ROOT.memory,
+            cpu_ns: ROOT.cpu_ns,
+            sockets: ROOT.sockets,
+            cells: 4,
+        },
+        ..Spec::default()
+    };
+    host.place(root, HOST, place, 0).expect("placed");
     let capped = keep_weights(&mut host);
     host.run(|h| h.asleep(root) && h.asleep(capped));
     let mut charged = 0;
