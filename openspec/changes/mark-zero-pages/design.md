@@ -126,3 +126,11 @@ The marking adds nothing to the freeze, which only notes the template.
 The first 2 MiB page of each stack is not all zero, since the thread used its
 top. It has no mark, and its 510 or so unused parts are read as before: a
 quarter of the 8 MiB.
+
+`breakdown.laptop.resume_turn_max_us` rises by about 260 us on QEMU and Cloud
+Hypervisor. The benchmark kernel holds one more program (`thread_ends`,
+0.9 MB), so one of the five resumed turns is now the first to use a new 2 MiB
+of the VM's memory. The base kernel with that program alone does the same,
+counted under emulation on `microvm`. The time is likely the host backing that
+memory, which is not measured. It happens once per 2 MiB of memory a VM uses
+for the first time, whichever turn comes to it, and is not a cost of the marks.
