@@ -376,6 +376,12 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           Its agent has ended: {line.text}.
         </p>
       );
+    if (line.kind === "model")
+      return (
+        <p key={line.n} className="mb-6 text-sm wrap-anywhere text-muted compact:mb-3">
+          From here on, {line.text} answers.
+        </p>
+      );
     return (
       <You key={line.n} text={line.text}>
         {line.kind === "waiting" && begun && (

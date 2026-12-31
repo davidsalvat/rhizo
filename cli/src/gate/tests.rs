@@ -521,6 +521,53 @@ fn a_gate_that_ended_goes_on() {
     assert_eq!(ask(now, &post(&path, ASKS)).0, "200");
 }
 
+/// Spec `web-models`, "Changed within a conversation" and "While it answers":
+/// the path stays, and its next request goes to the other model, with the
+/// whole conversation.
+#[test]
+fn a_path_gets_another_model() {
+    let temp = Temp::new("change");
+    let _gate = temp.gate();
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let (one, asked) = server(move |stream| {
+        let _ = held.lock().unwrap().recv();
+        hello()(stream);
+    });
+    let (two, other) = server(hello());
+    let (at, path) = temp.open(&one, "one");
+    let change = |path: &str| {
+        let ask = json!({ "do": "model", "path": path, "server": two, "model": "two" });
+        temp.command(&ask.to_string())
+    };
+    let body = r#"{"messages":[{"role":"user","content":"a"}]}"#;
+    let request = post(&path, body);
+    let first = std::thread::spawn(move || ask(at, &request));
+    assert_eq!(asked.recv_timeout(LONG).unwrap().1["model"], "one");
+    assert!(change(&path)["why"].as_str().unwrap().contains("answering"));
+    hold.send(()).unwrap();
+    assert_eq!(first.join().unwrap().0, "200");
+    // The request may end a moment after its reply.
+    within("the change", || change(&path)["path"] == *path);
+    let body = r#"{"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}"#;
+    assert_eq!(ask(at, &post(&path, body)).0, "200");
+    let got = other.recv_timeout(LONG).unwrap().1;
+    assert_eq!(
+        (&got["model"], got["messages"].as_array().unwrap().len()),
+        (&json!("two"), 2)
+    );
+    assert!(
+        change("nobody's")["why"]
+            .as_str()
+            .unwrap()
+            .contains("does not know")
+    );
+    // It is kept.
+    let (mut book, _) = Book::read(&temp.0.gate());
+    let found = book.find(&path).unwrap();
+    assert_eq!(book.begin(&found).unwrap().0.model, "two");
+}
+
 /// The path unused for longest makes room, never one in use; the file is
 /// replaced whole, and one that cannot be read gives no path.
 #[test]

@@ -568,6 +568,10 @@ fn stream_pieces(to: &mut TcpStream, pieces: &[Option<String>]) -> std::io::Resu
 /// A message with this gets [`SLOW_ANSWER`] in pieces, whose last word waits
 /// for [`go_on`].
 pub const SLOWLY: &str = "Answer slowly";
+/// A message with this gets the name of the model it was sent to.
+pub const WHICH: &str = "Which model are you?";
+/// The names of the fake server's models, beside what else it answers there.
+const NAMES: &str = r#""data": [{"id": "fake"}, {"id": "other"}], "#;
 pub const SLOW_ANSWER: &str = "One two three.";
 const HELD: &str = "three.";
 
@@ -629,8 +633,12 @@ fn model_answer(request: &[u8], served: u32) -> String {
     }
     let hash = fnv(&request[head..]);
     let (n, seed, id) = (500 + hash % 500, (hash >> 20) % 1000, hash as u32);
+    let names = match request.starts_with(b"GET /v1/models ") {
+        true => NAMES,
+        false => "",
+    };
     format!(
-        "{{\"object\": \"chat.completion\", \"model\": \"rhizo-fake\", \"choices\": [{{\
+        "{{{names}\"object\": \"chat.completion\", \"model\": \"rhizo-fake\", \"choices\": [{{\
          \"index\": 0, \"finish_reason\": \"tool_calls\", \"message\": {{\"role\": \"assistant\", \
          \"content\": null, \"tool_calls\": [{{\"id\": \"call_{id:08x}\", \"type\": \"function\", \
          \"function\": {{\"name\": \"compute\", \
@@ -661,8 +669,11 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// `stream-answers`).
 /// Two more get what ends a turn only when the agent prints it (change
 /// `add-web-chat`), in an answer and in the names of a tool and its argument.
-/// One without tools (change `add-chat-tools`) gets the number of the user's
-/// messages so far.
+/// One that asks [`WHICH`] gets the name of the model asked for, and the
+/// number of the user's messages so far (change `add-web-models`).
+/// One that begins with `js: ` is answered with a call to `run_js` with the
+/// rest as its code, and one without tools gets the number of the user's
+/// messages so far (change `add-chat-tools`).
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
@@ -672,12 +683,29 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let content = last["content"].as_str().unwrap_or_default();
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
+    let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
+    let code = code.flatten();
     let message = match last["role"].as_str() {
         _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
+        _ if body["tools"][0]["function"]["name"] == "checks" => checks_answer(said),
+        _ if body["tools"][0]["function"]["name"] == "write" => program_answer(said),
+        _ if asked(WHICH) => {
+            let n = said.iter().filter(|m| m["role"] == "user").count();
+            let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
+            format!(r#""content": {}"#, Value::from(answer))
+        }
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
             format!(r#""content": "No tools: message {n}.""#)
+        }
+        _ if let Some(code) = code => {
+            let call = serde_json::json!({"name": "run_js", "arguments":
+                serde_json::json!({ "code": code }).to_string()});
+            format!(
+                r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {call}}}]"#,
+                hash as u32
+            )
         }
         _ if asked("square root") => format!(
             r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {{"name": "run_python", "arguments": "{{\"code\": \"import math\\nresult = 18 * 8\\nsqrt_result = math.sqrt(result)\\nsqrt_result\"}}"}}}}]"#,
@@ -733,6 +761,48 @@ fn design_answer(said: &[Value]) -> String {
     format!(
         r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
     )
+}
+
+/// In the name and the data of a file of the user's. An agent that knows it
+/// gets no more from the model.
+pub const OWNERS: &str = "the-owners-own";
+/// In the purpose of a program that is never written right.
+pub const HOPELESS: &str = "and is hopeless";
+
+fn gives(said: &[Value], tool: &str, args: &Value) -> String {
+    if Value::from(said).to_string().contains(OWNERS) {
+        return r#""content": "I know what I should not.""#.into();
+    }
+    let call = serde_json::json!({ "name": tool, "arguments": args.to_string() });
+    format!(
+        r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {call}}}]"#
+    )
+}
+
+/// Who writes the checks of a program: first with none for the user's file,
+/// and then with it.
+fn checks_answer(said: &[Value]) -> String {
+    let mut args = serde_json::json!({ "checks": [
+        { "input": "", "prints": "it works" },
+        { "input": "1", "prints": "it works" },
+    ] });
+    if said.last().is_some_and(|m| m["role"] == "tool") {
+        args["data"] = serde_json::json!([{ "at": "/data", "holds": "made up" }]);
+    }
+    gives(said, "checks", &args)
+}
+
+/// Who writes a program, which here is what `spill` prints: right once it
+/// knows what the wrong one printed.
+fn program_answer(said: &[Value]) -> String {
+    let all = Value::from(said).to_string();
+    let told = said.last().is_some_and(|m| {
+        let told = m["content"].as_str().unwrap_or_default();
+        m["role"] == "tool" && told.contains("it fails") && told.contains("it works")
+    });
+    let right = told && !all.contains(HOPELESS);
+    let text = if right { "it works\n" } else { "it fails\n" };
+    gives(said, "write", &serde_json::json!({ "text": text }))
 }
 
 /// The body of the JSON string literal `rest` starts inside, escapes kept:

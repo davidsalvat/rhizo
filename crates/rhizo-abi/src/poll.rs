@@ -27,6 +27,10 @@ const STACK_COPY: usize = 512;
 /// The short buffer of [`with_user_bytes`], for the usual small message.
 const SMALL_COPY: usize = 64;
 
+/// Pages a read of a pipe brings in before it gives up on one that does not
+/// stay.
+const FAULTS_MOST: u32 = 64;
+
 /// Runs `f` with the `len` bytes of cell memory at `addr` (`-EFAULT` if
 /// they cannot be read).
 pub(crate) fn with_user_bytes<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
@@ -138,6 +142,9 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
     if cx.fs.is_shared() && !cx.own_tables() {
         return -ENOMEM;
     }
+    if cx.fs.alone().is_none() {
+        return read_pipe_in_crew(cx, fd, addr, len);
+    }
     let (mut done, mut faulted) = (0u64, false);
     let got = cx.copying(|cx| {
         let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
@@ -157,6 +164,57 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kern
             would_wait(cx, nonblocking, None)
         }
         Err(e) => err(e),
+    }
+}
+
+/// [`read_pipe`] in a crew: a missing page is brought in with the files let
+/// go of, before the pipe gives any of what is to go there.
+#[inline(never)]
+fn read_pipe_in_crew<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    fd: u32,
+    addr: u64,
+    len: u64,
+) -> i64 {
+    let mut len = len.min(rhizo_fs::PIPE_CAP as u64) as usize;
+    let mut faults = 0;
+    loop {
+        let mut missing = None;
+        let got = cx.copying(|cx| {
+            let (pt, mem) = (&cx.pt, &mut *cx.mem);
+            cx.fs.on(|t| {
+                let n = t.pipe_bytes(fd)?.min(len);
+                missing = memory::writable(pt, mem, addr, n).err();
+                if missing.is_some() {
+                    return Ok(0);
+                }
+                let mut at = addr;
+                t.read_pipe(fd, len, &mut |piece| {
+                    let gave = memory::copy_to(pt, mem, at, piece).is_ok();
+                    at += piece.len() as u64;
+                    gave
+                })
+            })
+        });
+        let Some(fault) = missing else {
+            return match got {
+                Ok(n) => n as i64,
+                Err(Error::Again) => {
+                    let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
+                    would_wait(cx, nonblocking, None)
+                }
+                Err(e) => err(e),
+            };
+        };
+        let paged = cx.pager.page_in(&cx.pt, cx.mem, fault.0, true);
+        if faults < FAULTS_MOST && paged == memory::Paged::Done {
+            faults += 1;
+        } else if fault.0 > addr {
+            // What fits before it.
+            (len, faults) = ((fault.0 - addr) as usize, 0);
+        } else {
+            return -EFAULT;
+        }
     }
 }
 

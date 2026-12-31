@@ -568,6 +568,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
         sheets::check(&files, &ok, &rhizo_run)
             .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
+        sheets::tested(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a sheet's checks are compared"))?;
         sheets::groups(&files, &ok, &rhizo_run)
             .map_err(|e| fail(&e, "a group within its totals and its rules"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
@@ -2018,6 +2020,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the expiry",
             &format!("an `expired` line with `kill cell {doomed},`"),
         )?;
+        chat::no_room_for_bun(&state, &rhizo_run)
+            .map_err(|e| fail(&e, "`--tools bun` says that the VM is too small"))?;
         // A chat without tools needs no CPython; without CPython it is the
         // one a chat gets (change `add-chat-tools`).
         let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
@@ -2038,6 +2042,10 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         web::words_come_as_they_are_sent(rhizo, &state, &llm)
             .and_then(|()| chat::words_come_as_they_are_sent(rhizo, &state, &llm))
             .map_err(|e| fail(&e, "the first words before the last is sent"))?;
+        web::two_models_at_once(rhizo, &state, &llm, &|| ok(&["ps"]), &|| {
+            ok(&["audit", "tail"])
+        })
+        .map_err(|e| fail(&e, "a model for each task, and another in its place"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;
@@ -2045,10 +2053,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         web::a_page_makes_a_cell(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell made on the page"))?;
+        sheets::written(&files, &llm, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a program written and checked by agents"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
         web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
             .map_err(|e| fail(&e, "a group on the page"))?;
+        web::a_page_makes_an_agent(rhizo, &state, &llm, &rhizo_run)
+            .map_err(|e| fail(&e, "an agent made on the page"))?;
         web::a_page_suspends_what_nobody_uses(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell that nobody uses"))?;
         web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
@@ -2901,6 +2913,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["down"])?;
         }
         None => report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped"),
+    }
+    match crate::bun_unavailable_reason() {
+        None => {
+            up_with(&["--memory", "1536"])?;
+            let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            let said = std::cell::RefCell::default();
+            let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
+            done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+            ok(&["down"])?;
+        }
+        Some(why) => report::text(&format!("[xtask] no chat with Bun: {why}")),
     }
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");

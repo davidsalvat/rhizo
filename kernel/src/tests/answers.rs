@@ -137,7 +137,7 @@ fn a_child_is_paid_by_the_cell_that_asks_for_it() {
 
 /// A root whose CPU cap keeps the cells sharing by weight, where what a
 /// domain is charged can be read.
-fn keep_weights(host: &mut Host) -> u32 {
+pub(super) fn keep_weights(host: &mut Host) -> u32 {
     let id = spawn(host, "idle", &[]);
     let spec = Spec {
         cpu_max: 900,

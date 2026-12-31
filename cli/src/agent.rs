@@ -78,7 +78,7 @@ pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
     let started = Instant::now();
     let model = run.model.clone().unwrap_or_default();
     let llm = run.llm.as_deref().unwrap_or_default();
-    let Way { endpoint, url } = crate::gate::open(client, llm, &model)?;
+    let Way { endpoint, url, .. } = crate::gate::open(client, llm, &model)?;
     let live = !run.transcript;
     let mut argv: Vec<Vec<u8>> = [
         "/usr/bin/python3",
