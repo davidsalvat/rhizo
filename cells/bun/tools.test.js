@@ -1,10 +1,10 @@
 // `bun test ./cells/bun/`: the tools' server as its agent sees it.
 
-import { beforeAll, expect, test } from "bun:test";
+import { beforeAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { answer, start } from "./tools.js";
+import { answer, channelAfter, start } from "./tools.js";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rhizo-tools-"));
 let id = 0;
@@ -62,7 +62,25 @@ test("errors are told", async () => {
 });
 
 test("output is cut", async () => {
-  expect(await js("console.log('x'.repeat(5000))")).toBe(`${"x".repeat(4000)}\n[1001 more characters dropped]`);
+  const left = (n) => `\n[${n} characters left out: this is not the whole output]\n`;
+  const print = (text) => js(`void process.stdout.write(${text})`);
+  const [a, b] = ["a".repeat(2000), "b".repeat(2000)];
+  expect(await print("'a'.repeat(2000) + 'b'.repeat(2000)")).toBe(a + b);
+  expect(await print("'a'.repeat(2000) + 'x' + 'b'.repeat(2000)")).toBe(a + left(1) + b);
+  // In many parts, more than is held meanwhile.
+  const parts = "console.log('first'); for (let i = 0; i < 1e5; i++) console.log(i); console.log('total 7')";
+  const long = await js(parts);
+  expect(long).toMatch(/^first\n0\n1\n[^]*\n99999\ntotal 7\n$/);
+  expect(long).toContain(left(6 + 588890 + 8 - 4000));
+  // A character that a cut falls into is left out whole, at either end.
+  const cut = await print("'a'.repeat(1999) + '\u{1F600}' + 'x' + '\u{1F600}' + 'b'.repeat(1999)");
+  expect(cut).toBe(a.slice(1) + left(5) + b.slice(1));
+  expect(await print("'a'.repeat(1999) + '\u{1F600}'")).toBe(`${a.slice(1)}\u{1F600}`);
+  // An error comes first, and what was printed last stays.
+  const failed = await js("console.log('x'.repeat(5000)); console.log('last'); throw 3");
+  expect(failed).toStartWith("error: 3\nPrinted before that:\nxxx");
+  expect(failed).toContain(left("error: 3\nPrinted before that:\n".length + 5006 - 4000));
+  expect(failed).toEndWith("x\nlast\n");
 });
 
 test("a loop is stopped and variables are kept", async () => {
@@ -108,4 +126,26 @@ test("every message gets a reply that fits one", async () => {
   await call("write_file", { path: `${dir}/zeros`, content: "\u0000".repeat(16000) });
   const reply = await answer(JSON.stringify({ id: 1, tool: "read_file", path: `${dir}/zeros` }));
   expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(64 << 10);
+});
+
+test("a copy looks for its channel often at first", async () => {
+  let [names, copy] = [["tools-1", "tools-2"], "the first"];
+  const [slept, gone] = [[], []];
+  const spies = [
+    spyOn(fs, "readdirSync").mockImplementation(() => names),
+    spyOn(fs, "readFileSync").mockImplementation(() => copy),
+    spyOn(fs, "unlinkSync").mockImplementation((at) => gone.push(at)),
+    spyOn(Bun, "sleep").mockImplementation(async (ms) => {
+      slept.push(ms);
+      if (slept.length === 200) copy = "a copy";
+      if (slept.length === 210) names = ["tools-3", "tools-4"];
+    }),
+  ];
+  try {
+    expect(await channelAfter(2)).toBe(4);
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+  expect(gone).toEqual(["/run/rhizo/chan/tools-3"]);
+  expect([slept[0], slept[199], slept[209]]).toEqual([1, 20, 1]);
 });
