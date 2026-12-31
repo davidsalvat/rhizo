@@ -21,8 +21,17 @@ export type Task = {
   family?: number;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
-  /** The number of its last answer's end, 0 before there is one. */
+  /** The number of its last answer's end, 0 before there is one, and how long
+   * ago that was. */
   answer: number;
+  answered_ms?: number;
+  /** For how long its agent has not started, or has ended. */
+  since_ms?: number;
+  /** The number of its end, once it ended. */
+  end?: number;
+  /** The cell that has waited longest for the owner, as it is outside the
+   * rules of its group. */
+  card?: { n: number; group: string; ms: number };
   /** The number of its last correction, if it made one. */
   corrected?: number;
   /** The first of what was said is not kept any more. */

@@ -1079,6 +1079,7 @@ impl Work {
     fn watch(&self) {
         loop {
             std::thread::sleep(SUSPENDED);
+            self.board.with(|t| t.late(Instant::now()));
             let cells = lock(&self.board.tasks).cells();
             if cells.is_empty() {
                 continue;

@@ -318,7 +318,7 @@ function Proposed({ of, store }: { of: Said; store: Store }) {
   const { guest } = store.server;
   const group = (outside && store.task(of.task)?.group) || "";
   return (
-    <div className="rounded-lg border border-line px-3.5 py-2.5">
+    <div id={`said-${of.n}`} tabIndex={-1} className="rounded-lg border border-line px-3.5 py-2.5">
       <p className="font-semibold wrap-anywhere">
         {title}
         {text && `: ${text}`}
@@ -754,7 +754,12 @@ function Agent({
   const said = parts.findLast((p) => "text" in p);
   return (
     <Turn who="Agent">
-      <div data-answer className="group/turn space-y-2 compact:space-y-1">
+      <div
+        data-answer
+        id={end && `said-${end.n}`}
+        tabIndex={-1}
+        className="group/turn space-y-2 compact:space-y-1"
+      >
         {parts.map((part, i) => {
           // They are only added to.
           if ("work" in part)
@@ -833,6 +838,14 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   const view = useRef<HTMLDivElement>(null);
   // What is sent is seen, wherever one was reading. An answer moves nobody.
   useEffect(() => void view.current?.scrollTo(0, 0), [store.sent]);
+  useEffect(() => {
+    const open = store.open(task.id);
+    if (open.at === undefined || asked !== "yes") return;
+    const line = document.getElementById(`said-${open.at}`);
+    open.at = undefined;
+    line?.scrollIntoView();
+    (line ?? view.current)?.focus({ preventScroll: true });
+  });
   const lines = talk.lines();
   if (asked !== "yes" && !lines.length && !mine.length)
     return (

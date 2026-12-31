@@ -49,7 +49,22 @@ type Open = {
   files?: boolean;
   /** Notes on lines of them, not sent yet. */
   notes: Note[];
+  /** The line to show and focus once it is here, 0 for where it ends. */
+  at?: number;
 };
+
+/** What waits for the user in a task. */
+export type Need = {
+  task: Task;
+  kind: "outside" | "unstarted" | "ended" | "answer";
+  /** The line it is about, 0 for where the conversation ends. */
+  at: number;
+  /** Since when, as this computer has the time. */
+  since: number;
+};
+
+/** What comes first of what waits (design D1 of `add-web-needs-you`). */
+const ORDER: Need["kind"][] = ["outside", "unstarted", "ended", "answer"];
 
 /** What happens in a conversation. */
 type Change = { said: Said } | { more: More };
@@ -99,6 +114,8 @@ export class Store {
   level: Level;
   /** When the list was last told, for the time a task has worked. */
   private since = new Map<number, number>();
+  /** When each task was last told of. */
+  private told = new Map<number, number>();
   private opens = new Map<number, Open>();
   /** The last answer of each task that was shown in this browser. */
   private seen: Record<number, number>;
@@ -251,7 +268,7 @@ export class Store {
       this.tasks = event.tasks;
       this.fresh = event.fresh;
       this.shared = event.shared ?? false;
-      for (const task of event.tasks) this.since.set(task.id, now - (task.busy_ms ?? 0));
+      for (const task of event.tasks) this.hold(task, now);
       const there = new Set(event.tasks.map((t) => t.id));
       for (const id of this.opens.keys()) if (id > NEW && !there.has(id)) this.gone(id);
       // Something may have been said in between.
@@ -260,7 +277,7 @@ export class Store {
       void this.ask(this.current);
     } else if ("task" in event) {
       const { task } = event;
-      this.since.set(task.id, now - (task.busy_ms ?? 0));
+      this.hold(task, now);
       const others = this.tasks.filter((t) => t.id !== task.id);
       this.tasks = [...others, task].toSorted((a, b) => a.id - b.id);
     } else if ("gone" in event) {
@@ -272,11 +289,18 @@ export class Store {
     this.heard();
   }
 
+  /** `task` was told of at `now`. */
+  private hold(task: Task, now: number) {
+    this.since.set(task.id, now - (task.busy_ms ?? 0));
+    this.told.set(task.id, now);
+  }
+
   /** Task `id` was deleted, here or in another page. */
   private gone(id: number) {
     this.tasks = this.tasks.filter((t) => t.id !== id);
     this.opens.delete(id);
     this.since.delete(id);
+    this.told.delete(id);
     if (this.current !== id) return;
     this.current = this.fresh ? NEW : (this.rows()[0]?.id ?? NEW);
     void this.ask(this.current);
@@ -452,6 +476,28 @@ export class Store {
     return task.answer > (this.seen[task.id] ?? 0);
   }
 
+  /** What waits for the user, one for each task at most: in the order of its
+   * kinds, and of each the longest wait first. */
+  needs(): Need[] {
+    const all = this.rows().flatMap((task): Need[] => {
+      const need = (kind: Need["kind"], at: number, ms = 0) => [
+        { task, kind, at, since: (this.told.get(task.id) ?? Date.now()) - ms },
+      ];
+      if (task.card) return need("outside", task.card.n, task.card.ms);
+      if (task.state === "unstarted") return need("unstarted", 0, task.since_ms);
+      if ((task.end ?? 0) > (this.seen[task.id] ?? 0)) return need("ended", 0, task.since_ms);
+      return this.news(task) ? need("answer", task.answer, task.answered_ms) : [];
+    });
+    const order = (need: Need) => ORDER.indexOf(need.kind);
+    return all.toSorted((a, b) => order(a) - order(b) || a.since - b.since);
+  }
+
+  /** Goes to what `need` is about. */
+  deal({ task, at }: Need) {
+    Object.assign(this.open(task.id), { files: false, at });
+    this.go(task.id);
+  }
+
   /** Whether what is new of a task corrects what it said before. */
   corrects(task: Task): boolean {
     return this.news(task) && (task.corrected ?? 0) > (this.seen[task.id] ?? 0);
@@ -460,8 +506,10 @@ export class Store {
   /** What the open task has to say is seen, if the page is. */
   private look() {
     const task = this.task(this.current);
-    if (!task || this.list || !this.visible() || !this.news(task)) return;
-    this.seen[task.id] = task.answer;
+    if (!task || this.list || !this.visible()) return;
+    const last = Math.max(task.answer, task.end ?? 0);
+    if (last <= (this.seen[task.id] ?? 0)) return;
+    this.seen[task.id] = last;
     this.kept.setItem("seen", JSON.stringify(this.seen));
     this.changed();
   }
