@@ -85,6 +85,7 @@ fn only_the_card_that_was_seen_is_made() {
         board: Arc::new(Board::default()),
         agent: None,
         starting: Mutex::default(),
+        python: std::sync::OnceLock::new(),
     });
     let sheet = json!({"program": "python", "files": [{"from": file, "at": "/data"}]});
     let code = card(&dir, &json!({ "sheet": sheet })).unwrap()["code"].clone();
@@ -111,6 +112,56 @@ fn only_the_card_that_was_seen_is_made() {
         assert!(start.elapsed().as_secs() < 20, "{}", tasks());
         std::thread::yield_now();
     }
+    std::fs::remove_dir_all(&dir.0).unwrap();
+}
+
+#[test]
+fn a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host() {
+    let dir = folder("proposal");
+    let file = dir.0.join("secret");
+    std::fs::write(&file, "seen").unwrap();
+    let of = |asked: Value| proposal(&dir, true, &asked.to_string());
+    // Numbers are taken, and what it is not told of is left out.
+    let (sheet, why) = of(json!({
+        "name": "a", "program": "python", "args": ["-c", " x", 1], "cpus": 0.5,
+        "files": [{"from": file, "at": "/f"}], "skills": ["csv"], "from": "/",
+    }));
+    assert_eq!(why, None);
+    assert_eq!(sheet["cpus"], "0.5");
+    assert_eq!(sheet["args"], json!(["-c", " x", "1"]));
+    assert_eq!(
+        (&sheet["files"], &sheet["skills"], &sheet["from"]),
+        (&json!([]), &json!([]), &Value::Null)
+    );
+    // Whether a file is there or not, the same is said.
+    let image = |name: &str| of(json!({ "image": name })).1.unwrap();
+    let [there, not] = [file.to_str().unwrap(), "/nowhere"].map(|name| {
+        let said = image(name);
+        assert!(said.contains(name), "{said}");
+        said.replace(name, "")
+    });
+    assert_eq!(there, not);
+    for (asked, wrong) in [
+        (json!({}), "a program or an image"),
+        (json!([1]), "a program or an image"),
+        (json!({"program": "csv-reader"}), "no program csv-reader"),
+        (json!({"program": "python", "image": "x"}), "not both"),
+        (json!({"program": "python", "memory": "lots"}), "`memory`"),
+        (
+            json!({"program": "python", "network": "a.example"}),
+            "`network`",
+        ),
+        (json!({"program": "a\nb"}), "no program"),
+    ] {
+        let why = of(asked).1.unwrap();
+        assert!(why.contains(wrong) && !why.contains('\n'), "{why}");
+    }
+    let none = proposal(&dir, false, r#"{"program": "python"}"#).1;
+    assert!(none.unwrap().contains("no python"));
+    assert!(
+        super::there(&dir, true).contains("python")
+            && !super::there(&dir, false).contains("python")
+    );
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 

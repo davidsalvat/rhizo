@@ -31,6 +31,50 @@ function Field({ name, note, children }: { name: string; note?: string; children
   );
 }
 
+/** The form filled in by an agent, from what one says. */
+function Asker({ store }: { store: Store }) {
+  const [text, setText] = useState("");
+  const [why, setWhy] = useState("");
+  const [busy, setBusy] = useState(false);
+  const ask = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    try {
+      await store.design(text);
+    } catch (e) {
+      setWhy(e instanceof Refused ? e.message : "The server does not answer.");
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="mb-6"
+      aria-label="Ask for a cell"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void ask();
+      }}
+    >
+      <Field name="Say what you need" note="The model fills in the form, and you go on from there.">
+        <textarea
+          className={`${FIELD} field-sizing-content max-h-60 min-h-16`}
+          value={text}
+          placeholder="A cell that prints the first hundred primes with Python, without internet"
+          onChange={(e) => setText(e.target.value)}
+        />
+      </Field>
+      <button className="button mt-1.5 block" disabled={!text.trim() || busy}>
+        {busy ? "Asking" : "Fill it in for me"}
+      </button>
+      {why && (
+        <p className="mt-1 text-sm wrap-anywhere text-danger" role="alert">
+          {why}
+        </p>
+      )}
+    </form>
+  );
+}
+
 /** The sheet as it is sent: no empty rows. */
 function clean(sheet: Sheet): Sheet {
   return { ...sheet, files: sheet.files.filter((f) => f.from.trim() || f.at.trim()) };
@@ -128,20 +172,21 @@ export function Maker({ store }: { store: Store }) {
   };
 
   return (
-    <form
-      className="mx-auto w-full max-w-5xl flex-1 overflow-y-auto p-6 max-md:p-4 compact:p-4"
-      aria-label="New cell"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void make();
-      }}
-    >
+    <div className="mx-auto w-full max-w-5xl flex-1 overflow-y-auto p-6 max-md:p-4 compact:p-4">
       <h1 className="text-2xl compact:text-xl">New cell</h1>
       <p className="mb-4 text-sm text-muted">
         It begins closed: no network, no files of yours, and little of everything. Nothing is made
         until you have seen what it gets.
       </p>
-      <div className="grid gap-x-8 gap-y-6 md:grid-cols-2">
+      {store.fresh && <Asker store={store} />}
+      <form
+        className="grid gap-x-8 gap-y-6 md:grid-cols-2"
+        aria-label="New cell"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void make();
+        }}
+      >
         <div className="space-y-4 compact:space-y-3">
           <Field name="Program" note="One that Rhizo brings, such as python.">
             {text("program", { disabled: sheet.image !== "", placeholder: "python" })}
@@ -271,7 +316,7 @@ export function Maker({ store }: { store: Store }) {
             </button>
           </div>
         </div>
-      </div>
-    </form>
+      </form>
+    </div>
   );
 }

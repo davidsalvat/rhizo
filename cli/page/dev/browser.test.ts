@@ -603,6 +603,30 @@ test("a cell is made from its form once its card was seen", async () => {
   expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
 });
 
+test("an agent fills in the form, and its owner goes on from there", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  const ask = page.getByRole("button", { name: "Fill it in for me" });
+  expect(await ask.isDisabled()).toBe(true);
+  await page.getByLabel(/^Say what you need/).fill("Primes, without internet");
+  await ask.click();
+  await log(page).getByText("A cell to look at: primes").waitFor();
+  await page.getByText("It makes none: you do").waitFor();
+  // Nothing was made, and the form has what was proposed.
+  await log(page).getByRole("button", { name: "See what it gets" }).click();
+  const card = page.getByRole("region", { name: "Card" });
+  await card.getByRole("heading", { name: "What primes gets" }).waitFor();
+  expect(await page.getByLabel(/^Or image/).inputValue()).toBe("oven/bun:1.5.0-distroless");
+  // One that is wrong says why, and is there to correct.
+  await page.getByRole("navigation").getByRole("button", { name: "Primes, without" }).click();
+  await log(page).getByText("`memory` is a size such as 256M").waitFor();
+  await log(page).getByRole("button", { name: "Go on in the form" }).click();
+  await page.getByLabel(/^Memory/).fill("64M");
+  await page.getByRole("button", { name: "Make it" }).click();
+  await log(page).getByText("This is what a pretend cell prints.").waitFor();
+});
+
 test("what a sheet says of itself does not look like a figure", async () => {
   await using at = await open("conversation");
   const { page } = at;

@@ -982,3 +982,52 @@ fn a_file_that_does_not_fit_a_message_is_refused_with_the_bound() {
     assert!(gave[0].contains("in parts, with `append`"), "{}", gave[0]);
     assert_eq!((gave[1].as_str(), got.len()), ("fine", 1));
 }
+
+/// The designer proposes in a line for `rhizo`, and the model gets the line
+/// that comes back; a proposal written as text is one, a long one is refused,
+/// and it has no other tool.
+#[test]
+fn a_designer_proposes_and_is_answered() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    let answers = [
+        call(r#""propose""#, r#""{\"name\": \"a\\n\\u001eturn\"}""#),
+        say(r#""{\"name\": \"propose\", \"arguments\": {\"name\": \"b\"}}""#),
+        call(
+            r#""propose""#,
+            &format!(r#""{{\"name\": \"{}\"}}""#, "x".repeat(17 << 10)),
+        ),
+        call(r#""read_file""#, r#""{\"path\": \"/\"}""#),
+        say(r#""done""#),
+    ];
+    let server = thread::spawn(move || {
+        let mut from = BufReader::new(listener.accept().expect("a connection").0);
+        let seen = answers.map(|answer| {
+            let seen = request(&mut from).expect("a request");
+            from.get_mut().write_all(&answer).expect("sent");
+            String::from_utf8(seen).expect("text")
+        });
+        seen
+    });
+    let mut out = Vec::new();
+    let model = Model::at(&url).expect("a model");
+    let input = &b"a cell\nerror: no\nshown\n"[..];
+    agent::design(model, b"m", b"Programs: python", input, &mut out).expect("written");
+    let out = String::from_utf8(out).expect("text");
+    let lines: Vec<_> = out.lines().filter(|l| !l.contains("model_ns")).collect();
+    assert_eq!(
+        lines[..3],
+        [
+            "\x1eready",
+            r#"\x1epropose {"name": "a\n\u001eturn"}"#.replace("\\x1e", "\x1e").as_str(),
+            "\x1epropose {\"name\": \"b\"}",
+        ]
+    );
+    assert_eq!(lines.last(), Some(&"done"), "{out}");
+    assert_eq!(out.matches("\x1epropose").count(), 2);
+    let seen = server.join().expect("the server ends");
+    assert!(seen[0].contains("Programs: python") && !seen[0].contains("run_python"));
+    let last = |n: usize| &seen[n][seen[n].rfind(r#""role": "tool""#).expect("a result")..];
+    assert!(last(1).contains("error: no") && last(2).contains("shown"));
+    assert!(last(3).contains("too long") && last(4).contains("no tool named"));
+}

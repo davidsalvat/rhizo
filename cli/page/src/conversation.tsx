@@ -120,6 +120,27 @@ function Thinking({ of, now }: { of: Thought; now?: () => number }) {
   );
 }
 
+/** A cell the agent proposes. What it gets is for the form's card to say. */
+function Proposed({ of, store }: { of: Said; store: Store }) {
+  const { sheet, why, text } = of;
+  return (
+    <div className="rounded-lg border border-line px-3.5 py-2.5">
+      <p className="font-semibold wrap-anywhere">
+        {why ? "A cell that is not right yet" : "A cell to look at"}
+        {text && `: ${text}`}
+      </p>
+      {sheet?.purpose && <p className="wrap-anywhere">{sheet.purpose}</p>}
+      {why && <p className="text-sm wrap-anywhere text-danger">{why}</p>}
+      <button
+        className="button mt-2"
+        onClick={() => sheet && store.setMaker({ shown: true, sheet, group: "" })}
+      >
+        {why ? "Go on in the form" : "See what it gets"}
+      </button>
+    </div>
+  );
+}
+
 /** How long an answer took, and what of it was the model's. */
 function Worked({ end }: { end: Said }) {
   const { total_ns: total = 0, model_ns: model = 0 } = end;
@@ -156,7 +177,7 @@ function Live({ step, busy }: { step: string; busy: () => number }) {
 
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
-function Agent({ answer, busy }: { answer: Answer; busy?: () => number }) {
+function Agent({ answer, busy, store }: { answer: Answer; busy?: () => number; store: Store }) {
   const { parts, end } = answer;
   const last = parts.at(-1);
   return (
@@ -166,6 +187,7 @@ function Agent({ answer, busy }: { answer: Answer; busy?: () => number }) {
           // They are only added to.
           if ("thought" in part)
             return <Thinking key={i} of={part} now={part === last ? busy : undefined} />;
+          if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("steps" in part) return <Steps key={i} steps={part.steps} />;
           return <Formatted key={i} text={part.text.join("\n").trim()} />;
         })}
@@ -235,6 +257,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
         <Agent
           key={block.answer.n}
           answer={block.answer}
+          store={store}
           busy={working && block === open ? busy : undefined}
         />
       );
@@ -272,7 +295,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
         {all.filter((b) => !waiting.includes(b)).map(show)}
         {working && begun && !open && (
           <Turn who="Agent">
-            <Live step="Thinking" busy={busy} />
+            <Live step={task.made ? "Running" : "Thinking"} busy={busy} />
           </Turn>
         )}
         {waiting.map(show)}
