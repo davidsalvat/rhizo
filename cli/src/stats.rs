@@ -60,6 +60,15 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1 << 20) as f64
 }
 
+/// What a cell holds, in MiB: with its unit in KiB where that would read as
+/// nothing, as a copy that wrote little.
+fn held(bytes: u64) -> String {
+    match bytes {
+        1..=101_376 => format!("{} KiB", bytes.div_ceil(1024)),
+        _ => format!("{:.1}", mib(bytes)),
+    }
+}
+
 fn summary(s: &Stats) -> String {
     format!(
         "cells: {} running, {} suspended ({:.1} MiB of snapshots), {} templates, {} ended\n\
@@ -87,11 +96,11 @@ fn row(u: &UsageInfo, c: Option<&CellInfo>) -> String {
         (None, None) => dash(),
     };
     let memory = match u.memory_limit {
-        u64::MAX => format!("{:.1}", mib(u.memory)),
-        limit => format!("{:.1} of {:.1}", mib(u.memory), mib(limit)),
+        u64::MAX => held(u.memory),
+        limit => format!("{} of {:.1}", held(u.memory), mib(limit)),
     };
     let open = u.open.as_ref();
-    let files = open.map_or_else(dash, |o| format!("{:.1}", mib(o.files)));
+    let files = open.map_or_else(dash, |o| held(o.files));
     let of = |used: u32, limit: u32| format!("{used} of {limit}");
     let sockets = open.map_or_else(dash, |o| of(o.sockets, o.socket_limit));
     let descriptors = open.map_or_else(dash, |o| of(o.descriptors, o.descriptor_limit));
@@ -221,6 +230,14 @@ mod tests {
         assert_eq!(
             words(&first, None),
             "3|counting|1.5|0.5|3 of 256|8 of 1024|2, tokens unknown|-"
+        );
+        // A copy that wrote little holds something.
+        let mut copy = used();
+        copy.memory = 36 << 10;
+        copy.open.as_mut().unwrap().files = 0;
+        assert_eq!(
+            words(&copy, None),
+            "3|1.234 s in 10.0 s|36 KiB of 64.0|0.0|3 of 256|8 of 1024|2, 700 tokens|-"
         );
         let suspended = UsageInfo {
             cpu: None,
