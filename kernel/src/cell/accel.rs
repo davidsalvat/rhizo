@@ -1270,7 +1270,9 @@ impl Host {
         }
         let mut path = b"/run/rhizo/accel/".to_vec();
         path.extend_from_slice(label.as_bytes());
-        match self.with_live(holder, |l| l.fs.rhizo_entry(None, &path).is_ok()) {
+        match self.with_live(holder, |l| {
+            l.fs.look(|t| t.rhizo_entry(None, &path)).is_ok()
+        }) {
             None => return Err(CapError::NotFound),
             Some(true) => return Err(CapError::Exists),
             Some(false) => {}
@@ -1285,7 +1287,9 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, Object::Accel(id), ask)
         })?;
         let place = rhizo_fs::Place::Accel(label.as_bytes());
-        let put = self.change_files(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)));
+        let put = self.change_files(holder, |l| {
+            l.fs.on(|t| t.rhizo_put(place, rhizo_fs::Kept::Grant(g)))
+        });
         let refused = match put {
             Some(Ok(())) => return Ok(g),
             Some(Err(rhizo_fs::Error::Exists)) => CapError::Exists,
@@ -2148,7 +2152,7 @@ impl Host {
     /// already keeps is mapped from the same frames; any other is written
     /// into new frames the kernel then keeps for the domain.
     fn map_sessions(&mut self, live: &Live, saved: Vec<Saved>) -> Vec<rhizo_snapshot::Session> {
-        let sockets: Vec<u32> = live.fs.sockets().collect();
+        let sockets: Vec<u32> = live.fs.sole().sockets().collect();
         let pt = PageTable::<Format>::from_root(live.cell.root);
         let domain = live.cell.domain;
         let mut at = rhizo_cell::KV_BASE;
@@ -2219,7 +2223,7 @@ impl Host {
     #[inline(never)]
     pub(super) fn resume_sessions(&mut self, id: u32, live: &Live, snapshot: &Snapshot) {
         let records = snapshot.handles().sessions;
-        let sockets: Vec<u32> = live.fs.sockets().collect();
+        let sockets: Vec<u32> = live.fs.sole().sockets().collect();
         let ends: Vec<(SessionEnd, usize)> = self.with_handles(|net, _, _| {
             records
                 .iter()
@@ -2290,7 +2294,7 @@ impl Host {
                     // All or none: what it was given goes.
                     for (b, g) in granted {
                         let place = rhizo_fs::Place::Accel(&b.label);
-                        let _ = change(live, |l| l.fs.rhizo_take(place));
+                        let _ = change(live, |l| l.fs.on(|t| t.rhizo_take(place)));
                         let _ = self.revoke(Actor::Host, g);
                     }
                     return Some(e);
@@ -2384,7 +2388,7 @@ impl Host {
                 });
             });
         }
-        with_net(|net| super::held::replace_sockets(net, &mut live.fs, &replaced));
+        with_net(|net| super::held::replace_sockets(net, live.fs.sole_mut(), &replaced));
         live.frames.bring(count);
         if !replaced.is_empty() {
             ACTIVE.store(true, Ordering::Relaxed);
@@ -2414,7 +2418,9 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, object, ask)
         })?;
         let place = rhizo_fs::Place::Accel(label.as_bytes());
-        let refused = match change(live, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g))) {
+        let refused = match change(live, |l| {
+            l.fs.on(|t| t.rhizo_put(place, rhizo_fs::Kept::Grant(g)))
+        }) {
             Ok(()) => return Ok(g),
             Err(rhizo_fs::Error::Exists) => CapError::Exists,
             Err(_) => CapError::NoMemory,

@@ -185,12 +185,13 @@ fn tables_held(fs: &Fs, held: bool) -> Result<(), u64> {
 /// Runs `op`, which takes locks of `live` in volumes away with their views,
 /// on its files: its memory no longer counts them.
 pub(super) fn without_locks<R>(live: &mut Live, op: impl FnOnce(&mut Fs) -> R) -> R {
-    if !live.fs.locks_volumes() {
-        return op(&mut live.fs);
+    let _ = live.fs.one(); // its own again, of a crew of one
+    if !live.fs.sole().locks_volumes() {
+        return op(live.fs.sole_mut());
     }
-    let before = live.fs.volume_locks_charged();
-    let done = op(&mut live.fs);
-    let after = live.fs.volume_locks_charged();
+    let before = live.fs.sole().volume_locks_charged();
+    let done = op(live.fs.sole_mut());
+    let after = live.fs.sole().volume_locks_charged();
     live.frames.credit(before - after);
     done
 }
@@ -219,11 +220,11 @@ impl Host {
         }
         self.with_handles(|_, tree, grants| grants.admits_flow(tree, owner, receiver))?;
         let view = self
-            .with_live(owner, |l| l.fs.snapshot(path))
+            .with_live(owner, |l| l.fs.look(|t| t.snapshot(path)))
             .ok_or(CapError::NotFound)?
             .map_err(refused)?;
         self.with_live(receiver, |l| {
-            changes::count_names(l, |l| l.fs.mount_snapshot(at, &view))?;
+            changes::count_names(l, |l| l.fs.on(|t| t.mount_snapshot(at, &view)))?;
             l.cell.exposed = true;
             Ok(())
         })
@@ -251,7 +252,7 @@ impl Host {
                 if !l.frames.charge(room) {
                     return Err(CapError::NoMemory);
                 }
-                l.fs.share(path, spin).map_err(|e| {
+                l.fs.on(|t| t.share(path, spin)).map_err(|e| {
                     l.frames.credit(room);
                     refused(e)
                 })
@@ -301,7 +302,7 @@ impl Host {
         let volume = volume(view).ok_or(CapError::NotFound)?;
         let (g, owners) = self.view_grant(view, receiver, write, label)?;
         let mounted = self.with_live(receiver, |l| {
-            changes::count_names(l, |l| l.fs.mount_live(at, &volume, write))?;
+            changes::count_names(l, |l| l.fs.on(|t| t.mount_live(at, &volume, write)))?;
             l.cell.exposed = true;
             Ok(())
         });
@@ -646,9 +647,9 @@ impl Host {
         };
         let of = (origin, live.cell.id);
         let dropped = self.with_handles(|net, _, grants| {
-            Self::views_back(net, grants, &volumes, of, &records, &mut live.fs)
+            Self::views_back(net, grants, &volumes, of, &records, live.fs.sole_mut())
         });
-        live.fs.is_a_copy();
+        live.fs.sole().is_a_copy();
         if !dropped.is_empty() {
             self.views_gone(&dropped);
         }

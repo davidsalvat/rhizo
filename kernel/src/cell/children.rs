@@ -98,7 +98,7 @@ impl Host {
             None => None,
         };
         let entry = path(Place::Cell(spec.label.as_bytes()));
-        match self.with_live(by, |l| l.fs.rhizo_entry(None, &entry).is_ok()) {
+        match self.with_live(by, |l| l.fs.look(|t| t.rhizo_entry(None, &entry)).is_ok()) {
             Some(false) => {}
             Some(true) => return Err(EEXIST),
             None => return Err(ENOENT),
@@ -174,7 +174,7 @@ impl Host {
                 self.copied_out(t);
             }
         }
-        let gone = change(child, |l| l.fs.rhizo_clear()).map_err(fs_errno)?;
+        let gone = change(child, |l| l.fs.sole_mut().rhizo_clear()).map_err(fs_errno)?;
         with_net(|net| {
             for k in gone {
                 if let Kept::Socket(h) = k {
@@ -190,7 +190,7 @@ impl Host {
             })
         });
         if views {
-            child.fs.leave_views();
+            child.fs.sole_mut().leave_views();
             child.disk_answered(); // a call on a volume it has not
         }
         Ok(())
@@ -252,6 +252,10 @@ impl Host {
     ) -> Result<Box<Live>, u16> {
         let id = new_id().ok_or(ENOMEM)?;
         let (mut parent, wake) = self.take_cell(by).ok_or(ENOENT)?;
+        if parent.fs.one().is_none() {
+            self.requeue(parent, wake);
+            return Err(EBUSY);
+        }
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
         let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
@@ -261,7 +265,7 @@ impl Host {
         let own = parent.frames.limit();
         let limited = own < Quota::NONE.frames();
         if limited {
-            let blocks = parent.fs.blocks();
+            let blocks = parent.fs.sole().blocks();
             if blocks > parent.frames.left().min(limit / FRAME_SIZE) {
                 self.requeue(parent, wake);
                 return Err(ENOMEM);
@@ -274,7 +278,7 @@ impl Host {
         let cell = rhizo_abi::exec::<Format, _, _>(
             id,
             user::MACHINE,
-            &parent.fs,
+            parent.fs.sole(),
             path,
             kernel_half,
             &mut DirectMap,
@@ -290,8 +294,8 @@ impl Host {
             // `add-cpu-profile`).
             cell.cpu = parent.cell.cpu;
             // Without memory for its files it gets none, and ends below.
-            let files = hold_for_copies(&parent.fs, false, 1, limited).map(|_held| {
-                let mut files = parent.fs.clone();
+            let files = hold_for_copies(parent.fs.sole(), false, 1, limited).map(|_held| {
+                let mut files = parent.fs.sole().clone();
                 if used.shares_files() {
                     files.count_as_source();
                 }
@@ -302,7 +306,7 @@ impl Host {
             (cell, files, output, echo)
         });
         if limited && !matches!(made, Ok((_, Some(_), ..))) {
-            used.gave_up_files(parent.fs.blocks());
+            used.gave_up_files(parent.fs.sole().blocks());
         }
         if made.is_err() && limited {
             memory::RESERVE.add(parent.frames.move_limit(own) + used.move_limit(u64::MAX));

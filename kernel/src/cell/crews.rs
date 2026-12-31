@@ -331,7 +331,7 @@ fn on_every_cpu<const LIMIT: u64>(clean: bool) -> u64 {
 pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
     const LIMIT: u64 = 40;
     const LEFT: u64 = 6;
-    let own_files = host.change_files(id, |l| l.fs.mkdir(None, b"/own"));
+    let own_files = host.change_files(id, |l| l.fs.on(|t| t.mkdir(None, b"/own")));
     assert_eq!(own_files, Some(Ok(())), "its tables shared with none");
     let checked = host.with_live(id, |live| {
         let mut lead = Meter::family(Quota::NONE.frames());
@@ -380,13 +380,13 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
         let dir = &b"/names"[..];
         let bytes = LEFT * FRAME_SIZE;
         assert!(has_room(live, bytes) && !has_room(live, bytes + FRAME_SIZE));
-        let late = |_: &Fs| {
+        let late = |_: &Tables| {
             took.set(takes(0));
             Adds::Names(bytes)
         };
         // Whatever else it needs is there: only the count refuses it.
         let made = change_with(live, memory::set_aside, late, |l| {
-            l.fs.unasked(|t| t.mkdir(None, dir))
+            l.fs.on(|t| t.unasked(|t| t.mkdir(None, dir)))
         });
         assert_eq!(made, Err(rhizo_fs::Error::NoMemory));
         assert_eq!(account.frames(), (LIMIT, LIMIT), "past the limit");
@@ -400,7 +400,7 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
             |_| Adds::Names(bytes),
             |l| {
                 had = Some(other.charge(bytes));
-                l.fs.unasked(|t| t.mkdir(None, dir))
+                l.fs.on(|t| t.unasked(|t| t.mkdir(None, dir)))
             },
         );
         assert_eq!((made, had), (Ok(()), Some(false)), "counted by then");
@@ -408,7 +408,7 @@ pub fn a_crew_counts_before_it_relies_on_a_look(host: &mut Host, id: u32) {
             live,
             memory::set_aside,
             |_| Adds::Unasked,
-            |l| l.fs.unasked(|t| t.unlink(None, dir, true)),
+            |l| l.fs.on(|t| t.unasked(|t| t.unlink(None, dir, true))),
         );
         assert_eq!(removed, Ok(()));
         as_before("names");
