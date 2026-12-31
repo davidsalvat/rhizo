@@ -669,6 +669,65 @@ fn a_model_that_only_calls_is_stopped() {
     assert!(out.ends_with("\n[agent] stopped after 8 model requests"));
 }
 
+/// What `rhizo`'s gate answers when Ollama cannot read a call of its model.
+fn unreadable() -> Vec<u8> {
+    let body = r#"{"error":{"message":"the model server answered 500: error parsing tool call: invalid character 'T' looking for beginning of value"}}"#;
+    let length = body.len();
+    format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: {length}\r\n\r\n{body}").into()
+}
+
+#[test]
+fn a_call_its_server_cannot_read_is_asked_for_again() {
+    let list = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    // In the middle of an answer in pieces too.
+    let thought = pieces("reasoning", "hm", 2);
+    let whole = String::from_utf8(stream(&thought, "stop")).expect("text");
+    let end = whole.find(r#""delta": {}"#).expect("its end");
+    let begins = &whole[..whole[..end].rfind("data:").expect("an event")];
+    let begins = &begins[..begins.trim_end().rfind("\r\n").expect("a chunk") + 2];
+    let cut = event(r#"{"error": {"message": "error parsing tool call: raw='To'"}}"#);
+    let cut = [begins, &cut].concat().into();
+    let first = vec![list, unreadable(), cut];
+    let then = vec![say(r#""done""#), say(r#""fine""#)];
+    let (out, asked) = talk("one\ntwo\n", vec![first, then]);
+    assert!(out.ends_with("\ndone\nfine"), "{out}");
+    assert!(!out.contains("failed"), "{out}");
+    let last = String::from_utf8_lossy(&asked[1][0]);
+    assert_eq!(last.matches("could not be read").count(), 2, "{last}");
+    assert!(last.contains("/none"), "what was done is kept: {last}");
+}
+
+#[test]
+fn a_model_whose_calls_are_never_read_is_asked_to_answer() {
+    let mut script = vec![unreadable(); 7];
+    script.push(say(r#""in words""#));
+    let (out, asked) = talk("go\n", vec![script]);
+    assert!(out.ends_with("in words"), "{out}");
+    assert!(!String::from_utf8_lossy(&asked[0][7]).contains(r#""tools": ["#));
+    let (out, _) = talk("go\n", vec![vec![unreadable(); 8]]);
+    assert!(out.contains("[agent] the model failed: "), "{out}");
+}
+
+#[test]
+fn the_last_request_is_for_the_answer() {
+    let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    let mut script = vec![again; 7];
+    script.push(say(r#""about 3""#));
+    let (out, asked) = talk("go\n", vec![script]);
+    assert!(out.ends_with("\nabout 3"), "{out}");
+    let asked: Vec<_> = asked[0]
+        .iter()
+        .map(|r| String::from_utf8_lossy(r))
+        .collect();
+    assert_eq!(asked.len(), 8);
+    let told = |r: &str| r.contains("no more tool calls for this message");
+    for (i, request) in asked.iter().enumerate() {
+        assert_eq!(request.contains(r#""tools": ["#), i < 7, "request {i}");
+        assert_eq!(told(request), i == 7, "request {i}");
+    }
+    assert!(!told(&out), "it is for the model: {out}");
+}
+
 #[test]
 fn a_model_has_an_address_and_no_name() {
     for url in [

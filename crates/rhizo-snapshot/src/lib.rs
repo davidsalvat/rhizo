@@ -554,8 +554,9 @@ fn thread_words<'t>(
             bitset,
             until,
         } => (2, addr, bitset as u64, until.map_or(NO_DEADLINE, left)),
-        // Back at its system-call instruction, which asks the disk again.
-        Wait::Volume => (if alone { 0 } else { 3 }, 0, 0, NO_DEADLINE),
+        // Back at its system-call instruction, which asks the disk, or the
+        // host, again.
+        Wait::Volume | Wait::Reply => (if alone { 0 } else { 3 }, 0, 0, NO_DEADLINE),
         // The commit is another by the time the cell runs again.
         Wait::Commit { result, mount, .. } => {
             let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
