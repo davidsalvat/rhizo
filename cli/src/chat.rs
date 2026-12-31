@@ -193,9 +193,9 @@ struct Chat<'a> {
 pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     let mut session = Session::new(client);
     match chat {
-        args::Chat::New { llm, model, python } => {
+        args::Chat::New { llm, model, agent } => {
             let t0 = Instant::now();
-            let current = session.start(llm, model, *python, say)?;
+            let current = session.start(llm, model, *agent, say)?;
             let mut chat = Chat { session, current };
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
                 return Err(format!(
@@ -203,7 +203,8 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
                 ));
             }
             say(&format!(
-                "ready {} after the request; type a message, /help for commands",
+                "ready {} after the request; type a message, /help for commands; Ctrl-C leaves \
+                 the cell running (`rhizo kill {current}` ends it)",
                 duration(t0.elapsed().as_nanos() as u64)
             ));
             chat.talk()

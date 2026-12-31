@@ -2001,6 +2001,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the expiry",
             &format!("an `expired` line with `kill cell {doomed},`"),
         )?;
+        // A chat without tools needs no CPython; without CPython it is the
+        // one a chat gets (change `add-chat-tools`).
+        let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+        // A log of its own: the turns of the one below are counted.
+        let bare = std::cell::RefCell::default();
+        let done = chat::without_tools(rhizo, &state, &llm, &bare, &ok);
+        done.map_err(|e| fail(&format!("{e}\n{}", bare.borrow()), "a chat without tools"))?;
+        let cells = |listed: String| -> Vec<String> {
+            let running = listed.lines().filter(|l| l.contains(" running "));
+            running
+                .filter_map(|l| l.split(' ').next())
+                .map(String::from)
+                .collect()
+        };
+        let before = cells(ok(&["ps"])?);
+        web::a_page_without_tools(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a page without tools"))?;
+        for cell in cells(ok(&["ps"])?) {
+            if !before.contains(&cell) {
+                ok(&["kill", &cell])?;
+            }
+        }
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;
