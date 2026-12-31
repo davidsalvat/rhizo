@@ -5,7 +5,7 @@
 //! [`Sheet::resolve`] reads the files it names, and [`Resolved::text`] writes
 //! all of it in one fixed form: itself a sheet, with each file's size and hash.
 //! Its digest is what is approved, and the cell is made from what was read
-//! (design D2). A program and files for now; images, skills and a model come
+//! (design D2). A program, files and skills for now; images and a model come
 //! with the tasks that give them.
 
 use crate::approvals::{bytes, count, foreign, row, time};
@@ -16,6 +16,10 @@ use rhizo_control::{Egress, OnDeadline};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
+
+mod skill;
+
+use skill::Skill;
 
 /// Most bytes of a sheet.
 const SHEET_MAX: usize = 16 << 10;
@@ -45,6 +49,16 @@ pub struct Sheet {
     /// Time it may be live before it is ended.
     pub ends: u64,
     pub files: Vec<File>,
+    pub skills: Vec<Asked>,
+}
+
+/// A skill a sheet names: one that `rhizo` brings, or one in a folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub name: String,
+    pub from: Option<String>,
+    /// The digest a sheet in the fixed form gives.
+    pub pinned: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,6 +76,8 @@ pub struct Resolved {
     pub sheet: Sheet,
     /// Of each of its files, in order.
     contents: Vec<Vec<u8>>,
+    /// Its skills, in order.
+    skills: Vec<Skill>,
 }
 
 /// A value of the few TOML forms a sheet has.
@@ -141,6 +157,24 @@ fn quoted(s: &str) -> String {
     out + "\""
 }
 
+/// `path` from `folder`, whole, as a sheet holds it.
+fn whole(folder: &Path, path: &str) -> Result<String, String> {
+    let whole = std::path::absolute(folder.join(path)).ok();
+    (whole.as_deref().and_then(Path::to_str))
+        .filter(|p| !p.chars().any(|c| c.is_control() && !"\n\t".contains(c)))
+        .map(String::from)
+        .ok_or_else(|| {
+            let path = crate::shown(path.as_bytes());
+            format!("{path}: its path has characters that a sheet does not hold")
+        })
+}
+
+/// 1 to 64 letters, digits, `.`, `_` or `-`.
+fn is_label(s: &str) -> bool {
+    let label = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(label)
+}
+
 /// A place in a cell's files that a sheet may put one at.
 fn is_place(at: &str) -> bool {
     let Some(path) = at.strip_prefix('/') else {
@@ -168,6 +202,7 @@ impl Sheet {
             network: Egress::None,
             ends: 24 * 3_600_000_000_000,
             files: Vec::new(),
+            skills: Vec::new(),
         }
     }
 
@@ -177,30 +212,43 @@ impl Sheet {
         }
         let mut sheet = Self::closed();
         let mut seen: Vec<String> = Vec::new();
+        // `file.` or `skill.` in one of those, empty before any.
+        let mut table = "";
         for (n, line) in source.lines().enumerate() {
             let at = |why: String| format!("line {}: {why}", n + 1);
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("[[file]]")
-                && matches!(rest.trim_start().chars().next(), None | Some('#'))
-            {
+            let header = |name: &str| {
+                let rest = line.strip_prefix(name).map(str::trim_start);
+                rest.is_some_and(|r| r.is_empty() || r.starts_with('#'))
+            };
+            let of = if header("[[file]]") {
                 if sheet.files.len() == FILES_MAX {
                     return Err(at(format!("more than {FILES_MAX} files")));
                 }
                 sheet.files.push(File::default());
-                seen.retain(|k| !k.starts_with("file."));
+                "file."
+            } else if header("[[skill]]") {
+                if sheet.skills.len() == skill::MAX {
+                    return Err(at(format!("more than {} skills", skill::MAX)));
+                }
+                sheet.skills.push(Asked::default());
+                "skill."
+            } else {
+                ""
+            };
+            if !of.is_empty() {
+                table = of;
+                seen.retain(|k| !k.starts_with(table));
                 continue;
             }
             let shown = crate::shown(line.as_bytes());
             let (key, rest) = line
                 .split_once('=')
                 .ok_or_else(|| at(format!("`{shown}` is not known")))?;
-            let key = match sheet.files.is_empty() {
-                true => key.trim().to_string(),
-                false => format!("file.{}", key.trim()),
-            };
+            let key = format!("{table}{}", key.trim());
             if seen.contains(&key) {
                 return Err(at(format!("`{}` twice", crate::shown(key.as_bytes()))));
             }
@@ -223,7 +271,7 @@ impl Sheet {
     }
 
     fn set(&mut self, key: &str, value: Value) -> Result<(), String> {
-        let name = key.strip_prefix("file.").unwrap_or(key);
+        let name = key.split_once('.').map_or(key, |(_, name)| name);
         let wants = |what: &str| format!("`{}` is {what}", crate::shown(name.as_bytes()));
         let text = |value: Value| match value {
             Value::Text(t) if t.len() <= TEXT_MAX => Ok(t),
@@ -290,6 +338,15 @@ impl Sheet {
                     _ => file.pinned = Some(value),
                 }
             }
+            "skill.name" | "skill.from" | "skill.sha256" => {
+                let value = text(value)?;
+                let skill = self.skills.last_mut().expect("in a skill");
+                match name {
+                    "name" => skill.name = value,
+                    "from" => skill.from = Some(value),
+                    _ => skill.pinned = Some(value),
+                }
+            }
             _ => return Err(format!("`{}` is not known", crate::shown(name.as_bytes()))),
         }
         Ok(())
@@ -297,11 +354,10 @@ impl Sheet {
 
     /// What no single line shows.
     fn check(&self) -> Result<(), String> {
-        let label = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-        if self.name.is_empty() || self.name.len() > 64 || !self.name.bytes().all(label) {
+        if !is_label(&self.name) {
             return Err("`name` is 1 to 64 letters, digits, `.`, `_` or `-`".into());
         }
-        if self.program.is_empty() || !self.program.bytes().all(label) {
+        if !is_label(&self.program) {
             return Err("`program` names one, such as \"python\"".into());
         }
         if self.args.iter().any(|a| a.contains('\0')) {
@@ -356,16 +412,60 @@ impl Sheet {
                 return Err(at("it is not what the sheet says it holds"));
             }
             f.pinned = Some(hash);
-            f.from = (path.to_str())
-                .filter(|p| !p.chars().any(|c| c.is_control() && !"\n\t".contains(c)))
-                .ok_or_else(|| at("its path has characters that a sheet does not hold"))?
-                .into();
+            f.from = whole(folder, &f.from)?;
             contents.push(held);
+        }
+        let mut skills: Vec<Skill> = Vec::new();
+        for asked in &self.skills {
+            let skill = asked.read(folder)?;
+            let at = |why: &str| format!("the skill `{}`: {why}", skill.name);
+            if skills.iter().any(|s| s.name == skill.name) {
+                return Err(at("it is there twice"));
+            }
+            for (name, held) in &skill.files {
+                let place = skill.place(name);
+                if self.files.iter().any(|f| f.at == place) {
+                    return Err(at("a file of the sheet is in its place"));
+                }
+                left = (left.checked_sub(held.len()))
+                    .ok_or_else(|| at("skills and files hold at most 960 KiB together"))?;
+            }
+            skill.fits(&self)?;
+            skills.push(skill);
+        }
+        for (asked, skill) in self.skills.iter_mut().zip(&skills) {
+            asked.name.clone_from(&skill.name);
+            asked.pinned = Some(skill.digest());
+            if let Some(from) = &mut asked.from {
+                *from = whole(folder, from)?;
+            }
         }
         Ok(Resolved {
             sheet: self,
             contents,
+            skills,
         })
+    }
+}
+
+impl Asked {
+    fn read(&self, folder: &Path) -> Result<Skill, String> {
+        let named = || crate::shown(self.from.as_ref().unwrap_or(&self.name).as_bytes());
+        let skill = match &self.from {
+            None => Skill::ours(&self.name)?,
+            Some(from) => Skill::read(&folder.join(from))
+                .map_err(|e| format!("the skill {}: {e}", named()))?,
+        };
+        if !self.name.is_empty() && self.name != skill.name {
+            return Err(format!("the skill {} is named `{}`", named(), skill.name));
+        }
+        if self.pinned.as_ref().is_some_and(|p| *p != skill.digest()) {
+            return Err(format!(
+                "the skill {}: it is not what the sheet says",
+                named()
+            ));
+        }
+        Ok(skill)
     }
 }
 
@@ -396,6 +496,16 @@ impl Resolved {
                 quoted(&f.from),
                 quoted(&f.at),
                 quoted(f.pinned.as_deref().unwrap_or_default()),
+            );
+        }
+        for s in &s.skills {
+            out += &format!("\n[[skill]]\nname = {}\n", quoted(&s.name));
+            if let Some(from) = &s.from {
+                out += &format!("from = {}\n", quoted(from));
+            }
+            out += &format!(
+                "sha256 = {}\n",
+                quoted(s.pinned.as_deref().unwrap_or_default())
             );
         }
         out
@@ -437,6 +547,18 @@ impl Resolved {
             field("  a copy of", &foreign(f.from.as_bytes()));
             field("  size", &format!("{} bytes", held.len()));
         }
+        for (asked, skill) in s.skills.iter().zip(&self.skills) {
+            field("skill", &skill.name);
+            field(
+                "  from",
+                &asked
+                    .from
+                    .as_ref()
+                    .map_or("rhizo".into(), |f| foreign(f.as_bytes())),
+            );
+            field("  asks for", &skill.asks());
+            field("  it says", &foreign(skill.description.as_bytes()));
+        }
         if s.network != Egress::None && !s.files.is_empty() {
             field(
                 "CAREFUL",
@@ -457,12 +579,17 @@ impl Resolved {
             Egress::Full => (true, Vec::new()),
             Egress::Rules(rules) => (false, rules),
         };
-        let files = s.files.into_iter().zip(self.contents);
+        let files = s.files.into_iter().map(|f| f.at).zip(self.contents);
+        let skills = self.skills.into_iter().flat_map(|s| {
+            let at: Vec<_> = s.files.iter().map(|(name, _)| s.place(name)).collect();
+            at.into_iter()
+                .zip(s.files.into_iter().map(|(_, held)| held))
+        });
         Run {
             template: s.program,
             args: s.args,
-            files: files
-                .map(|(f, held)| (f.at, FileValue::Read(held)))
+            files: (files.chain(skills))
+                .map(|(at, held)| (at, FileValue::Read(held)))
                 .collect(),
             detach: true,
             place: tree::Place {
