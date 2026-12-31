@@ -2291,3 +2291,81 @@ test("a drawing is folded with the detail, and the fold says so", async () => {
   await fold.click();
   await figure.getByText("Time to fork, ms").first().waitFor();
 });
+
+test("a suggested reply is written by Tab and sent by Enter", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const suggests = (from: number, reply: string) =>
+    answers(pretend, from, [
+      ["you", "Well?"],
+      ["text", `It is so (${from}).`],
+      ["reply", reply],
+    ]);
+  const shown = (text: string) => page.getByPlaceholder(text, { exact: true });
+  const press = (key: string) => page.keyboard.press(key);
+
+  suggests(900, "Run it <b>again</b>");
+  await shown("Run it <b>again</b>").waitFor();
+  await box(page).focus();
+  // Enter sends nothing that was not written.
+  await press("Enter");
+  expect(await log(page).getByText("Run it").count()).toBe(0);
+  // What one writes goes before it.
+  await box(page).fill("My own");
+  await press("Tab");
+  expect(await box(page).inputValue()).toBe("My own");
+  await box(page).fill("");
+  await box(page).focus();
+  await press("Shift+Tab");
+  expect(await box(page).evaluate((is) => is === document.activeElement)).toBe(false);
+  expect(await box(page).inputValue()).toBe("");
+
+  await box(page).focus();
+  await press("Tab");
+  expect(await box(page).inputValue()).toBe("Run it <b>again</b>");
+  expect(await log(page).getByText("Run it").count()).toBe(0);
+  await press("Enter");
+  await log(page).getByText("Run it <b>again</b>").waitFor();
+  await log(page).getByText("a pretend answer").waitFor();
+  await shown("Message").waitFor();
+
+  // Put away, it does not come back, and Tab moves on.
+  suggests(920, "And then?");
+  await shown("And then?").waitFor();
+  await box(page).focus();
+  await press("Escape");
+  await shown("Message").waitFor();
+  await press("Tab");
+  expect(await box(page).inputValue()).toBe("");
+  expect(await box(page).evaluate((is) => is === document.activeElement)).toBe(false);
+
+  // Where a card waits, a cell puts no words in its owner's box.
+  suggests(940, "Yes, make it");
+  await shown("Yes, make it").waitFor();
+  const sheet = { name: "counter", program: "", args: [], memory: "16M" };
+  const outside = [{ what: "memory", asks: "16M", allowed: "8M" }];
+  const line = { task: 1, n: 950, kind: "sheet", text: "counter", sheet, why: null, outside };
+  pretend.tell({ said: line as unknown as Said });
+  await shown("Message").waitFor();
+  suggests(960, "Yes, make it");
+  await log(page).getByText("It is so (960).").waitFor();
+  expect(await shown("Message").count()).toBe(1);
+});
+
+test("a suggested reply is written with a button on a phone", async () => {
+  await using at = await open("conversation", { viewport: { width: 390, height: 700 } });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: /^Tasks/ }).click();
+  await row(page, "The checkout test").click();
+  const long = "Go on with the other one, and tell me how long it took. ".repeat(2).trim();
+  answers(pretend, 900, [
+    ["you", "Well?"],
+    ["text", "It is so."],
+    ["reply", long],
+  ]);
+  await page.getByRole("button", { name: "Write the suggested reply" }).click();
+  expect(await box(page).inputValue()).toBe(long);
+  const [body, view] = await page.evaluate(() => [document.body.scrollWidth, innerWidth]);
+  expect(body).toBe(view);
+});

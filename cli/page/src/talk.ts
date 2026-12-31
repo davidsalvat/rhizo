@@ -95,6 +95,8 @@ export type Answer = {
   parts: Part[];
   asked?: Said;
   end?: Said;
+  /** What its owner may say next, as the model has it. */
+  reply?: string;
   /** The line of a later answer that corrects something said up to here. */
   corrected?: number;
 };
@@ -207,6 +209,10 @@ export function blocks(lines: Said[]): Block[] {
       parts.push({ correction: wrong ?? line.text, right, n: line.n });
       const before = all.findLast((b) => "answer" in b && b.answer !== answer);
       if (before && "answer" in before) before.answer.corrected ??= line.n;
+    } else if (line.kind === "explain") {
+      // The page has no place for it yet.
+    } else if (line.kind === "reply") {
+      answer.reply = line.text;
     } else if (line.kind === "text" && NOTICE.test(line.text)) {
       if (last && "text" in last && GIVEN_UP.test(line.text)) last.stopped = true;
       parts.push(notice(line.text));
@@ -219,6 +225,20 @@ export function blocks(lines: Said[]): Block[] {
     }
   }
   return [...all, ...lines.filter((l) => l.kind === "waiting").map((line) => ({ line }))];
+}
+
+/** What the model suggests to say next: nothing once something was said, or
+ * where a card waits, as a cell puts no consent in its owner's box. */
+export function suggested(lines: Said[]): string | undefined {
+  const all = blocks(lines);
+  const last = all.at(-1);
+  const waits = all.some(
+    (b) =>
+      "answer" in b &&
+      b.answer.parts.some((p) => "proposed" in p && p.proposed.outside && !p.proposed.answer),
+  );
+  if (waits || !last || !("answer" in last) || last.answer.end?.kind !== "turn") return undefined;
+  return last.answer.reply?.trim() || undefined;
 }
 
 /** What the last answer that ended said last, if it was not given up. */

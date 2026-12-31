@@ -74,6 +74,11 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
     if (store.current === NEW) text.current?.focus();
   }, [store]);
   if (task?.state === "ended" || task?.aside) return null;
+  const reply = task && store.suggests(task);
+  const take = () => {
+    if (task && reply) store.write(task.id, reply);
+    text.current?.focus();
+  };
   const at = "mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-[52rem]";
   if (task && open.ideas)
     return (
@@ -86,7 +91,7 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
       {!task && open.mine.map((mine) => <Lost key={mine.key} store={store} mine={mine} />)}
       {!task && <Choose store={store} />}
       <form
-        className="flex items-end gap-1.5 rounded-xl border border-line p-1.5 focus-within:border-edge compact:rounded-lg compact:p-1"
+        className="flex items-end justify-end gap-1.5 rounded-xl border border-line p-1.5 focus-within:border-edge max-md:flex-wrap compact:rounded-lg compact:p-1"
         onSubmit={(e) => {
           e.preventDefault();
           store.send();
@@ -96,19 +101,45 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
         <textarea
           ref={text}
           id="message"
-          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none px-2.5 py-1.5 outline-none placeholder:text-muted max-md:text-base compact:min-h-7.5 compact:px-2 compact:py-1"
+          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none max-md:basis-full px-2.5 py-1.5 outline-none placeholder:text-muted max-md:text-base compact:min-h-7.5 compact:px-2 compact:py-1"
           rows={1}
           enterKeyHint="send"
           aria-label="Message"
-          placeholder="Message"
+          placeholder={reply ?? "Message"}
+          aria-describedby={reply && "suggests"}
           value={open.draft}
           onChange={(e) => store.write(store.current, e.target.value)}
           onKeyDown={(e) => {
+            if (task && reply && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (e.key === "Tab") {
+                e.preventDefault();
+                return take();
+              }
+              if (e.key === "Escape") return store.putAway(task.id, reply);
+            }
             if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
             e.preventDefault();
             store.send();
           }}
         />
+        {reply && (
+          <button
+            type="button"
+            tabIndex={-1}
+            className="h-9 cursor-pointer rounded-lg px-2 text-xs text-muted hover:bg-hover hover:text-text compact:h-7.5 compact:rounded-md"
+            aria-label="Write the suggested reply"
+            title="Write the suggested reply"
+            onClick={take}
+          >
+            <span className="max-md:hidden">Tab</span>
+            <span className="md:hidden">Use</span>
+          </button>
+        )}
+        {reply && (
+          <span id="suggests" className="sr-only">
+            Suggested: {reply}. Tab writes it, Escape puts it away.
+          </span>
+        )}
         {canTry(store, task) && (
           <button
             type="button"
