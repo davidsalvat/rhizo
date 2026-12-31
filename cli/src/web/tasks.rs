@@ -232,6 +232,10 @@ struct Task {
     /// path at the model gate, and so the model.
     family: u32,
     ended: bool,
+    /// Since when it is not started or ended.
+    since: Option<Instant>,
+    /// The number of its end, once it ended.
+    end: u64,
     /// Its cell is suspended, as nobody used it or by somebody.
     suspended: bool,
     /// When that was last known.
@@ -252,8 +256,9 @@ struct Task {
     size: usize,
     /// The first of `said` was dropped.
     cut: bool,
-    /// The number of the end of the last answer.
+    /// The number of the end of the last answer, and when that was.
     answer: u64,
+    answered: Option<Instant>,
     /// That of its last correction, or 0.
     corrected: u64,
     waiting: VecDeque<Waits>,
@@ -351,16 +356,25 @@ impl Task {
             (_, Some(_)) => "working",
             _ => "idle",
         };
-        let busy = self.busy.map(|since| now.duration_since(since));
+        let ms = |since: Instant| json!(now.duration_since(since).as_millis() as u64);
         let mut summary = json!({
             "id": self.id,
             "name": self.name,
             "state": state,
-            "busy_ms": busy.map(|b| b.as_millis() as u64),
+            "busy_ms": self.busy.map(ms),
             "answer": self.answer,
             "cut": self.cut,
             "bare": self.tools == Tools::None,
         });
+        if let Some(answered) = self.answered {
+            summary["answered_ms"] = ms(answered);
+        }
+        if let Some(since) = self.since {
+            summary["since_ms"] = ms(since);
+        }
+        if self.ended {
+            summary["end"] = json!(self.end);
+        }
         if self.corrected > 0 {
             summary["corrected"] = json!(self.corrected);
         }
@@ -1002,11 +1016,8 @@ impl Tasks {
         now: Instant,
     ) -> Option<String> {
         let group = self.find(id)?.group.clone()?;
-        let old = |since: Instant| now.duration_since(since) >= DAY;
-        while let Some(card) = self.cards.iter().find(|c| old(c.since)).cloned() {
-            self.close(&card, json!("late"));
-        }
-        self.noes.retain(|(_, _, since)| !old(*since));
+        self.late(now);
+        (self.noes).retain(|(_, _, since)| now.duration_since(*since) < DAY);
         let asks = outside.to_string();
         let no = (self.noes.iter()).any(|(of, what, _)| (of, what) == (&group, &asks));
         let why = if no {
@@ -1025,11 +1036,20 @@ impl Tasks {
                 asks,
                 since: now,
             });
+            self.tell(id, now);
             return Some(format!(
                 "It is outside the rules of the group: the user is asked. {NO_MORE}"
             ));
         };
         self.looked_at(id, &sheet, Some(why), now)
+    }
+
+    /// Closes the cards that nobody answered in a day.
+    pub fn late(&mut self, now: Instant) {
+        let old = |c: &&Card| now.duration_since(c.since) >= DAY;
+        while let Some(card) = self.cards.iter().find(old).cloned() {
+            self.close(&card, json!("late"), now);
+        }
     }
 
     /// The card in line `n` of task `id`, if it waits still. Who takes it
@@ -1039,9 +1059,11 @@ impl Tasks {
         Some(self.cards.remove(at))
     }
 
-    pub fn give_back(&mut self, card: Card) {
-        if self.find(card.task).is_some() {
+    pub fn give_back(&mut self, card: Card, now: Instant) {
+        let id = card.task;
+        if self.find(id).is_some() {
             self.cards.push(card);
+            self.tell(id, now);
         }
     }
 
@@ -1060,11 +1082,12 @@ impl Tasks {
                 Said::Yes(task) => json!(task),
                 Said::No => json!("no"),
             },
+            now,
         );
     }
 
     /// Nobody can answer `card` any more, and its line says so.
-    fn close(&mut self, card: &Card, answer: Value) {
+    fn close(&mut self, card: &Card, answer: Value, now: Instant) {
         self.cards.retain(|c| c.n != card.n);
         let Some(task) = self.find(card.task) else {
             return;
@@ -1074,6 +1097,7 @@ impl Tasks {
             let told = line.told(card.task);
             self.change(&json!({ "said": told }));
         }
+        self.tell(card.task, now);
     }
 
     /// A task on the agent in `cell`, which is there already.
@@ -1134,6 +1158,8 @@ impl Tasks {
             aside: None,
             family: id,
             ended: false,
+            since: None,
+            end: 0,
             suspended: false,
             known: None,
             heard: Heard::default(),
@@ -1146,6 +1172,7 @@ impl Tasks {
             size: 0,
             cut: false,
             answer: 0,
+            answered: None,
             corrected: 0,
             waiting: VecDeque::new(),
             held: None,
@@ -1177,6 +1204,7 @@ impl Tasks {
         };
         let again = task.unstarted.take().is_some();
         if again {
+            task.since = None;
             task.starting = true;
             task.busy = Some(now);
             self.tell(id, now);
@@ -1450,6 +1478,7 @@ impl Tasks {
                     });
                     self.at(id).part = Part::Text;
                     self.at(id).answer = self.add(id, "turn", "", more, now);
+                    self.at(id).answered = Some(now);
                     free = true;
                 }
                 Event::Ended { state, .. } => self.ended(id, &describe(state), now),
@@ -1606,6 +1635,7 @@ impl Tasks {
             task.starting = false;
             task.busy = None;
             task.unstarted = Some(shown_lines(why.as_bytes()));
+            task.since = Some(now);
             return self.tell(id, now);
         }
         if std::mem::replace(&mut task.ended, true) {
@@ -1617,7 +1647,8 @@ impl Tasks {
         for waits in std::mem::take(&mut task.waiting) {
             self.unsent(id, &waits, "its agent has ended", now);
         }
-        self.add(id, "end", why, json!({}), now);
+        self.at(id).end = self.add(id, "end", why, json!({}), now);
+        self.at(id).since = Some(now);
         self.tell(id, now);
     }
 
@@ -1706,7 +1737,18 @@ impl Tasks {
     /// Tells the browsers how task `id` stands.
     fn tell(&mut self, id: u32, now: Instant) {
         let task = self.at(id).summary(now);
+        let task = self.with_card(id, task, now);
         self.change(&json!({ "task": task }));
+    }
+
+    /// `summary` of task `id` with the card of it that waits longest.
+    fn with_card(&self, id: u32, mut summary: Value, now: Instant) -> Value {
+        let of = self.cards.iter().filter(|c| c.task == id);
+        if let Some(card) = of.min_by_key(|c| c.since) {
+            let ms = now.duration_since(card.since).as_millis() as u64;
+            summary["card"] = json!({ "n": card.n, "group": card.group, "ms": ms });
+        }
+        summary
     }
 
     fn change(&mut self, change: &Value) {
@@ -1735,7 +1777,10 @@ impl Tasks {
 
     /// All the tasks, and how many changes there were up to them.
     pub fn whole(&self, now: Instant) -> (String, u64) {
-        let tasks: Vec<Value> = self.tasks.iter().map(|t| t.summary(now)).collect();
+        let all = self.tasks.iter();
+        let tasks: Vec<Value> = all
+            .map(|t| self.with_card(t.id, t.summary(now), now))
+            .collect();
         let mut whole = json!({ "tasks": tasks, "fresh": self.fresh });
         if self.shared {
             whole["shared"] = true.into();
@@ -1958,6 +2003,60 @@ mod tests {
         assert!(ask(&mut tasks, other, "memory", now).contains("is asked"));
         assert_eq!(line(&tasks, other, late.n)["answer"], "late");
         assert_eq!(tasks.take_card(other, late.n), None);
+    }
+
+    /// Spec `web-needs-you`, "One list of what waits for the user": since
+    /// when a task's answer, its end, its start and its cards wait.
+    #[test]
+    fn a_task_says_how_long_it_waits() {
+        let (mut tasks, start) = (Tasks::default(), Instant::now());
+        let at = |s: u64| start + Duration::from_secs(s);
+        let is = |tasks: &Tasks, id: u32, s: u64| -> Value {
+            let whole: Value = serde_json::from_str(&tasks.whole(at(s)).0).unwrap();
+            whole["tasks"][id as usize - 1].clone()
+        };
+        let id = tasks.join(7, start).unwrap();
+        assert!(is(&tasks, id, 1)["answered_ms"].is_null());
+        given(tasks.say(id, "go", start).unwrap().1);
+        tasks.hear(id, output(7, TURN), at(2));
+        assert_eq!(is(&tasks, id, 5)["answered_ms"], 3000);
+        assert!(is(&tasks, id, 5)["since_ms"].is_null());
+        tasks.ended(id, "it exited", at(6));
+        assert_eq!(is(&tasks, id, 10)["since_ms"], 4000);
+        // Its end is after its last answer, for who has seen only that.
+        let n = |what: &str| is(&tasks, id, 10)[what].as_u64().unwrap();
+        assert!(n("end") > n("answer"));
+
+        let late = tasks.new_task("late", start).unwrap();
+        tasks.ended(late, "no room", at(1));
+        assert_eq!(is(&tasks, late, 3)["since_ms"], 2000);
+        assert!(tasks.start(late, at(4)));
+        assert!(is(&tasks, late, 5)["since_ms"].is_null());
+
+        let of = tasks.design("cells", Some("team"), start).unwrap();
+        for (what, s) in [("memory", 1), ("network", 2)] {
+            let asks = ("c0de".to_string(), json!([{ "what": what }]));
+            tasks.ask(of, json!({ "name": "c" }), asks, at(s)).unwrap();
+        }
+        // The one that waits longest, as a page that heard the changes has it.
+        let first = is(&tasks, of, 4)["card"].clone();
+        assert_eq!(
+            (&first["group"], &first["ms"]),
+            (&json!("team"), &json!(3000))
+        );
+        let told = tasks.changes(0).unwrap();
+        let told: Value = serde_json::from_str(told.lines().last().unwrap()).unwrap();
+        assert_eq!(told["task"]["card"]["n"], first["n"]);
+        // Taken, and given back as nobody answered it after all.
+        let card = tasks.take_card(of, first["n"].as_u64().unwrap()).unwrap();
+        assert_ne!(is(&tasks, of, 4)["card"]["n"], first["n"]);
+        tasks.give_back(card, at(4));
+        assert_eq!(is(&tasks, of, 4)["card"]["n"], first["n"]);
+        // A day is over for one, and then for both.
+        tasks.late(at(1) + DAY);
+        assert_ne!(is(&tasks, of, 4)["card"]["n"], first["n"]);
+        tasks.late(at(2) + DAY);
+        assert!(is(&tasks, of, 4)["card"].is_null());
     }
 
     /// The first message waits for the agent, those written in a turn for
@@ -2889,7 +2988,7 @@ mod tests {
             json!({"said": {"task": 1, "n": 4, "kind": "turn", "text": "",
                 "total_ns": 1_500_000_000_u64, "model_ns": 2_000_000, "agent_ns": 3_000_000}}),
             json!({"task": {"id": 1, "name": "Cell 7", "state": "idle", "busy_ms": null,
-                "answer": 4, "cut": false, "bare": false}}),
+                "answer": 4, "answered_ms": 0, "cut": false, "bare": false}}),
         ];
         assert_eq!(changes, expected);
     }

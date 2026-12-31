@@ -537,11 +537,11 @@ impl Work {
                     let rows = rows.map(|((name, a), (_, b))| json!([name, a, b]));
                     json!({ "code": to.code(), "rows": rows.collect::<Vec<_>>() })
                 });
-                self.board.with(|t| t.give_back(card));
+                self.board.with(|t| t.give_back(card, Instant::now()));
                 changes
             }
             Err(why) => {
-                self.board.with(|t| t.give_back(card));
+                self.board.with(|t| t.give_back(card, Instant::now()));
                 Err(why)
             }
         }

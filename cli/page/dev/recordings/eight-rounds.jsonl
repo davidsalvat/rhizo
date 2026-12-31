@@ -47,11 +47,11 @@
 {"after":110,"event":{"said":{"kind":"result","n":44,"task":1,"text":"25"}}}
 {"after":1500,"event":{"said":{"kind":"text","n":45,"task":1,"text":"There are **78,498** primes below a million."}}}
 {"after":0,"event":{"said":{"agent_ns":3000000,"kind":"turn","model_ns":2000000,"n":46,"task":1,"text":"","total_ns":12730000000}}}
-{"after":0,"event":{"task":{"answer":46,"bare":false,"busy_ms":null,"cut":false,"id":1,"name":"How many primes are there below a million?","state":"idle"}}}
+{"after":0,"event":{"task":{"answer":46,"answered_ms":0,"bare":false,"busy_ms":null,"cut":false,"id":1,"name":"How many primes are there below a million?","state":"idle"}}}
 {"after":500,"event":{"said":{"kind":"waiting","n":47,"task":1,"text":"And below a billion?"}}}
 {"after":0,"event":{"said":{"kind":"you","n":48,"task":1,"text":"And below a billion?","was":47}}}
-{"after":0,"event":{"task":{"answer":46,"bare":false,"busy_ms":0,"cut":false,"id":1,"name":"How many primes are there below a million?","state":"working"}}}
+{"after":0,"event":{"task":{"answer":46,"answered_ms":500,"bare":false,"busy_ms":0,"cut":false,"id":1,"name":"How many primes are there below a million?","state":"working"}}}
 {"after":2000,"event":{"said":{"kind":"text","n":49,"task":1,"text":"Let me see: there are"}}}
 {"after":0,"event":{"said":{"kind":"text","n":50,"task":1,"text":"[agent] the answer reached the model's limit"}}}
 {"after":0,"event":{"said":{"agent_ns":3000000,"kind":"turn","model_ns":2000000,"n":51,"task":1,"text":"","total_ns":2000000000}}}
-{"after":0,"event":{"task":{"answer":51,"bare":false,"busy_ms":null,"cut":false,"id":1,"name":"How many primes are there below a million?","state":"idle"}}}
+{"after":0,"event":{"task":{"answer":51,"answered_ms":0,"bare":false,"busy_ms":null,"cut":false,"id":1,"name":"How many primes are there below a million?","state":"idle"}}}

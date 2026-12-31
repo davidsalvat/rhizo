@@ -1,4 +1,4 @@
-import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Files } from "./files.tsx";
@@ -8,6 +8,7 @@ import { Family } from "./ideas.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker, reason } from "./maker.tsx";
 import { Change, Little } from "./models.tsx";
+import { arrows, Count, Needs } from "./needs.tsx";
 import { Enter, People } from "./people.tsx";
 import { beginning } from "./marks.ts";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
@@ -78,14 +79,6 @@ const MODES: [Mode, string][] = [
   ["compact", "Compact"],
 ];
 
-function arrows(e: Press) {
-  const row = (e.target as HTMLElement).closest("li");
-  const to = { ArrowDown: row?.nextElementSibling, ArrowUp: row?.previousElementSibling }[e.key];
-  if (!to) return;
-  e.preventDefault();
-  to.querySelector("button")?.focus();
-}
-
 function Fresh({ store }: { store: Store }) {
   if (!store.fresh) return null;
   return (
@@ -97,7 +90,7 @@ function Fresh({ store }: { store: Store }) {
 
 /** What a narrow page has in the place of the list. */
 function Bar({ store }: { store: Store }) {
-  const news = store.rows().some((t) => store.news(t));
+  const needs = store.needs().length;
   return (
     <div className="flex items-center justify-between bg-panel p-2 md:hidden compact:p-1">
       <button
@@ -117,10 +110,10 @@ function Bar({ store }: { store: Store }) {
           <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
         </svg>
         Tasks
-        {news && (
+        {needs > 0 && (
           <>
-            <Mark is="news" />
-            <span className="sr-only">, new answer</span>
+            <Count of={needs} />
+            <span className="sr-only">need you</span>
           </>
         )}
       </button>
@@ -133,11 +126,10 @@ function Side({ store }: { store: Store }) {
   const rows = store.rows();
   const stop = rows.find((t) => t.id === store.current) ?? rows[0];
   return (
-    <nav
+    <div
       className={`flex shrink-0 flex-col bg-panel max-md:min-h-0 max-md:flex-1 md:w-64 md:compact:w-62 ${
         store.list ? "" : "max-md:hidden"
       }`}
-      aria-label="Tasks"
     >
       <div className="flex items-center justify-between p-2.5 pl-4 max-md:hidden compact:p-1.5 compact:pl-3">
         <Logo />
@@ -172,11 +164,14 @@ function Side({ store }: { store: Store }) {
           </button>
         )}
       </div>
-      <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
-        {rows.map((task) => (
-          <Row key={task.id} store={store} task={task} stop={task === stop} />
-        ))}
-      </ul>
+      <Needs store={store} />
+      <nav className="flex min-h-0 flex-1 flex-col" aria-label="Tasks">
+        <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
+          {rows.map((task) => (
+            <Row key={task.id} store={store} task={task} stop={task === stop} />
+          ))}
+        </ul>
+      </nav>
       <div className="flex items-center justify-between p-2 compact:p-1.5">
         <div className="flex gap-0.5" role="group" aria-label="Density">
           {MODES.map(([mode, name]) => (
@@ -194,7 +189,7 @@ function Side({ store }: { store: Store }) {
           Licences
         </a>
       </div>
-    </nav>
+    </div>
   );
 }
 
@@ -369,10 +364,10 @@ const SAID: Record<Link, string> = {
 export function App({ store }: { store: Store }) {
   useSyncExternalStore(store.subscribe, store.snapshot);
   useKeys(store);
-  const news = store.rows().filter((t) => store.news(t)).length;
+  const needs = store.needs().length;
   useEffect(() => {
-    document.title = news ? `(${news}) rhizo` : "rhizo";
-  }, [news]);
+    document.title = needs ? `(${needs}) rhizo` : "rhizo";
+  }, [needs]);
   const task = store.task(store.current);
   // Nothing is known yet, or nothing may be.
   const blank = store.link === "outside" || (store.link !== "inside" && !store.tasks.length);

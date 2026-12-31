@@ -9,7 +9,8 @@ import {
   type Locator,
   type Page,
 } from "playwright";
-import type { Said } from "../src/server.ts";
+import type { Said, Task } from "../src/server.ts";
+import { BLANK } from "../src/store.ts";
 import { file, model, Pretend, recording } from "./serve.ts";
 
 let browser: Browser;
@@ -1084,6 +1085,166 @@ test("news are what this browser has not shown", async () => {
   await expect.poll(() => news.count()).toBe(before - 1);
 });
 
+const needs = (page: Page) => page.getByRole("region", { name: "Needs you" });
+/** The rows of what needs the user, each in one line. */
+const waits = async (page: Page) =>
+  (await needs(page).getByRole("listitem").allInnerTexts()).map((t) => t.replaceAll("\n", " "));
+
+/** Four tasks, one of each kind, told in an order that is not that of the
+ * list. */
+async function four(options?: BrowserContextOptions) {
+  const at = await open("conversation", options);
+  const { pretend } = at;
+  const none = { busy_ms: null, answer: 0, cut: false, bare: false };
+  const min = 60_000;
+  const task = (id: number, more: Partial<Task>): Task => ({
+    id,
+    name: `Task ${id}`,
+    state: "idle",
+    ...none,
+    ...more,
+  });
+  const said = (id: number, n: number, kind: Said["kind"], text: string, more?: Partial<Said>) =>
+    pretend.tell({ said: { task: id, n, kind, text, ...more } });
+  pretend.tell({ fresh: true, tasks: [] });
+  said(1, 100, "you", "Count them");
+  said(1, 101, "text", `First words.\n\n${"More words.\n\n".repeat(60)}`);
+  said(1, 102, "turn", "", { total_ns: 1, model_ns: 1, agent_ns: 1 });
+  said(2, 110, "text", "Working");
+  said(2, 111, "end", "it exited with 1");
+  said(3, 120, "waiting", "Go on");
+  said(4, 130, "sheet", "counter", {
+    sheet: { ...BLANK, name: "counter", purpose: "Counts" },
+    outside: [{ what: "memory", asks: "128 MiB", allowed: "64 MiB" }],
+  });
+  said(4, 131, "text", "More words.\n\n".repeat(60));
+  const why = "the VM has no **memory**\nfor it";
+  const card = { n: 130, group: "team", ms: 0 };
+  pretend.tell({
+    fresh: true,
+    tasks: [
+      task(1, { answer: 102, answered_ms: 90 * min }),
+      task(2, { state: "ended", end: 111, since_ms: 3 * min }),
+      task(3, { state: "unstarted", why, since_ms: 49 * 60 * min }),
+      task(4, { designer: true, group: "team", card }),
+      task(5, { answer: 140, answered_ms: 5 * 60 * min }),
+      task(6, { answer: 150, answered_ms: min, of: 5, aside: true }),
+    ],
+  });
+  await expect.poll(() => at.page.title()).toBe("(5) rhizo");
+  return { ...at, task, said };
+}
+
+test("what needs the user is in one list, in its order", async () => {
+  await using at = await four();
+  const { page } = at;
+  const all = [
+    "Task 4 a cell is outside the rules of team now",
+    "Task 3 the VM has no **memory** for it 2 d",
+    "Task 2 its agent ended 3 min",
+    "Task 5 answered 5 h",
+    "Task 1 answered 1 h",
+  ];
+  expect(await waits(page)).toEqual(all);
+  expect(await page.title()).toBe("(5) rhizo");
+  await needs(page).getByRole("heading", { name: "Needs you 5" }).waitFor();
+  await page.getByRole("button", { name: "Compact" }).click();
+  expect(await waits(page)).toEqual(all);
+});
+
+for (const keys of [false, true])
+  test(`each is opened in its place${keys ? " by keyboard" : ""}, and goes`, async () => {
+    await using at = await four();
+    const { page, pretend, task } = at;
+    const act = async (name: string) => {
+      const row = needs(page).getByRole("button", { name });
+      if (!keys) {
+        await row.click();
+        // Its room is kept while the pointer is there.
+        return page.mouse.move(900, 300);
+      }
+      await needs(page).getByRole("button").first().focus();
+      for (let i = 0; i < 5 && !(await row.evaluate((e) => e === document.activeElement)); i++)
+        await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+    };
+    const focused = (text: string) =>
+      expect.poll(() => page.evaluate(() => document.activeElement?.textContent)).toContain(text);
+    await act("Task 1");
+    await focused("First words.");
+    // From its beginning, which is far above its end.
+    expect(await log(page).getByText("First words.").isVisible()).toBe(true);
+    const top = () => log(page).getByText("First words.").boundingBox();
+    await expect.poll(async () => (await top())!.y).toBeGreaterThan(0);
+    await expect.poll(async () => (await waits(page)).length).toBe(4);
+    await act("Task 2");
+    await log(page).getByText("Its agent has ended: it exited with 1.").waitFor();
+    await focused("Its agent has ended");
+    await expect.poll(async () => (await waits(page)).length).toBe(3);
+    await act("Task 4");
+    await focused("It asks for more than the rules allow");
+    await act("Task 3");
+    await log(page).getByText("No agent has started").waitFor();
+    // Reading those is not dealing with them.
+    expect((await waits(page)).length).toBe(3);
+    pretend.tell({ task: task(3, { state: "working" }) });
+    pretend.tell({ task: task(4, { designer: true, group: "team" }) });
+    await expect.poll(async () => (await waits(page)).length).toBe(1);
+    await act("Task 5");
+    await page.getByText("Nothing needs you").waitFor();
+    expect(await page.title()).toBe("rhizo");
+    // What was seen stays so.
+    await page.reload();
+    await page.getByText("Nothing needs you").waitFor();
+  });
+
+test("no row moves under the pointer or the focus", async () => {
+  await using at = await four();
+  const { page, pretend, task } = at;
+  const names = async () => (await waits(page)).map((w) => w.slice(0, 6));
+  const third = needs(page).getByRole("button", { name: "Task 2" });
+  for (const hold of ["pointer", "focus"]) {
+    await expect.poll(names).toEqual(["Task 4", "Task 3", "Task 2", "Task 5", "Task 1"]);
+    if (hold === "pointer") await third.hover();
+    else await third.focus();
+    const was = await third.boundingBox();
+    pretend.tell({ task: task(4, { designer: true, group: "team" }) });
+    pretend.tell({ task: task(7, { state: "unstarted", why: "no room" }) });
+    await expect.poll(names).toEqual(["Task 4", "Task 3", "Task 2", "Task 5", "Task 1", "Task 7"]);
+    expect((await waits(page))[0]).toBe("Task 4 done");
+    expect(await third.boundingBox()).toEqual(was);
+    if (hold === "focus")
+      expect(await third.evaluate((e) => e === document.activeElement)).toBe(true);
+    if (hold === "pointer") await page.mouse.move(900, 300);
+    else
+      await box(page)
+        .or(page.getByRole("button", { name: "New task" }))
+        .first()
+        .focus();
+    await expect.poll(names).toEqual(["Task 3", "Task 7", "Task 2", "Task 5", "Task 1"]);
+    pretend.tell({ gone: 7 });
+    const card = { n: 130, group: "team", ms: 0 };
+    pretend.tell({ task: task(4, { designer: true, group: "team", card }) });
+  }
+});
+
+test("a phone has how many need the user on the button of its list", async () => {
+  await using at = await four({
+    viewport: { width: 320, height: 640 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  const { page } = at;
+  expect(await needs(page).isVisible()).toBe(false);
+  await page.getByRole("button", { name: "Tasks 5 need you" }).tap();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await needs(page).getByRole("button", { name: "Task 1" }).tap();
+  await log(page).getByText("First words.").waitFor();
+  expect(await needs(page).isVisible()).toBe(false);
+  await page.getByRole("button", { name: "Tasks 4 need you" }).tap();
+  expect((await waits(page)).length).toBe(4);
+});
+
 test("single keys work in the compact mode alone, and never while one types", async () => {
   await using at = await open("twenty-tasks");
   const { page } = at;
@@ -1136,7 +1297,7 @@ test("a phone shows the tasks or one of them, and nothing is wider than it", asy
     await fits();
   }
   // An answer elsewhere can be seen without the list.
-  await page.getByRole("button", { name: "Tasks , new answer" }).waitFor();
+  await page.getByRole("button", { name: /^Tasks \d+ need you$/ }).waitFor();
   await page.getByRole("button", { name: "New task" }).tap();
   await page.getByText("What should we do?").waitFor();
   await fits();
@@ -1165,7 +1326,7 @@ for (const width of [360, 1280])
     await using at = await open("twenty-tasks", { viewport: { width, height: 700 } });
     const { page, pretend } = at;
     for (const { event } of (await recording("conversation")).slice(1)) pretend.tell(event);
-    if (width < 768) await page.getByRole("button", { name: "Tasks , new answer" }).waitFor();
+    if (width < 768) await page.getByRole("button", { name: /^Tasks \d+ need you$/ }).waitFor();
     else await row(page, "The checkout test").waitFor();
     const keys = page.keyboard;
     const has = () =>
