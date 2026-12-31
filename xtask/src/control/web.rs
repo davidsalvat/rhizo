@@ -854,6 +854,99 @@ pub(super) fn a_page_stops_an_answer(
     page.deletes(&task)
 }
 
+/// Spec `web-chat`, "Several ideas at once": two copies answer, each with what
+/// was said before and its own idea; one is gone on with, the other comes back
+/// as it was left, and those set aside end with their task. A cell that is
+/// ended or suspended from a terminal shows so.
+pub(super) fn a_page_tries_ideas(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let ps = || ok(&["ps"]);
+    let there = listed(&ps()?);
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let say = |page: &Page, task: &Value, text: &str| {
+        page.does(&json!({ "do": "say", "task": task, "text": text }))
+    };
+    let with =
+        |page: &Page, what: &str, task: &Value| page.does(&json!({ "do": what, "task": task }));
+    let task = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
+    page.said(1)?;
+    let tries = json!({ "do": "ideas", "task": task, "texts": ["Red", "Blue"] });
+    let ideas = page.does(&tries)?["tasks"].clone();
+    let (red, blue) = (&ideas[0], &ideas[1]);
+    let said = page.said(2)?;
+    for (idea, text, other) in [(red, "Red", "Blue"), (blue, "Blue", "Red")] {
+        let its = said.iter().filter(|s| s["task"] == *idea).cloned();
+        let answer = printed(&its.collect::<Vec<_>>());
+        let (_, all) = page.ask("GET", &format!("/task?id={idea}"), &Value::Null)?;
+        let said = printed(body(&all)?["said"].as_array().map_or(&[], |all| all));
+        if !answer.contains("No tools: message 2.")
+            || !said.starts_with("> One\n")
+            || !said.contains(&format!("> {text}\n"))
+            || said.contains(other)
+        {
+            return Err(format!("not {text} after what was said: {said}"));
+        }
+    }
+    cells(&ps, there.len() + 3)?;
+    // Cell numbers mean nothing to the page.
+    let (status, _) = page.ask("POST", "/do", &json!({ "do": "use", "task": 9999 }))?;
+    if status != 404 {
+        return Err(format!("no task was used: {status}"));
+    }
+
+    with(&page, "use", blue)?;
+    say(&page, blue, "Two")?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("No tools: message 3.") {
+        return Err(format!("the idea did not go on: {got}"));
+    }
+    let (status, why) = page.ask(
+        "POST",
+        "/do",
+        &json!({ "do": "say", "task": red, "text": "x" }),
+    )?;
+    if status != 409 || !why.contains("set aside") {
+        return Err(format!("one set aside was written to: {status} {why}"));
+    }
+    with(&page, "bring-back", red)?;
+    say(&page, red, "Two")?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("No tools: message 3.") {
+        return Err(format!("the other was not as it was left: {got}"));
+    }
+    // What it was tried from ends with it, and the other does not.
+    with(&page, "delete", blue)?;
+    let left = cells(&ps, there.len() + 1)?;
+    let left = left.iter().find(|c| !there.contains(c)).ok_or("no cell")?;
+
+    let mut until = |state: &str| -> Result {
+        loop {
+            let event = page.event()?;
+            if event["task"]["id"] == *red && event["task"]["state"] == state {
+                return Ok(());
+            }
+        }
+    };
+    ok(&["suspend", left])?;
+    until("suspended")?;
+    say(&page, red, "Three")?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("No tools: message 4.") {
+        return Err(format!("a message did not wake it: {got}"));
+    }
+    ok(&["kill", left])?;
+    loop {
+        if page.event()?["task"]["state"] == "ended" {
+            return with(&page, "delete", red).map(drop);
+        }
+    }
+}
+
 /// The same of an agent with tools: a file is as it was before the message
 /// that changed it, and its Python answers again.
 fn a_stop_brings_the_files_back(page: &mut Page) -> Result {
@@ -968,9 +1061,9 @@ pub(super) fn a_page_in_a_full_vm(
 
     // Spec `web-chat`, "A new task needs the room".
     let rest = fill(2)?;
-    page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?;
+    let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
     while page.event()?["task"]["stop"] != true {}
-    page.does(&json!({ "do": "new", "text": "Three" }))?;
+    let third = page.does(&json!({ "do": "new", "text": "Three" }))?["task"].clone();
     let said = page.said(1);
     hostnet::go_on();
     let got = printed(&said?);
@@ -981,6 +1074,46 @@ pub(super) fn a_page_in_a_full_vm(
         ));
     }
     page.said(1)?;
+    for task in [slow, third] {
+        page.deletes(&task)?;
+    }
+    ok(&["kill", &rest])?;
+
+    // Spec `web-chat`, "An idea makes room": what was set aside first goes.
+    let rest = fill(3)?;
+    let origin = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
+    page.said(1)?;
+    let many = json!({ "do": "ideas", "task": origin, "texts": ["a", "b", "c", "d"] });
+    let (status, why) = page.ask("POST", "/do", &many)?;
+    if status != 409 || !why.contains("no memory for so many") {
+        return Err(format!("four ideas had room: {status} {why}"));
+    }
+    let tries = json!({ "do": "ideas", "task": origin, "texts": ["a", "b"] });
+    let ideas = page.does(&tries)?["tasks"].clone();
+    page.said(2)?;
+    page.does(&json!({ "do": "use", "task": ideas[0] }))?;
+    let there = |page: &Page, task: &Value| -> Result<bool> {
+        let (status, _) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+        Ok(status == 200)
+    };
+    // All that is set aside would not be enough: none of it goes.
+    let many = json!({ "do": "ideas", "task": ideas[0], "texts": ["a", "b", "c", "d"] });
+    let (status, _) = page.ask("POST", "/do", &many)?;
+    if status != 409 || !there(&page, &origin)? || !there(&page, &ideas[1])? {
+        return Err(format!("ended for ideas that were refused: {status}"));
+    }
+    let fourth = page.does(&json!({ "do": "new", "text": "Four" }))?["task"].clone();
+    let got = printed(&page.said(1)?);
+    if !got.contains("No tools: message 1.") {
+        return Err(format!("no room was made for a task: {got}"));
+    }
+    if there(&page, &origin)? || !there(&page, &ideas[0])? || !there(&page, &ideas[1])? {
+        return Err("not the one set aside first went".into());
+    }
+    // The other idea ends with the one that went on.
+    for task in [&ideas[0], &fourth] {
+        page.deletes(task)?;
+    }
     ok(&["kill", &rest]).map(drop)
 }
 

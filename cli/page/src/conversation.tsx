@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { Unsent } from "./box.tsx";
-import { Formatted } from "./formatted.tsx";
+import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
 import type { Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
@@ -8,6 +8,7 @@ import {
   type Answer,
   blocks,
   failed,
+  type Notice,
   type Step,
   type Thought,
   time,
@@ -83,7 +84,8 @@ function Folded({ children }: { children: ReactNode }) {
   );
 }
 
-const PRE = "max-h-80 overflow-auto rounded font-mono text-[13px]/[1.5] text-text";
+/** All of its text is seen without moving it sideways. */
+const PRE = "font-mono text-[13px]/[1.5] font-normal wrap-anywhere whitespace-pre-wrap";
 
 /** What a tool does, while it does and after: any other has its own name. */
 const TOOLS = new Map([
@@ -104,12 +106,14 @@ function Did({ step }: { step: Step }) {
         {fails && <span className="font-semibold text-danger"> · failed</span>}
       </p>
       {step.args.length > 0 && (
-        <pre className={`${PRE} bg-panel px-3 py-2`}>{step.args.join("\n")}</pre>
+        <pre className={`${PRE} rounded-md bg-panel px-3 py-2 text-text`}>
+          {step.args.join("\n")}
+        </pre>
       )}
       {step.result.length > 0 && (
         <div className={`mt-1 border-l-2 pl-2 ${fails ? "border-danger" : "border-accent"}`}>
           <p className="px-1">{fails ? "Error" : "Result"}</p>
-          <pre className={`${PRE} px-1 py-0.5`}>
+          <pre className={`${PRE} px-1 py-0.5 ${fails ? "text-danger" : "text-text"}`}>
             {step.result.join("\n").trimEnd() || "(empty)"}
           </pre>
         </div>
@@ -124,7 +128,7 @@ function Thinks({ of }: { of: Thought }) {
   return (
     <li>
       <p>{["Thought", took].filter(Boolean).join(" for ")}</p>
-      <p className="wrap-anywhere whitespace-pre-wrap">{thought.join("\n")}</p>
+      <Thoughts text={thought.join("\n")} />
     </li>
   );
 }
@@ -191,19 +195,33 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
 }
 
 /** What the agent says of an answer that is not whole. */
-function Notice({ text }: { text: string }) {
+function Noticed({ of, again }: { of: Notice; again?: () => void }) {
+  const { notice, raw, failed } = of;
   return (
-    <p
+    <div
       className="flex items-baseline gap-2.5 rounded-lg border border-line px-3.5 py-2 text-sm"
       role="note"
     >
       <span className="font-semibold text-danger" aria-hidden="true">
         !
       </span>
-      <span className="min-w-0 wrap-anywhere">
-        {text.charAt(0).toUpperCase() + text.slice(1).replace(/\.$/, "")}.
-      </span>
-    </p>
+      <div className="min-w-0 flex-1 wrap-anywhere">
+        <p>
+          {notice.charAt(0).toUpperCase() + notice.slice(1).replace(/\.$/, "")}.{" "}
+          {failed && again && (
+            <button className="cursor-pointer underline" onClick={again}>
+              Send again
+            </button>
+          )}
+        </p>
+        {raw && (
+          <details className="group text-muted">
+            <Folded>What it said</Folded>
+            <pre className={PRE}>{raw}</pre>
+          </details>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -405,7 +423,17 @@ function Live({ step, busy }: { step: string; busy: () => number }) {
 
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
-function Agent({ answer, busy, store }: { answer: Answer; busy?: () => number; store: Store }) {
+function Agent({
+  answer,
+  busy,
+  again,
+  store,
+}: {
+  answer: Answer;
+  busy?: () => number;
+  again?: () => void;
+  store: Store;
+}) {
   const { parts, end } = answer;
   const last = parts.at(-1);
   // One line for all it did, with its time, where there is only one.
@@ -425,7 +453,7 @@ function Agent({ answer, busy, store }: { answer: Answer; busy?: () => number; s
                 end={one ? turn : undefined}
               />
             );
-          if ("notice" in part) return <Notice key={i} text={part.notice} />;
+          if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
           return <Formatted key={i} text={part.text.join("\n").trim()} />;
@@ -491,15 +519,18 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
     task.state === "ended" ? undefined : () => store.say(task.id, line.text);
   const waiting = all.filter((b) => "line" in b && b.line.kind === "waiting");
   const show = (block: (typeof all)[number]) => {
-    if ("answer" in block)
+    if ("answer" in block) {
+      const { asked } = block.answer;
       return (
         <Agent
+          again={asked && again(asked)}
           key={block.answer.n}
           answer={block.answer}
           store={store}
           busy={working && block === open ? busy : undefined}
         />
       );
+    }
     const { line } = block;
     if (line.kind === "end")
       return (
