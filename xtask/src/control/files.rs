@@ -11,7 +11,7 @@ pub(super) fn are_read(state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>) -> 
     let data: Vec<u8> = (0..100 << 10).map(|i| (i % 251) as u8).collect();
     let on_host = state.join("read-files-in");
     std::fs::write(&on_host, &data).map_err(|e| e.to_string())?;
-    let given = format!("/work/data={}", on_host.display());
+    let given = format!("/work/data=@{}", on_host.display());
     let cell = cell_in(&ok(&["run", "idle", "--detach", "--file", &given])?)?;
     let mut operator = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
     let mut ask = |id, request: &Request| -> Result<Message> {
