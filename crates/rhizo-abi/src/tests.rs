@@ -28,6 +28,8 @@ pub(crate) struct FakeServices {
     pub(crate) return_page: Option<u64>,
     /// Bytes `set_aside` and not released.
     pub(crate) aside: Option<u64>,
+    /// The processes asked for (`None`: the cell may make none).
+    pub(crate) forks: Option<Vec<(u32, Fork)>>,
     /// Whether `set_aside` refuses every copy, whatever room there is.
     pub(crate) no_copies: bool,
     /// Calls of `fp_replaced`.
@@ -48,6 +50,12 @@ impl Console for FakeServices {
 }
 
 impl Services for FakeServices {
+    fn makes_processes(&mut self) -> bool {
+        self.forks.is_some()
+    }
+    fn fork(&mut self, tid: u32, fork: Fork) {
+        self.forks.as_mut().expect("it may").push((tid, fork));
+    }
     fn log(&mut self, message: core::fmt::Arguments<'_>) {
         self.log.push_str(&format!("{message}\n"));
     }
@@ -172,8 +180,8 @@ impl Sockets for Noting<'_> {
     fn output(&mut self, cell: u32, bytes: &[u8]) {
         self.0.tell(cell, bytes);
     }
-    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        self.4.push(notice).is_ok()
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice, from: u32) -> bool {
+        self.4.push(notice, from).is_ok()
     }
 }
 

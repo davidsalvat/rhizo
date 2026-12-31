@@ -590,6 +590,7 @@ impl Arch {
 #[inline(never)]
 fn epoll_wait_in_crew<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
     arch: Arch,
     epfd: u64,
     addr: u64,
@@ -598,6 +599,8 @@ fn epoll_wait_in_crew<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
 ) -> i64 {
     let epfd = epfd as u32;
     let once = |e: &rhizo_fs::Interest| e.events & EPOLLONESHOT != 0;
+    let ms = timeout_ms as i32;
+    let timeout = (ms >= 0).then(|| ms as u64 * 1_000_000);
     let out = loop {
         let walk = |fs: &rhizo_fs::Fs, socket: &dyn Fn(u32) -> u32| {
             let (mut out, mut unseen) = (Vec::new(), 0);
@@ -646,10 +649,14 @@ fn epoll_wait_in_crew<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
         if found == 0 || !out.is_empty() {
             break out;
         }
+        // Others may ask for the same events again and take them, over and
+        // over: only the end of this slice ends that. It is woken at once.
+        if cx.services.wanted(cell) {
+            cx.fs.on(|t| t.tell_edges_again());
+            return block(cx, timeout.filter(|&t| t != 0)).unwrap_or(0);
+        }
     };
     if out.is_empty() {
-        let ms = timeout_ms as i32;
-        let timeout = (ms >= 0).then(|| ms as u64 * 1_000_000);
         return match timeout {
             Some(0) => 0,
             _ => block(cx, timeout).unwrap_or(0),
@@ -670,6 +677,7 @@ fn epoll_wait_in_crew<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel
 /// `epoll_wait`/`epoll_pwait` (the signal mask is ignored).
 pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
     arch: Arch,
     epfd: u64,
     addr: u64,
@@ -681,7 +689,7 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ker
         return -EINVAL;
     }
     if cx.fs.alone().is_none() {
-        return epoll_wait_in_crew(cx, arch, epfd, addr, max as usize, timeout_ms);
+        return epoll_wait_in_crew(cx, cell, arch, epfd, addr, max as usize, timeout_ms);
     }
     // Read before anything is looked at: a change after this is a new edge.
     let changes = cx.fs.look(|t| t.changes());

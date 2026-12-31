@@ -814,7 +814,11 @@ fn to_cell<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
         domain: cell.domain,
         info: from(cell, code),
     };
-    if cx.net.notify(notice) { 0 } else { -EAGAIN }
+    if cx.net.notify(notice, cell.id) {
+        0
+    } else {
+        -EAGAIN
+    }
 }
 
 /// `pidfd_send_signal(fd, sig, info, flags)` on a descriptor of a cell
@@ -879,7 +883,11 @@ pub(crate) fn pidfd_send_signal<
         domain: cell.domain,
         info,
     };
-    if cx.net.notify(notice) { 0 } else { -EAGAIN }
+    if cx.net.notify(notice, cell.id) {
+        0
+    } else {
+        -EAGAIN
+    }
 }
 
 /// `kill(pid, sig)`: the caller itself (its own number, 0, and its negated
@@ -1976,6 +1984,30 @@ mod tests {
         }
     }
 
+    /// The host makes the process a thread asked for: a signal that comes
+    /// meanwhile, for a handler or to end the cell, waits for its answer.
+    #[test]
+    fn signals_end_no_fork() {
+        for (sig, delivered) in [
+            (SIGUSR1, Delivered::Handler),
+            (SIGTERM, Delivered::Ends(SIGTERM)),
+        ] {
+            let (mut w, me, _) = two_threads(0);
+            w.services.forks = Some(vec![]);
+            let at = w.cell.regs().pc;
+            assert_eq!(w.call(CLONE, &[17, 0, 0, 0, 0]).1, Outcome::Block);
+            notify(&mut w, sig);
+            let t = w.cell.threads.get(me).unwrap();
+            assert_eq!((t.wait, t.regs.pc), (Wait::Reply, at - 4));
+            assert!(w.abi.replied(&mut w.cell, me, 5));
+            assert!(!w.abi.replied(&mut w.cell, me, 6), "it waits no more");
+            assert!(!w.abi.replied(&mut w.cell, 99, 6));
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!((w.cell.regs().gpr[0], w.cell.regs().pc), (5, at));
+            assert_eq!(w.deliver(), delivered);
+        }
+    }
+
     #[test]
     fn signals_eintr_nanosleep_with_time_left() {
         let (mut w, me, other) = two_threads(SA_RESTART);
@@ -2273,10 +2305,10 @@ mod tests {
                 addr: 0,
             },
         };
-        assert_eq!(sent, [want]);
+        assert_eq!(sent, [(want, w.cell.id)]);
         assert!(w.cell.signals.is_none(), "nothing pending on the sender");
         assert_eq!(w.call(TGKILL, &[2, 9, SIGUSR1.into()]).0, 0);
-        assert_eq!(w.notices.take()[0].tid, 9, "the thread named");
+        assert_eq!(w.notices.take()[0].0.tid, 9, "the thread named");
         // No other number reaches a cell, the other root's included.
         assert_eq!(w.call(KILL, &[3, SIGTERM.into()]).0, -ESRCH);
         assert_eq!(w.call(TGKILL, &[3, 1, SIGTERM.into()]).0, -ESRCH);
@@ -2351,7 +2383,11 @@ mod tests {
                 addr: 0,
             },
         };
-        assert_eq!(w.notices.take(), [want], "no number of another domain");
+        assert_eq!(
+            w.notices.take(),
+            [(want, w.cell.id)],
+            "no number of another domain"
+        );
         assert_eq!(
             w.call(PIDFD_SEND_SIGNAL, &[fd, sigterm, DATA, 0]).0,
             -EINVAL
@@ -2385,7 +2421,7 @@ mod tests {
         let mut w = family(6);
         let (fd, _) = entry_on(&mut w, 6, 5, Rights::SIGNAL, O_PATH | 0o2_000_000);
         assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[fd as u64, sigterm, 0, 0]).0, 0);
-        assert_eq!(w.notices.take()[0].info.pid, 2);
+        assert_eq!(w.notices.take()[0].0.info.pid, 2);
         assert!(w.notices.take().is_empty());
     }
 

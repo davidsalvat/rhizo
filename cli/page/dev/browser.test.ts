@@ -56,9 +56,8 @@ test("a conversation shows what was said and done", async () => {
   await log(page).getByText("Ten of ten pass.").waitFor();
   const step = log(page).getByText("wrote 61 bytes");
   expect(await step.isVisible()).toBe(false);
-  await log(page).getByText("1 step").click();
+  await log(page).getByText("Worked 3.5 s · 1 step").click();
   await step.waitFor();
-  await log(page).getByText("Worked 3.5 s").click();
   await log(page).getByText("model 2 ms · rhizo 3.5 s").waitFor();
   await log(page).getByText("Not sent: not running: the cell is suspended.").waitFor();
   await log(page).getByRole("button", { name: "Send again" }).click();
@@ -187,7 +186,7 @@ test("thinking opens while it comes, and stays open", async () => {
   more(1, 8, " asks **how** <b>long</b>.");
   await log(page).getByText("The user asks **how** <b>long</b>.").waitFor();
   says(2, "text", "It takes **ten", 12_300);
-  await log(page).getByText("Thought for 12.3 s").waitFor();
+  await log(page).getByText("Thought for 12.3 s").first().waitFor();
   await log(page).getByText("It takes **ten").waitFor();
   more(2, 14, " minutes**.");
   await log(page).getByText("ten minutes", { exact: true }).waitFor();
@@ -197,12 +196,107 @@ test("thinking opens while it comes, and stays open", async () => {
   says(4, "thought", "Done.", 13_000);
   says(5, "text", "[agent] the model failed: the answer was cut", 14_000);
   says(6, "turn", "");
-  await log(page).getByText("the answer was cut").waitFor();
-  const order = ["Thought for 12.3 s", "It takes", "1 step", "Thought for 1.0 s", "was cut"];
+  await log(page).getByText("The model failed: the answer was cut.").waitFor();
+  const order = ["Thought for 12.3 s", "It takes", "1 step", "The model failed"];
   const text = await log(page).innerText();
   const found = order.map((t) => text.lastIndexOf(t));
   expect(found).toEqual(found.toSorted((a, b) => a - b));
   expect(found).not.toContain(-1);
+});
+
+test("eight rounds of an agent are one line", async () => {
+  await using at = await open("eight-rounds");
+  const { page, pretend } = at;
+  await row(page, "How many primes").click();
+  await log(page).getByText("78,498").waitFor();
+  const line = log(page).getByText("8 steps · 1 failed");
+  expect(await log(page).locator("summary").count()).toBe(2);
+  expect(await line.innerText()).toMatch(/^Worked .+ s · 8 steps · 1 failed$/);
+  expect(await log(page).getByText("A sieve will do.").count()).toBe(0);
+  await line.click();
+  await log(page).getByRole("listitem").nth(15).waitFor();
+  // What it thought and did, in its order, and which one failed.
+  const text = await log(page).getByRole("listitem").allInnerTexts();
+  expect(text.length).toBe(16);
+  expect(text[0]).toMatch(/^Thought for .+\n*A sieve will do\.\nFirst what is there\.$/);
+  expect(text[1]).toMatch(/^Looked in a directory\n+\/\n+Result\n+notes\.txt$/);
+  expect(text.filter((t) => t.includes("failed")).length).toBe(1);
+  expect(text[5]).toMatch(/^JavaScript · failed\n[^]*Error\n+error: ReferenceError/);
+  await line.click();
+  // The agent's own word on it is no part of the answer.
+  const notice = log(page).getByRole("note");
+  expect(await notice.innerText()).toContain("The answer reached the model's limit.");
+  expect(await log(page).innerText()).not.toContain("[agent]");
+
+  // While it works, the line says what it does now.
+  pretend.slow = 60_000;
+  await send(page, "And now?");
+  await log(page).getByText("And now?").waitFor();
+  const says = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n: 1000 + n, kind, text } });
+  says(1, "tool", "run_js");
+  says(2, "args", "1 + 1");
+  await log(page)
+    .getByText(/^Running JavaScript \d+ s · 1 step$/)
+    .waitFor();
+  says(3, "result", "2");
+  await log(page)
+    .getByText(/^Thinking \d+ s · 1 step$/)
+    .waitFor();
+  says(4, "tool", "add");
+  await log(page)
+    .getByText(/^Using add \d+ s · 2 steps$/)
+    .waitFor();
+  expect(await log(page).locator("summary").count()).toBe(3);
+});
+
+test("a model that failed is said in words, and is asked again", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const says = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n: 1000 + n, kind, text } });
+  says(1, "you", "Why is that?");
+  says(2, "thought", "Try:\n```\nlet x = 1;\n```\n**so**");
+  const raw = 'HTTP/1.1 502 Bad Gateway: {"error":{"message":"no answer in time"}}';
+  says(3, "text", `[agent] the model failed: ${raw}`);
+  says(4, "turn", "");
+  const notice = log(page).getByRole("note");
+  await notice.getByText("The model's server failed: no answer in time.").waitFor();
+  expect(await notice.getByText(raw).isVisible()).toBe(false);
+  await notice.getByText("What it said").click();
+  await notice.getByText(raw).waitFor();
+  // The code of a thought is code; its marks stay as they are.
+  await log(page)
+    .getByText(/^Worked/)
+    .last()
+    .click();
+  expect(await log(page).locator("li pre").innerText()).toBe("let x = 1;");
+  await log(page).getByText("**so**").waitFor();
+  await notice.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => log(page).getByText("Why is that?").count()).toBe(2);
+});
+
+test("a step's long lines are seen whole", async () => {
+  await using at = await open("conversation", { viewport: { width: 320, height: 700 } });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "Tasks" }).click();
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const says = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n: 1000 + n, kind, text } });
+  says(1, "tool", "run_js");
+  says(2, "args", `f(${"x".repeat(500)})`);
+  says(3, "result", "error: " + "long ".repeat(100));
+  says(4, "turn", "");
+  await log(page)
+    .getByText(/1 failed$/)
+    .click();
+  const all = log(page).locator("li pre");
+  await all.nth(1).waitFor();
+  for (const pre of await all.all())
+    expect(await pre.evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
 test("who reads above stays there while an answer comes", async () => {
@@ -357,6 +451,63 @@ test("an answer is stopped, and its message is in the box again", async () => {
   await send(page, "Another");
   await log(page).getByText(`cannot be stopped: ${pretend.noStop}.`).waitFor();
   expect(await stop.count()).toBe(0);
+});
+
+test("several ideas are tried, one is used and another comes back", async () => {
+  await using site = await open("conversation");
+  const { page, pretend } = site;
+  pretend.slow = 20;
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const idea = (n: number) => page.getByRole("textbox", { name: `Idea ${n}` });
+  const names = () => page.getByRole("navigation").getByRole("listitem").allTextContents();
+  await button("New task").click();
+  await send(page, "Name the ship");
+  await log(page).getByText("Worked").waitFor();
+  const before = await names();
+
+  // By keyboard, from what one was writing.
+  await box(page).fill("Something short");
+  await box(page).press("Tab");
+  await page.keyboard.press("Enter");
+  await idea(2).waitFor();
+  expect(await idea(1).inputValue()).toBe("Something short");
+  expect(await button("Try them").isDisabled()).toBe(true);
+  await page.keyboard.type("Something old");
+  pretend.full = true;
+  await button("Try them").click();
+  await page.getByText("Not tried: the VM has no memory.").waitFor();
+  expect(await idea(2).inputValue()).toBe("Something old");
+  pretend.full = false;
+  await button("Try them").click();
+
+  // The first is shown, with what was said before and its own idea alone.
+  await page.getByRole("heading", { name: "Something short" }).waitFor();
+  await log(page).getByText("Name the ship").waitFor();
+  await log(page).getByText("Something short").waitFor();
+  expect(await log(page).getByText("Something old").count()).toBe(0);
+  const with2 = await names();
+  expect(with2.length).toBe(before.length + 2);
+  const at = with2.findIndex((n) => n.startsWith("Name the ship"));
+  expect(with2[at + 1]).toStartWith("Something short, an idea");
+  expect(with2[at + 2]).toStartWith("Something old, an idea");
+  // An idea is no place to try ideas from.
+  await log(page).getByText("Worked").nth(1).waitFor();
+  expect(await button("Try several ideas").count()).toBe(0);
+
+  await row(page, "Something old").click();
+  await button("Use this one").click();
+  await page.getByRole("heading", { name: "Name the ship" }).waitFor();
+  await log(page).getByText("Something old").waitFor();
+  expect((await names()).length).toBe(before.length);
+  await page.getByText("2 set aside").click();
+  await button("Something short").click();
+  expect(await box(page).count()).toBe(0);
+  await button("Bring back").click();
+  await box(page).waitFor();
+  expect((await names()).length).toBe(before.length + 1);
+  // Its copies have its model, and are named before it is changed.
+  await page.getByRole("button", { name: "Model:" }).click();
+  await page.getByText("changed for the copies too: “Name the ship").waitFor();
 });
 
 test("a task says when its agent has no tools", async () => {

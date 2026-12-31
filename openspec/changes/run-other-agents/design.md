@@ -117,31 +117,41 @@ from the maker's package, by the recipe in `docs/`. That cell reaches what the
 install needs and holds no sign-in. Tasks get the volume with the right to read.
 A new version is a new volume, so that a task never changes program under way.
 
-## D4. Signing in
+## D4. Signing in: once
 
-From a terminal, in the program itself:
+The owner signs in **once for each program**, and every task of that program,
+present and later, is signed in. From a terminal:
 
-    rhizo agent sign-in 7
+    rhizo agent sign-in claude
 
-It starts the program's own sign-in in task 7's cell and joins the terminal to
-it, as `rhizo attach` does. `claude auth login` was tried without a terminal: it
-writes an address to open and waits for a code. `copilot login --device-code`
-shows a code to type at GitHub. The person opens the address in their own
-browser and types the code in the terminal.
+It starts the maker's own command, `claude auth login`, in a cell of its own
+with the volume of D5, and joins the terminal to it, as `rhizo attach` does. It
+was tried without a terminal: it writes an address to open and waits for a code.
+`copilot login --device-code` shows a code to type at GitHub. The person opens
+the address in their own browser and types the code in the terminal. That cell
+then ends.
 
-- **Not on the page.** The page says that the task is not signed in, and the
-  command to type. A box for the code would make Rhizo's page a step of the
-  maker's sign-in (D1), and leave the code where a page's faults could show it.
+- **Again only when the maker ends the sign-in.** Claude's
+  [ends on a date](https://code.claude.com/docs/en/authentication#check-when-a-stored-login-ends)
+  that using it does not move, and the program says it near the time. The tasks
+  then show "signed out", with the same command.
+- **Not on the page.** It says that the program is not signed in, and the command
+  to type. A box for the code would make Rhizo's page a step of the maker's
+  sign-in (D1), and leave the code where a page's faults could show it.
 - Nothing of it is recorded: the audit log says that a sign-in began and ended,
-  for which task, and no text of it. The output of that command goes to that
+  for which program, and no text of it. The output of that command goes to that
   terminal only, never to the page nor to the output the server keeps.
 - `rhizo web` never says who is signed in. It knows only whether the last
   message was refused for lack of a sign-in, from the program's own answer.
-- If the program asks for a sign-in during a conversation, the task shows
-  "signed out", with the same command.
+- `rhizo agent sign-out claude` runs the program's own command, which ends it for
+  every task.
 
 Without a keyring, Copilot CLI asks before it keeps the token in a plain file.
 The person answers in the terminal; Rhizo does not answer for them.
+
+The sign-in that the person may have in `~/.claude` of their computer is not
+used: it belongs to another program's files (D1), and `rhizo` would have to read
+it. So the first time there is one sign-in more, in Rhizo.
 
 A token by environment variable (`CLAUDE_CODE_OAUTH_TOKEN`,
 `COPILOT_GITHUB_TOKEN`) is not offered: it would pass through Rhizo's arguments
@@ -149,31 +159,47 @@ or files, and be in the memory of every process.
 
 ## D5. Where the sign-in is, and what happens to it
 
-Both keep it in a directory of their own, with their conversations and their
-settings: `CLAUDE_CONFIG_DIR` and `COPILOT_HOME` say which. That directory is on
-**a small volume of that task alone**, made with it. A volume's contents never
-enter a snapshot (`volumes`), so:
+On **one small volume for each program**, `claude-sign-in`, which each of its
+tasks may read and write: the program renews its sign-in as it works, and what
+one task renews the others read, as several sessions on one computer do.
+A volume's contents never enter a snapshot (`volumes`).
 
-| What is done | The sign-in |
-|---|---|
-| The cell sleeps and wakes, or the VM restarts | Stays in the volume. Nobody signs in again |
-| The task is copied (`fork`), or made a template | **Not given.** Copies read their source's volumes (`fork`), so here the copy is made without that grant and with an empty volume of its own. It has to be signed in, and begins a new conversation of the program over the same files |
-| The cell is saved to a file | Not in the file. While a message is being answered the save is refused: a running process has the token in its memory |
-| The file is loaded elsewhere | No volume, so signed out |
-| The task is deleted | The volume is removed, after the page says so. That does not end the session at the maker: the page says how to, with the maker's page |
+**Only the sign-in is shared.** Conversations and settings are in the files of
+each task: settings can carry commands to run, so with shared ones a task led
+astray by a text could run commands in all the others. The program keeps its
+sign-in in a file of its configuration directory, `.credentials.json`
+([its page](https://code.claude.com/docs/en/authentication#credential-management)),
+and has no option to put it elsewhere. So each task has its own
+`CLAUDE_CONFIG_DIR`, where that name is a symbolic link into the volume.
 
-**A copy that has to sign in again is worse to use** and is what is safe: with
-the sign-in shared, either copy could end the other's when it renews, and each
-would read the other's conversations and could leave it settings with commands
-to run. A shared one can be added later as a choice of the person, between tasks
-they name.
+| What is done | The sign-in | The conversation |
+|---|---|---|
+| A new task | There already | New |
+| The cell sleeps and wakes, or the VM restarts | Stays in the volume | Goes on |
+| The task is copied (`fork`) | The copy is given the volume as its source has it: **nobody signs in again** | Goes on in both, apart |
+| The cell is saved to a file | Not in the file. While a message is being answered the save is refused: a running process has the token in its memory | In the file |
+| The file is loaded elsewhere | No volume, so signed out until its owner signs in there | Goes on |
+| The task is deleted | Stays, for the others | Removed |
+
+**What task 1.1 has to show, before anything else is built:**
+
+1. The program follows that link when it reads and when it renews. If it writes a
+   new file in place of the link, the token would be in the task's files, and so
+   in its snapshots. Then the whole directory goes to the volume, one for all the
+   tasks; they are started without the settings kept in it
+   (`--setting-sources`), and the page says that tasks of that program can read
+   each other's conversations. What does not hold that way is not built.
+2. Two tasks that renew at once do not end each other's sign-in. The kernel has
+   no file locks (`linux-abi`); if the program needs one, the messages of its
+   tasks begin one at a time while a renewal is due.
 
 **What this does not protect from.** The agent runs in the same cell as its
 sign-in, as the same user, and its processes share their files. Text it reads (a
 page, a repository) can lead it to read the token, copy it into the work's files
 or send it to a place it reaches. Nothing in Rhizo can tell that copy from any
 other text: it would be in snapshots and copies too. What holds is D6: where the
-cell can send it. It is the same on any computer where these programs run, with
+cell can send it. A task could also spoil the shared sign-in, and all would have
+to sign in again. It is the same on any computer where these programs run, with
 a narrower way out here. The page and the guide say it.
 
 On the host, the volume is in the store's file, mode 0600, not encrypted:
@@ -248,8 +274,10 @@ files reach the cell and leave it as in any task (`add-web-chat`).
   taken from another program's files.
 - **A terminal in the page**: it would show the programs as they are, and needs
   terminals in the kernel. Another change, if it is wanted.
-- **Orca's way** (MIT): it runs the real program on the person's computer, with a
-  directory for each account. The same idea without the cell.
+- **Orca's way** (MIT): it runs the real program on the person's computer, signed
+  in once for all its sessions. The same here, in cells.
+- **A sign-in for each task**: a copy would have to sign in again, and each token
+  is of the same account, so it protects little more.
 
 ## Risks
 
@@ -261,6 +289,19 @@ files reach the cell and leave it as in any task (`add-web-chat`).
 - **The door is a new way out for a cell**, in the process that holds the models'
   paths. Its review is whole.
 
+## Decided by the owner
+
+- **Claude Code first**, Copilot CLI after it (2026-12-31). Copilot CLI misses
+  fewer calls and its licence is wider; Claude Code is documented better for
+  this use.
+- **One sign-in for all the tasks of a program**, with its own command, and not
+  one for each task (2026-12-31; D4, D5).
+
+## Decided by the coordinator
+
+- **Programs started from a volume** (D3) are worth a change of their own, in the
+  lane of images, after `add-cell-processes` 6 to 8.
+
 ## Open questions
 
 For the owner:
@@ -268,11 +309,3 @@ For the owner:
 1. Anthropic's pages allow signing in to the unmodified program, and do not name
    the case of a page that drives it (D1). For your own use, on your own
    computer, does this reading do for you, or do you want to ask them first?
-2. Is signing in once per task, from a terminal, acceptable to begin with (D5)?
-3. Which of the two first? Copilot CLI misses fewer calls and its licence is
-   wider; Claude Code is documented better for this use.
-
-For the coordinator:
-
-4. Programs started from a volume (D3): is it a change worth making now, and in
-   which lane?
