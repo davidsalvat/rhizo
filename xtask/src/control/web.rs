@@ -61,11 +61,12 @@ impl Page {
             made: Vec::new(),
             no_stop: String::new(),
         };
+        let link = format!("http://127.0.0.1:{port}/#");
+        // It may tell of Bun first.
         let mut line = String::new();
-        let _ = out.read_line(&mut line);
+        while !line.contains(&link) && out.read_line(&mut line).is_ok_and(|n| n > 0) {}
         // What it says later is not looked at, but it can go on saying it.
         std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-        let link = format!("http://127.0.0.1:{port}/#");
         let secret = line
             .split_once(&link)
             .and_then(|(_, rest)| rest.split(' ').next())
@@ -981,6 +982,124 @@ fn writes(text: &str) -> String {
     )
 }
 
+/// Takes all the memory of the VM but `leave` MiB: the cell that has it.
+fn fill(ok: &dyn Fn(&[&str]) -> Result<String>, leave: u64) -> Result<String> {
+    let stats = ok(&["stats", "--json"])?;
+    let stats: Value = serde_json::from_str(stats.lines().next().unwrap_or(""))
+        .map_err(|e| format!("no JSON: {e}"))?;
+    let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
+    let most = format!("{}M", free.saturating_sub(leave));
+    let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
+    let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
+    let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
+    Ok(rest.into())
+}
+
+/// What a snippet that a page's agent runs gives in `turns` tasks.
+fn snippets(page: &mut Page, turns: usize, expected: &str) -> Result {
+    let got = printed(&page.said(turns)?);
+    match got.matches(&format!("printed {expected}.")).count() == turns {
+        true => Ok(()),
+        false => Err(format!("not {expected}: {got}")),
+    }
+}
+
+/// A variable and a file, and the snippet that reads them, `40,one`.
+const KEEPS: &str = "js: let n = 40; await Bun.write('/tmp/f', 'one'); n + 1";
+const KEPT: &str = "[n, await Bun.file('/tmp/f').text()].join()";
+
+/// Spec `web-chat`, "Tools in a cell of their own", in a VM of the size that
+/// `rhizo` names for Bun: what snippets kept is as before a message that was
+/// stopped, and no cell of the copy is listed. Two ideas do not fit there, a
+/// new task takes the room of a copy, and without room for a copy the message
+/// is answered.
+pub(super) fn a_page_with_bun(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "bun"];
+    let mut page = Page::open(rhizo, state, &[&words[..], &["--yes"]].concat())?;
+    let task = page.does(&json!({ "do": "new", "text": KEEPS }))?["task"].clone();
+    snippets(&mut page, 1, "41")?;
+    // What is listed of it, also what ended: the agent, its tools' cell and
+    // the template of that one, once the copies are gone.
+    let alone = || -> Result {
+        let asked = Instant::now();
+        loop {
+            let ps = ok(&["ps"])?;
+            if ps.lines().filter(|l| l.contains(" chat")).count() == 3 {
+                return Ok(());
+            }
+            if asked.elapsed() > CHAT_STEP {
+                return Err(format!("a copy is still listed: {ps}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let say =
+        |page: &Page, text: &str| page.does(&json!({ "do": "say", "task": task, "text": text }));
+    // The answer repeats what it printed, whose last word waits.
+    let changes = "js: n = 7; await Bun.write('/tmp/f', 'two'); console.log('one three')";
+    say(&page, changes)?;
+    let stopped = page.stops("The snippet printed");
+    hostnet::go_on();
+    stopped?;
+    say(&page, &format!("js: {KEPT}"))?;
+    snippets(&mut page, 1, "'40,one'")?;
+    alone()?;
+
+    let tries = json!({ "do": "ideas", "task": task, "texts": ["a", "b"] });
+    let (status, why) = page.ask("POST", "/do", &tries)?;
+    if status != 409 || !why.contains("larger VM") {
+        return Err(format!("two ideas had room: {status} {why}"));
+    }
+    alone()?;
+
+    // Room for a copy, or for another task.
+    let rest = fill(ok, 300)?;
+    say(&page, changes)?;
+    while page.event()?["task"]["stop"] != true {}
+    let other = page.does(&json!({ "do": "new", "text": "js: 6 * 7" }))?["task"].clone();
+    let said = page.said(1);
+    hostnet::go_on();
+    let got = printed(&said?);
+    if !got.contains("printed 42.") || !page.no_stop.contains("another task") {
+        return Err(format!("not in a copy's place: {got}, {}", page.no_stop));
+    }
+    page.said(1)?;
+    page.deletes(&other)?;
+    ok(&["kill", &rest])?;
+
+    // Room for a copy of the agent, and not for the one of its tools.
+    let rest = fill(ok, 224)?;
+    page.no_stop.clear();
+    say(&page, &format!("js: {KEPT}"))?;
+    snippets(&mut page, 1, "'7,two'")?;
+    if !page.no_stop.contains("no memory for the copy") {
+        return Err(format!("not said why it cannot stop: {}", page.no_stop));
+    }
+    page.deletes(&task)?;
+    ok(&["kill", &rest]).map(drop)
+}
+
+/// The same of ideas, in a VM with room for two: each has what snippets kept.
+pub(super) fn a_page_tries_ideas_with_bun(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "bun"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let task = page.does(&json!({ "do": "new", "text": KEEPS }))?["task"].clone();
+    snippets(&mut page, 1, "41")?;
+    let one = format!("js: n += 1; {KEPT}");
+    let tries = json!({ "do": "ideas", "task": task, "texts": [one, one] });
+    let ideas = page.does(&tries)?["tasks"].clone();
+    snippets(&mut page, 2, "'41,one'")?;
+    for task in [&ideas[0], &ideas[1], &task] {
+        page.deletes(task)?;
+    }
+    Ok(())
+}
+
 /// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
 /// a second task says why it has none and keeps its message, `rhizo chat`
 /// says the same, and once the first is deleted the message is answered.
@@ -991,18 +1110,8 @@ pub(super) fn a_page_in_a_full_vm(
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
     const AGENT: u64 = 32;
-    // Takes all but the room of so many agents, and a half: its cell.
-    let fill = |agents: u64| -> Result<String> {
-        let stats = ok(&["stats", "--json"])?;
-        let stats: Value = serde_json::from_str(stats.lines().next().unwrap_or(""))
-            .map_err(|e| format!("no JSON: {e}"))?;
-        let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
-        let most = format!("{}M", free.saturating_sub(AGENT * agents + AGENT / 2));
-        let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
-        let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
-        let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
-        Ok(rest.into())
-    };
+    // Takes all but the room of so many agents, and a half.
+    let fill = |agents: u64| fill(ok, AGENT * agents + AGENT / 2);
     let rest = fill(1)?;
 
     let words = ["--llm", llm, "--model", "fake", "--tools", "none"];

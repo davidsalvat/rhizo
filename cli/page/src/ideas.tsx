@@ -76,8 +76,10 @@ export function Ideas({ store, task }: { store: Store; task: Task }) {
     >
       <p className="mb-2 text-sm text-muted">
         Each idea is tried in a copy of this task, with what was said and its files.
-        {!task.bare && " What snippets kept, variables and files of their own, is not copied."} Then
-        you go on with one.
+        {!task.bare &&
+          !task.keeps &&
+          " What snippets kept, variables and files of their own, is not copied."}{" "}
+        Then you go on with one.
       </p>
       {texts.map((text, i) => (
         <textarea

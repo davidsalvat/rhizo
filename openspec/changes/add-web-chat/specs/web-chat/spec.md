@@ -101,6 +101,10 @@ and the page SHALL say so.
 - **WHEN** a turn ends by itself
 - **THEN** no cell that the page made for going back is left
 
+#### Scenario: Tools in a cell of their own
+- **WHEN** a turn of an agent with its tools in Bun is stopped, or ideas are tried from it
+- **THEN** its snippets find the variables and files they had before that message, and no cell of a copy that went is listed
+
 #### Scenario: No room to go back
 - **WHEN** a message is sent in a VM with no memory for a copy of the task's cell
 - **THEN** it is answered, and until then the page says that the answer cannot be stopped and why

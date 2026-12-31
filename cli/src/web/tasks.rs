@@ -129,13 +129,22 @@ struct Back {
     to: Result<u32, String>,
 }
 
+/// The tools of a task's agent, and what a copy of it has of what they kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tools {
+    None,
+    /// They begin again: they are in its Python module, which is not copied.
+    Afresh,
+    /// All of it: their cell is copied too.
+    Copied,
+}
+
 struct Task {
     id: u32,
     name: String,
     /// Its agent's cell, once there is one.
     cell: Option<u32>,
-    /// Its agent is known to have no tools.
-    bare: bool,
+    tools: Tools,
     /// It was made from a sheet: it only prints, and nobody writes to it.
     made: bool,
     /// One that is an agent, which is written to as any other.
@@ -265,8 +274,11 @@ impl Task {
             "busy_ms": busy.map(|b| b.as_millis() as u64),
             "answer": self.answer,
             "cut": self.cut,
-            "bare": self.bare,
+            "bare": self.tools == Tools::None,
         });
+        if self.tools == Tools::Copied {
+            summary["keeps"] = json!(true);
+        }
         if self.family != self.id {
             summary["family"] = json!(self.family);
         }
@@ -468,7 +480,7 @@ impl Tasks {
             return (Vec::new(), None);
         };
         let (model, path) = (from.model.clone(), from.path.clone());
-        let (bare, made, talks) = (from.bare, from.made, from.talks);
+        let (tools, made, talks) = (from.tools, from.made, from.talks);
         let (family, cut, size) = (from.family, from.cut, from.size);
         let (said, thoughts) = (from.said.clone(), from.thoughts.clone());
         let mut ideas = Vec::new();
@@ -477,7 +489,7 @@ impl Tasks {
             let idea = self.put(&named(text), Some(cell), now);
             let task = self.at(idea);
             (task.model, task.path) = (model.clone(), path.clone());
-            (task.bare, task.made, task.talks) = (bare, made, talks);
+            (task.tools, task.made, task.talks) = (tools, made, talks);
             (task.family, task.cut, task.size) = (family, cut, size);
             (task.said, task.thoughts) = (said.clone(), thoughts.clone());
             (task.of, task.starting, task.busy) = (Some(id), true, Some(now));
@@ -793,7 +805,7 @@ impl Tasks {
             id,
             name: shown_lines(name.as_bytes()),
             cell,
-            bare: false,
+            tools: Tools::Afresh,
             made: false,
             talks: false,
             designer: None,
@@ -826,15 +838,15 @@ impl Tasks {
     }
 
     /// The agent of task `id` runs in `cell`, with `path` at the model gate,
-    /// and has no tools if `bare`; whether there is still such a task.
-    pub fn started(&mut self, id: u32, cell: u32, path: &str, bare: bool, now: Instant) -> bool {
+    /// and has `tools`; whether there is still such a task.
+    pub fn started(&mut self, id: u32, cell: u32, path: &str, tools: Tools, now: Instant) -> bool {
         let Some(task) = self.find(id) else {
             return false;
         };
         task.cell = Some(cell);
         task.path = Some(path.into());
-        task.bare = bare;
-        if bare {
+        task.tools = tools;
+        if tools != Tools::Afresh {
             self.tell(id, now);
         }
         true
@@ -1426,7 +1438,7 @@ mod tests {
         let now = Instant::now();
         let mut tasks = Tasks::default();
         let id = tasks.design("a cell", None, now).unwrap();
-        tasks.started(id, 7, "p", true, now);
+        tasks.started(id, 7, "p", Tools::None, now);
         tasks.hear(id, output(7, READY), now).unwrap();
         let propose = |tasks: &mut Tasks| {
             tasks.hear(id, output(7, "\x1epropose {\"a\": 1}\n"), now);
@@ -1491,7 +1503,7 @@ mod tests {
         let mut tasks = Tasks::default();
         let design = |tasks: &mut Tasks, now| {
             let id = tasks.design("a cell", Some("team"), now).unwrap();
-            tasks.started(id, 100 + id, "p", true, now);
+            tasks.started(id, 100 + id, "p", Tools::None, now);
             tasks.hear(id, output(100 + id, READY), now).unwrap();
             id
         };
@@ -1549,7 +1561,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
         assert_eq!(tasks.say(id, "second", now).unwrap().1, Then::Wait);
-        tasks.started(id, 7, "p", false, now);
+        tasks.started(id, 7, "p", Tools::Afresh, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
@@ -1845,7 +1857,7 @@ mod tests {
     #[test]
     fn copies_share_a_model() {
         let (mut tasks, id, [red, blue], now) = tried();
-        assert!(tasks.started(id, 7, "/p", false, now));
+        assert!(tasks.started(id, 7, "/p", Tools::Afresh, now));
         let why = tasks.path(id).unwrap_err();
         assert!(why.contains("“Red”, a copy, is answering"), "{why}");
         for (idea, cell) in [(red, 8), (blue, 9)] {
@@ -1921,7 +1933,7 @@ mod tests {
         tasks.ended(id, "no room", now);
         assert!(tasks.start(id, now));
         assert!(!tasks.start(id, now), "one is being started");
-        assert!(tasks.started(id, 7, "p", false, now));
+        assert!(tasks.started(id, 7, "p", Tools::Afresh, now));
         for (text, line) in [("first", READY), ("second", TURN), ("third", TURN)] {
             let give = tasks.hear(id, output(7, line), now).unwrap();
             assert_eq!((give.cell, &*give.text), (7, text));
@@ -1950,7 +1962,7 @@ mod tests {
         assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
         assert_eq!(tasks.delete(id + 1), None);
         assert!(
-            !tasks.started(id + 1, 8, "p", false, now),
+            !tasks.started(id + 1, 8, "p", Tools::Afresh, now),
             "its cell is to end"
         );
         assert_eq!(tasks.delete(id), None);
@@ -1962,7 +1974,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first", now).unwrap();
         assert_eq!(tasks.cell(id), None);
-        assert!(tasks.started(id, 7, "p", false, now));
+        assert!(tasks.started(id, 7, "p", Tools::Afresh, now));
         assert_eq!(tasks.delete(id), Some(7));
     }
 
@@ -2195,7 +2207,7 @@ mod tests {
         let id = tasks.new_task("hello", now).unwrap();
         let (whole, seen) = tasks.whole(now);
         assert!(whole.contains("\"bare\":false"));
-        tasks.started(id, 7, "p", true, now);
+        tasks.started(id, 7, "p", Tools::None, now);
         assert!(tasks.changes(seen).unwrap().contains("\"bare\":true"));
     }
 
@@ -2272,7 +2284,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", Tools::Afresh, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -2331,7 +2343,7 @@ mod tests {
         ];
         for (name, cell) in names.iter().zip(1..) {
             let id = tasks.new_task(name, now).unwrap();
-            tasks.started(id, cell, "p", false, now);
+            tasks.started(id, cell, "p", Tools::Afresh, now);
             tasks.hear(id, output(cell, READY), now);
             if id != 1 {
                 tasks.hear(id, output(cell, &format!("Done: {name}.\n{TURN}")), now);

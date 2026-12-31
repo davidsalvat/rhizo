@@ -359,6 +359,23 @@ test("an answer is stopped, and its message is in the box again", async () => {
   expect(await stop.count()).toBe(0);
 });
 
+test("what snippets kept is said to be gone only where it is", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const task = { state: "idle", busy_ms: null, answer: 0, cut: false, bare: false } as const;
+  for (const [id, keeps] of [[90, true] as const, [91, undefined] as const]) {
+    const name = `Task ${id}`;
+    pretend.tell({ task: { ...task, id, name, keeps } });
+    pretend.tell({ said: { task: id, n: 5000 + id, kind: "stopped", text: "" } });
+    await row(page, name).click();
+    const stopped = log(page).getByText("Stopped. The conversation and its files are");
+    await stopped.waitFor();
+    await page.getByRole("button", { name: "Try several ideas" }).click();
+    await page.getByText("Each idea is tried in a copy").waitFor();
+    expect(await page.getByText("What snippets kept").count()).toBe(keeps ? 0 : 2);
+  }
+});
+
 test("several ideas are tried, one is used and another comes back", async () => {
   await using site = await open("conversation");
   const { page, pretend } = site;
