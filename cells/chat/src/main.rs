@@ -1,11 +1,11 @@
-//! `chat URL MODEL [no-tools|bun|design THERE|check THERE|write THERE]`: the agent on its standard input
+//! `chat URL MODEL [no-tools|bun|python|design THERE|check THERE|write THERE]`: the agent on its standard input
 //! and output.
 //! It ends at the end of its input.
 
 #![forbid(unsafe_code)]
 
 use rhizo_chat::agent::Role;
-use rhizo_chat::tools::{BUN, TOOLS};
+use rhizo_chat::tools::{BUN, PYTHON, TOOLS};
 use rhizo_chat::{agent, far::Far, model::Model, skills::Skills};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -18,11 +18,12 @@ fn main() -> ExitCode {
         [url, name] => (url, name, TOOLS, None),
         [url, name, none] if none == "no-tools" => (url, name, &[][..], None),
         [url, name, bun] if bun == "bun" => (url, name, BUN, Some(Far::default())),
+        [url, name, py] if py == "python" => (url, name, PYTHON, Some(Far::default())),
         [url, name, role, _] if Role::of(role.as_bytes()).is_some() => (url, name, &[][..], None),
         _ => {
             let _ = writeln!(
                 io::stderr(),
-                "usage: chat URL MODEL [no-tools|bun|design THERE|check THERE|write THERE]"
+                "usage: chat URL MODEL [no-tools|bun|python|design THERE|check THERE|write THERE]"
             );
             return ExitCode::from(2);
         }

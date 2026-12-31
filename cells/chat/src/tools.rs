@@ -34,22 +34,36 @@ pub const BUN: &[Tool] = &[
         params: &["code"],
         told: r#"{"type": "function", "function": {"name": "run_js", "description": "Run a short JavaScript or TypeScript snippet in Bun and return what it prints and the value of its last expression (4000 characters at most, 10 seconds at most). Variables and files stay for the next one. `await` and `import` work. There is no network.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "The code."}}, "required": ["code"]}}}"#,
     },
-    Tool {
-        name: "read_file",
-        params: &["path"],
-        told: r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file (16000 bytes at most).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
-    },
-    Tool {
-        name: "write_file",
-        params: &["path", "content", APPEND],
-        told: r#"{"type": "function", "function": {"name": "write_file", "description": "Create or replace a text file, or add to its end.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}, "content": {"type": "string", "description": "Its text."}, "append": {"type": "boolean", "description": "Add to the end of the file instead of replacing it."}}, "required": ["path", "content"]}}}"#,
-    },
-    Tool {
-        name: "list_dir",
-        params: &["path"],
-        told: r#"{"type": "function", "function": {"name": "list_dir", "description": "List a directory (`/` for the root).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
-    },
+    READ_FILE,
+    WRITE_FILE,
+    LIST_DIR,
 ];
+/// Those of `--tools python`, the same.
+pub const PYTHON: &[Tool] = &[
+    Tool {
+        name: "run_python",
+        params: &["code"],
+        told: r#"{"type": "function", "function": {"name": "run_python", "description": "Run a short Python 3 snippet and return what it prints and the value of its last expression (4000 characters at most, 10 seconds at most). Variables and files stay for the next one. Only the standard library is there: no other programs, no pip and no network.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "The code."}}, "required": ["code"]}}}"#,
+    },
+    READ_FILE,
+    WRITE_FILE,
+    LIST_DIR,
+];
+const READ_FILE: Tool = Tool {
+    name: "read_file",
+    params: &["path"],
+    told: r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file (16000 bytes at most).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
+};
+const WRITE_FILE: Tool = Tool {
+    name: "write_file",
+    params: &["path", "content", APPEND],
+    told: r#"{"type": "function", "function": {"name": "write_file", "description": "Create or replace a text file, or add to its end.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}, "content": {"type": "string", "description": "Its text."}, "append": {"type": "boolean", "description": "Add to the end of the file instead of replacing it."}}, "required": ["path", "content"]}}}"#,
+};
+const LIST_DIR: Tool = Tool {
+    name: "list_dir",
+    params: &["path"],
+    told: r#"{"type": "function", "function": {"name": "list_dir", "description": "List a directory (`/` for the root).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Its path."}}, "required": ["path"]}}}"#,
+};
 /// The one parameter that may be left out, and is no text.
 const APPEND: &str = "append";
 
@@ -254,7 +268,11 @@ fn add(module: &str, label: &str) -> Result<(), i32> {
 /// a terminal would obey.
 fn run_far(far: &mut Far, tool: &Tool, args: Vec<Vec<u8>>) -> Outcome {
     // Room for what the server says of what it cut.
-    let most = if tool.name == "run_js" { 4_100 } else { 16_100 };
+    let most = if tool.name.starts_with("run_") {
+        4_100
+    } else {
+        16_100
+    };
     let args = tool
         .params
         .iter()

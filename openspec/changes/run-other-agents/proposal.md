@@ -12,11 +12,11 @@ that is what Rhizo is for.
 
 - **A task can run another agent**: Claude Code or GitHub Copilot CLI,
   unmodified, installed by the person, in a cell of its own.
-- **The person signs in to the program itself**, from a terminal. Rhizo's page
-  never shows, asks for or passes on anything of the sign-in, and no sign-in is
-  taken from another program's files.
-- **The sign-in is kept in a volume of that task**, so it is in no snapshot, no
-  template and no copy.
+- **The person signs in to the program itself, once for all its tasks**, from a
+  terminal. Rhizo's page never shows, asks for or passes on anything of the
+  sign-in, and no sign-in is taken from another program's files.
+- **The sign-in is kept in a volume that the tasks of that program share**, so it
+  is in no snapshot and no template, and a copy does not sign in again.
 - **The cell reaches the names its program needs**, on port 443, and nothing
   else, through a door on the host that sees names and no content.
 - **The page shows it as any other task**: answers as they come, thinking,
