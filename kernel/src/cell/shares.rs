@@ -213,6 +213,17 @@ fn unweighed(s: &mut Shared) {
 /// The scheduler places a cell however deep the tree lets it be.
 const _: () = assert!(DEPTH == rhizo_cap::limits::DEPTH_MAX as usize);
 
+/// Room in the table of sets for `more` cells.
+#[cold]
+#[inline(never)]
+fn sets_room(shared: &mut Global<Shared>, room: &mut Room, more: usize) {
+    shared.with(|s| {
+        if let Some(sets) = s.sched.sets_mut() {
+            sets.room(room, more);
+        }
+    });
+}
+
 impl Host {
     /// Takes the memory that `joins` will need of the scheduler, before the
     /// tree changes: room in the queues for the cells that enter, and, if
@@ -297,6 +308,22 @@ impl Host {
         self.late.is_some() || self.walks.unshared
     }
 
+    /// Whether the top of `joins` had an exclusive CPU set, and how many cells
+    /// come with it to a domain that has one.
+    #[cold]
+    #[inline(never)]
+    fn enclosed(&self, joins: &Joins) -> (bool, usize) {
+        let had = self
+            .tree
+            .get()
+            .get(joins.top)
+            .is_some_and(|n| n.cpus() != 0);
+        match joins.to {
+            To::Domain(d, n) if self.set_of(d).is_some() => (had, n),
+            _ => (had, 0),
+        }
+    }
+
     /// The exclusive CPU set of domain `domain`.
     fn set_of(&self, domain: u32) -> Option<u64> {
         let set = self.sets.iter().find(|s| s.0 == domain);
@@ -319,14 +346,13 @@ impl Host {
     fn ready_shares(&mut self, joins: Joins) -> Result<Box<Ready>, TreeError> {
         let since = now_ns();
         let tree = self.tree.get();
-        let had = tree.get(joins.top).is_some_and(|n| n.cpus() != 0);
+        // Whether it had a set, and those that come to a domain with one.
+        let (had, enclosed) = match self.sets.is_empty() {
+            true => (false, 0),
+            false => self.enclosed(&joins),
+        };
         let begins = !self.shares && !joins.plain;
         let whole = joins.set || had || begins || self.is_behind();
-        // Those that come to a domain with a set.
-        let enclosed = match joins.to {
-            To::Domain(d, n) if !whole && self.set_of(d).is_some() => n,
-            _ => 0,
-        };
         let weighs = whole || self.shares;
         let (mut caps, mut sets) = (joins.capped, 0);
         if whole {
@@ -358,16 +384,8 @@ impl Host {
         let (shared, others) = (&mut self.shared, self.others);
         let (mut fair, mut lists) = (None, Vec::new());
         take_room((joins.own, joins.within), true, |room| {
-            if enclosed > 0 {
-                let mut take = |s: &mut Shared| {
-                    if let Some(sets) = s.sched.sets_mut() {
-                        sets.room(room, enclosed);
-                    }
-                };
-                match others {
-                    true => shared.with(take),
-                    false => take(shared.get_mut()),
-                }
+            if enclosed > 0 && !whole {
+                sets_room(shared, room, enclosed);
             }
             let mut take = |f: &mut Fair| {
                 let (caps, new) = match whole {
