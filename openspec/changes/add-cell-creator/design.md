@@ -272,6 +272,18 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
   file is written over. Each agent is a cell with one tool and its model alone, which
   the kernel ends within an hour. A text in a check without its last end of line gets
   one: it is what a program prints, and small models leave it out.
+- **As built (5.2b), on the page.** The designer may say in `write` where a program goes
+  that is still to be written. Its sheet is looked at first, without it: one for a group
+  has to be within the rules, and any has at most 512 MiB and 2 CPUs, as the program is
+  tried before its owner says yes to anything. The two agents do as in 5.2a, and the
+  conversation has how it goes, the checks and the program. The sheet comes then with
+  the program as a file; if none passed, without it and with why.
+- The program is kept in the VM's state folder under its digest, and only once its
+  checks passed. A file there with that digest is not one of the owner's: a group
+  within whose rules the rest is gets its cell without asking. Any other path or bytes
+  is a file of the owner's as before. An agent cannot name a file at all.
+- In a group the program is tried in children of the group's cell, so its totals hold
+  for them too, and the summary counts the checks that passed and that failed.
 - The program's own file is read by a test, not made up: the checks name it in `uses`.
   An agent cannot say it: `rhizo` writes that line.
 - Files go one way: builder, test cell, new cell. Nothing from a cell that has seen
@@ -307,9 +319,19 @@ after the same time as one suspended here.
 
 ## D11. Keeping one that works
 
-Keeps the sheet and the builder's files, as a skill of the owner with a version.
+Keeps what the form had and the programs that agents wrote for it, by a name.
 **Not the cell's memory**: a snapshot has the data, the conversation and what the
 gate gave it. A new cell from it starts clean.
+
+- **As built (6.1).** "Keep it", beside "Make it", keeps the sheet whose card one sees,
+  in `kept/` of the VM's state folder, which outlives the VM. A program that agents
+  wrote is copied there under its digest and stays none of the owner's files; of
+  those, only where they are is kept, and they are read and shown again each time.
+- One is used by filling the form in with it, so its card is seen, or its group's
+  rules are asked, as for any other. Two have not the same name: to change one is to
+  keep it under another name, or to forget the first.
+- As a skill for an agent, which this design wanted first, it waits until an agent
+  made from a sheet has tools that run a program: today none could use it.
 
 ## D12. Risks
 

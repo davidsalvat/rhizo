@@ -16,7 +16,7 @@ const HERE =
 /** A task. The list is one `stop` of the Tab key, and arrows move in it. */
 function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean }) {
   const news = store.news(task);
-  const is = news ? "news" : task.state === "working" ? "working" : "";
+  const is = news ? "news" : task.state === "working" || task.writing ? "working" : "";
   const said = { news: ", new answer", working: ", working", "": "" }[is];
   const current = store.current === task.id && store.view === "task";
   return (

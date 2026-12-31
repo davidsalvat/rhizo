@@ -6,6 +6,7 @@
 mod confirm;
 mod door;
 pub(crate) mod http;
+mod kept;
 mod maker;
 mod models;
 mod tasks;
@@ -362,6 +363,8 @@ struct Work {
     agent: Option<(Models, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
+    /// Held while cells that are over end: who needs their room waits for it.
+    sweeping: Mutex<()>,
     confirm: confirm::Confirm,
     /// Whether the VM has Python, once a designer was told.
     python: OnceLock<bool>,
@@ -419,6 +422,8 @@ impl Work {
                     (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
+                    (Some("keep"), _) => kept::keep(&self.dir, command),
+                    (Some("forget"), _) => kept::forget(&self.dir, command),
                     (Some("groups"), _) => maker::groups(&self.dir),
                     (Some("rules"), _) => maker::rules_card(&self.dir, command),
                     (Some("start-group"), _) => maker::start_group(&self.dir, command),
@@ -666,6 +671,7 @@ impl Work {
 
     /// Ends the cells that are of no task any more.
     fn sweep(&self) {
+        let _held = lock(&self.sweeping);
         let over = std::mem::take(&mut lock(&self.board.tasks).over);
         for cell in over {
             match self.kill(cell) {
@@ -773,6 +779,10 @@ impl Work {
         begin: impl FnOnce(&Self, &mut Client) -> Result<(), String> + Send + 'static,
     ) {
         let work = Arc::clone(self);
+        let cpus = match &work.agent {
+            Some((_, args::Agent::Bun { size, .. })) => size.cpus,
+            _ => tools::SIZE.cpus,
+        };
         let hear = move || {
             let mut client = Client::connect(&work.dir)?;
             begin(&work, &mut client)?;
@@ -784,6 +794,11 @@ impl Work {
                 };
                 let mut give = (work.board).with(|t| t.hear(id, message, Instant::now()));
                 work.look(id);
+                if let Some((cell, channel)) = work.board.with(|t| t.take_lost(id))
+                    && let Err(why) = tools::replace(&mut client, cell, cpus, channel)
+                {
+                    work.board.with(|t| t.note(id, &why, Instant::now()));
+                }
                 work.sweep();
                 if let Some(ended) = ended {
                     let now = work.board.with(|t| t.cell(id));
@@ -834,6 +849,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
+        sweeping: Mutex::default(),
         confirm: confirm::Confirm::default(),
         python: OnceLock::new(),
     };
