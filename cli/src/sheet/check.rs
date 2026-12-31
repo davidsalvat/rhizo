@@ -270,7 +270,10 @@ pub fn test(dir: &Dir, sheet: &Path, checks: &Path) -> Result<(), String> {
     });
     audit::append_host(&audit::dir(&dir.0), &record)?;
     match failed {
-        0 => Ok(println!("{of} of {of} checks passed")),
+        0 => {
+            println!("{of} of {of} checks passed");
+            Ok(())
+        }
         _ => Err(format!("{failed} of {of} checks failed")),
     }
 }
