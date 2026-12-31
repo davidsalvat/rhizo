@@ -331,6 +331,7 @@ export function Change({ store, task, model }: { store: Store; task: Task; model
   if (task.state === "ended") return null;
   const lines = store.open(task.id).talk.lines();
   // Some three characters a token: an estimate.
+  const copies = store.copies(task).map((t) => `“${t.name}”`);
   const said = lines.reduce((all, line) => all + line.text.length, 0) / 3;
   return (
     <div className="mt-1.5 max-w-3xl">
@@ -346,6 +347,7 @@ export function Change({ store, task, model }: { store: Store; task: Task; model
       >
         Another model goes on from the next question, with the same files and tools. It reads the
         whole conversation again, so its first answer is slower.
+        {copies.length > 0 && ` It is changed for the copies too: ${copies.join(", ")}.`}
       </Picker>
       {failed && (
         <p className="mt-1 text-sm text-danger" role="alert">

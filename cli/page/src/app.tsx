@@ -2,6 +2,7 @@ import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore 
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Groups } from "./groups.tsx";
+import { Family } from "./ideas.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker, reason } from "./maker.tsx";
 import { Change, Little } from "./models.tsx";
@@ -21,7 +22,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
   return (
     <li>
       <button
-        className={`relative flex h-9 w-full items-center gap-2 rounded px-2 text-left text-sm hover:bg-hover compact:h-7.5 ${
+        className={`relative flex h-9 w-full items-center gap-2 rounded pr-2 ${task.of ? "pl-6" : "pl-2"} text-left text-sm hover:bg-hover compact:h-7.5 ${
           current ? `bg-hover font-semibold ${HERE}` : news ? "font-semibold" : "text-muted"
         }`}
         aria-current={current}
@@ -37,6 +38,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         <Mark is={is} />
         <span className="truncate">{task.name}</span>
         <span className="sr-only">
+          {task.of && ", an idea"}
           {said}
           {task.state === "ended" && ", ended"}
           {task.state === "suspended" && ", suspended"}
@@ -71,7 +73,7 @@ function Fresh({ store }: { store: Store }) {
 
 /** What a narrow page has in the place of the list. */
 function Bar({ store }: { store: Store }) {
-  const news = store.tasks.some((t) => store.news(t));
+  const news = store.rows().some((t) => store.news(t));
   return (
     <div className="flex items-center justify-between bg-panel p-2 md:hidden compact:p-1">
       <button
@@ -104,7 +106,8 @@ function Bar({ store }: { store: Store }) {
 }
 
 function Side({ store }: { store: Store }) {
-  const stop = store.tasks.find((t) => t.id === store.current) ?? store.tasks[0];
+  const rows = store.rows();
+  const stop = rows.find((t) => t.id === store.current) ?? rows[0];
   return (
     <nav
       className={`flex shrink-0 flex-col bg-panel max-md:min-h-0 max-md:flex-1 md:w-64 md:compact:w-62 ${
@@ -133,7 +136,7 @@ function Side({ store }: { store: Store }) {
         </button>
       </div>
       <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
-        {store.tasks.map((task) => (
+        {rows.map((task) => (
           <Row key={task.id} store={store} task={task} stop={task === stop} />
         ))}
       </ul>
@@ -210,6 +213,7 @@ function Head({ store, task }: { store: Store; task: Task }) {
         >
           <p className="min-w-52 flex-1">
             Delete this task? Its agent ends, and what was said in it is lost.
+            {store.tasks.some((t) => t.of === task.id) && " So are its ideas, those set aside too."}
           </p>
           <span className="flex gap-2">
             <button className="button" autoFocus onClick={() => setAsks("kept")}>
@@ -261,8 +265,9 @@ function begin(store: Store) {
 
 /** Goes `by` tasks down the list. */
 function move(store: Store, by: number) {
-  const at = store.tasks.findIndex((t) => t.id === store.current);
-  const next = store.tasks[at < 0 ? 0 : at + by];
+  const rows = store.rows();
+  const at = rows.findIndex((t) => t.id === store.current);
+  const next = rows[at < 0 ? 0 : at + by];
   if (next) store.go(next.id);
 }
 
@@ -274,7 +279,7 @@ const KEYS: [string, string, (store: Store) => void][] = [
     "a",
     "next answer",
     (store) => {
-      const news = store.tasks.find((t) => store.news(t));
+      const news = store.rows().find((t) => store.news(t));
       if (news) store.go(news.id);
     },
   ],
@@ -317,7 +322,7 @@ const SAID: Record<Link, string> = {
 export function App({ store }: { store: Store }) {
   useSyncExternalStore(store.subscribe, store.snapshot);
   useKeys(store);
-  const news = store.tasks.filter((t) => store.news(t)).length;
+  const news = store.rows().filter((t) => store.news(t)).length;
   useEffect(() => {
     document.title = news ? `(${news}) rhizo` : "rhizo";
   }, [news]);
@@ -358,6 +363,7 @@ export function App({ store }: { store: Store }) {
                       : "It proposes a cell for what you say. It makes none: you do, once you have seen what the cell gets."}
                   </p>
                 )}
+                <Family key={`family ${task.id}`} store={store} task={task} />
                 <Little store={store} task={task} />
                 {task.bare && !task.designer && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">

@@ -33,6 +33,7 @@ type Asked = {
   do: string;
   task?: number;
   text: string;
+  texts?: string[];
   model?: string;
   confirm?: string;
   sheet: Sheet;
@@ -156,6 +157,33 @@ export class Pretend {
     this.stands(task, { state: "idle", busy_ms: null, answer, stop: false, no_stop: undefined });
   }
 
+  private ofIdeas({ do: does, task: id = 0, texts = [] }: Asked): Response {
+    const task = this.tasks.get(id)!;
+    if (does === "ideas") {
+      if (this.full) return Response.json({ why: "the VM has no memory" }, { status: 409 });
+      const lines = this.said.filter((s) => s.task === id);
+      const { bare, model, family = id } = task;
+      const tasks = texts.map((text) => {
+        const idea = Math.max(...this.tasks.keys()) + 1;
+        this.said.push(...lines.map((s) => ({ ...s, task: idea })));
+        this.stands(idea, { name: text, of: id, aside: false, family, bare, model });
+        const n = this.says(idea, "waiting", text);
+        this.turns.set(idea, this.answer(idea, text, n));
+        return idea;
+      });
+      return Response.json({ tasks });
+    }
+    if (does === "use") {
+      const { of } = task;
+      const { name } = this.tasks.get(of!)!;
+      this.stands(id, { name, of: undefined, aside: undefined });
+      this.stands(of!, { name: `${name} (before the ideas)` });
+      for (const t of this.tasks.values())
+        if (t.id === of || t.of === of) this.stands(t.id, { of: id, aside: true });
+    } else this.stands(id, { of: undefined, aside: undefined });
+    return Response.json({});
+  }
+
   private stop(task: number): Response {
     if (!this.tasks.get(task)?.stop)
       return Response.json({ why: "it is not answering" }, { status: 409 });
@@ -268,6 +296,7 @@ export class Pretend {
       });
     if (/group|rules/.test(asked.do)) return this.ofGroups(asked);
     let id = asked.task ?? 0;
+    if (["ideas", "use", "bring-back"].includes(asked.do)) return this.ofIdeas(asked);
     if (asked.do === "delete") {
       this.tell({ gone: id });
       return Response.json({});
