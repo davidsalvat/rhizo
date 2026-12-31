@@ -2018,6 +2018,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the expiry",
             &format!("an `expired` line with `kill cell {doomed},`"),
         )?;
+        chat::no_room_for_bun(&state, &rhizo_run)
+            .map_err(|e| fail(&e, "`--tools bun` says that the VM is too small"))?;
         // A chat without tools needs no CPython; without CPython it is the
         // one a chat gets (change `add-chat-tools`).
         let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
@@ -2905,6 +2907,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["down"])?;
         }
         None => report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped"),
+    }
+    match crate::bun_unavailable_reason() {
+        None => {
+            up_with(&["--memory", "1536"])?;
+            let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            let said = std::cell::RefCell::default();
+            let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
+            done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+            ok(&["down"])?;
+        }
+        Some(why) => report::text(&format!("[xtask] no chat with Bun: {why}")),
     }
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");

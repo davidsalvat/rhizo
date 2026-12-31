@@ -1,17 +1,17 @@
 //! Programs from container images (change `add-images`): what an image holds
 //! is a stranger's, and only [`layers`] turns it into paths.
 
-mod ask;
+pub mod ask;
 #[cfg(test)]
 mod ask_tests;
 mod layers;
 pub mod login;
-mod name;
+pub mod name;
 pub mod pull;
 pub mod reader;
 mod registry;
 pub mod run;
-mod saved;
+pub mod saved;
 #[cfg(test)]
 pub(crate) mod saved_tests;
 mod start;
@@ -30,7 +30,7 @@ use saved::Saved;
 use std::path::Path;
 
 /// This host's architecture, as images call it and as the kernel does.
-fn host() -> (&'static str, Machine) {
+pub fn host() -> (&'static str, Machine) {
     match std::env::consts::ARCH {
         "x86_64" => ("amd64", Machine::X86_64),
         _ => ("arm64", Machine::Aarch64),

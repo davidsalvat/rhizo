@@ -11,6 +11,7 @@ mod models;
 mod tasks;
 
 use crate::chat::session::Session;
+use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
 use crate::proxy::Until;
@@ -662,6 +663,17 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     match web.chat {
         args::Chat::New { llm, model, agent } => {
             let server = crate::gate::server(&client, &llm)?;
+            if let args::Agent::Bun { size, yes } = agent {
+                // Refused here, where it is read.
+                let asked = |q: &str| {
+                    if yes {
+                        Ok(Some(true))
+                    } else {
+                        tools::unasked(q)
+                    }
+                };
+                tools::template(&mut client, size.memory, asked, screen::say)?;
+            }
             work.agent = Some((Models::new(server, llm, model), agent));
             board.with(|t| t.fresh = true);
         }
