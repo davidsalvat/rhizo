@@ -40,7 +40,9 @@ export function fewFormulas(text: string): boolean {
 
 /** What is in an item or a quote is read when it is shown. */
 type Part =
-  | { kind: "text" | "code" | "quote"; text: string }
+  | { kind: "text" | "quote"; text: string }
+  /** `of` is what it says it is of, and it is `open` while no line ends it. */
+  | { kind: "code"; text: string; of: string; open: boolean }
   | { kind: "heading"; level: number; text: string }
   | { kind: "rule" }
   | { kind: "math"; tex: string }
@@ -140,7 +142,8 @@ export function blocks(text: string): Block[] {
       const end = fence[1]!;
       const code = take((l) => !(l.trim().startsWith(end) && !l.trim().replaceAll(end[0]!, "")));
       at++;
-      return { kind: "code", text: code.join("\n") };
+      const open = at > lines.length;
+      return { kind: "code", text: code.join("\n"), of: fence[2]!.trim(), open };
     }
     const math = formula();
     if (math) {

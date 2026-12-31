@@ -8,13 +8,20 @@
 ## 2. The page
 
 - [ ] 2.1 The level in `say` and `new`, checked by the server, for guests too, and remembered (D2). Verify: host tests with each value and a wrong one; a browser test that two people have their own.
-- [ ] 2.2 The fold and its two actions (D1, D3, D5). Verify: browser tests that nothing folds while it is written, that agent's lines, cards and corrections are outside, that search finds folded text, and that an answer without the form is whole; with the keyboard and a screen reader's names; pictures in light, dark and on a phone.
+- [ ] 2.2 The fold and its two actions (D1, D3, D5). Verify: browser tests that nothing that was shown is folded by itself, that a short rest opens, that agent's lines, cards and corrections are outside, that search finds folded text, and that an answer without the form is whole; with the keyboard and a screen reader's names; pictures in light, dark and on a phone.
 - [ ] 2.3 The correction over the answer, on the answer before it, and in the list (D4). Verify: browser tests, one with hostile text; pictures in light, dark, and without colour.
 - [ ] 2.4 The first paragraph in the list (D6). Verify: a browser test with a task that ends while another is open.
 
 ## 3. The terminal
 
 - [ ] 3.1 `/level quick|normal|detailed` in `rhizo chat`, for what is typed after it, and the correction as a line of its own. Verify: the `control` step.
+
+## 3b. What comes next
+
+- [x] 3b.1 The agent: lines `[explain]` and `[reply]` at the end of an answer taken, bounded, printed as their own kinds and left out of the conversation (D8, D9). Verify: the agent's tests: in any pieces, in the middle of an answer where they stay text, too many, too long, with control characters, and that the next request has none of them.
+- [ ] 3b.2 The suggestion in the box (D9). Verify: browser tests of Tab, Enter, Escape and Shift+Tab with an empty and a full box, of a task with a card that waits, with hostile text, and on a phone.
+- [ ] 3b.3 The options, and the explanation in a copy (D8). Verify: browser tests of the row and the block; the `control` step: an explanation comes while the task goes on, its copy ends, and without room the page says so.
+- [ ] 3b.4 Pinning (D8). Verify: host tests of what goes with the next message, pinned, unpinned and cut; that nothing goes otherwise.
 
 ## 4. Whether it helps
 

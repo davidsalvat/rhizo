@@ -165,11 +165,29 @@ pub enum Event {
     },
     /// Its agent proposes the cell of `sheet`, and waits for a line that says
     /// what of it is wrong. Any cell can print this: it grants nothing.
-    Proposed { cell: u32, sheet: String },
+    Proposed {
+        cell: u32,
+        sheet: String,
+    },
+    /// What of its last answer it can explain, one thing each, and what the
+    /// user may reply: one line without control characters.
+    Explain {
+        cell: u32,
+        text: String,
+    },
+    Reply {
+        cell: u32,
+        text: String,
+    },
     /// Its agent reads its input from now on.
-    Ready { cell: u32 },
+    Ready {
+        cell: u32,
+    },
     /// Its tools' cell, behind the channel of this number, is of no use.
-    Lost { cell: u32, channel: u64 },
+    Lost {
+        cell: u32,
+        channel: u64,
+    },
     /// The answer to the message given to it is whole, `total` after it.
     Turn {
         cell: u32,
@@ -177,7 +195,10 @@ pub enum Event {
         times: ChatTurn,
     },
     /// Its cell ended.
-    Ended { cell: u32, state: State },
+    Ended {
+        cell: u32,
+        state: State,
+    },
 }
 
 /// What a line the agent prints is.
@@ -235,6 +256,9 @@ const CORRECTION: &str = "\x1ecorrection ";
 const CORRECTS: &str = "Correction: ";
 /// How a line with a proposal does.
 const PROPOSE: &str = "\x1epropose ";
+/// How one with a thing to explain does, and with what the user may reply.
+const EXPLAIN: &str = "\x1eexplain ";
+const REPLY: &str = "\x1ereply ";
 
 impl Kind {
     /// What the line that starts with `text` is, if that says it already. One
@@ -365,6 +389,12 @@ impl Heard {
                     } else if let Some(sheet) = text.strip_prefix(PROPOSE) {
                         let sheet = sheet.into();
                         Event::Proposed { cell, sheet }
+                    } else if let Some(text) = text.strip_prefix(EXPLAIN) {
+                        let text = text.into();
+                        Event::Explain { cell, text }
+                    } else if let Some(text) = text.strip_prefix(REPLY) {
+                        let text = text.into();
+                        Event::Reply { cell, text }
                     } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
@@ -485,13 +515,14 @@ impl<'a> Session<'a> {
 
     /// Starts an agent in a cell of its own: the new branch, which is
     /// [`Event::Ready`] later, the agent it is and its way to the model. It has
-    /// `steps` requests for a message, or its own number of them. `say` gets
-    /// what is done meanwhile.
+    /// `steps` requests for a message, or its own number of them. Its
+    /// answers are for a `page` or a terminal. `say` gets what is done
+    /// meanwhile.
     pub fn start(
         &mut self,
         llm: &str,
         model: &str,
-        (agent, steps): (Agent, Option<u32>),
+        (agent, steps, page): (Agent, Option<u32>, bool),
         say: fn(&str),
     ) -> Result<(u32, Agent, Way), Unstarted> {
         let agent = match agent {
@@ -525,7 +556,8 @@ impl<'a> Session<'a> {
             let steps = steps.iter().flat_map(|n| ["--steps", n]);
             words(
                 &[
-                    &["chat"],
+                    &["chat"][..],
+                    if page { &["--page"] } else { &[] },
                     &steps.collect::<Vec<_>>()[..],
                     &[url, model],
                     tools,
@@ -956,6 +988,22 @@ mod tests {
             (Kind::Said, "It is 5.".into(), true),
         ];
         assert_eq!(together(heard.events), expected);
+
+        // What may come next is told by itself, and ends no line of an answer.
+        let mut heard = Heard::default();
+        let lines = "\x1eexplain How\n\x1ereply Now 6\n\x1eother\n";
+        heard.hear(output(1, lines), Instant::now()).unwrap();
+        let expected = [
+            Event::Explain {
+                cell: 1,
+                text: "How".into(),
+            },
+            Event::Reply {
+                cell: 1,
+                text: "Now 6".into(),
+            },
+        ];
+        assert_eq!(Vec::from(heard.events), expected);
 
         let line = |level: &str| Level::called(level).unwrap().line("\x1equick a");
         assert_eq!(line("quick"), "\x1equick quick a\n");
