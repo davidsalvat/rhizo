@@ -62,7 +62,7 @@ jobs:
           images=false
           if grep -qE '\.svg$|^docs/img/' changed.txt; then images=true; fi
           page=false
-          if [ "$EVENT" != pull_request ] || grep -qE '^cli/(page|src/web)|^cells/(bun|python)/(test_)?tools|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
+          if [ "$EVENT" != pull_request ] || grep -qE '^cli/(page|src/web)|^cells/(bun|python)/(test_)?tools|^xtask/(src/)?questions|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
           echo "$(wc -l < changed.txt) changed paths: class $class; changes: ${changes:-none}; images: $images; page: $page"
           {
             echo "class=$class"
@@ -140,6 +140,13 @@ jobs:
             exit 1
           }
       - uses: ./.github/actions/setup
+      - name: Both solutions of the tasks a chat is measured with
+        env:
+          RHIZO_QUESTIONS: "1"
+        run: |
+          set -o pipefail
+          cargo test -p xtask both_solutions_of_every_task_agree 2>&1 | tee test.log
+          grep -q "both_solutions_of_every_task_agree ... ok" test.log
       - name: The built page, from the real server, with a hostile cell
         env:
           RHIZO_BROWSER: "1"

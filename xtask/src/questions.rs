@@ -3,3 +3,4 @@
 //! gives it. Not run in CI: it needs a model.
 
 pub mod relay;
+pub mod tasks;
