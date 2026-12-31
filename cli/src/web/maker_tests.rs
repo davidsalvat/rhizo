@@ -85,6 +85,7 @@ fn only_the_card_that_was_seen_is_made() {
         board: Arc::new(Board::default()),
         agent: None,
         starting: Mutex::default(),
+        confirm: Default::default(),
         python: std::sync::OnceLock::new(),
     });
     let sheet = json!({"program": "python", "files": [{"from": file, "at": "/data"}]});

@@ -289,10 +289,7 @@ fn between(said: &str, before: &str, after: &str) -> Result<String> {
 
 /// `rhizo chat --tools bun` in a VM without room for it: refused before
 /// anything is fetched, with the line that starts one large enough.
-pub(super) fn no_room_for_bun(
-    state: &Path,
-    rhizo: &dyn Fn(&[&str]) -> Result<(bool, String)>,
-) -> Result {
+pub(super) fn no_room_for_bun(state: &Path, rhizo: super::sheets::Run) -> Result {
     let bun = ["chat", "--llm", "http://127.0.0.1:9", "--model", "fake"];
     let (began, said) = rhizo(&[&bun[..], &["--tools", "bun", "--yes"]].concat())?;
     let fetched = state.join("images/pins.json").exists();

@@ -93,9 +93,14 @@ impl Site {
     /// [`session`](Self::session) with no request, for a server whose limit
     /// one could miss on a busy machine.
     fn session_at_the_door(&self) -> String {
+        self.session_from(true)
+    }
+
+    /// One that began on this computer if `here`.
+    fn session_from(&self, here: bool) -> String {
         let door = &self.server.door;
         let host = &self.server.hosts[0];
-        let keys = door.enter(host, &door.link().unwrap(), Instant::now());
+        let keys = door.enter(host, &door.link().unwrap(), here, Instant::now());
         let keys = keys.unwrap().unwrap();
         format!(
             "Cookie: {}={}\r\nX-Rhizo-Token: {}\r\n",
@@ -137,7 +142,13 @@ fn a_request_needs_both_secrets_of_one_session() {
     let site = site();
     let (cookie, token) = site.session();
     let (cookie2, token2) = site.session();
-    for line in ["GET /events", "GET /task?id=1", "GET /files", "POST /do"] {
+    for line in [
+        "GET /events",
+        "GET /task?id=1",
+        "GET /files",
+        "POST /do",
+        "POST /administer",
+    ] {
         for headers in [
             String::new(),
             cookie.clone(),
@@ -246,6 +257,41 @@ fn a_session_is_by_the_name_it_began_with() {
             site.asked.try_recv().unwrap();
         }
     }
+}
+
+/// Spec `web-models`, "From the network": a session that did not begin on
+/// this computer administers nothing, and what it sends is not read. It does
+/// the rest.
+#[test]
+fn only_this_computer_administers() {
+    let site = site();
+    let (network, here) = (site.session_from(false), site.session_from(true));
+    let (line, command) = ("POST /administer", r#"{"do":"models"}"#);
+    assert_eq!(status(&site.ask(line, &network, command)), 403);
+    // Its body never comes, and is not waited for.
+    let request = site.request(line, &network, "");
+    for length in ["1000", "99999999999999999999999", "x"] {
+        let request = request.replace("Content-Length: 0", &format!("Content-Length: {length}"));
+        assert_eq!(status(&site.raw(request.as_bytes())), 403, "{length}");
+    }
+    assert!(site.asked.try_recv().is_err(), "something got inside");
+    assert_eq!(status(&site.ask("POST /do", &network, "{}")), 200);
+    assert_eq!(site.asked.recv().unwrap(), Asked::Do(json!({})));
+
+    assert_eq!(status(&site.ask(line, &here, command)), 200);
+    let models = json!({ "do": "models" });
+    let session = || match site.asked.recv().unwrap() {
+        Asked::Administer(command, session) if command == models => session,
+        other => panic!("{other:?}"),
+    };
+    let first = session();
+    // Each has its own.
+    let other = site.session_from(true);
+    for (keys, same) in [(&here, true), (&other, false)] {
+        assert_eq!(status(&site.ask(line, keys, command)), 200);
+        assert_eq!(session() == first, same);
+    }
+    assert_eq!(status(&site.ask("GET /administer", &here, "")), 405);
 }
 
 /// The link is by name only where Windows needs it so.
@@ -473,7 +519,14 @@ fn a_slow_reader_is_cut_off() {
 fn sessions_are_bounded() {
     let door = Door::default();
     let now = Instant::now();
-    let enter = |after| door.enter("h", &door.link().unwrap(), now + Duration::from_secs(after));
+    let enter = |after| {
+        door.enter(
+            "h",
+            &door.link().unwrap(),
+            true,
+            now + Duration::from_secs(after),
+        )
+    };
     let visit =
         |keys: &door::Keys| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
     let keys: Vec<_> = (0..door::MAX_SESSIONS as u64)
@@ -495,7 +548,7 @@ fn an_unused_session_ends() {
     let door = Door::default();
     let now = Instant::now();
     let keys = door
-        .enter("h", &door.link().unwrap(), now)
+        .enter("h", &door.link().unwrap(), true, now)
         .unwrap()
         .unwrap();
     let visit = |now| door.visit("h", "c", &format!("c={}", keys.cookie), &keys.token, now);
@@ -777,7 +830,7 @@ fn a_hostile_cell_only_shows_text() {
             let id = query.strip_prefix("id=").unwrap().parse().unwrap();
             json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
-        Asked::Files(_) => Reply::status(404),
+        Asked::Files(_) | Asked::Administer(..) => Reply::status(404),
     };
     let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
     let link = format!("http://{at}/#{}", server.door.link().unwrap());

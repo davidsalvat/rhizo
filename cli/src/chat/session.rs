@@ -396,7 +396,7 @@ impl<'a> Session<'a> {
     }
 
     /// Starts an agent in a cell of its own: the new branch, which is
-    /// [`Event::Ready`] later, and the agent it is. `say` gets what is done
+    /// [`Event::Ready`] later, the agent it is and its way to the model. `say` gets what is done
     /// meanwhile.
     pub fn start(
         &mut self,
@@ -404,7 +404,7 @@ impl<'a> Session<'a> {
         model: &str,
         agent: Agent,
         say: fn(&str),
-    ) -> Result<(u32, Agent), Unstarted> {
+    ) -> Result<(u32, Agent, Way), Unstarted> {
         let agent = match agent {
             Agent::Static if !python_module(self.client, say)? => {
                 say("no Python in this kernel: the agent has no tools (`--tools none`)");
@@ -422,21 +422,22 @@ impl<'a> Session<'a> {
             }
             _ => None,
         };
-        let Way { endpoint, url } = crate::gate::open(self.client, llm, model)?;
-        let placement = agent::agent_placement(self.client, &endpoint)?;
+        let way = crate::gate::open(self.client, llm, model)?;
+        let url = way.url.as_str();
+        let placement = agent::agent_placement(self.client, &way.endpoint)?;
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
         let run = match agent {
             Agent::Python => Run {
                 image: b"cpython".to_vec(),
                 files_from: b"cpython-files".to_vec(),
-                argv: words(&["/usr/bin/python3", "/app/agent_chat.py", &url, model]),
+                argv: words(&["/usr/bin/python3", "/app/agent_chat.py", url, model]),
                 input: true,
                 placement,
                 ..Run::default()
             },
             Agent::Bare => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", &url, model, "no-tools"]),
+                argv: words(&["chat", url, model, "no-tools"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: BARE_LIMITS,
@@ -446,7 +447,7 @@ impl<'a> Session<'a> {
             },
             Agent::Bun { size, .. } => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", &url, model, "bun"]),
+                argv: words(&["chat", url, model, "bun"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: tools::agent_limits(size.memory, 1),
@@ -478,7 +479,7 @@ impl<'a> Session<'a> {
                 };
                 Run {
                     image: b"chat".to_vec(),
-                    argv: words(&["chat", &url, model]),
+                    argv: words(&["chat", url, model]),
                     input: true,
                     placement,
                     modules: Some(Box::new(policy)),
@@ -494,7 +495,7 @@ impl<'a> Session<'a> {
         };
         let what = format!("{what}, model `{model}` at {llm}");
         let id = self.begin(run, warm, &what, say)?;
-        Ok((id, agent))
+        Ok((id, agent, way))
     }
 
     /// As [`start`](Self::start), an agent that only proposes cells, made of
@@ -505,10 +506,11 @@ impl<'a> Session<'a> {
         model: &str,
         there: &str,
         say: fn(&str),
-    ) -> Result<u32, Unstarted> {
-        let Way { endpoint, url } = crate::gate::open(self.client, llm, model)?;
-        let placement = agent::agent_placement(self.client, &endpoint)?;
-        let argv = ["chat", &url, model, "design", there];
+    ) -> Result<(u32, Way), Unstarted> {
+        let way = crate::gate::open(self.client, llm, model)?;
+        let url = way.url.as_str();
+        let placement = agent::agent_placement(self.client, &way.endpoint)?;
+        let argv = ["chat", url, model, "design", there];
         let run = Run {
             image: b"chat".to_vec(),
             argv: argv.iter().map(|w| w.as_bytes().to_vec()).collect(),
@@ -520,7 +522,7 @@ impl<'a> Session<'a> {
             ..Run::default()
         };
         let what = format!("the designer of cells, model `{model}` at {llm}");
-        self.begin(run, None, &what, say)
+        Ok((self.begin(run, None, &what, say)?, way))
     }
 
     /// Starts `run`, which is `what`, as a new branch, its tools a copy of the

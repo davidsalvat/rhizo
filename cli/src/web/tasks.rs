@@ -130,6 +130,10 @@ struct Task {
     designer: Option<Designer>,
     /// The group its agent proposes them for, if any.
     group: Option<String>,
+    /// The model of its agent, if it began here.
+    model: Option<String>,
+    /// Its path at the model gate. It is a secret: no page gets it.
+    path: Option<String>,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
@@ -137,6 +141,8 @@ struct Task {
     /// Why its agent did not start: its messages wait until one does.
     unstarted: Option<String>,
     ended: bool,
+    /// Its cell is suspended, as nobody used it or by somebody.
+    suspended: bool,
     heard: Heard,
     /// Its agent's tools' cell, behind the channel of this number, is of no
     /// use, and nobody has looked at that yet.
@@ -209,6 +215,7 @@ impl Task {
         let state = match (self.ended, self.busy) {
             (true, _) => "ended",
             _ if self.unstarted.is_some() => "unstarted",
+            _ if self.suspended => "suspended",
             (_, Some(_)) => "working",
             _ => "idle",
         };
@@ -228,6 +235,9 @@ impl Task {
         }
         if self.made {
             summary["made"] = json!(true);
+        }
+        if let Some(model) = &self.model {
+            summary["model"] = shown(model.as_bytes()).into();
         }
         if let Some(why) = &self.unstarted {
             summary["why"] = why.as_str().into();
@@ -280,6 +290,59 @@ impl Tasks {
         self.at(id).group = group.map(String::from);
         self.tell(id, now);
         Ok(id)
+    }
+
+    /// The model of task `id`, which is `model` if it had none yet.
+    pub fn model(&mut self, id: u32, model: &str, now: Instant) -> String {
+        let Some(task) = self.find(id) else {
+            return model.into();
+        };
+        let new = task.model.is_none();
+        let has = task.model.get_or_insert(model.into()).clone();
+        if new {
+            self.tell(id, now);
+        }
+        has
+    }
+
+    /// The path and the model of task `id`, if its model can be changed now.
+    pub fn path(&mut self, id: u32) -> Result<(String, String), String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        match (&task.path, &task.model) {
+            _ if task.ended => Err("its agent has ended".into()),
+            _ if task.busy.is_some() => Err("it is answering: wait until it ends".into()),
+            (Some(path), Some(model)) => Ok((path.clone(), model.clone())),
+            _ => Err("its agent was not started from this page".into()),
+        }
+    }
+
+    /// The tasks that use `model`, or may, as their model is not known here;
+    /// an error while one of the first is answering.
+    pub fn users(&self, model: &str) -> Result<Vec<Value>, String> {
+        let mut users = Vec::new();
+        for task in self.tasks.iter().filter(|t| !t.ended && !t.made) {
+            let known = task.model.as_deref();
+            // How Ollama lists a name without a tag.
+            let is = |m: &str| m == model || model.strip_suffix(":latest") == Some(m);
+            if !known.is_none_or(is) {
+                continue;
+            }
+            if known.is_some() && task.busy.is_some() {
+                let name = &task.name;
+                return Err(format!("it is answering in “{name}”: wait until it ends"));
+            }
+            users.push(json!({ "task": task.id, "name": task.name, "known": known.is_some() }));
+        }
+        Ok(users)
+    }
+
+    /// Task `id` has `model` from now on.
+    pub fn changed(&mut self, id: u32, model: &str, now: Instant) {
+        if let Some(task) = self.find(id) {
+            task.model = Some(model.into());
+            self.add(id, "model", model, json!({}), now);
+            self.tell(id, now);
+        }
     }
 
     /// Whether the agent of task `id` only proposes cells.
@@ -474,10 +537,13 @@ impl Tasks {
             made: false,
             designer: None,
             group: None,
+            model: None,
+            path: None,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             unstarted: None,
             ended: false,
+            suspended: false,
             heard: Heard::default(),
             lost: None,
             part: Part::default(),
@@ -494,13 +560,14 @@ impl Tasks {
         Ok(id)
     }
 
-    /// The agent of task `id` runs in `cell`, and has no tools if `bare`;
-    /// whether there is still such a task.
-    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) -> bool {
+    /// The agent of task `id` runs in `cell`, with `path` at the model gate,
+    /// and has no tools if `bare`; whether there is still such a task.
+    pub fn started(&mut self, id: u32, cell: u32, path: &str, bare: bool, now: Instant) -> bool {
         let Some(task) = self.find(id) else {
             return false;
         };
         task.cell = Some(cell);
+        task.path = Some(path.into());
         task.bare = bare;
         if bare {
             self.tell(id, now);
@@ -742,6 +809,16 @@ impl Tasks {
         self.fit(id, now);
     }
 
+    /// `cell` was suspended, or runs again.
+    pub fn suspended(&mut self, cell: u32, is: bool, now: Instant) {
+        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended;
+        if let Some(task) = self.tasks.iter_mut().find(of) {
+            task.suspended = is;
+            let id = task.id;
+            self.tell(id, now);
+        }
+    }
+
     /// The agent of task `id` is no more: what waited comes back. If it never
     /// was, that goes on waiting for one; a cell that was not made is over.
     pub fn ended(&mut self, id: u32, why: &str, now: Instant) {
@@ -975,7 +1052,7 @@ mod tests {
         let now = Instant::now();
         let mut tasks = Tasks::default();
         let id = tasks.design("a cell", None, now).unwrap();
-        tasks.started(id, 7, true, now);
+        tasks.started(id, 7, "p", true, now);
         tasks.hear(id, output(7, READY), now).unwrap();
         let propose = |tasks: &mut Tasks| {
             tasks.hear(id, output(7, "\x1epropose {\"a\": 1}\n"), now);
@@ -1024,7 +1101,7 @@ mod tests {
         let mut tasks = Tasks::default();
         let design = |tasks: &mut Tasks, now| {
             let id = tasks.design("a cell", Some("team"), now).unwrap();
-            tasks.started(id, 100 + id, true, now);
+            tasks.started(id, 100 + id, "p", true, now);
             tasks.hear(id, output(100 + id, READY), now).unwrap();
             id
         };
@@ -1082,7 +1159,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
         assert_eq!(tasks.say(id, "second", now).unwrap().1, Then::Wait);
-        tasks.started(id, 7, false, now);
+        tasks.started(id, 7, "p", false, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
@@ -1224,7 +1301,7 @@ mod tests {
         tasks.ended(id, "no room", now);
         assert!(tasks.start(id, now));
         assert!(!tasks.start(id, now), "one is being started");
-        assert!(tasks.started(id, 7, false, now));
+        assert!(tasks.started(id, 7, "p", false, now));
         for (text, line) in [("first", READY), ("second", TURN), ("third", TURN)] {
             let give = tasks.hear(id, output(7, line), now).unwrap();
             assert_eq!((give.cell, &*give.text), (7, text));
@@ -1252,7 +1329,10 @@ mod tests {
         assert!(tasks.say(id, "more", now).is_err());
         assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
         assert_eq!(tasks.delete(id + 1), None);
-        assert!(!tasks.started(id + 1, 8, false, now), "its cell is to end");
+        assert!(
+            !tasks.started(id + 1, 8, "p", false, now),
+            "its cell is to end"
+        );
         assert_eq!(tasks.delete(id), None);
     }
 
@@ -1262,7 +1342,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first", now).unwrap();
         assert_eq!(tasks.cell(id), None);
-        assert!(tasks.started(id, 7, false, now));
+        assert!(tasks.started(id, 7, "p", false, now));
         assert_eq!(tasks.delete(id), Some(7));
     }
 
@@ -1495,7 +1575,7 @@ mod tests {
         let id = tasks.new_task("hello", now).unwrap();
         let (whole, seen) = tasks.whole(now);
         assert!(whole.contains("\"bare\":false"));
-        tasks.started(id, 7, true, now);
+        tasks.started(id, 7, "p", true, now);
         assert!(tasks.changes(seen).unwrap().contains("\"bare\":true"));
     }
 
@@ -1572,7 +1652,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| _ = t.started(1, 7, false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -1631,7 +1711,7 @@ mod tests {
         ];
         for (name, cell) in names.iter().zip(1..) {
             let id = tasks.new_task(name, now).unwrap();
-            tasks.started(id, cell, false, now);
+            tasks.started(id, cell, "p", false, now);
             tasks.hear(id, output(cell, READY), now);
             if id != 1 {
                 tasks.hear(id, output(cell, &format!("Done: {name}.\n{TURN}")), now);
