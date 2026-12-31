@@ -407,6 +407,10 @@ the copies, and for a new conversation when the agent is ready:
 What was there belongs to the task: the copies Stop goes back to (D2) read
 nothing, and after a Stop the task is compared with what it was before.
 
+A cell made from a sheet, or that was there before the page, is not compared:
+nothing says when it began. The files kept for all tasks take 64 MiB at most;
+past that a task is not compared, and says so.
+
 At most 1,000 files and 16 MiB: past that, or for a branch the page did not
 make, it lists the files and says that it cannot compare. A usual conversation
 has a few small files, one request each and one for each directory. The most is

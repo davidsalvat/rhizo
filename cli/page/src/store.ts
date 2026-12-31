@@ -33,6 +33,8 @@ type Open = {
   draft: string;
   /** The ideas being written, in the place of the draft. */
   ideas?: string[];
+  /** Its files are shown, in the place of what was said. */
+  files?: boolean;
 };
 
 /** What happens in a conversation. */
@@ -424,6 +426,11 @@ export class Store {
     } catch (e) {
       return why(e);
     }
+  }
+
+  setFiles(id: number, files: boolean) {
+    this.open(id).files = files;
+    this.changed();
   }
 
   setIdeas(id: number, ideas?: string[]) {

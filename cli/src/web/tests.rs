@@ -815,6 +815,19 @@ fn a_hostile_cell_only_shows_text() {
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    // Each has as many files, of as many lines: one that changed since it
+    // began, and one that is new.
+    let of = |name: &str, line: &dyn Fn(usize) -> String| {
+        let text: String = (0..lines.len()).map(|i| line(i) + "\n").collect();
+        let files = [("/changed", text.as_bytes()), (name, text.as_bytes())];
+        Mutex::new(files::tests::kernel(&files))
+    };
+    let harmless = of("/a", &|_| "a line".into());
+    // The names of files hold no slash.
+    let name = format!("/{}", lines[0].replace('/', "|"));
+    let hostile = of(&name, &|i| lines[i].clone());
+    let began = files::Held::of("/changed", b"before".to_vec());
+
     let (tell, said) = channel();
     let of = Arc::clone(&board);
     let inside = move |asked: Asked| match asked {
@@ -830,7 +843,23 @@ fn a_hostile_cell_only_shows_text() {
             let id = query.strip_prefix("id=").unwrap().parse().unwrap();
             json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
-        Asked::Files(_) | Asked::Administer(..) => Reply::status(404),
+        Asked::Files(query) => {
+            let (id, path) = match query.split_once("&at=") {
+                Some((id, at)) => (id, files::path(at)),
+                None => (&query[..], None),
+            };
+            let cell = &mut *match id {
+                "id=1" => lock(&harmless),
+                "id=2" => lock(&hostile),
+                _ => return Reply::status(404),
+            };
+            let shown = match path {
+                Some(path) => files::both(cell, 7, &path, Some(&began)),
+                None => files::list(cell, 7, Ok(&began)).unwrap(),
+            };
+            json_reply(200, shown.to_string())
+        }
+        Asked::Administer(..) => Reply::status(404),
     };
     let server = Arc::new(Server::new(at, PAGE, LIMIT, inside));
     let link = format!("http://{at}/#{}", server.door.link().unwrap());
@@ -840,6 +869,7 @@ fn a_hostile_cell_only_shows_text() {
     let seen: Vec<_> = lines.iter().chain(marked.iter().map(|m| &m.2)).collect();
     let mut browser = std::process::Command::new("bun")
         .args(["dev/hostile.ts", &link, &json!(seen).to_string()])
+        .arg(json!(lines.iter().chain([&name]).collect::<Vec<_>>()).to_string())
         .current_dir(page)
         .spawn()
         .unwrap();
