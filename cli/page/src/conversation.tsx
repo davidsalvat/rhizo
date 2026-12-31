@@ -133,7 +133,11 @@ function Proposed({ of, store }: { of: Said; store: Store }) {
       {why && <p className="text-sm wrap-anywhere text-danger">{why}</p>}
       <button
         className="button mt-2"
-        onClick={() => sheet && store.setMaker({ shown: true, sheet, group: "" })}
+        onClick={() => {
+          if (!sheet) return;
+          store.setMaker({ sheet, group: "" });
+          store.show("cell");
+        }}
       >
         {why ? "Go on in the form" : "See what it gets"}
       </button>

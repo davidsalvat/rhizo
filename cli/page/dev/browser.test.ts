@@ -627,6 +627,38 @@ test("an agent fills in the form, and its owner goes on from there", async () =>
   await log(page).getByText("This is what a pretend cell prints.").waitFor();
 });
 
+test("a group is seen before it starts, and is asked for before it stops", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "Groups" }).click();
+  const all = page.getByRole("list", { name: "Groups" });
+  const start = page.getByRole("button", { name: "Start it" });
+  const card = page.getByRole("region", { name: "Card" });
+  await all.getByText("Stopped").waitFor();
+  expect(await start.isDisabled()).toBe(true);
+  await page.getByLabel("Name", { exact: true }).fill("numbers");
+  await page.getByLabel("Memory, all together").fill("lots");
+  await card.getByText("is a size such as 256M").waitFor();
+  expect(await start.isDisabled()).toBe(true);
+  await page.getByLabel("Memory, all together").fill("1G");
+  await page.getByLabel("python").check();
+  await card.getByText("python").waitFor();
+  await start.click();
+  const mine = all.getByRole("listitem").filter({ hasText: "numbers" });
+  await mine.getByText("Runs, 0 of 4 cells").waitFor();
+  // The form is empty again.
+  expect(await page.getByLabel("Name", { exact: true }).inputValue()).toBe("");
+  await mine.getByRole("button", { name: "Stop all" }).click();
+  await mine.getByRole("button", { name: "Keep it" }).click();
+  await mine.getByText("Runs, 0 of 4 cells").waitFor();
+  await mine.getByRole("button", { name: "Stop all" }).click();
+  await mine.getByRole("button", { name: "Stop", exact: true }).click();
+  await mine.getByText("Stopped").waitFor();
+  await mine.getByRole("button", { name: "Start", exact: true }).click();
+  await mine.getByText("Runs, 0 of 4 cells").waitFor();
+  expect(await all.getByText("Stopped").count()).toBe(1);
+});
+
 test("what a sheet says of itself does not look like a figure", async () => {
   await using at = await open("conversation");
   const { page } = at;

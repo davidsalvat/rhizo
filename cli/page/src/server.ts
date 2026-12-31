@@ -53,6 +53,27 @@ export type Choices = {
   groups: string[];
 };
 
+/** What a group's cells may have without asking, as its form has it. */
+export type Rules = {
+  name: string;
+  memory: string;
+  cpus: string;
+  "cpu-time": string;
+  cells: string;
+  network: string;
+  "each-memory": string;
+  "each-cpus": string;
+  programs: string[];
+  images: string[];
+  skills: string[];
+};
+
+export type RulesCard = Pick<Card, "name" | "code" | "rows">;
+
+/** A group whose rules are kept: how many cells it has while it runs, and the
+ * most it may have. */
+export type Group = RulesCard & { cells: number | null; most: number };
+
 /** Something said in a task. Numbers go up in the order things were said. */
 export type Said = {
   task: number;
@@ -165,6 +186,26 @@ export class Server {
   /** Makes the cell whose card has `code`: the number of its task. */
   async make(sheet: Sheet, group: string, code: string): Promise<number> {
     return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
+  }
+
+  async groups(): Promise<Group[]> {
+    return (await this.do<{ groups: Group[] }>({ do: "groups" })).groups;
+  }
+
+  /** The card of `rules`: nothing is started. */
+  rules(rules: Rules): Promise<RulesCard> {
+    return this.do({ do: "rules", rules });
+  }
+
+  /** Starts the group of these rules, or of those kept by its name, whose card
+   * has `code`. */
+  async startGroup(of: { rules: Rules } | { group: string }, code: string): Promise<void> {
+    await this.do({ do: "start-group", ...of, code });
+  }
+
+  /** Ends a group and all its cells. */
+  async stopGroup(group: string): Promise<void> {
+    await this.do({ do: "stop-group", group });
   }
 
   /** Tries again to start the agent of a task. */

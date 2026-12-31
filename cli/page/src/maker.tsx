@@ -6,7 +6,7 @@ import { type Card, type Choices, Outside, Refused, type Sheet } from "./server.
 import type { Store } from "./store.ts";
 
 /** How long the form rests before its card is asked for, in milliseconds. */
-const REST = 300;
+export const REST = 300;
 
 const NONE: Choices = { images: [], skills: [], groups: [] };
 
@@ -18,10 +18,18 @@ const LIMITS = [
   ["ends", "Ends after", "24h"],
 ] as const;
 
-const FIELD =
+export const FIELD =
   "w-full rounded-md border border-line bg-bg px-2.5 py-1.5 outline-none placeholder:text-muted focus:border-edge max-md:text-base compact:px-2 compact:py-1";
 
-function Field({ name, note, children }: { name: string; note?: string; children: ReactNode }) {
+export function Field({
+  name,
+  note,
+  children,
+}: {
+  name: string;
+  note?: string;
+  children: ReactNode;
+}) {
   return (
     <label className="block">
       <span className="text-sm font-medium">{name}</span>
@@ -42,7 +50,7 @@ function Asker({ store }: { store: Store }) {
     try {
       await store.design(text);
     } catch (e) {
-      setWhy(e instanceof Refused ? e.message : "The server does not answer.");
+      setWhy(reason(e));
       setBusy(false);
     }
   };
@@ -80,6 +88,29 @@ function clean(sheet: Sheet): Sheet {
   return { ...sheet, files: sheet.files.filter((f) => f.from.trim() || f.at.trim()) };
 }
 
+/** What the server read, line by line. */
+export function Rows({ rows }: Pick<Card, "rows">) {
+  return (
+    <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+      {rows.map(([name, text], i) => (
+        <div
+          key={i}
+          className={`col-span-2 grid grid-cols-subgrid ${name === "CAREFUL" ? "font-semibold text-danger" : ""}`}
+        >
+          <dt className={name === "CAREFUL" ? "" : "text-muted"}>{name.trim()}</dt>
+          <dd className="wrap-anywhere whitespace-pre-line">{text}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** Why the server did not do something, for people. */
+export function reason(e: unknown): string {
+  if (e instanceof Outside) return "This browser is not let in any more.";
+  return e instanceof Refused ? e.message : "The server does not answer.";
+}
+
 /** The card, and what of it is outside the group's rules. */
 function Shown({ card }: { card: Card }) {
   return (
@@ -95,17 +126,7 @@ function Shown({ card }: { card: Card }) {
           ))}
         </ul>
       )}
-      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-        {card.rows.map(([name, text], i) => (
-          <div
-            key={i}
-            className={`col-span-2 grid grid-cols-subgrid ${name === "CAREFUL" ? "font-semibold text-danger" : ""}`}
-          >
-            <dt className={name === "CAREFUL" ? "" : "text-muted"}>{name.trim()}</dt>
-            <dd className="wrap-anywhere whitespace-pre-line">{text}</dd>
-          </div>
-        ))}
-      </dl>
+      <Rows rows={card.rows} />
     </>
   );
 }
@@ -124,8 +145,7 @@ export function Maker({ store }: { store: Store }) {
 
   const failed = (e: unknown) => {
     setCard(undefined);
-    if (e instanceof Outside) setWhy("This browser is not let in any more.");
-    else setWhy(e instanceof Refused ? e.message : "The server does not answer.");
+    setWhy(reason(e));
   };
 
   // The card is of what the form says now, or there is none.
