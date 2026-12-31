@@ -82,7 +82,23 @@ nothing while one types.
 
 #### Scenario: Typing on while a task begins
 - **WHEN** a first message is sent, and a second is sent and a third half written before its task has begun
-- **THEN** one task has the first two in that order, and the third is in its box, where typing goes on
+- **THEN** both sent show at once, one task has them in that order, and the third is in its box, where typing goes on
+
+#### Scenario: Another task while one begins
+- **WHEN** a first message is sent, and another task is opened before its task has begun
+- **THEN** the page stays at the one opened, and the new one gets its messages and its draft
+
+### Requirement: A page for any screen
+All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
+a contrast of at least 4.5, in light and in dark.
+
+#### Scenario: A phone
+- **WHEN** the page is 320 pixels wide and an answer comes in a task that is not shown
+- **THEN** it says so without the list being open, and the list opens over the conversation
+
+#### Scenario: Keyboard alone
+- **WHEN** somebody with no pointer opens a task, unfolds a step and sends a message
+- **THEN** each is reached by Tab, arrows and Enter, and what has the focus can be seen
 
 ### Requirement: Built files that anybody can check
 The page's built files SHALL be in the repository, and CI SHALL build them

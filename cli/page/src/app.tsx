@@ -1,11 +1,12 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { type KeyboardEvent as Press, useEffect, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Logo } from "./logo.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
-function Row({ store, task }: { store: Store; task: Task }) {
+/** A task. The list is one `stop` of the Tab key, and arrows move in it. */
+function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean }) {
   const news = store.news(task);
   const is = news ? "news" : task.state === "working" ? "working" : "";
   const said = { news: ", new answer", working: ", working", "": "" }[is];
@@ -17,9 +18,14 @@ function Row({ store, task }: { store: Store; task: Task }) {
           current ? "bg-hover" : news ? "font-semibold" : "text-muted"
         }`}
         aria-current={current}
-        onClick={() => store.go(task.id)}
-        onPointerEnter={() => store.ask(task.id)}
-        onFocus={() => store.ask(task.id)}
+        tabIndex={stop ? 0 : -1}
+        onClick={() => {
+          store.go(task.id);
+          // Where the list goes away, and nothing where it stays.
+          document.getElementById("tasks")?.focus();
+        }}
+        onPointerEnter={() => void store.ask(task.id)}
+        onFocus={() => void store.ask(task.id)}
       >
         <Mark is={is} />
         <span className="truncate">{task.name}</span>
@@ -37,20 +43,73 @@ const MODES: [Mode, string][] = [
   ["compact", "Compact"],
 ];
 
-function Side({ store }: { store: Store }) {
+function arrows(e: Press) {
+  const row = (e.target as HTMLElement).closest("li");
+  const to = { ArrowDown: row?.nextElementSibling, ArrowUp: row?.previousElementSibling }[e.key];
+  if (!to) return;
+  e.preventDefault();
+  to.querySelector("button")?.focus();
+}
+
+function Fresh({ store }: { store: Store }) {
+  if (!store.fresh) return null;
   return (
-    <nav className="flex w-64 shrink-0 flex-col bg-panel compact:w-58" aria-label="Tasks">
-      <div className="flex items-center justify-between p-2.5 pl-4 compact:p-1.5 compact:pl-3">
-        <Logo />
-        {store.fresh && (
-          <button className="button" onClick={() => begin(store)}>
-            New task
-          </button>
+    <button className="button" onClick={() => begin(store)}>
+      New task
+    </button>
+  );
+}
+
+/** What a narrow page has in the place of the list. */
+function Bar({ store }: { store: Store }) {
+  const news = store.tasks.some((t) => store.news(t));
+  return (
+    <div className="flex items-center justify-between bg-panel p-2 md:hidden compact:p-1">
+      <button
+        id="tasks"
+        className="button flex items-center gap-1.5"
+        aria-expanded={store.list}
+        onClick={() => store.setList(!store.list)}
+      >
+        <svg
+          className="size-4"
+          viewBox="0 0 16 16"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          aria-hidden="true"
+        >
+          <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+        </svg>
+        Tasks
+        {news && (
+          <>
+            <Mark is="news" />
+            <span className="sr-only">, new answer</span>
+          </>
         )}
+      </button>
+      <Fresh store={store} />
+    </div>
+  );
+}
+
+function Side({ store }: { store: Store }) {
+  const stop = store.tasks.find((t) => t.id === store.current) ?? store.tasks[0];
+  return (
+    <nav
+      className={`flex shrink-0 flex-col bg-panel max-md:min-h-0 max-md:flex-1 md:w-64 md:compact:w-58 ${
+        store.list ? "" : "max-md:hidden"
+      }`}
+      aria-label="Tasks"
+    >
+      <div className="flex items-center justify-between p-2.5 pl-4 max-md:hidden compact:p-1.5 compact:pl-3">
+        <Logo />
+        <Fresh store={store} />
       </div>
-      <ul className="flex-1 overflow-y-auto p-1.5">
+      <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
         {store.tasks.map((task) => (
-          <Row key={task.id} store={store} task={task} />
+          <Row key={task.id} store={store} task={task} stop={task === stop} />
         ))}
       </ul>
       <div className="flex items-center justify-between p-2 compact:p-1.5">
@@ -99,7 +158,14 @@ const KEYS: [string, string, (store: Store) => void][] = [
     },
   ],
   ["n", "new task", (store) => store.fresh && begin(store)],
-  ["/", "write", focusBox],
+  [
+    "/",
+    "write",
+    (store) => {
+      store.setList(false);
+      focusBox();
+    },
+  ],
 ];
 
 function useKeys(store: Store) {
@@ -149,14 +215,17 @@ export function App({ store }: { store: Store }) {
         {SAID[store.link]}
       </p>
       {!blank && (
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1 max-md:flex-col">
+          <Bar store={store} />
           <Side store={store} />
           <main
-            className={`flex min-w-0 flex-1 flex-col ${task ? "" : "justify-center compact:justify-end"}`}
+            className={`flex min-h-0 min-w-0 flex-1 flex-col ${store.list ? "max-md:hidden" : ""} ${
+              task ? "" : "justify-center compact:justify-end"
+            }`}
           >
             {task ? (
               <>
-                <h1 className="truncate px-6 py-3 text-[17px] font-semibold compact:px-3 compact:py-1.5 compact:text-[13px]">
+                <h1 className="truncate px-6 py-3 text-[17px] max-md:px-4 font-semibold compact:px-3 compact:py-1.5 compact:text-[13px]">
                   {task.name}
                 </h1>
                 <Conversation key={task.id} store={store} task={task} />
@@ -171,7 +240,7 @@ export function App({ store }: { store: Store }) {
         </div>
       )}
       {!blank && store.mode === "compact" && (
-        <p className="flex flex-wrap gap-x-4 border-t border-line bg-panel px-3 py-0.5 text-xs text-muted">
+        <p className="flex flex-wrap gap-x-4 border-t border-line bg-panel px-3 py-0.5 text-xs text-muted max-md:hidden">
           {KEYS.map(([key, does]) => (
             <span key={key}>
               <kbd className="mr-1.5 font-mono text-text">{key.toUpperCase()}</kbd>
