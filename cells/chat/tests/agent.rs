@@ -1,13 +1,17 @@
 //! Conversations against a server that sends what each test scripts.
 
+use rhizo_chat::far::Far;
 use rhizo_chat::http::BODY;
 use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
 use rhizo_chat::skills::Skills;
-use rhizo_chat::tools::{TOOLS, Tool};
+use rhizo_chat::tools::{BUN, TOOLS, Tool};
 use rhizo_chat::{agent, model::Model};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixDatagram;
+use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// One connection: what it sends after each request, then it closes.
 type Script = Vec<Vec<u8>>;
@@ -63,13 +67,14 @@ fn talk(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
 /// connection per script: what the agent printed and the requests of each
 /// connection.
 fn talk_raw(input: &str, tools: &[Tool], scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
-    talk_with(input, tools, Skills::default(), scripts)
+    talk_with(input, tools, None, Skills::default(), scripts)
 }
 
 /// As [`talk_raw`], with `skills`.
 fn talk_with(
     input: &str,
     tools: &[Tool],
+    far: Option<Far>,
     skills: Skills,
     scripts: Vec<Script>,
 ) -> (String, Vec<Vec<Vec<u8>>>) {
@@ -91,7 +96,7 @@ fn talk_with(
     });
     let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
-    agent::run(model, b"m", tools, skills, input.as_bytes(), &mut out).expect("written");
+    agent::run(model, b"m", tools, far, skills, input.as_bytes(), &mut out).expect("written");
     let out = String::from_utf8(out).expect("text");
     (out, server.join().expect("the server ends"))
 }
@@ -466,7 +471,7 @@ fn a_skill_is_read_when_it_is_needed() {
             call(r#""read_skill""#, r#""{\"name\": \"../csv\"}""#),
             say(r#""done""#),
         ];
-        let (out, seen) = talk_with("one\n", tools, Skills::of(&dir), vec![answers]);
+        let (out, seen) = talk_with("one\n", tools, None, Skills::of(&dir), vec![answers]);
         let (system, offered) = told(&seen[0][0]);
         assert_eq!(offered.len(), tools.len() + 1);
         assert_eq!(offered.last().map(String::as_str), Some("read_skill"));
@@ -487,10 +492,205 @@ fn a_skill_is_read_when_it_is_needed() {
         let more = seen[0][0].len() - without[0][0].len();
         assert!(more <= 1000, "{more} bytes");
     }
+    // The skills are the agent's, wherever the other tools run.
+    let far = Far::on(Box::new(|_| None), Duration::ZERO, Duration::ZERO);
+    let asked = call(r#""read_skill""#, r#""{\"name\": \"csv\"}""#);
+    let answers = vec![asked, say("\"x\"")];
+    let (out, seen) = talk_with("one\n", BUN, Some(far), Skills::of(&dir), vec![answers]);
+    let (system, offered) = told(&seen[0][0]);
+    assert_eq!(offered[0], "run_js");
+    assert!(system.contains("in a cell of their own"), "{system}");
+    assert!(out.contains("Compute with a program"), "{out}");
     // As many as a cell may have.
     put("again", "---\ndescription: d\n---\n");
-    let (_, seen) = talk_with("one\n", &[], Skills::of(&dir), vec![vec![say("\"x\"")]]);
+    let (_, seen) = talk_with(
+        "one\n",
+        &[],
+        None,
+        Skills::of(&dir),
+        vec![vec![say("\"x\"")]],
+    );
     let (system, _) = told(&seen[0][0]);
     assert_eq!(system.matches("\n- ").count(), 4);
     std::fs::remove_dir_all(&dir).expect("the folder goes");
+}
+
+/// The tools' cell of a test: the messages it sends for each call, and how
+/// long before each.
+type Cell = Vec<Vec<(u64, String)>>;
+
+/// An agent makes `calls` to one tools' cell after another, each on a channel
+/// of its own that the host gives before the last answer of the one before:
+/// what the agent printed, the calls the cells got and the time.
+fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Duration) {
+    let (give, given) = mpsc::channel();
+    let pairs = cells.iter().map(|_| UnixDatagram::pair().expect("a pair"));
+    let (ours, theirs): (Vec<_>, Vec<_>) = pairs.unzip();
+    let mut theirs = (1..).zip(theirs);
+    let mut next = move || theirs.next().map(|cell| give.send(cell));
+    next();
+    let host = thread::spawn(move || {
+        let (mut got, mut call) = (Vec::new(), vec![0; 64 << 10]);
+        for (cell, ours) in cells.into_iter().zip(&ours) {
+            let last = cell.len() - 1;
+            for (i, answers) in cell.into_iter().enumerate() {
+                let n = ours.recv(&mut call).expect("a call");
+                got.push(String::from_utf8_lossy(&call[..n]).into_owned());
+                if i == last {
+                    next();
+                }
+                for (after, answer) in answers {
+                    thread::sleep(Duration::from_millis(after));
+                    // The agent may have given up.
+                    let _ = ours.send(answer.as_bytes());
+                }
+            }
+        }
+        got
+    });
+    let far = Far::on(
+        Box::new(move |last| given.try_recv().ok().filter(|(k, _)| *k > last)),
+        Duration::from_millis(300),
+        Duration::from_millis(50),
+    );
+    let started = Instant::now();
+    let answers = [calls, vec![say(r#""done""#)]].concat();
+    let (out, _) = talk_with("go\n", BUN, Some(far), Skills::default(), vec![answers]);
+    let took = started.elapsed();
+    (out, host.join().expect("the cells end"), took)
+}
+
+/// The results of the calls in what the agent printed.
+fn results(out: &str) -> Vec<String> {
+    let results = out.split("  [tool] ->\n").skip(1);
+    let lines = |r: &str| -> Vec<String> {
+        let lines = r.lines().map_while(|l| l.strip_prefix("      "));
+        lines.map(String::from).collect()
+    };
+    results.map(|r| lines(r).join("\n")).collect()
+}
+
+fn js(code: &str) -> Vec<u8> {
+    let args = format!(r#"{{"code": {}}}"#, rhizo_text(code));
+    call(r#""run_js""#, &rhizo_text(&args))
+}
+
+fn output(id: u64, text: &str) -> (u64, String) {
+    let text = rhizo_text(text);
+    (0, format!(r#"{{"id": {id}, "output": {text}}}"#))
+}
+
+#[test]
+fn tools_of_another_cell_are_called_over_a_channel() {
+    let write = r#"{"path": "/f", "content": "a\"b", "append": true}"#;
+    let calls = vec![
+        js("6 * 7"),
+        call(r#""write_file""#, &rhizo_text(write)),
+        call(r#""list_dir""#, "{}"),
+    ];
+    let failed = (0, r#"{"id": 2, "error": "EROFS"}"#.into());
+    let (out, got, _) = talk_far(calls, vec![vec![vec![output(1, "42\n")], vec![failed]]]);
+    assert_eq!(
+        got,
+        [
+            r#"{"id": 1, "tool": "run_js", "code": "6 * 7"}"#,
+            r#"{"id": 2, "tool": "write_file", "path": "/f", "content": "a\"b", "append": true}"#,
+        ]
+    );
+    let missing = "error: list_dir() missing 1 required positional argument: 'path'";
+    assert_eq!(results(&out), ["42", "error: EROFS", missing]);
+    assert!(!out.contains("lost"), "{out}");
+}
+
+/// Early, late, doubled, of another call or no message at all: none of it
+/// passes for an answer or ends the conversation.
+#[test]
+fn what_a_hostile_tools_cell_sends_is_dropped() {
+    let raw = |text: &str| (0, text.to_string());
+    let first = vec![
+        output(2, "early"),
+        output(0, "never asked"),
+        raw(r#"{"id": "1", "output": "a text"}"#),
+        raw(r#"{"id": 1.0, "output": "no whole number"}"#),
+        raw("["),
+        raw("\u{1}"),
+        raw(&"[".repeat(64 << 10)),
+        raw(&format!(
+            r#"{{"id": 1, "output": "{}"}}"#,
+            "x".repeat(64 << 10)
+        )),
+        output(1, "one"),
+        output(1, "one again"),
+        output(2, "early again"),
+    ];
+    // The last was there before call 2, and answers it: that is a lie of the
+    // cell about its own call, which it may tell at any time.
+    let calls = vec![js("1"), js("2"), js("3")];
+    let third = vec![raw(r#"{"id": 3}"#)];
+    let (out, _, _) = talk_far(calls, vec![vec![first, vec![], third]]);
+    let gave = results(&out);
+    assert_eq!((gave[0].as_str(), gave.len()), ("one", 3));
+    assert_eq!(gave[1], "early again");
+    assert_eq!(gave[2], "error: the tools' cell gave no result");
+    assert!(out.contains("\ndone\n"), "{out}");
+}
+
+/// The time of a call counts from the call: what the cell sends meanwhile
+/// does not lengthen it.
+#[test]
+fn a_tools_cell_that_does_not_answer_is_given_up() {
+    let slow = (0..5).map(|_| (80, "x".to_string())).collect();
+    let flood = (0..70).map(|_| output(9, "x")).collect();
+    let late = "did not answer in 0.3 seconds, and its variables and files are lost";
+    let asked = "sent what nobody asked for, and its variables and files are lost";
+    for (sent, why) in [(slow, late), (flood, asked), (vec![], late)] {
+        let fresh = r#"{"id": 2, "output": "fine", "first": true}"#;
+        let cells = vec![vec![sent], vec![vec![(0, fresh.into())]]];
+        let (out, got, took) = talk_far(vec![js("1"), js("2")], cells);
+        let note = "[a new tools' cell: earlier variables and files are gone]\nfine";
+        assert_eq!(
+            results(&out),
+            [&format!("error: the tools' cell {why}"), note]
+        );
+        assert_eq!(out.matches("\n\u{1e}tools lost 1\n").count(), 1, "{out}");
+        assert_eq!(got.len(), 2, "no call is sent twice");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+}
+
+/// As after a fork: the old channel is no more, the new cell knows it all.
+#[test]
+fn a_new_channel_is_used_from_the_next_call_on() {
+    let cells = vec![vec![vec![output(1, "a")]], vec![vec![output(2, "b")]]];
+    let (out, _, _) = talk_far(vec![js("1"), js("2")], cells);
+    assert_eq!(results(&out), ["a", "b"]);
+    let (out, _, _) = talk_far(vec![js("1"), js("2")], vec![vec![vec![output(1, "a")]]]);
+    let none = "error: there is no tools' cell: `rhizo` gives one when it is attached";
+    assert_eq!(results(&out)[1], none);
+}
+
+#[test]
+fn a_far_result_is_cut_and_gives_the_terminal_no_orders() {
+    let orders = "\u{1b}[2J\r\u{9b}\u{1e}turn model_ns=1 agent_ns=1\tz";
+    let long = "ñ".repeat(5_000);
+    let first = vec![vec![output(1, orders)], vec![output(2, &long)]];
+    let (out, _, _) = talk_far(vec![js("1"), js("2")], vec![first]);
+    let gave = results(&out);
+    assert_eq!(
+        gave[0],
+        "\\x1b[2J\\x0d\\x9b\\x1eturn model_ns=1 agent_ns=1\tz"
+    );
+    assert_eq!(gave[1], format!("{}\n[truncated]", "ñ".repeat(4_100)));
+    assert_eq!(out.matches('\u{1e}').count(), 2);
+}
+
+#[test]
+fn a_file_that_does_not_fit_a_message_is_refused_with_the_bound() {
+    let args = format!(r#"{{"path": "/f", "content": "{}"}}"#, "x".repeat(65_536));
+    let calls = vec![call(r#""write_file""#, &rhizo_text(&args)), js("1")];
+    let (out, got, _) = talk_far(calls, vec![vec![vec![output(1, "fine")]]]);
+    let gave = results(&out);
+    assert!(gave[0].contains("at most 65536 fit"), "{}", gave[0]);
+    assert!(gave[0].contains("in parts, with `append`"), "{}", gave[0]);
+    assert_eq!((gave[1].as_str(), got.len()), ("fine", 1));
 }
