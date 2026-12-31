@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_view_is_taken_from_cells_without_memory),
     ktest_case!(a_view_is_taken_from_a_template_without_memory),
     ktest_case!(copies_of_an_owner_keep_their_own),
+    ktest_case!(what_copies_share_of_a_templates_volume_stays),
     ktest_case!(a_lost_view_is_copied_within_memory),
     ktest_case!(a_restored_copy_has_each_view_in_its_place),
     ktest_case!(renames_do_not_signal),
@@ -336,6 +337,94 @@ fn a_suspended_holder_loses_its_lock() {
             assert_eq!(ended(&host, id).1.replace("holding\n", ""), LOST);
         }
         assert_eq!(number_is(host, owner), 3);
+    }
+}
+
+/// The last of two copies of a template, in different domains, writes a word
+/// into each of the 256 blocks of a file on a volume that was the template's,
+/// after the template ended and `other` was done to the first copy: the memory
+/// the write takes, and the bytes the copy counts before it and more after it.
+fn copied_of_a_volume(other: fn(&mut Host, u32)) -> (u64, [i64; 2]) {
+    let mut host = Host::new();
+    let argv: [&[u8]; 4] = [b"write", b"1", b"/work/data", b"wait"];
+    let template = spawn(&mut host, "scoped", &argv);
+    until_printed(&mut host, template, "ready\n");
+    // Its copies go on from a wait that starts anew, not half way through.
+    super::cells::step_until(&mut host, "the template to wait", |h| h.asleep(template));
+    assert!(host.write_file(template, b"/work/data", &alloc::vec![7; MIB as usize]));
+    host.share_view(template, b"/work", 2 * MIB).expect("shared");
+    let g = host.held(template).into_iter().next().expect("its own").0;
+    host.revoke(Actor::Host, g).expect("its own alone now");
+    assert!(host.freeze(template));
+    assert_eq!(host.publish(template, false), Ok(()));
+    let [first, last] = [(); 2].map(|()| {
+        let id = (host.spawn_from_template(template, true, true)).expect("a copy");
+        let mut spec = rhizo_cap::Spec::default();
+        spec.limits.memory = 8 * MIB;
+        host.place(id, rhizo_cap::HOST, spec, 0).expect("placed");
+        id
+    });
+    assert_ne!(host.domain(first), host.domain(last));
+    assert!(host.drop_template(template));
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    other(&mut host, first);
+    let counted = |host: &mut Host| {
+        let frames = host.charged_frames(last).expect("live");
+        frames as i64 * FRAME_SIZE as i64 + host.charged_heap(last).expect("live") as i64
+    };
+    let before = counted(&mut host);
+    let free = memory::free_bytes();
+    assert!(host.write_file(last, b"/go", b""));
+    until_printed(&mut host, last, "written\n");
+    let taken = free.saturating_sub(memory::free_bytes());
+    let more = counted(&mut host) - before;
+    host.kill(first);
+    assert!(host.kill(last));
+    (taken, [before, more])
+}
+
+/// A published template with a view of its own ends, then the view of each of
+/// its two copies, then these.
+fn a_view_goes_before_its_copies() {
+    let mut host = Host::new();
+    let template = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, template, "idle\n");
+    assert!(host.write_file(template, b"/work/data", &alloc::vec![7; MIB as usize]));
+    host.share_view(template, b"/work", 2 * MIB).expect("shared");
+    assert!(host.freeze(template));
+    assert_eq!(host.publish(template, false), Ok(()));
+    let copies = [(); 2].map(|()| {
+        let copy = host.spawn_from_template(template, true, true);
+        copy.expect("a copy")
+    });
+    assert!(host.drop_template(template));
+    for copy in copies {
+        let g = host.held(copy).into_iter().next().expect("its own").0;
+        host.revoke(Actor::Host, g).expect("revoked");
+    }
+    assert!(copies.into_iter().all(|copy| host.kill(copy)));
+}
+
+/// Spec `isolation`, "A volume of a template that ended": the last copy copies
+/// the blocks it writes over, which it counts from its start, whatever the
+/// other did before, and all is given back when it ends.
+fn what_copies_share_of_a_templates_volume_stays() {
+    let nothing = |_: &mut Host, _| {};
+    let writes = |host: &mut Host, id| {
+        assert!(host.write_file(id, b"/go", b""));
+        until_printed(host, id, "written\n");
+    };
+    let ends = |host: &mut Host, id| assert!(host.kill(id));
+    copied_of_a_volume(ends); // what the kernel keeps from then on
+    let before = (memory_balance(), memory::RESERVE.frames());
+    let seen = [nothing, writes, ends].map(copied_of_a_volume);
+    a_view_goes_before_its_copies();
+    let after = (memory_balance(), memory::RESERVE.frames());
+    assert_eq!(after, before, "gone with its last copy");
+    for (taken, counted) in seen {
+        assert!(taken >= MIB, "blocks of its own: {seen:?}");
+        assert!(counted[0] >= 2 * MIB as i64, "its pages and the file's blocks");
+        assert_eq!(counted, seen[0].1, "the same for each");
     }
 }
 
