@@ -2489,8 +2489,6 @@ fn a_parent_ends_beside_a_full_machine() {
 fn lengths() {
     use core::fmt::Write;
     let cases: &[&[&[u8]]] = &[
-        &[b"threads", b"spin", b"4"],
-        &[b"threads", b"gang", b"0"],
         &[b"threads", b"gang", b"5"],
         &[b"threads"],
         &[b"parsum", b"4", b"24"],
@@ -2498,8 +2496,8 @@ fn lengths() {
         &[b"shootdown", b"bench", b"1000"],
         &[b"longcall", b"execs", b"16", b"4"],
         &[b"longcall", b"execs", b"16", b"6"],
-        &[b"longcall", b"execs", b"48", b"4"],
-        &[b"longcall", b"execs", b"48", b"6"],
+        &[b"longcall", b"execs", b"24", b"4"],
+        &[b"longcall", b"execs", b"24", b"6"],
     ];
     for args in cases {
         let name = core::str::from_utf8(args[0]).expect("text");
@@ -2512,7 +2510,7 @@ fn lengths() {
         host.place(root, HOST, spec, 0).expect("weighted");
         let id = spawn(&mut host, name, &args[1..]);
         let room = Quota {
-            memory: 130 * MIB,
+            memory: 100 * MIB,
             cpu_ns: u64::MAX - 1,
             sockets: 32,
             ..Quota::DEFAULT

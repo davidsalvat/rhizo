@@ -12,6 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [ktest, ktest-smp]
+        how: [--accel icount, --vmm firecracker, --vmm cloud-hypervisor]
     env:
       RHIZO_NODE_OFF: "1"
     steps:
@@ -22,7 +23,7 @@ jobs:
           sources: "false"
       - shell: bash {0}
         run: |
-          cargo xtask --arch x86_64 test --only ${{ matrix.part }} --accel icount > log.txt 2>&1
+          cargo xtask --arch x86_64 test --only ${{ matrix.part }} ${{ matrix.how }} > log.txt 2>&1
           grep -a 'PANIC\|^error' -A7 log.txt | head -60 | sed "s/^/RESULT /"
           grep -a 'LONG' log.txt | tr -d '\r' | sed "s/^/RESULT /"
           tail -5 log.txt | cut -c1-200
