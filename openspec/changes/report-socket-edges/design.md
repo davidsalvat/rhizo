@@ -39,7 +39,13 @@ A program that waits with `EPOLLOUT` and `EPOLLET` on a connection through the c
 
 A fork and a resumed cell start without a list (`report-edges-once`, D2), so what is ready is reported to them once more, whatever their sockets' counts. The count is not in a snapshot.
 
-## D5. Cost
+## D5. A cell of several processes
+
+Its `epoll_wait` asks the sockets with no file held (design D5 of `add-cell-processes`), so it reads a socket's events and its count together, then looks at the files with both. The edge is taken in that second hold, and one process has it.
+
+Two processes can ask one socket at different times and come to the files in the other order. The later one then holds the lower count. A count that is not above the one noted is therefore old, so an edge is never given twice. Counts never fall while an entry is listed (D1).
+
+## D6. Cost
 
 8 bytes in each socket. A noted entry takes 12 more, so each entry of an `epoll` list counts 24 more against the memory of its cell.
 
