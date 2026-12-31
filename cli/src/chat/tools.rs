@@ -74,7 +74,7 @@ const PYTHON: Kit = Kit {
     image: "gcr.io/distroless/python3-debian13@sha256:\
             d8a7b1a5a8bacc87574b8e37fafaa834f87acfca20ee2cbeddda6f4c8fa4764d",
     fetched: 22 << 20,
-    once: 133 << 20,
+    once: 141 << 20,
     server: (
         "/app/tools.py",
         include_str!("../../../cells/python/tools.py"),
@@ -1039,8 +1039,8 @@ mod tests {
         let why = fits(100 * MIB, 1024 * MIB, 1, bun).unwrap_err();
         assert!(why.contains("`rhizo up --memory 1792`"), "{why}");
         // Python takes less.
-        assert_eq!(fits(293 * MIB, 640 * MIB, 1, python), Ok(()));
-        let why = fits(292 * MIB, 640 * MIB, 1, python).unwrap_err();
-        assert!(why.contains("need 293.0 MiB"), "{why}");
+        assert_eq!(fits(301 * MIB, 640 * MIB, 1, python), Ok(()));
+        let why = fits(300 * MIB, 640 * MIB, 1, python).unwrap_err();
+        assert!(why.contains("need 301.0 MiB"), "{why}");
     }
 }

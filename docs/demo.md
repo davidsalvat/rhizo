@@ -201,7 +201,7 @@ next, and a branch of `/fork` has its own. `--tools-memory` and
 `--tools-cpus` size the tools' cell.
 
 `--tools python` is the same with Python 3.13 and its standard library, from an
-image of 22 MiB that takes 133 MiB of the VM once:
+image of 22 MiB that takes 141 MiB of the VM once:
 
 ```bash
 rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:7b --tools python

@@ -174,7 +174,7 @@ A copy takes under 0.1 MiB idle, and 6 to 13 MiB after a few snippets with impor
 
 ## D11. What the server does before it is frozen (C)
 
-1. **It imports** the modules that snippets use most and every extension module of the image. These images carry no compiled `.pyc`: importing `sqlite3` and `urllib.request` in a snippet took 8 s emulated, and nothing when the server had done it. It costs 25 MiB once per VM: 133 in place of 108.
+1. **It imports** the modules that snippets use most and every extension module of the image. These images carry no compiled `.pyc`: importing `sqlite3` and `urllib.request` in a snippet took 8 s emulated, and nothing when the server had done it. It costs 17 MiB once per VM: 141 in place of 124 (D15).
 2. **It removes files** from its view that are not read again: Python's program and the shared libraries, which are mapped, and documentation. The standard library, the time zones and `/etc` stay. A snapshot holds a cell's files, so a suspend and resume left a cell with 68 MiB more, and with this about 20 MiB.
 3. It runs `1 + 1`, prints `warm`, and reads the channel.
 
@@ -217,4 +217,30 @@ Those that go on reach 20 s and lose variables and files. There is no middle ste
 - **`rhizo` must know an agent's language** to give it new tools when it settles an agent whose cell is gone. The label of the agent's cell says it, `chat-bun` or `chat-python`, and no label is Bun's, as agents of today have none.
 - **In the code**, what is Bun's in `cli/src/chat/tools.rs` becomes one record per language: image, size of the download, server, program, environment, what it takes once, the label and the words shown. The functions of D3 to D5 take it. `Agent::Bun` becomes `Agent::Apart` with a language, and the agent program takes `python` beside `bun`.
 
-**Not measured yet:** times on machines with KVM, and memory while two branches run. They come as in 2.6, before C lands.
+## D15. Times and memory on machines with KVM (C)
+
+QEMU `microvm`, 1 CPU, 1 GiB, `rhizo` built by `cargo build`, a fake model that answers at once. 4 machines with 5 VMs each (run 52968442778, commit 425d1fb). Medians, and the range of all. Snippets are without the model's time.
+
+| | EPYC 9V45 (2) | EPYC 9V74 (2) | All |
+|---|---|---|---|
+| First chat, with the download (21.5 MiB) | 11.6, 17.1 s | 14.6, 22.2 s | 11.6–22.2 s |
+| First chat of a VM, the image on disk | 0.84, 0.85 s | 1.02, 1.05 s | 0.81–1.09 s |
+| Next chat, ready | 3.9, 4.0 ms | 4.3, 4.7 ms | 3.6–9.3 ms |
+| Its first snippet | 19.0 ms | 18.9 ms | 13.6–19.6 ms |
+| A later snippet | 0.44, 0.48 ms | 0.49, 0.63 ms | 0.39–0.79 ms |
+| `/fork 1` | 2.4, 2.8 ms | 2.6, 2.8 ms | 2.4–8.9 ms |
+| `/suspend` | 3.2, 3.3 ms | 3.3, 3.5 ms | 3.1–3.6 ms |
+| Resume | 3.1 ms | 2.8, 3.1 ms | 2.8–3.3 ms |
+
+**The first download is slow for its size.** The image has 48 layers, and `rhizo` fetches them one after another. Bun's 84 MiB, in few layers, took 3 to 6 s more than the image on disk (D9), these 21.5 MiB 11 to 21 s. Fetching some at once is left for a change of its own.
+
+**Memory gone once per VM**, on all four machines the same, after a first chat that ended:
+
+| The server imports | Free memory gone | Ready after |
+|---|---|---|
+| the modules of D11 | 140.5 MiB | 0.83–1.04 s |
+| nothing beside its own | 123.5 MiB | 0.57–0.75 s |
+
+`rhizo` asks for 141 MiB before it fetches. The 133 and 108 MiB measured before were of a trial server, emulated. Without the imports, the server also removes modules that snippets then lack, `sqlite3` among them, so that row would need another rule for what stays.
+
+A conversation suspended after a few snippets is a snapshot of 71.6 MiB.
