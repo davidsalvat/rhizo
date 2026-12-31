@@ -1,5 +1,5 @@
 import { memo, type MouseEvent, useLayoutEffect, useRef, useState } from "react";
-import { axis, change, type Chart, chart, short, shown, standing } from "./chart.ts";
+import { axis, change, type Chart, chart, short, shown, spans, standing } from "./chart.ts";
 import { named, picture, save, table } from "./saved.ts";
 import { tieOf } from "./tied.ts";
 
@@ -14,7 +14,7 @@ const COLOURS = [
 ] as const;
 
 /** Height of a chart that does not grow with its rows. */
-const HEIGHT = 180;
+const HEIGHT = 160;
 const BAR = 22;
 const LETTER = 6.8;
 
@@ -47,46 +47,65 @@ function line(xs: number[], ys: (number | undefined)[]): string {
     .join("");
 }
 
+const namesAtEnds = (of: Chart) =>
+  of.type === "line" && of.series.length > 1 && of.series.every((s) => s.name);
+/** Whether there is room for a line of text at each of `ys`. */
+const apart = (ys: (number | undefined)[]) =>
+  ys.every((y, i) => y !== undefined && ys.every((o, j) => i === j || Math.abs(o! - y) >= 15));
+
 /** What is drawn. A press on a place `opens` it, and again closes it. */
 function Plot({
   of,
   width,
   open,
   opens,
+  legend,
 }: {
   of: Chart;
   width: number;
+  /** Told whether the series need a legend. */
+  legend: (needed: boolean) => void;
   open?: number;
   opens: (place?: number) => void;
 }) {
   const [pointed, setPointed] = useState<number>();
   const names = of.x.map((x) => (typeof x === "number" ? shown(x) : x));
-  const values = of.series.flatMap((s) => s.y.filter((v) => v !== null));
+  const ends = spans(of);
+  const values = ends.flatMap((s) => s.flatMap((v) => (v ? [v[1]] : [])));
   const bars = of.type === "bar";
-  const scale = axis(values, bars);
+  const scale = axis(values, bars || !!of.stack, 3);
   const most = Math.max(Math.abs(scale.from), Math.abs(scale.to));
   const marks = scale.at.map((v) => short(v, most));
   const side = Math.max(...marks.map(wide)) + 10;
   const count = names.length;
-  const many = of.series.length;
+  const all = of.series.length;
+  /** How many bars there are beside each other, and which each series is. */
+  const slots = of.series.map((o, s) => {
+    if (o.line || !bars) return -1;
+    return of.stack ? 0 : of.series.slice(0, s).filter((o) => !o.line).length;
+  });
+  const many = bars ? Math.max(...slots) + 1 : all;
+  const over = of.series.some((s) => s.line);
 
   // Each bar has its value at its end when there are few.
-  const said = bars && many === 1 && count <= 12 && scale.from >= 0;
+  const said = bars && all === 1 && count <= 12 && scale.from >= 0;
   // Such bars lie down, a line of text each, but for what follows in time. So
   // do those whose names have no room below them.
   const each = (width - side - 8) / count;
   const inTime = names.every((name) => /^\D{0,4}\d/.test(name));
   const down =
-    bars && ((said && !inTime) || Math.max(...names.map(wide)) > each - 6 || each < many * 6 + 6);
+    bars &&
+    !over &&
+    ((said && !inTime) || Math.max(...names.map(wide)) > each - 6 || each < many * 6 + 6);
   // What is said at each bar needs no axis.
-  const plain = down && said;
+  const plain = said;
   const nameRoom = down
     ? Math.min(Math.max(...names.map(wide)), width * 0.35) + (of.notes ? 18 : 10)
     : side;
   const thickness = down ? (plain ? 14 : Math.min(BAR, Math.max(8, 26 - 4 * many))) : 0;
   const row = down ? many * (thickness + 2) + 10 : 0;
   // Of many, the highest has it, and the one that the answer is about.
-  const only = many === 1 && of.type !== "point" ? of.series[0]!.y : [];
+  const only = all === 1 && of.type !== "point" ? of.series[0]!.y : [];
   const highest = only.indexOf(Math.max(...only.filter((v) => v !== null)));
   const tags = only.map((v, i) =>
     v !== null && (said || i === of.look || (i === highest && of.look === undefined && v > 0))
@@ -97,8 +116,13 @@ function Plot({
 
   const box = down
     ? { left: nameRoom, right: width - Math.max(tagRoom, 12), top: 4, bottom: 4 + row * count }
-    : { left: side, right: width - 8, top: tags.length ? 20 : 8, bottom: HEIGHT - 24 };
-  const height = plain ? box.bottom + 4 : down ? box.bottom + 22 : HEIGHT;
+    : {
+        left: plain ? 0 : side,
+        right: width - 8,
+        top: tags.length ? 20 : 8,
+        bottom: HEIGHT - 24,
+      };
+  const height = !down ? HEIGHT : box.bottom + (plain ? 4 : 22);
   // Without an axis the longest bar has all the room.
   const to = plain ? Math.max(...values) || 1 : scale.to;
   const part = (v: number) => (v - scale.from) / (to - scale.from);
@@ -106,6 +130,15 @@ function Plot({
     down
       ? box.left + part(v) * (box.right - box.left)
       : box.bottom - part(v) * (box.bottom - box.top);
+
+  // Lines are named where they end, if there they are apart.
+  const lasts = ends.map((s) => {
+    const last = s.at(-1);
+    return last && along(of.stack ? (last[0] + last[1]) / 2 : last[1]);
+  });
+  const named = namesAtEnds(of) && width > 480 && apart(lasts);
+  if (named) box.right -= Math.max(...of.series.map((s) => wide(cut(s.name, 120)))) + 4;
+  useLayoutEffect(() => legend(!named), [legend, named]);
 
   /** Where each x is, across the chart. */
   const numbers = typeof of.x[0] === "number" ? (of.x as number[]) : undefined;
@@ -121,7 +154,7 @@ function Plot({
   };
   const places = names.map((_, i) => at(i));
 
-  const thick = down ? thickness : Math.min(24, Math.max(2, (slot * 0.75) / many - 2));
+  const thick = down ? thickness : Math.min(40, Math.max(2, (slot * 0.7) / many - 2));
   const group = many * (thick + 2) - 2;
 
   /** The names below that have room, each with its place. */
@@ -153,7 +186,7 @@ function Plot({
   const press = (at: number) => opens(at === open ? undefined : at);
   const place = pointed === undefined ? undefined : places[pointed]!;
   /** How far from there what it says begins, beside the bars. */
-  const beside = 10 + (bars ? group / 2 : 0);
+  const off = 10 + (bars ? group / 2 : 0);
   const right = !down && place !== undefined && place > width / 2;
 
   return (
@@ -188,7 +221,7 @@ function Plot({
         {(plain ? [] : scale.at).map((v, i) => (
           <g key={i}>
             <line
-              className={v === 0 && bars ? "stroke-edge" : "stroke-line"}
+              className="stroke-line"
               {...(down
                 ? { x1: along(v), x2: along(v), y1: box.top, y2: box.bottom }
                 : { x1: box.left, x2: box.right, y1: along(v), y2: along(v) })}
@@ -254,67 +287,100 @@ function Plot({
               {cut(name, nameRoom - (of.notes ? 18 : 10))}
             </text>
           ))}
-        {of.series.map((series, s) => {
-          const [, fill, stroke] = COLOURS[s]!;
-          const ys = series.y.map((v) => (v === null ? undefined : along(v)));
-          if (bars)
+        {/* Lines are drawn over the bars. */}
+        {of.series
+          .map((series, s) => ({ series, s }))
+          .sort((a, b) => Number(!!a.series.line) - Number(!!b.series.line))
+          .map(({ series, s }) => {
+            const [, fill, stroke] = COLOURS[s]!;
+            const ys = ends[s]!.map((v) => v && along(v[1]));
+            const from = ends[s]!.map((v) => along(v?.[0] ?? 0));
+            const lined = of.type === "line" || !!series.line;
+            if (bars && !lined)
+              return (
+                <g
+                  key={s}
+                  data-tied={tieOf(series.name)}
+                  className={`${fill} ${down ? "grow-across" : "grow-up"}`}
+                  style={{ transformOrigin: down ? `${along(0)}px 0` : `0 ${along(0)}px` }}
+                >
+                  {ys.map(
+                    (y, i) =>
+                      y !== undefined && (
+                        <path
+                          key={i}
+                          {...(all === 1 &&
+                            of.look !== undefined &&
+                            of.look !== i && { className: "fill-edge", fillOpacity: 0.45 })}
+                          d={bar(
+                            down,
+                            places[i]! - group / 2 + slots[s]! * (thick + 2),
+                            thick,
+                            from[i]!,
+                            y,
+                          )}
+                        />
+                      ),
+                  )}
+                </g>
+              );
+            const alone = (i: number) => ys[i - 1] === undefined && ys[i + 1] === undefined;
             return (
-              <g
-                key={s}
-                data-tied={tieOf(series.name)}
-                className={`${fill} ${down ? "grow-across" : "grow-up"}`}
-                style={{ transformOrigin: down ? `${along(0)}px 0` : `0 ${along(0)}px` }}
-              >
+              <g key={s} data-tied={tieOf(series.name)}>
+                {!series.line &&
+                  lined &&
+                  (of.stack || all === 1) &&
+                  ys.every((y) => y !== undefined) && (
+                    <path
+                      className={fill}
+                      fillOpacity={of.stack ? 0.55 : 0.12}
+                      d={`${line(places, ys)}${places
+                        .map((x, i) => `L${x} ${of.stack ? from[i] : box.bottom}`)
+                        .reverse()
+                        .join("")}Z`}
+                    />
+                  )}
+                {lined && (
+                  <path
+                    className={`fill-none stroke-2 ${stroke}`}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                    d={line(places, ys)}
+                  />
+                )}
                 {ys.map(
                   (y, i) =>
-                    y !== undefined && (
-                      <path
+                    y !== undefined &&
+                    (of.type === "point" ||
+                      i === pointed ||
+                      i === open ||
+                      i === of.look ||
+                      alone(i)) && (
+                      <circle
                         key={i}
-                        fillOpacity={of.look === undefined || of.look === i ? 1 : 0.45}
-                        d={bar(down, places[i]! - group / 2 + s * (thick + 2), thick, along(0), y)}
+                        className={`stroke-bg stroke-2 ${fill}`}
+                        cx={places[i]}
+                        cy={y}
+                        r={i === pointed ? 6 : 5}
                       />
                     ),
                 )}
               </g>
             );
-          const alone = (i: number) => ys[i - 1] === undefined && ys[i + 1] === undefined;
-          return (
-            <g key={s} data-tied={tieOf(series.name)}>
-              {of.type === "line" && many === 1 && ys.every((y) => y !== undefined) && (
-                <path
-                  className={fill}
-                  fillOpacity={0.12}
-                  d={`${line(places, ys)}L${places.at(-1)} ${box.bottom}L${places[0]} ${box.bottom}Z`}
-                />
-              )}
-              {of.type === "line" && (
-                <path
-                  className={`fill-none stroke-2 ${stroke}`}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                  d={line(places, ys)}
-                />
-              )}
-              {ys.map(
-                (y, i) =>
-                  y !== undefined &&
-                  (of.type === "point" ||
-                    i === pointed ||
-                    i === open ||
-                    i === of.look ||
-                    alone(i)) && (
-                    <circle
-                      key={i}
-                      className={`stroke-bg stroke-2 ${fill}`}
-                      cx={places[i]}
-                      cy={y}
-                      r={i === pointed ? 6 : 5}
-                    />
-                  ),
-              )}
-            </g>
-          );
-        })}
+          })}
+        {named &&
+          of.series.map((series, s) => (
+            <text
+              key={s}
+              data-tied={tieOf(series.name)}
+              className="fill-text"
+              x={box.right + 2}
+              y={lasts[s]}
+              dy="0.35em"
+            >
+              {cut(series.name, 120)}
+            </text>
+          ))}
         {[...(of.notes?.keys() ?? [])].map((i) => {
           // A place with more to say has a point beside its name.
           const at = down ? { cx: 4, cy: places[i] } : { cx: places[i], cy: box.bottom + 4 };
@@ -355,18 +421,19 @@ function Plot({
                   : { right: 4, top: place! + slot / 2 + 4 }
                 : {
                     top: 4,
-                    ...(right ? { right: width - place! + beside } : { left: place! + beside }),
+                    ...(right ? { right: width - place! + off } : { left: place! + off }),
                   }
             }
           >
             <p className="font-semibold">{names[pointed]}</p>
             {of.series.map((series, s) => (
               <p key={s} className="flex items-baseline gap-1.5">
-                {many > 1 && <span className={`size-2 shrink-0 rounded-full ${COLOURS[s]![0]}`} />}
+                {all > 1 && <span className={`size-2 shrink-0 rounded-full ${COLOURS[s]![0]}`} />}
                 <span className="tabular-nums">{value(series.y[pointed]!, of.unit)}</span>
                 <span className="text-muted">{series.name}</span>
               </p>
             ))}
+            {of.stack && <p className="tabular-nums">{total(of, pointed)}</p>}
             {of.notes?.has(pointed) && <p className="text-muted">Press for more</p>}
           </div>
         )}
@@ -374,6 +441,151 @@ function Plot({
     </div>
   );
 }
+
+const TALL = 20;
+
+/** A value for each name across and down, darker the more it is. */
+function Heat({ of, width }: { of: Chart; width: number }) {
+  const [pointed, setPointed] = useState<[number, number]>();
+  const names = of.x.map(String);
+  const all = of.series.flatMap((s) => s.y.filter((v) => v !== null));
+  const [least, most] = [Math.min(...all), Math.max(...all)];
+  const side = Math.min(Math.max(...of.series.map((s) => wide(s.name))), width * 0.3) + 16;
+  const slot = (width - side) / names.length;
+  const every = Math.max(1, Math.ceil((Math.min(Math.max(...names.map(wide)), 90) + 8) / slot));
+  const bottom = of.series.length * TALL;
+  const gap = slot > 6 ? 1 : 0;
+  const within = (at: number, count: number) => Math.min(Math.max(at, 0), count - 1);
+  const point = (event: MouseEvent<SVGSVGElement>) => {
+    const { left, top } = event.currentTarget.getBoundingClientRect();
+    setPointed([
+      within(Math.floor((event.clientX - left - side) / slot), names.length),
+      within(Math.floor((event.clientY - top) / TALL), of.series.length),
+    ]);
+  };
+  const [x, y] = pointed ?? [0, 0];
+  return (
+    <div className="relative">
+      <svg
+        width={width}
+        height={bottom + 20}
+        tabIndex={0}
+        role="img"
+        aria-label={`${of.title || "Heat map"}. The arrow keys read its values.`}
+        className="block touch-pan-y text-[12px] tabular-nums [&:not(:focus-visible)]:outline-none"
+        onPointerMove={point}
+        onPointerDown={point}
+        onPointerLeave={(event) => event.pointerType === "mouse" && setPointed(undefined)}
+        onBlur={() => setPointed(undefined)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setPointed(undefined);
+          const by = {
+            ArrowRight: [1, 0],
+            ArrowDown: [0, 1],
+            ArrowLeft: [-1, 0],
+            ArrowUp: [0, -1],
+          }[event.key];
+          if (!by) return;
+          event.preventDefault();
+          setPointed(
+            pointed
+              ? [within(x + by[0]!, names.length), within(y + by[1]!, of.series.length)]
+              : [0, 0],
+          );
+        }}
+      >
+        {of.series.map((s, r) => (
+          <g key={r} data-tied={tieOf(s.name)}>
+            <text
+              className="fill-muted"
+              x={side - 8}
+              y={(r + 0.5) * TALL}
+              dy="0.35em"
+              textAnchor="end"
+            >
+              {cut(s.name, side - 8)}
+            </text>
+            {s.y.map(
+              (v, c) =>
+                v !== null && (
+                  <rect
+                    key={c}
+                    className="fill-chart-1"
+                    fillOpacity={most === least ? 1 : 0.08 + (0.92 * (v - least)) / (most - least)}
+                    x={side + c * slot}
+                    y={r * TALL}
+                    width={slot - gap}
+                    height={TALL - gap}
+                  />
+                ),
+            )}
+          </g>
+        ))}
+        {names.map(
+          (name, c) =>
+            c % every === 0 && (
+              <text
+                key={c}
+                className="fill-muted"
+                x={Math.min(side + (c + 0.5) * slot, width - wide(cut(name, 90)) / 2)}
+                y={bottom + 14}
+                textAnchor="middle"
+              >
+                {cut(name, 90)}
+              </text>
+            ),
+        )}
+        {of.look !== undefined && (
+          <rect
+            className="fill-none stroke-text"
+            x={side + of.look * slot}
+            y={0.5}
+            width={slot - gap}
+            height={bottom - 1}
+          />
+        )}
+        {pointed && (
+          <rect
+            className="fill-none stroke-text stroke-2"
+            x={side + x * slot}
+            y={y * TALL}
+            width={slot - gap}
+            height={TALL - gap}
+          />
+        )}
+      </svg>
+      <div role="status">
+        {pointed && (
+          <div
+            className="pointer-events-none absolute z-10 rounded-md border border-line bg-bg px-2.5 py-1.5 text-[13px]"
+            style={{
+              ...(x > names.length / 2
+                ? { right: width - side - x * slot + 8 }
+                : { left: side + (x + 1) * slot + 8 }),
+              top: Math.min(y * TALL, bottom - 40),
+            }}
+          >
+            <p className="font-semibold">{value(of.series[y]!.y[x]!, of.unit)}</p>
+            <p className="text-muted">{`${of.series[y]!.name} · ${names[x]}`}</p>
+          </div>
+        )}
+      </div>
+      <p className="flex items-center justify-end gap-1.5 text-xs text-muted tabular-nums">
+        {shown(least)}
+        {[0.08, 0.4, 0.7, 1].map((c) => (
+          <span key={c} className="h-2 w-4 bg-chart-1" style={{ opacity: c }} />
+        ))}
+        {shown(most)}
+      </p>
+    </div>
+  );
+}
+
+/** What the parts at a place come to. */
+const total = (of: Chart, at: number) => {
+  const sum = of.series.reduce((all, s) => all + (s.line ? 0 : (s.y[at] ?? 0)), 0);
+  return `${value(Number(sum.toPrecision(12)), of.unit)} in all`;
+};
 
 /** What there is to know of place `at`, under the chart. */
 function Opened({ of, at, close }: { of: Chart; at: number; close: () => void }) {
@@ -402,6 +614,7 @@ function Opened({ of, at, close }: { of: Chart; at: number; close: () => void })
             </p>
           );
         })}
+        {of.stack && <p className="tabular-nums">{total(of, at)}</p>}
         {of.notes?.has(at) && <p className="mt-1">{of.notes.get(at)}</p>}
       </div>
       <button className="button shrink-0" onClick={close}>
@@ -486,6 +699,7 @@ function Whole({ of }: { of: Chart }) {
   const few = of.x.length * of.series.length < FEW;
   const [asTable, setAsTable] = useState(few);
   const [open, setOpen] = useState<number>();
+  const [legend, setLegend] = useState(true);
   // What the values are, unless the title says it.
   const [, valued = ""] = of.axes ?? [];
   const told = of.title.toLowerCase().includes(valued.toLowerCase());
@@ -509,12 +723,26 @@ function Whole({ of }: { of: Chart }) {
   }, []);
   return (
     <figure ref={box} className="has-tools">
-      <div className="mb-1 flex items-center gap-3">
-        <figcaption className="grow">
-          <span className="font-semibold">{of.title}</span>
-          {values && <span className="text-[13px] text-muted"> {values}</span>}
-        </figcaption>
-        <div className="tools flex shrink-0 gap-1">
+      <div className="relative mb-1">
+        <div className="flex grow flex-wrap items-baseline gap-x-4">
+          <figcaption>
+            <span className="font-semibold">{of.title}</span>
+            {values && <span className="text-[13px] text-muted"> {values}</span>}
+          </figcaption>
+          {!asTable && legend && of.type !== "heat" && of.series.length > 1 && (
+            <ul className="flex flex-wrap gap-x-4 gap-y-1 text-[13px]">
+              {of.series.map((s, i) => (
+                <li key={i} data-tied={tieOf(s.name)} className="flex items-baseline gap-1.5">
+                  <span
+                    className={`shrink-0 rounded-full ${s.line ? "h-0.5 w-3 self-center" : "size-2"} ${COLOURS[i]![0]}`}
+                  />
+                  {s.name || `Series ${i + 1}`}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div className="tools absolute top-0 right-0 flex gap-1 rounded-md bg-bg pl-2">
           {!few && (
             <button className="button" onClick={() => setAsTable(!asTable)}>
               {asTable ? "Chart" : "Table"}
@@ -534,21 +762,16 @@ function Whole({ of }: { of: Chart }) {
           </button>
         </div>
       </div>
-      {!asTable && of.series.length > 1 && (
-        <ul className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-[13px]">
-          {of.series.map((s, i) => (
-            <li key={i} data-tied={tieOf(s.name)} className="flex items-baseline gap-1.5">
-              <span className={`size-2 shrink-0 rounded-full ${COLOURS[i]![0]}`} />
-              {s.name || `Series ${i + 1}`}
-            </li>
-          ))}
-        </ul>
-      )}
       {asTable ? (
         <Values of={of} />
       ) : (
         <div className="max-h-[480px] overflow-y-auto overflow-x-hidden">
-          {width > 0 && <Plot of={of} width={width} open={open} opens={setOpen} />}
+          {width > 0 &&
+            (of.type === "heat" ? (
+              <Heat of={of} width={width} />
+            ) : (
+              <Plot of={of} width={width} open={open} opens={setOpen} legend={setLegend} />
+            ))}
         </div>
       )}
       {!asTable && open !== undefined && (

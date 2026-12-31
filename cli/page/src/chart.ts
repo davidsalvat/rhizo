@@ -2,12 +2,15 @@
  * D2 of `draw-answers`), and where its marks go. */
 
 export type Chart = {
-  type: "bar" | "line" | "point";
+  type: "bar" | "line" | "point" | "heat";
   title: string;
   unit: string;
   /** Names, or for lines and points numbers. */
   x: string[] | number[];
-  series: { name: string; y: (number | null)[] }[];
+  /** Of a heat map each is a row. Of bars, one may be a line over them. */
+  series: { name: string; y: (number | null)[]; line?: true }[];
+  /** Each on the one before it, as parts of a whole. */
+  stack?: true;
   /** What `x` and the values are. */
   axes?: [string, string];
   /** The place in `x` that the answer is about. */
@@ -22,6 +25,8 @@ const MOST_SERIES = 6;
 /** Of points, any two of which may come together: more colours cannot be told
  * apart by everybody. */
 const MOST_POINTS = 3;
+/** Of a heat map: the days of a month. */
+const MOST_ROWS = 31;
 const MOST_NAME = 200;
 
 const isList = (of: unknown): of is unknown[] =>
@@ -41,20 +46,31 @@ export function chart(text: string): Chart | undefined {
   }
   if (typeof of !== "object" || of === null) return undefined;
   const { type, title = "", unit = "", x, series } = of;
-  if (type !== "bar" && type !== "line" && type !== "point") return undefined;
+  if (type !== "bar" && type !== "line" && type !== "point" && type !== "heat") return undefined;
   if (!isName(title) || !isName(unit) || !isList(x) || !isList(series)) return undefined;
-  if (series.length > (type === "point" ? MOST_POINTS : MOST_SERIES)) return undefined;
+  if (series.length > (type === "point" ? MOST_POINTS : type === "heat" ? MOST_ROWS : MOST_SERIES))
+    return undefined;
   const numbers = x.every(isNumber);
   if (!numbers && !x.every((v) => isName(v) || isNumber(v))) return undefined;
   const read: Chart["series"] = [];
   for (const one of series) {
     if (typeof one !== "object" || one === null) return undefined;
-    const { name = "", y } = one as { name?: unknown; y?: unknown };
+    const { name = "", y, type: as } = one as { name?: unknown; y?: unknown; type?: unknown };
     if (!isName(name) || !isList(y) || y.length !== x.length) return undefined;
     if (!y.every((v) => v === null || isNumber(v))) return undefined;
-    read.push({ name, y });
+    read.push({ name, y, ...(type === "bar" && as === "line" && { line: true }) });
   }
   if (!read.some((s) => s.y.some((v) => v !== null))) return undefined;
+  // Bars that are all lines are a line.
+  const lines = read.every((s) => s.line);
+  if (lines) for (const s of read) delete s.line;
+  // Parts below 0 make no whole.
+  const parts = read.filter((s) => !s.line);
+  const stack =
+    of.stack === true &&
+    (type === "bar" || type === "line") &&
+    parts.length > 1 &&
+    parts.every((s) => s.y.every((v) => v === null || v >= 0));
   const names = x.map(String);
   // What is added to a chart is left out if it is wrong: the chart is not.
   const { axes, look } = of;
@@ -71,17 +87,22 @@ export function chart(text: string): Chart | undefined {
       axes.every(isName) && { axes: [axes[0], axes[1]] as [string, string] }),
     ...(place >= 0 && { look: place }),
     ...(notes.size > 0 && { notes }),
-    type,
+    ...(stack && { stack }),
+    type: lines ? "line" : type,
     title,
     unit,
-    x: numbers && type !== "bar" ? x : x.map(String),
+    x: numbers && type !== "bar" && type !== "heat" ? x : x.map(String),
     series: read,
   };
 }
 
 /** The ends of an axis that has all of `values`, and the round numbers
- * between them. */
-export function axis(values: number[], zero: boolean): { from: number; to: number; at: number[] } {
+ * between them, about `parts` of them. */
+export function axis(
+  values: number[],
+  zero: boolean,
+  parts = 5,
+): { from: number; to: number; at: number[] } {
   let from = Math.min(...values, ...(zero ? [0] : []));
   let to = Math.max(...values, ...(zero ? [0] : []));
   if (from === to) {
@@ -89,7 +110,7 @@ export function axis(values: number[], zero: boolean): { from: number; to: numbe
     const by = Math.abs(from) || 1;
     [from, to] = zero ? [0, 1] : [from - by, to + by];
   }
-  const rough = (to - from) / 5;
+  const rough = (to - from) / parts;
   const ten = 10 ** Math.floor(Math.log10(rough));
   const step = ten * ([1, 2, 5].find((m) => m * ten >= rough * 0.999) ?? 10);
   const first = Math.floor(from / step);
@@ -117,6 +138,21 @@ export function shown(value: number): string {
 export function short(value: number, most: number): string {
   if (most < 1e4 || most >= 1e15) return shown(value);
   return value.toLocaleString(undefined, { notation: "compact", maximumSignificantDigits: 4 });
+}
+
+/** Where each value of `of` begins and ends, one on the other if they are
+ * stacked. */
+export function spans(of: Chart): ([number, number] | undefined)[][] {
+  const at = of.x.map(() => 0);
+  return of.series.map((s) =>
+    s.y.map((v, i) => {
+      if (!of.stack || s.line) return v === null ? undefined : [0, v];
+      const from = at[i]!;
+      at[i] = from + (v ?? 0);
+      // A missing part leaves no hole in an area.
+      return v === null && of.type === "bar" ? undefined : [from, at[i]!];
+    }),
+  );
 }
 
 /** Where value `i` of `y` stands among the others, if there are enough of them
