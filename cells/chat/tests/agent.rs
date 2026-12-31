@@ -817,6 +817,9 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
     let mut theirs = (1..).zip(theirs);
     let mut next = move || theirs.next().map(|cell| give.send(cell));
     next();
+    // A call past the last that a cell answers finds them all ended.
+    let mut answered: usize = cells.iter().map(Vec::len).sum();
+    let (end, ended) = mpsc::channel::<()>();
     let host = thread::spawn(move || {
         let (mut got, mut call) = (Vec::new(), vec![0; 64 << 10]);
         for (cell, ours) in cells.into_iter().zip(&ours) {
@@ -834,10 +837,18 @@ fn talk_far(calls: Vec<Vec<u8>>, cells: Vec<Cell>) -> (String, Vec<String>, Dura
                 }
             }
         }
+        drop(ours);
+        drop(end);
         got
     });
     let far = Far::on(
-        Box::new(move |last| given.try_recv().ok().filter(|(k, _)| *k > last)),
+        Box::new(move |last| {
+            match answered.checked_sub(1) {
+                Some(left) => answered = left,
+                None => _ = ended.recv(),
+            }
+            given.try_recv().ok().filter(|(k, _)| *k > last)
+        }),
         Duration::from_millis(300),
         Duration::from_millis(50),
     );
