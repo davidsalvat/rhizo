@@ -125,6 +125,8 @@ pub(crate) use changes::hold_past_limit;
 use changes::*;
 #[cfg(feature = "control")]
 pub(crate) use changes::{exported, hold, recorded_handles};
+#[cfg(feature = "ktest")]
+pub(crate) use children::PAUSE_NS;
 use cpu::seen;
 #[cfg(feature = "ktest")]
 pub use crews::{

@@ -54,6 +54,15 @@ loaded or froze SHALL be held so, and no request of a cell SHALL add to it.
 - **WHEN** a cell with a memory limit adds a file-only module, and the module is unloaded
 - **THEN** the cell still reads the files and counts what it counted before, and their memory comes back when it ends
 
+### Requirement: A cell past its limit goes on with its files
+A call of a cell that counts more than its memory limit SHALL NOT be refused
+for the limit when it counts nothing more, also when a copy of the cell
+shares its files.
+
+#### Scenario: Past its limit beside a copy
+- **WHEN** a cell past its memory limit, whose files a copy shares, reads, closes and removes files
+- **THEN** each call succeeds, and making a directory is refused (`ENOSPC`)
+
 ### Requirement: Memory set aside is free memory
 The kernel SHALL NOT set aside more memory for cells than is free. A page
 that a cell with a memory limit gives back while another cell maps it SHALL

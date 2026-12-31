@@ -337,6 +337,19 @@ impl Tables {
         names.into_iter().flatten().map(cost).sum()
     }
 
+    /// Whether something is at `place` already, which
+    /// [`rhizo_put`](Self::rhizo_put) would refuse.
+    pub fn rhizo_has(&self, place: Place<'_>) -> bool {
+        let (sub, name) = place.split();
+        let dir = self.rhizo.and_then(|rhizo| match sub {
+            Some(sub) => self.step(rhizo, sub).ok(),
+            None => Some(rhizo),
+        });
+        dir.is_some_and(|dir| {
+            matches!(&self.inode(dir).node, Node::Dir { entries, .. } if entries.contains_key(name))
+        })
+    }
+
     /// Whether an entry can be put in subdirectory `sub` of `/run/rhizo`, or
     /// in `/run/rhizo` itself: every directory there is on the way to it is
     /// asked for at once. Nothing is looked up for a change that is not

@@ -160,6 +160,10 @@ impl Host {
         }
         let memory = parent.cell.quota.memory;
         let limited = memory != u64::MAX;
+        if limited && !siblings && !count_tables(&mut parent) {
+            self.requeue(parent, wake);
+            return None;
+        }
         if limited || parent.frames.is_family() {
             if siblings && !self.admits_copies(id, n, over(&parent.frames, memory)) {
                 self.requeue(parent, wake);
