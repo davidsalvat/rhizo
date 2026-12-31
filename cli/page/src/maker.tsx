@@ -16,6 +16,7 @@ const LIMITS = [
   ["cpus", "CPUs", "1"],
   ["cpu-time", "CPU time", "10m"],
   ["ends", "Ends after", "24h"],
+  ["unused", "Suspended without work after", "1h"],
 ] as const;
 
 export const FIELD =
