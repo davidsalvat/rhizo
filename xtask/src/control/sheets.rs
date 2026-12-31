@@ -5,6 +5,13 @@ use super::*;
 /// Runs `rhizo` with these words: whether it succeeded, and what it said.
 type Run<'a> = &'a dyn Fn(&[&str]) -> Result<(bool, String)>;
 
+/// The code on a sheet's card.
+pub(super) fn code_in(card: &str) -> Result<String> {
+    let mut lines = card.lines().map(str::trim_start);
+    let code = lines.find_map(|l| l.strip_prefix("code:"));
+    Ok(code.ok_or(format!("no code in {card:?}"))?.trim().into())
+}
+
 /// Spec `cell-creator`, "One sheet says all a cell gets" and "What is approved
 /// is what is made".
 pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: Run) -> Result {
@@ -24,13 +31,7 @@ pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: R
          memory = \"8M\"\ncpus = 0.5\ncpu-time = \"30s\"\nsockets = 3\n\
          network = \"tcp:1.2.3.4:443\"\n[[file]]\nfrom = \"data\"\nat = \"/spill\"\n[[skill]]\nname = \"csv\"\n",
     )?;
-    let code = || -> Result<String> {
-        let card = ok(&["create", &path, "--check"])?;
-        let line = card
-            .lines()
-            .find_map(|l| l.trim_start().strip_prefix("code:"));
-        Ok(line.ok_or(format!("no code in {card:?}"))?.trim().into())
-    };
+    let code = || code_in(&ok(&["create", &path, "--check"])?);
     let cells = || ok(&["ps"]).map(|out| out.lines().count());
     let before = cells()?;
     // Without a terminal nothing is asked, so nothing is made.
