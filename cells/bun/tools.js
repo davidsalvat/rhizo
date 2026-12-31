@@ -259,7 +259,7 @@ export async function answer(message) {
 }
 
 /** The newest channel of the host's, once there is one after `last`. */
-async function channelAfter(last) {
+export async function channelAfter(last) {
   let looks = 0;
   for (let seen; ; ) {
     let names = [];
