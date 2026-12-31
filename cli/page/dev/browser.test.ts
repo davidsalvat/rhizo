@@ -551,10 +551,10 @@ test("what moves plays once by itself, and then a step at a time", async () => {
   expect(await top()).toBeGreaterThan(bob!.y);
   await button("Step back").click();
   expect(await top()).toBe(bob!.y);
-  expect(await button("Step back").isDisabled()).toBe(true);
+  expect(await button("Step back").count()).toBe(0);
   await button("Step on").click();
   await expect.poll(top).toBeGreaterThan(bob!.y + 60);
-  expect(await button("Step on").isDisabled()).toBe(true);
+  expect(await button("Step on").count()).toBe(0);
   // Who does not see it has it as a list.
   expect(await figure.getByRole("listitem").allTextContents()).toEqual([
     "First Queue: Ann, Bob. Desk: ",
