@@ -173,6 +173,17 @@ down to it. An answer that arrives moves nobody who reads above. Movement takes
 0.12 to 0.22 s, and none where the system asks for less. A draft stays with its
 task.
 
+**One line for the work.** Thoughts and steps that follow each other are one
+folded line: it says what the agent does now, and then how long it worked, its
+steps and how many failed. Open, it has each in its order, with what it was
+given apart from what came of it. A step failed if its result starts as the
+agent's tools start an error. What the agent itself says of an answer, that
+the model failed or reached its limit, is a notice and no part of the text. A
+model can write the same words, and is then shown the same: it says no more
+there than it can in its answer. An error of the model's server is said in
+words, taken from its answer; that is there for who opens it. The agent has
+forgotten a message whose answer failed, so it can be sent again from there.
+
 **Many pages.** A browser opens 6 connections to one server, for all its
 pages, and a page needs one for its events. So a page that nobody sees ends
 its stream and looks once in 15 seconds, for the count of answers in its
