@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { axis, chart, MOST_CHART, MOST_VALUES, short, shown } from "./chart.ts";
+import { axis, change, chart, MOST_CHART, MOST_VALUES, short, shown, standing } from "./chart.ts";
 
 const bars = {
   type: "bar",
@@ -109,12 +109,49 @@ test("one that cannot be drawn is code, and one that is coming says so", async (
   const html = (text: string, going = false) =>
     renderToStaticMarkup(Formatted.type({ text, going }));
   const text = `\`\`\`chart\n${JSON.stringify(bars)}`;
-  expect(html(`${text}\n\`\`\``)).toContain("<figure>");
+  expect(html(`${text}\n\`\`\``)).toContain("<figure");
   expect(html("```chart\n{}\n```")).toContain("<pre");
   expect(html(`\`\`\`json\n${JSON.stringify(bars)}\n\`\`\``)).toContain("<pre");
   // It never ended, but it is all there.
-  expect(html(text)).toContain("<figure>");
+  expect(html(text)).toContain("<figure");
   expect(html(text.slice(0, -5))).toContain("<pre");
   expect(html(text.slice(0, -5), true)).toContain("Drawing a chart");
-  expect(html(`${text}\n\`\`\`\nAnd`, true)).toContain("<figure>");
+  expect(html(`${text}\n\`\`\`\nAnd`, true)).toContain("<figure");
+});
+
+test("what is added to a chart is read, or left out if it is wrong", () => {
+  const added = { axes: ["Size", "Time"], look: "128 MiB", notes: { "16 MiB": "Small", No: "x" } };
+  const of = read({ ...bars, ...added })!;
+  expect([of.axes, of.look]).toEqual([["Size", "Time"], 1]);
+  expect([...of.notes!]).toEqual([[0, "Small"]]);
+  for (const wrong of [
+    { axes: ["Size"], look: "None", notes: [] },
+    { axes: [1, 2], look: {}, notes: { "16 MiB": 3 } },
+    { axes: "ab", look: null, notes: null },
+  ])
+    expect(read({ ...bars, ...wrong })).toEqual(bars as never);
+  // A year is looked at by its number.
+  const years = { type: "line", x: [2025, 2026], series: [{ y: [1, 2] }], look: 2026 };
+  expect(read(years)!.look).toBe(1);
+});
+
+test("a value says where it stands, and how it changed", () => {
+  const y = [10, 20, null, 20, 5];
+  expect([0, 1, 2, 4].map((i) => standing(y, i))).toEqual([
+    "number 3 of 4",
+    "the highest of 4",
+    "",
+    "the lowest of 4",
+  ]);
+  expect(standing([3, 3, 3, 3], 0)).toBe("");
+  expect(standing([1, 2, 3], 0)).toBe("");
+  expect([0, 1, 2, 3, 4].map((i) => change(y, i))).toEqual([
+    "",
+    "100 % more than the one before",
+    "",
+    "",
+    "75 % less than the one before",
+  ]);
+  // There is no part of nothing, nor of a debt.
+  expect([change([0, 5], 1), change([-5, 5], 1)]).toEqual(["", ""]);
 });
