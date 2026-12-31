@@ -11,7 +11,7 @@ use crate::image::{ask, host, name::Name, pull, run, saved::Saved};
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
 use crate::{args, audit, proxy, screen, size};
-use rhizo_control::{Body, Budgets, CellInfo, Grantable, Held, Limits, Placement, TreeInfo};
+use rhizo_control::{Body, Budgets, CellInfo, Error, Grantable, Held, Limits, Placement, TreeInfo};
 use rhizo_control::{Request, Run, State, rights};
 use std::fs::File;
 use std::path::PathBuf;
@@ -486,7 +486,13 @@ pub fn fork(kernel: &mut impl Kernel, agent: u32, k: u32) -> Result<Vec<u32>, St
     };
     // Each in turn: the first agent never has room for more than one more.
     let mut copy = || -> Result<(), String> {
-        set_limits(kernel, agent, agent_limits(found.memory, 2))?;
+        set_limits(kernel, agent, agent_limits(found.memory, 2)).map_err(|why| {
+            // It is refused so for want of memory alone.
+            match why.starts_with(Error::Invalid.as_str()) {
+                true => format!("{}: for the copy of its tools", Error::NoMemory.as_str()),
+                false => why,
+            }
+        })?;
         for &to in &made {
             let copy = one(kernel.ask(&Request::fork(tools, 1))?)?;
             let cell = copy;
@@ -500,6 +506,8 @@ pub fn fork(kernel: &mut impl Kernel, agent: u32, k: u32) -> Result<Vec<u32>, St
     };
     for &branch in &made {
         let _ = kernel.ask(&Request::KillTree(branch));
+        // And it is not listed as ended.
+        let _ = kernel.ask(&Request::Kill(branch));
     }
     let undone = settle(kernel, agent, SIZE.cpus, found.number);
     Err(match undone {
@@ -513,7 +521,7 @@ mod tests {
     use super::*;
     use crate::chat::session::{Event, Heard, RENEWALS};
     use crate::proxy::tests::temp;
-    use rhizo_control::{Error, GrantInfo, cell::Modules};
+    use rhizo_control::{GrantInfo, cell::Modules};
     use std::sync::{Arc, Mutex};
 
     const TEMPLATE: u32 = 1;
@@ -531,6 +539,8 @@ mod tests {
         /// The next one alone is refused, or it and all after it: `rhizo` is
         /// killed.
         killed: bool,
+        /// There is no memory to raise a limit.
+        full: bool,
     }
 
     impl Vm {
@@ -659,6 +669,9 @@ mod tests {
                     Ok(Body::Cells(made))
                 }
                 Request::Limits { cell, limits, .. } => {
+                    if self.full && limits.memory > self.tree(cell).limits.memory {
+                        return Err(format!("{}: the budget", Error::Invalid.as_str()));
+                    }
                     self.tree(cell).limits = limits;
                     Ok(Body::None)
                 }
@@ -761,6 +774,18 @@ mod tests {
         let mut vm = whole;
         vm.left = Some(9);
         assert!(fork(&mut vm, agent, 2).is_ok(), "it takes 9 requests");
+    }
+
+    /// The kernel has other words when it cannot set the memory aside for the
+    /// copy of the tools: they are said as those for the agent's.
+    #[test]
+    fn a_fork_without_memory_for_the_tools_says_so() {
+        let (whole, agent) = Vm::new();
+        let mut vm = whole.clone();
+        vm.full = true;
+        let why = fork(&mut vm, agent, 1).unwrap_err();
+        assert!(why.starts_with(Error::NoMemory.as_str()), "{why}");
+        assert_eq!(all(&vm), all(&whole));
     }
 
     /// `rhizo` is killed after each request of a fork, and another one joins
