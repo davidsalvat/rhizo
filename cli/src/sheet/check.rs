@@ -9,6 +9,7 @@ use crate::state::Dir;
 use crate::{audit, module, tree};
 use rhizo_control::{Egress, Message, Request, State};
 use serde_json::json;
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ const PRINTED_MAX: usize = 64 << 10;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Check {
+pub(super) struct Check {
     name: String,
     /// Instead of the sheet's.
     args: Option<Vec<String>>,
@@ -37,6 +38,8 @@ struct Check {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     all: Vec<Check>,
+    /// Where the sheet's files are that are its program: they are read.
+    uses: Vec<String>,
     /// In the place of the sheet's files: where, and what each holds.
     data: Vec<(String, String)>,
 }
@@ -91,6 +94,7 @@ impl Checks {
             let check = checks.all.last_mut();
             match (table, key, value, check) {
                 ("", "rhizo-checks", Value::Bare(v), _) if v == "1" => version = true,
+                ("", "uses", Value::List(uses), _) => checks.uses = uses,
                 ("[[check]]", "name", Value::Text(name), Some(c)) if is_label(&name) => {
                     c.name = name;
                 }
@@ -127,37 +131,90 @@ impl Checks {
     }
 
     /// `sheet`, with made-up data in the place of each of its files, which
-    /// are not read.
-    fn on(&self, mut sheet: Sheet, folder: &Path, dir: &Dir) -> Result<Resolved, String> {
+    /// are not read, but for those that are its program. `program` is where
+    /// one of these is and what it holds, instead of what is there.
+    pub(super) fn on(
+        &self,
+        mut sheet: Sheet,
+        (folder, dir): (&Path, &Dir),
+        program: Option<(&str, &str)>,
+    ) -> Result<Resolved, String> {
         if sheet.model.is_some() {
             return Err("an agent's words are not compared: test a program".into());
         }
         let files = std::mem::take(&mut sheet.files);
         let shown = |at: &str| crate::shown(at.as_bytes());
-        if let Some((at, _)) = (self.data.iter()).find(|(at, _)| files.iter().all(|f| f.at != *at))
-        {
-            return Err(format!(
-                "`[[data]]` at {}: the sheet has no such file",
-                shown(at)
-            ));
+        let data = self.data.iter().map(|(at, _)| ("[[data]]", at));
+        let named = data.chain(self.uses.iter().map(|at| ("uses", at)));
+        for (what, at) in named {
+            if files.iter().all(|f| f.at != *at) {
+                let at = shown(at);
+                return Err(format!("`{what}` at {at}: the sheet has no such file"));
+            }
         }
         let contents = files.iter().map(|f| {
             let mut data = self.data.iter().filter(|(at, _)| *at == f.at);
+            let used = self.uses.contains(&f.at);
             match (data.next(), data.next()) {
-                (Some((_, holds)), None) => Ok(holds.clone().into_bytes()),
+                (None, _) if used => match program {
+                    Some((at, text)) if at == f.at => Ok(text.into()),
+                    _ => held(&folder.join(&f.from)),
+                },
+                (Some((_, holds)), None) if !used => Ok(holds.clone().into_bytes()),
                 (None, _) => Err(format!(
-                    "a test gets none of your files: write a `[[data]]` with what {} may hold",
+                    "a test gets none of your files: write a `[[data]]` with what {} may hold, or \
+                     name it in `uses` if it is the program",
                     shown(&f.at)
                 )),
-                _ => Err(format!("two `[[data]]` at {}", shown(&f.at))),
+                _ => Err(format!(
+                    "two `[[data]]` at {0}, or `uses` too",
+                    shown(&f.at)
+                )),
             }
         });
-        let contents = contents.collect::<Result<_, _>>()?;
+        let contents = contents.collect::<Result<Vec<_>, _>>()?;
+        if contents.iter().map(Vec::len).sum::<usize>() > super::CONTENTS_MAX {
+            return Err("the files of a sheet hold at most 960 KiB together".into());
+        }
         sheet.network = Egress::None;
         let mut sheet = sheet.resolve(folder, dir)?;
         (sheet.sheet.files, sheet.contents) = (files, contents);
         Ok(sheet)
     }
+
+    pub(super) fn first(&self) -> &Check {
+        &self.all[0]
+    }
+
+    /// Runs `on` as each check says: the names of those that passed, and of
+    /// the others with why not.
+    pub(super) fn run(&self, dir: &Dir, on: &Resolved) -> Result<Vec<Done<'_>>, String> {
+        let one = |c| Ok((Check::name(c), c.differs(&c.run(dir, on.clone())?)));
+        self.all.iter().map(one).collect()
+    }
+}
+
+/// The name of a check, and what was not as it says.
+pub(super) type Done<'a> = (&'a str, Option<String>);
+
+/// What the program's file at `path` holds.
+fn held(path: &Path) -> Result<Vec<u8>, String> {
+    let at = |why: &str| {
+        let path = path.as_os_str().as_encoded_bytes();
+        format!("{}: {why}", crate::shown(path))
+    };
+    // Asked first, as opening a pipe would wait for its other end.
+    if !(std::fs::metadata(path).map_err(|e| at(&e.to_string()))?).is_file() {
+        return Err(at("not a file"));
+    }
+    let mut held = Vec::new();
+    (std::fs::File::open(path))
+        .and_then(|f| {
+            f.take(super::CONTENTS_MAX as u64 + 1)
+                .read_to_end(&mut held)
+        })
+        .map_err(|e| at(&e.to_string()))?;
+    Ok(held)
 }
 
 /// How a check's cell ended, and all it printed up to [`PRINTED_MAX`].
@@ -169,6 +226,20 @@ struct End {
 }
 
 impl Check {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// As an example for who writes the program.
+    pub(super) fn example(&self) -> String {
+        let prints = self.prints.as_deref().unwrap_or_default();
+        let (input, prints) = (quoted(&self.input), quoted(prints));
+        format!(
+            "With the input {input} it prints {prints} and exits {}.",
+            self.exit
+        )
+    }
+
     /// What of `end` is not as it was written before.
     fn differs(&self, end: &End) -> Option<String> {
         let lines = |text: &[u8]| {
@@ -245,6 +316,17 @@ impl Check {
     }
 }
 
+/// Prints how each check went; how many failed.
+pub(super) fn tell(done: &[Done]) -> usize {
+    for (name, why) in done {
+        match why {
+            None => println!("ok {name}"),
+            Some(why) => print!("FAILED {name}: {why}"),
+        }
+    }
+    done.iter().filter(|(_, why)| why.is_some()).count()
+}
+
 /// `rhizo test SHEET CHECKS`: an error unless every check passes.
 pub fn test(dir: &Dir, sheet: &Path, checks: &Path) -> Result<(), String> {
     let source = super::source(checks)?;
@@ -252,17 +334,8 @@ pub fn test(dir: &Dir, sheet: &Path, checks: &Path) -> Result<(), String> {
     let its = Checks::parse(&source).map_err(|e| at(checks, e))?;
     let read = || Sheet::parse(&super::source(sheet)?).map_err(|e| at(sheet, e));
     let folder = sheet.parent().unwrap_or(Path::new(""));
-    let on = its.on(read()?, folder, dir).map_err(|e| at(sheet, e))?;
-    let mut failed = 0;
-    for check in &its.all {
-        match check.differs(&check.run(dir, on.clone())?) {
-            None => println!("ok {}", check.name),
-            Some(why) => {
-                failed += 1;
-                print!("FAILED {}: {why}", check.name);
-            }
-        }
-    }
+    let on = (its.on(read()?, (folder, dir), None)).map_err(|e| at(sheet, e))?;
+    let failed = tell(&its.run(dir, &on)?);
     let of = its.all.len();
     let record = json!({
         "kind": "sheet-tested", "sheet": on.sheet.name, "failed": failed, "of": of,
@@ -348,7 +421,7 @@ mod tests {
         let source = "rhizo-cell = 1\nprogram = \"idle\"\nnetwork = \"full\"\n[[file]]\nfrom = \"/no/such\"\nat = \"/data\"\n";
         let on = |data: &str| {
             let checks = Checks::parse(&format!("{ONE}{data}")).unwrap();
-            checks.on(Sheet::parse(source).unwrap(), Path::new("/"), &dir)
+            checks.on(Sheet::parse(source).unwrap(), (Path::new("/"), &dir), None)
         };
         let said = on("").unwrap_err();
         assert!(said.contains("/data may hold"), "{said}");
@@ -356,6 +429,18 @@ mod tests {
         assert!(on(&made_up.repeat(2)).unwrap_err().contains("two"));
         let other = made_up.replace("/data", "/other");
         assert!(on(&other).unwrap_err().contains("no such file"));
+        // The program is read, or is what is given instead.
+        let uses = |place| {
+            let source = ONE.replace("[[check]]", &format!("uses = [\"{place}\"]\n[[check]]"));
+            Checks::parse(&source).unwrap()
+        };
+        let sheet = || Sheet::parse(source).unwrap();
+        let at = (Path::new("/"), &dir);
+        let said = uses("/data").on(sheet(), at, None).unwrap_err();
+        assert!(said.contains("/no/such"), "{said}");
+        let given = uses("/data").on(sheet(), at, Some(("/data", "code")));
+        assert_eq!(given.unwrap().contents, [b"code"]);
+        assert!(uses("/other").on(sheet(), at, None).is_err());
         let resolved = on(made_up).unwrap();
         assert_eq!(resolved.contents, [b"a,b"]);
         assert_eq!(resolved.sheet.network, Egress::None);

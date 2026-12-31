@@ -24,6 +24,7 @@ pub mod group;
 pub mod skill;
 pub mod summary;
 pub mod unused;
+pub mod write;
 
 use skill::Skill;
 

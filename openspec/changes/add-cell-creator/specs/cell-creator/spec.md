@@ -106,6 +106,10 @@ The agents that build and test SHALL NOT get the owner's data.
 - **WHEN** a sheet has a file of the owner and the checks have no made-up data for its place
 - **THEN** nothing runs, and it is said which file lacks it
 
+#### Scenario: A program that agents write
+- **WHEN** an agent writes the checks of a program and another agent writes the program
+- **THEN** the checks are kept before the program is begun, the program only once it passes them, and neither agent gets the name or the data of a file of the owner
+
 #### Scenario: A check without end
 - **WHEN** a program does not end within the time of its check
 - **THEN** the kernel ends its cell, and the check has failed
