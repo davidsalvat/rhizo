@@ -1,10 +1,10 @@
 // `bun test ./cells/bun/`: the tools' server as its agent sees it.
 
-import { beforeAll, expect, test } from "bun:test";
+import { beforeAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { answer, start } from "./tools.js";
+import { answer, channelAfter, start } from "./tools.js";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rhizo-tools-"));
 let id = 0;
@@ -126,4 +126,26 @@ test("every message gets a reply that fits one", async () => {
   await call("write_file", { path: `${dir}/zeros`, content: "\u0000".repeat(16000) });
   const reply = await answer(JSON.stringify({ id: 1, tool: "read_file", path: `${dir}/zeros` }));
   expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(64 << 10);
+});
+
+test("a copy looks for its channel often at first", async () => {
+  let [names, copy] = [["tools-1", "tools-2"], "the first"];
+  const [slept, gone] = [[], []];
+  const spies = [
+    spyOn(fs, "readdirSync").mockImplementation(() => names),
+    spyOn(fs, "readFileSync").mockImplementation(() => copy),
+    spyOn(fs, "unlinkSync").mockImplementation((at) => gone.push(at)),
+    spyOn(Bun, "sleep").mockImplementation(async (ms) => {
+      slept.push(ms);
+      if (slept.length === 200) copy = "a copy";
+      if (slept.length === 210) names = ["tools-3", "tools-4"];
+    }),
+  ];
+  try {
+    expect(await channelAfter(2)).toBe(4);
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+  expect(gone).toEqual(["/run/rhizo/chan/tools-3"]);
+  expect([slept[0], slept[199], slept[209]]).toEqual([1, 20, 1]);
 });
