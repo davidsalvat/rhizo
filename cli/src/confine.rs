@@ -201,6 +201,30 @@ const REFUSED: &[(c_long, When)] = &[
     (libc::SYS_syslog, Always),
 ];
 
+/// What a process that opens connections ([`connecting`]) may do of
+/// [`REFUSED`]: connect, with sockets that [`TCP`] leaves it.
+const CONNECTS: &[c_long] = &[libc::SYS_socket, libc::SYS_connect];
+/// The sockets refused to it: all but TCP over IPv4. One of a path would reach
+/// the control socket, which Landlock's file rules do not guard.
+const TCP: &[(c_long, When)] = &[
+    (libc::SYS_socket, IsNot(0, libc::AF_INET as u32)),
+    (
+        libc::SYS_socket,
+        IsNot(1, (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u32),
+    ),
+];
+
+/// What a confined process is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum For {
+    /// The calls of [`REFUSED`] are refused.
+    Serving,
+    /// The same, but it opens connections of its own.
+    Connecting,
+    /// All but the calls of [`ALONE`] are.
+    Alone,
+}
+
 /// The only calls of a process that needs no more than what it has open
 /// ([`alone`]), where [`REFUSED`] has nothing against them: a list, as a new
 /// call is then refused. Those of the C library and of Rust's: memory, the end
@@ -248,9 +272,17 @@ const ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 const ARCH: u32 = 0xc000_00b7;
 
-/// The filter that refuses the calls of [`REFUSED`] and, if `alone`, all but
-/// those of [`ALONE`], with error `errno`.
-fn filter(alone: bool, errno: u32) -> Vec<sock_filter> {
+/// The rules of a process that is `to` do so.
+fn refused(to: For) -> impl Iterator<Item = &'static (c_long, When)> {
+    let connects = to == For::Connecting;
+    let all = REFUSED.iter();
+    all.filter(move |(nr, _)| !(connects && CONNECTS.contains(nr)))
+        .chain(if connects { TCP } else { &[] })
+}
+
+/// The filter that refuses the calls a process that is `to` do so may not
+/// make, with error `errno`.
+fn filter(to: For, errno: u32) -> Vec<sock_filter> {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
     let op = |code: u32, k: u32, jt: u8, jf: u8| sock_filter {
         code: code as u16,
@@ -280,7 +312,7 @@ fn filter(alone: bool, errno: u32) -> Vec<sock_filter> {
         jump(BPF_JEQ, libc::SYS_clone3 as u32, 0, 1),
         refuse(libc::ENOSYS as u32),
     ];
-    for &(nr, when) in REFUSED {
+    for &(nr, when) in refused(to) {
         // Each ends where the next instruction refuses, or skips it.
         let test = match when {
             Always => vec![],
@@ -308,7 +340,7 @@ fn filter(alone: bool, errno: u32) -> Vec<sock_filter> {
         out.extend(test);
         out.push(refuse(errno));
     }
-    if alone {
+    if to == For::Alone {
         out.push(load(call));
         for &nr in ALONE {
             out.push(jump(BPF_JEQ, nr as u32, 0, 1));
@@ -424,17 +456,23 @@ pub fn keep_only(given: &[RawFd]) -> io::Result<()> {
 /// Confines this process: the files under `dir` only, if given, and none of
 /// the calls of [`REFUSED`].
 pub fn confine(dir: Option<&Path>) -> Result<(), String> {
-    confine_with(dir, false, MEMORY, libc::EPERM as u32)
+    confine_with(dir, For::Serving, MEMORY, libc::EPERM as u32)
+}
+
+/// Confines this process as [`confine`] does, but that it may open TCP
+/// connections.
+pub fn connecting(dir: Option<&Path>) -> Result<(), String> {
+    confine_with(dir, For::Connecting, MEMORY, libc::EPERM as u32)
 }
 
 /// Confines this process to what it has open, with `memory` bytes to write:
 /// the calls of [`ALONE`] and no other. None takes a path, so it needs no
 /// Landlock.
 pub fn alone(memory: u64) -> Result<(), String> {
-    confine_with(None, true, memory, libc::EPERM as u32)
+    confine_with(None, For::Alone, memory, libc::EPERM as u32)
 }
 
-fn confine_with(dir: Option<&Path>, alone: bool, memory: u64, errno: u32) -> Result<(), String> {
+fn confine_with(dir: Option<&Path>, to: For, memory: u64, errno: u32) -> Result<(), String> {
     prctl("no new rights", libc::PR_SET_NO_NEW_PRIVS, 1)?;
     if let Some(dir) = dir {
         keep_files(dir)?;
@@ -459,7 +497,7 @@ fn confine_with(dir: Option<&Path>, alone: bool, memory: u64, errno: u32) -> Res
         }
     }
     prctl("not to be read", libc::PR_SET_DUMPABLE, 0)?;
-    let mut filter = filter(alone, errno);
+    let mut filter = filter(to, errno);
     let program = sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
@@ -497,7 +535,14 @@ pub mod tests {
         let own = |cmd: c_int| (libc::SYS_fcntl, [0, cmd.into(), parent, 0, 0, 0]);
         let ioctl = |r: u64| (libc::SYS_ioctl, [0, r as c_long, text, 0, 0, 0]);
         let flag = |f: c_int| (libc::SYS_clone, [f.into(), 0, 0, 0, 0, 0]);
+        let stream = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        let socket = |f: c_int, t: c_int| (libc::SYS_socket, [f.into(), t.into(), 0, 0, 0, 0]);
         vec![
+            socket(libc::AF_UNIX, stream),
+            socket(libc::AF_INET6, stream),
+            socket(libc::AF_VSOCK, stream),
+            socket(libc::AF_INET, libc::SOCK_DGRAM),
+            socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC),
             (libc::SYS_sendto, [0, text, 1, 0, address, 16]),
             // The upper half of a pointer alone.
             (libc::SYS_sendto, [0, text, 1, 0, 1 << 32, 16]),
@@ -589,9 +634,21 @@ pub mod tests {
         // SAFETY: it takes and reads no memory.
         let parent = unsafe { libc::getppid() };
         if mode != "free" {
-            let (alone, dir) = (mode == "alone", (mode == "whole").then_some(dir));
-            confine_with(dir, alone, MEMORY, MARK as u32).unwrap();
-            wrong.extend(table(parent.into()));
+            let to = match &mode[..] {
+                "alone" => For::Alone,
+                "connects" => For::Connecting,
+                _ => For::Serving,
+            };
+            let alone = to == For::Alone;
+            let dir = ["whole", "connects"].contains(&&mode[..]).then_some(dir);
+            confine_with(dir, to, MEMORY, MARK as u32).unwrap();
+            wrong.extend(table(to, parent.into()));
+            // Nobody listens there, says the network and not the filter.
+            let peer = std::net::TcpStream::connect("127.0.0.1:1");
+            let kind = peer.map_err(|e| e.kind()).unwrap_err();
+            if to == For::Connecting && kind != io::ErrorKind::ConnectionRefused {
+                wrong.push(format!("it cannot connect: {kind}"));
+            }
             if alone {
                 wrong.extend(others());
             }
@@ -638,9 +695,9 @@ pub mod tests {
     }
 
     /// Tries every entry of the table.
-    fn table(parent: c_long) -> Vec<String> {
+    fn table(to: For, parent: c_long) -> Vec<String> {
         let mut wrong = Vec::new();
-        for &(nr, when) in REFUSED {
+        for &(nr, when) in refused(to) {
             let mut untried = match when {
                 Is(_, values) => values.to_vec(),
                 _ => vec![0],
@@ -794,7 +851,7 @@ pub mod tests {
     /// the process, and so do those of `x32`, which says it is `x86_64`.
     #[test]
     fn calls_of_another_architecture_end_the_process() {
-        let filter = filter(false, MARK as u32);
+        let filter = filter(For::Serving, MARK as u32);
         let (read, socket) = (libc::SYS_read as u32, libc::SYS_socket as u32);
         assert_eq!(answer(&filter, ARCH, read), libc::SECCOMP_RET_ALLOW);
         assert_eq!(
@@ -824,7 +881,7 @@ pub mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let _listener = std::os::unix::net::UnixListener::bind(outside.join("socket")).unwrap();
         let files = ["read a file", "list files", "write a file", "make a file"];
-        for mode in ["free", "whole", "no-files", "alone"] {
+        for mode in ["free", "whole", "connects", "no-files", "alone"] {
             std::fs::write(outside.join("file"), "1").unwrap();
             let out = Command::new("/proc/self/exe")
                 .args([COMMAND, mode])
