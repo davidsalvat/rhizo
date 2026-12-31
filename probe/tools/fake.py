@@ -7,6 +7,7 @@ class H(http.server.BaseHTTPRequestHandler):
         last=b['messages'][-1]
         if last['role']=='tool': m={"role":"assistant","content":"GOT "+last['content']}
         elif last['content'].startswith('js: '): m={"role":"assistant","content":None,"tool_calls":[{"id":"c1","type":"function","function":{"name":"run_js","arguments":json.dumps({"code":last['content'][4:]})}}]}
+        elif last['content'].startswith('py: '): m={"role":"assistant","content":None,"tool_calls":[{"id":"c1","type":"function","function":{"name":"run_python","arguments":json.dumps({"code":last['content'][4:]})}}]}
         else: m={"role":"assistant","content":"tools: "+",".join(t['function']['name'] for t in b.get('tools',[]))}
         r=json.dumps({"object":"chat.completion","model":"f","choices":[{"index":0,"message":m,"finish_reason":"stop"}]}).encode()
         s.send_response(200); s.send_header('content-type','application/json'); s.send_header('content-length',str(len(r))); s.end_headers(); s.wfile.write(r)
