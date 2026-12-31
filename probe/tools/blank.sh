@@ -3,23 +3,23 @@
 T=$(cd "$(dirname "$0")" && pwd); S=$RUNNER_TEMP/st
 python3 "$T/fake.py" & F=$!; trap 'kill $F' EXIT; sleep 1
 cargo build -q -p rhizo-cli; R=target/debug/rhizo
-for g in base 1 8 512; do
-  [ $g = 1 ] && { git apply "$T/../blank.patch" || exit 1; }
-  RHIZO_GRAIN=$g $R --state "$S" up --memory 2048 </dev/null 2>&1 | tail -1; $R --state "$S" down </dev/null >/dev/null 2>&1
+for g in base 8 mmap both; do
+  [ $g = 8 ] && { git apply "$T/../blank.patch" || exit 1; }
+  RHIZO_GRAIN=8 RHIZO_LEAST=$g $R --state "$S" up --memory 2048 </dev/null 2>&1 | tail -1; $R --state "$S" down </dev/null >/dev/null 2>&1
   cp target/x86_64-unknown-none/release/rhizo-kernel "$RUNNER_TEMP/k-$g"; sha256sum "$RUNNER_TEMP/k-$g"
 done
 JM='js: const t=performance.now(); const a=[]; for(let i=0;i<32;i++) a.push(Buffer.alloc(1<<20,1)); console.log("touch32", performance.now()-t)'
 JO='js: const t=performance.now(); let o=[]; for(let i=0;i<200000;i++) o.push({a:i,b:[i]}); console.log("objects", performance.now()-t)'
 PM='py: import time; t=time.perf_counter(); a=[b"\\1"*(1<<20) for _ in range(32)]; print("touch32", (time.perf_counter()-t)*1000)'
 PO='py: import time; t=time.perf_counter(); o=[{"a":i,"b":[i]} for i in range(100000)]; print("objects", (time.perf_counter()-t)*1000)'
-for n in 1 2 3; do for g in base 1 8 512; do for l in bun python; do
+for n in 1 2 3; do for g in base 8 mmap both; do for l in bun python; do
   r() { $R --state "$S" "$@" </dev/null 2>&1; }
   chat() { python3 "$T/term.py" "$R" "$S" "chat --llm http://127.0.0.1:18434 --model f --tools $l --yes" "$@" /exit; }
   echo "## round $n grain $g $l"; r up --kernel "$RUNNER_TEMP/k-$g" --memory 2048 | tail -1
   p=js one=$JM two=$JO; [ $l = python ] && p=py one=$PM two=$PO
   echo "# cold"; chat "$p: 1"; echo "# free after cold"; r stats
   for k in 1 2 3 4 5; do echo "# warm $k"; chat "$p: 1" "$p: 2"; done
-  echo "# touch"; chat "$one" "$two" "$one"
+  echo "# touch"; chat "$one" "$two"; chat "$two" "$one"
   ( sleep 6; echo "# free with 1 and 9 copies"; r stats; r ps ) &
   python3 - "$R" "$S" $l $p <<'P'
 import subprocess, sys, time

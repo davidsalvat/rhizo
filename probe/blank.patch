@@ -1,5 +1,5 @@
 diff --git a/crates/rhizo-abi/src/maps.rs b/crates/rhizo-abi/src/maps.rs
-index 9667ddc..eec12a5 100644
+index 9667ddc..912ab0e 100644
 --- a/crates/rhizo-abi/src/maps.rs
 +++ b/crates/rhizo-abi/src/maps.rs
 @@ -85,11 +85,16 @@ pub(super) fn wx_after(
@@ -20,12 +20,13 @@ index 9667ddc..eec12a5 100644
      if unmap {
          after.keep(addr, end)?;
      }
-@@ -231,8 +236,15 @@ pub(super) fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
+@@ -231,8 +236,16 @@ pub(super) fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
          }
          set_wx(cx.pager, ranges);
      }
 +    // Asked again at each turn of a cut call: the same answer.
 +    let blank = anonymous
++        && rhizo_cell::space::blank_from(false, len)
 +        && prot & 6 == 2
 +        && cx
 +            .pager
@@ -37,11 +38,12 @@ index 9667ddc..eec12a5 100644
          map_parts(cell, cx, addr..end, fixed, page_flags(prot), file, before)
      } else if fixed {
          // Reserved (spec `linux-abi`), or a write-or-execute range.
-@@ -681,6 +693,13 @@ pub(super) fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S:
+@@ -681,6 +694,14 @@ pub(super) fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S:
          };
      }
      set_wx(cx.pager, ranges);
 +    let blank = prot & 6 == 2
++        && rhizo_cell::space::blank_from(true, end - addr)
 +        && addr >= MMAP_BASE
 +        && end <= cell.mmap_next
 +        && cx
@@ -51,7 +53,7 @@ index 9667ddc..eec12a5 100644
      if before.is_none() && part_end(addr, end) < end {
          // Part of a 2 MiB page at either end: split before any part changes.
          if cut_ends(cx, addr, end - addr).is_err() {
-@@ -690,7 +709,7 @@ pub(super) fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S:
+@@ -690,7 +711,7 @@ pub(super) fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S:
      let mut at = part_start(addr, before.unwrap_or(0));
      while at < end {
          let to = part_end(at, end);
@@ -60,7 +62,7 @@ index 9667ddc..eec12a5 100644
              return Turn::Done(e);
          }
          at = to;
-@@ -718,12 +737,16 @@ pub(super) fn protect_part<
+@@ -718,12 +739,16 @@ pub(super) fn protect_part<
      addr: u64,
      end: u64,
      flags: PageFlags,
@@ -77,7 +79,7 @@ index 9667ddc..eec12a5 100644
          match cx.pager.page_in(&cx.pt, cx.mem, at, false) {
              Paged::Done => Ok(Some(at + FRAME_SIZE)),
              Paged::Nothing => Ok(None),
-@@ -747,9 +770,30 @@ pub(super) fn protect_part<
+@@ -747,9 +772,30 @@ pub(super) fn protect_part<
          while at < limit && page_end(cx, at) == Ok(None) {
              at += FRAME_SIZE;
          }
@@ -109,7 +111,7 @@ index 9667ddc..eec12a5 100644
          Ok(()) => Ok(()),
          Err(_) => Err(-ENOMEM),
 diff --git a/crates/rhizo-cell/src/space.rs b/crates/rhizo-cell/src/space.rs
-index cb818d5..2783ab8 100644
+index cb818d5..f6572a1 100644
 --- a/crates/rhizo-cell/src/space.rs
 +++ b/crates/rhizo-cell/src/space.rs
 @@ -215,6 +215,7 @@ pub struct WxRanges(Option<Box<Marks>>);
@@ -172,10 +174,19 @@ index cb818d5..2783ab8 100644
      wx.contains(addr)
          && pt.translate(mem, addr).is_none()
          && map_anonymous(
-@@ -438,6 +459,51 @@ pub fn back_wx<F: EntryFormat>(
+@@ -438,6 +459,60 @@ pub fn back_wx<F: EntryFormat>(
          .is_ok()
  }
  
++/// Whether a mapping (or an `mprotect`) of `len` bytes is left blank.
++pub fn blank_from(protect: bool, len: u64) -> bool {
++    match option_env!("RHIZO_LEAST") {
++        Some("mmap") => protect || len >= 2 << 20,
++        Some("both") => len >= 2 << 20,
++        _ => true,
++    }
++}
++
 +/// Pages backed by one touch of blank memory.
 +const GRAIN: u64 = match option_env!("RHIZO_GRAIN") {
 +    Some(g) => match g.as_bytes()[0] {
