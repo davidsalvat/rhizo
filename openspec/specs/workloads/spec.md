@@ -343,7 +343,7 @@ later writes stay its own.
 - **THEN** every copy prints the same state as an uninterrupted run, then finds only its own id in the module after its siblings wrote theirs, exits with 0, and every frame comes back
 
 ### Requirement: Static chat agent
-A statically linked chat agent (`cells/c/chat.c`) SHALL hold the same
+A statically linked chat agent (`cells/chat`) SHALL hold the same
 conversation as `agent_chat.py` against an OpenAI-compatible model,
 running file tools itself and adding the `python` module on its first
 snippet, which it sends over the module's `repl:python` channel.
@@ -362,3 +362,17 @@ late by the whole timer still finds it paused after its line.
 #### Scenario: A timer already due when the program waits
 - **WHEN** Node.js, run with `wait`, loses its CPU for 60 ms between arming its 50 ms timer after `warm` and the call that waits for it
 - **THEN** it waits on its next timer, the host freezes it there, and every copy (resumed, forked, from the template) prints the whole answer
+
+### Requirement: Hostile answers to the static chat agent
+Whatever the model's server sends, the static chat agent SHALL neither end
+nor take memory without a bound: an answer it cannot read, or one past its
+bounds (headers, body, JSON values, nesting), SHALL fail the turn with a
+line that says why, and the next message SHALL be answered.
+
+#### Scenario: An answer that never ends
+- **WHEN** the server sends chunks without end
+- **THEN** the agent stops reading at its bound, says that the model failed and why, and answers the next message on a new connection
+
+#### Scenario: Damaged JSON
+- **WHEN** an answer is cut short, nested too deep, has a bad escape or a wrong length
+- **THEN** the turn fails with a line that says so and the agent goes on
