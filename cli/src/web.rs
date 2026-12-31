@@ -13,6 +13,7 @@ use crate::chat::session::Session;
 use crate::client::Client;
 use crate::floor::Floor;
 use crate::proxy::Until;
+use crate::sheet::unused;
 use crate::state::Dir;
 use crate::{args, screen};
 use door::{Door, Visit};
@@ -385,8 +386,9 @@ impl Work {
                     (Some("say"), Some(id)) => self.say(id, text),
                     (Some("start"), Some(id)) => self.start_again(id),
                     (Some("delete"), Some(id)) => self.delete(id),
+                    (Some("wake"), Some(id)) => self.wake(id),
                     (Some("answer"), Some(id)) => self.answer_card(id, command),
-                    (Some("say" | "start" | "delete" | "answer"), None) => {
+                    (Some("say" | "start" | "delete" | "answer" | "wake"), None) => {
                         return Reply::status(404);
                     }
                     (Some("choices"), _) => Ok(maker::choices(&self.dir)),
@@ -395,6 +397,7 @@ impl Work {
                     (Some("groups"), _) => maker::groups(&self.dir),
                     (Some("rules"), _) => maker::rules_card(&self.dir, command),
                     (Some("start-group"), _) => maker::start_group(&self.dir, command),
+                    (Some("summary"), _) => maker::summary(&self.dir, command),
                     (Some("stop-group"), _) => maker::stop_group(&self.dir, command),
                     _ => return Reply::status(400),
                 }
@@ -508,6 +511,16 @@ impl Work {
         if self.board.with(|t| t.start(id, Instant::now())) {
             self.start(id);
         }
+        Ok(json!({}))
+    }
+
+    /// Resumes the cell of task `id`.
+    fn wake(&self, id: u32) -> Result<Value, String> {
+        let cell = self.board.with(|t| t.cell(id));
+        let cell = cell.ok_or("it has no cell")?;
+        Session::new(&mut Client::connect(&self.dir)?).wake(cell)?;
+        self.board
+            .with(|t| t.suspended(cell, false, Instant::now()));
         Ok(json!({}))
     }
 
@@ -632,6 +645,14 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     if let Some((id, cell)) = joined {
         work.listen(id, move |_, client| {
             Session::new(client).join(cell).map(|_| ())
+        });
+    }
+    {
+        let work = Arc::clone(&work);
+        std::thread::spawn(move || {
+            unused::keep(&work.dir, |cell, is| {
+                work.board.with(|t| t.suspended(cell, is, Instant::now()));
+            });
         });
     }
     let server = Arc::new(Server::new(at, PAGE, LIMIT, move |asked| {

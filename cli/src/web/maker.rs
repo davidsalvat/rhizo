@@ -5,9 +5,9 @@
 
 use super::{Work, tasks};
 use crate::client::Client;
-use crate::sheet::{Proposal, group, group::Rules, quoted, skill::Skill};
+use crate::sheet::{Proposal, group, group::Rules, quoted, skill::Skill, summary};
 use crate::state::Dir;
-use crate::{image, shown_lines};
+use crate::{audit, image, shown_lines};
 use rhizo_control::{Error, Request, Run};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -19,6 +19,7 @@ const CHANGED: &str = "something in it changed since this card: look at it again
 /// The keys of a sheet that the form has, each with one text.
 const FIELDS: &[&str] = &[
     "name", "purpose", "program", "image", "memory", "cpus", "cpu-time", "network", "ends",
+    "unused",
 ];
 
 /// The sheet that the form's `fields` say, in the sheet's own form.
@@ -128,6 +129,12 @@ pub fn groups(dir: &Dir) -> Result<Value, String> {
         })
     });
     Ok(json!({ "groups": groups.collect::<Vec<_>>() }))
+}
+
+/// What the group that `asked` names did since it started.
+pub fn summary(dir: &Dir, asked: &Value) -> Result<Value, String> {
+    let name = asked["group"].as_str().unwrap_or_default();
+    Ok(json!({ "rows": summary::rows(&mut Client::connect(dir)?, name)? }))
 }
 
 /// Ends the group that `asked` names, with all its cells.
@@ -336,6 +343,11 @@ impl Work {
         };
         match done {
             Ok(Some(said)) => {
+                let record = json!({
+                    "kind": "card-answered", "group": card.group, "code": card.code,
+                    "answer": asked["answer"],
+                });
+                let _ = audit::append_host(&audit::dir(&self.dir.0), &record);
                 (self.board).with(|t| t.answered(&card, said, Instant::now()));
                 Ok(match said {
                     tasks::Said::Yes(task) => json!({ "task": task }),
@@ -400,10 +412,10 @@ impl Work {
     /// Makes the cell of `it`, which was approved: its task.
     fn made(self: &Arc<Self>, it: Proposal) -> Result<u32, String> {
         let name = it.sheet.sheet.name.clone();
-        let run = it.approve(&self.dir)?;
+        let approved = it.approve(&self.dir)?;
         let id = self.board.with(|t| t.make(&name, Instant::now()))?;
         self.listen(id, move |work, client| {
-            let cell = crate::cmd_run(&work.dir, &run)?;
+            let cell = approved.make(&work.dir)?;
             match (work.board).with(|t| t.is_made(id, cell, Instant::now())) {
                 true => client.send(&Request::Output(cell)).map(drop),
                 // Its task was deleted meanwhile.
