@@ -2057,6 +2057,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         web::a_page_tries_ideas(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "several ideas at once"))?;
+        web::a_copy_waits_for_no_files(rhizo, &state, &ok)
+            .map_err(|e| fail(&e, "a copy of a cell with many files"))?;
         web::a_page_makes_a_cell(rhizo, &state, &llm)
             .map_err(|e| fail(&e, "a cell made on the page"))?;
         sheets::written(&files, &llm, &ok, &rhizo_run)
@@ -2943,6 +2945,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             let said = std::cell::RefCell::default();
             let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
             done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+            let said = std::cell::RefCell::default();
+            let done = chat::with_python(rhizo, &state, &llm, &said, &ok);
+            done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Python"))?;
             web::a_page_tries_ideas_with_bun(rhizo, &state, &llm)
                 .map_err(|e| fail(&e, "ideas with tools in Bun"))?;
             ok(&["down"])?;

@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { Glob } from "bun";
 
 const COLOURS = "bg panel hover line edge text muted accent on-accent danger".split(" ");
+/** Those of the series of a chart, which are never those of a text. */
+const CHART = [1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`);
 const css = await Bun.file(`${import.meta.dir}/page.css`).text();
 
 /** Each colour, light and dark, as red, green and blue from 0 to 1. */
@@ -22,8 +24,8 @@ function contrast(a: number[], b: number[]): number {
   return Math.max(x, y) / Math.min(x, y);
 }
 
-test("the page has ten colours", () => {
-  expect([...values.keys()]).toEqual(COLOURS);
+test("the page has ten colours, and six for charts", () => {
+  expect([...values.keys()]).toEqual([...COLOURS, ...CHART]);
 });
 
 test("text can be read on every ground", () => {
@@ -32,6 +34,12 @@ test("text can be read on every ground", () => {
   for (const [text, ground] of [...texts, ["on-accent", "accent"]])
     for (const mode of [0, 1])
       expect(contrast(values.get(text!)![mode]!, values.get(ground!)![mode]!)).toBeGreaterThan(4.5);
+});
+
+test("only marks have the colours of a chart", async () => {
+  const text = await Bun.file(`${import.meta.dir}/chart.tsx`).text();
+  const used = [...text.matchAll(/(\w+)-chart-\d/g)].map((m) => m[1]!);
+  expect([...new Set(used)].toSorted()).toEqual(["bg", "fill", "stroke"]);
 });
 
 /** What names a colour that is not one of the ten. */

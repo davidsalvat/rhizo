@@ -523,6 +523,29 @@ only once whole. A request sent on goes to `https://` only, five times at most,
 and has the token on the registry itself and nowhere else. An address it was
 sent on to can hold a signature, so errors name its host only.
 
+**Six layers are fetched at a time.** `gcr.io/distroless/python3-debian13` is
+21.5 MiB in 48 layers, and most of the time of a small one goes in waiting for
+its host. Seconds of `rhizo image pull` on four of GitHub's machines (run
+52978909956, medians of six, the least and the most of the machines):
+
+| At once | Python, 48 layers | `oven/bun`, 84 MiB |
+|---|---|---|
+| 1 | 10.6 to 20.4 | 0.8 to 2.3 |
+| 2 | 5.5 to 10.6 | 0.6 to 1.6 |
+| 4 | 3.0 to 5.5 | 0.5 to 1.3 |
+| 6 | 2.1 to 4.0 | 0.5 to 1.2 |
+| 8 | 1.7 to 3.1 | 0.5 to 1.3 |
+| 12 | 1.3 to 2.3 | 0.5 to 1.2 |
+
+More than six gains about a second once per image, for more requests at once to
+a registry that may count them. The sizes the manifest gives say where in the
+archive each layer goes, so each is written to its place as it comes and none
+is held in memory; the bounds are those of the whole image, checked before the
+first is asked for. The first that fails ends the pull without waiting for the
+others, which end by themselves once they have something to write, and the
+unfinished archive goes. They share the registry's token, and the first request
+it is too old for renews it for all.
+
 ## D6. Dependencies of `cli`
 
 - `flate2` with `miniz_oxide` (permissive licenses, checked by `cargo deny`):

@@ -480,28 +480,28 @@ pub const CHAT_MESSAGES: [&str; 6] = [
 pub const CHAT_TRANSCRIPT: &str = "\
 > What is the sum of the squares below some number?
   [tool] run_python
-      print(sum(i * i for i in range(654)))
+      print(sum(i * i for i in range(950)))
   [tool] ->
-      93028339
-The snippet printed 93028339.
+      285340575
+The snippet printed 285340575.
 > And with another number?
   [tool] run_python
-      print(sum(i * i for i in range(230)))
+      print(sum(i * i for i in range(487)))
   [tool] ->
-      4029255
-The snippet printed 4029255.
+      38381931
+The snippet printed 38381931.
 > On a branch now: once more?
   [tool] run_python
-      print(sum(i * i for i in range(513)))
+      print(sum(i * i for i in range(816)))
   [tool] ->
-      44870400
-The snippet printed 44870400.
+      180780040
+The snippet printed 180780040.
 > After the resume: one more time?
   [tool] run_python
-      print(sum(i * i for i in range(810)))
+      print(sum(i * i for i in range(361)))
   [tool] ->
-      176819085
-The snippet printed 176819085.
+      15616860
+The snippet printed 15616860.
 > What is the square root of 18 times 8?
   [tool] run_python
       import math

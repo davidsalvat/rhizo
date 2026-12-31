@@ -1,11 +1,13 @@
 import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
+import { Files } from "./files.tsx";
 import { Groups } from "./groups.tsx";
 import { Family } from "./ideas.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker, reason } from "./maker.tsx";
 import { Change, Little } from "./models.tsx";
+import { Enter, People } from "./people.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -120,20 +122,33 @@ function Side({ store }: { store: Store }) {
         <Fresh store={store} />
       </div>
       <div className="mx-2.5 mb-1 flex gap-1.5 max-md:mt-2.5 compact:mx-1.5">
-        <button
-          className="button flex-1"
-          aria-current={store.view === "cell"}
-          onClick={() => store.show("cell")}
-        >
-          New cell
-        </button>
-        <button
-          className="button flex-1"
-          aria-current={store.view === "groups"}
-          onClick={() => store.show("groups")}
-        >
-          Groups
-        </button>
+        {!store.server.guest && (
+          <>
+            <button
+              className="button flex-1"
+              aria-current={store.view === "cell"}
+              onClick={() => store.show("cell")}
+            >
+              New cell
+            </button>
+            <button
+              className="button flex-1"
+              aria-current={store.view === "groups"}
+              onClick={() => store.show("groups")}
+            >
+              Groups
+            </button>
+          </>
+        )}
+        {store.shared && (
+          <button
+            className="button flex-1"
+            aria-current={store.view === "people"}
+            onClick={() => store.show("people")}
+          >
+            People
+          </button>
+        )}
       </div>
       <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
         {rows.map((task) => (
@@ -166,6 +181,7 @@ function Head({ store, task }: { store: Store; task: Task }) {
   // Who keeps it is where they were, by keyboard too.
   const [asks, setAsks] = useState<"no" | "yes" | "kept">("no");
   const [failed, setFailed] = useState<string>();
+  const { files = false } = store.open(task.id);
   const forget = async () => {
     const why = await store.delete(task.id);
     if (why === undefined) return focusBox();
@@ -178,6 +194,15 @@ function Head({ store, task }: { store: Store; task: Task }) {
         <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold compact:text-[15px]">
           {task.name}
         </h1>
+        {task.id > NEW && (
+          <button
+            className="button shrink-0 text-muted hover:text-text aria-pressed:text-accent"
+            aria-pressed={files}
+            onClick={() => store.setFiles(task.id, !files)}
+          >
+            Files
+          </button>
+        )}
         {task.id > NEW && asks !== "yes" && (
           <button
             className="button flex shrink-0 items-center gap-1.5 text-muted hover:text-text"
@@ -338,8 +363,9 @@ export function App({ store }: { store: Store }) {
         role="status"
         className="bg-panel px-4 text-center text-sm not-empty:border-b not-empty:border-line not-empty:py-2"
       >
-        {SAID[store.link]}
+        {store.link === "outside" && store.server.guest ? "" : SAID[store.link]}
       </p>
+      {store.link === "outside" && store.server.guest && <Enter store={store} />}
       {!blank && (
         <div className="flex min-h-0 flex-1 max-md:flex-col">
           <Bar store={store} />
@@ -353,6 +379,8 @@ export function App({ store }: { store: Store }) {
               <Maker store={store} />
             ) : store.view === "groups" ? (
               <Groups store={store} />
+            ) : store.view === "people" ? (
+              <People store={store} />
             ) : task ? (
               <>
                 <Head key={`head ${task.id}`} store={store} task={task} />
@@ -376,7 +404,11 @@ export function App({ store }: { store: Store }) {
                   </p>
                 )}
                 {task.state === "suspended" && <Suspended store={store} task={task} />}
-                <Conversation key={task.id} store={store} task={task} />
+                {store.open(task.id).files ? (
+                  <Files key={task.id} store={store} task={task} />
+                ) : (
+                  <Conversation key={task.id} store={store} task={task} />
+                )}
               </>
             ) : (
               <h1 className="p-4 text-center text-2xl compact:text-xl">

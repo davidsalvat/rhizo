@@ -214,26 +214,32 @@ Commands:
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
                              forked into 3 branches at its decision point
-  chat --llm <url> --model <name> [--tools none|bun] [--agent static|python]
+  chat --llm <url> --model <name> [--tools none|bun|python]
+       [--agent static|python]
                              Talk to a new agent in a cell, its tools
                              running in the cell; /help inside. The static
                              agent (default) adds module `python` at its
                              first snippet; it has no tools with `--tools
                              none`, or when the kernel holds no Python.
                              `--agent python` is CPython. With `--tools bun`
-                             it runs JavaScript instead, in a cell of its own
-                             with no network, from an image: the first time
-                             that is fetched, after a question
+                             it runs JavaScript, and with `--tools python`
+                             Python, in a cell of their own with no network,
+                             from an image: the first time that is fetched,
+                             after a question
       --tools-memory <size>  Memory of that cell (128M)
       --tools-cpus <cpus>    CPUs of that cell (1)
       --yes                  Fetch and run the image without asking
       --steps <n>            Most requests to the model for one message, from
                              4 to 200 (30); the last one is for an answer
   chat <id>                  Talk to it again, resuming it if suspended
-  web <the same> [--port <n>]
+  web <the same> [--port <n>] [--lan <address>]
                              The same on a page that only this computer
                              reaches, on 127.0.0.1 (port 7446): it prints
                              a link that works once
+      --lan <address>        Serve it on this address of this computer in a
+                             local network too, with TLS and a password that
+                             it prints: who comes in there reads and writes
+                             in every task, and makes no cell
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
                              policies, delegated ones marked)
@@ -578,9 +584,10 @@ pub enum Agent {
     Static,
     /// The static agent without tools (`--tools none`).
     Bare,
-    /// The static agent, its tools in a cell of their own with Bun
-    /// (`--tools bun`).
-    Bun {
+    /// The static agent, its tools in a cell of their own (`--tools bun`,
+    /// `--tools python`).
+    Apart {
+        language: tools::Language,
         size: tools::Size,
         /// Its image is fetched and run without a question.
         yes: bool,
@@ -595,6 +602,8 @@ pub struct Web {
     pub chat: Chat,
     /// On 127.0.0.1.
     pub port: u16,
+    /// The address of a local network it is served on besides.
+    pub lan: Option<std::net::Ipv4Addr>,
 }
 
 /// Options of `run`.
@@ -1997,17 +2006,31 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
 
 fn parse_web(args: &[String]) -> Result<Web, String> {
     let mut args = args.to_vec();
-    let mut port = 7446;
-    if let Some(at) = args.iter().position(|a| a == "--port") {
-        let value = args.get(at + 1).ok_or("--port needs a value")?;
-        port = match value.parse() {
+    let mut taken = |flag: &str| {
+        let Some(at) = args.iter().position(|a| a == flag) else {
+            return Ok(None);
+        };
+        let value = args.get(at + 1).cloned();
+        let value = value.ok_or_else(|| format!("{flag} needs a value"))?;
+        args.drain(at..at + 2);
+        Ok::<_, String>(Some(value))
+    };
+    let port = match taken("--port")? {
+        None => 7446,
+        Some(value) => match value.parse() {
             Ok(port) if port > 0 => port,
             _ => return Err(format!("--port: `{value}` is no port")),
-        };
-        args.drain(at..at + 2);
-    }
+        },
+    };
+    let lan = match taken("--lan")? {
+        None => None,
+        Some(value) => match value.parse() {
+            Ok(address) => Some(address),
+            Err(_) => return Err(format!("--lan: `{value}` is no IPv4 address")),
+        },
+    };
     let chat = parse_chat(&args).map_err(|e| e.replace("rhizo chat", "rhizo web"))?;
-    Ok(Web { chat, port })
+    Ok(Web { chat, port, lan })
 }
 
 /// What `--steps` takes.
@@ -2016,11 +2039,11 @@ const STEPS: std::ops::RangeInclusive<u32> = 4..=200;
 const WRITE: &str = "usage: rhizo write <sheet> <checks> --llm http://HOST:PORT --model NAME";
 
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
-    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none|bun] \
-                         [--tools-memory SIZE] [--tools-cpus N] [--yes] \
+    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME \
+                         [--tools none|bun|python] [--tools-memory SIZE] [--tools-cpus N] [--yes] \
                          [--steps N] [--agent static|python], or rhizo chat <id>";
     let (mut llm, mut model, mut python, mut tools) = (None, None, false, None);
-    let (mut size, mut yes, mut of_bun) = (tools::SIZE, false, None);
+    let (mut size, mut yes, mut apart) = (tools::SIZE, false, None);
     let mut steps = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -2034,15 +2057,23 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
             "--model" => model = Some(value("--model")?),
             "--tools" => match value("--tools")?.as_str() {
                 "none" => tools = Some(Agent::Bare),
-                "bun" => tools = Some(Agent::Bun { size, yes }),
-                other => return Err(format!("--tools: none or bun, not `{other}`")),
+                word => {
+                    let language = tools::Language::called(word);
+                    let language = language
+                        .ok_or_else(|| format!("--tools: none, bun or python, not `{word}`"))?;
+                    tools = Some(Agent::Apart {
+                        language,
+                        size,
+                        yes,
+                    });
+                }
             },
             "--tools-memory" => {
-                of_bun = Some("--tools-memory");
+                apart = Some("--tools-memory");
                 size.memory = self::size("--tools-memory", &value("--tools-memory")?)?;
             }
             "--tools-cpus" => {
-                of_bun = Some("--tools-cpus");
+                apart = Some("--tools-cpus");
                 let cpus = value("--tools-cpus")?;
                 size.cpus = cpu_max(&cpus)
                     .map_err(|_| format!("--tools-cpus {cpus}: a number of CPUs, such as 1.5"))?;
@@ -2054,7 +2085,7 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
                     return Err(format!("--steps: a number from {least} to {most}"));
                 }
             },
-            "--yes" => (of_bun, yes) = (Some("--yes"), true),
+            "--yes" => (apart, yes) = (Some("--yes"), true),
             "--agent" => {
                 python = match value("--agent")?.as_str() {
                     "static" => false,
@@ -2073,11 +2104,15 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
                     return Err("--tools is for the static agent, not --agent python".into());
                 }
                 (true, None) => Agent::Python,
-                (false, Some(Agent::Bun { .. })) => Agent::Bun { size, yes },
+                (false, Some(Agent::Apart { language, .. })) => Agent::Apart {
+                    language,
+                    size,
+                    yes,
+                },
                 (false, tools) => tools.unwrap_or(Agent::Static),
             };
-            if let (Some(option), false) = (of_bun, matches!(agent, Agent::Bun { .. })) {
-                return Err(format!("{option} needs --tools bun"));
+            if let (Some(option), false) = (apart, matches!(agent, Agent::Apart { .. })) {
+                return Err(format!("{option} needs --tools bun or python"));
             }
             if steps.is_some() && agent == Agent::Python {
                 return Err("--steps is for the static agent, not --agent python".into());
@@ -3180,23 +3215,37 @@ mod tests {
                 steps: None,
             })
         );
-        let bun = |words: &str| match command(&format!("chat --llm http://h:1 --model m {words}")) {
+        let chat = |words: &str| match command(&format!("chat --llm http://h:1 --model m {words}"))
+        {
             Command::Chat(Chat::New { agent, .. }) => agent,
             other => panic!("{other:?}"),
         };
         let (size, yes) = (tools::SIZE, false);
-        assert_eq!(bun("--tools bun"), Agent::Bun { size, yes });
+        let (bun, python) = (tools::Language::Bun, tools::Language::Python);
+        for (word, language) in [("bun", bun), ("python", python)] {
+            let agent = Agent::Apart {
+                language,
+                size,
+                yes,
+            };
+            assert_eq!(chat(&format!("--tools {word}")), agent);
+        }
         let (memory, cpus, yes) = (64 << 20, 500, true);
         let size = tools::Size { memory, cpus };
         assert_eq!(
-            bun("--tools-memory 64M --yes --tools bun --tools-cpus 0.5"),
-            Agent::Bun { size, yes }
+            chat("--tools-memory 64M --yes --tools python --tools-cpus 0.5"),
+            Agent::Apart {
+                language: python,
+                size,
+                yes
+            }
         );
         for words in [
             "--tools",
             "--tools ruby",
             "--tools none --agent python",
             "--tools bun --agent python",
+            "--tools python --agent python",
             "--tools none --yes",
             "--tools-memory 64M",
             "--tools bun --tools-cpus 0",
@@ -3231,12 +3280,17 @@ mod tests {
 
     #[test]
     fn web_takes_what_chat_takes_and_a_port() {
-        let web = |port| {
+        let at = |port, lan| {
             Command::Web(Web {
                 chat: Chat::Cell(12),
                 port,
+                lan,
             })
         };
+        let web = |port| at(port, None);
+        let lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 5));
+        assert_eq!(command("web --lan 192.168.1.5 12"), at(7446, lan));
+        assert_eq!(command("web 12 --port 80 --lan 192.168.1.5"), at(80, lan));
         assert_eq!(command("web 12"), web(7446));
         assert_eq!(command("web --port 80 12"), web(80));
         assert_eq!(command("web 12 --port 80"), web(80));
@@ -3244,10 +3298,19 @@ mod tests {
             command("web --llm http://h:1 --port 9 --model m"),
             Command::Web(Web {
                 chat: Chat::New { .. },
-                port: 9
+                port: 9,
+                lan: None,
             })
         ));
-        for words in ["web", "web --port 80", "web 12 --port", "web 12 --port 0"] {
+        for words in [
+            "web",
+            "web --port 80",
+            "web 12 --port",
+            "web 12 --port 0",
+            "web 12 --lan",
+            "web 12 --lan all",
+            "web 12 --lan ::1",
+        ] {
             assert!(parse_words(words).is_err(), "{words}");
         }
         assert!(parse_words("web x --port 1 --port 2").is_err());

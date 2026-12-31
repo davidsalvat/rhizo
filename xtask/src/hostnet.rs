@@ -565,6 +565,9 @@ fn stream_pieces(to: &mut TcpStream, pieces: &[Option<String>]) -> std::io::Resu
     to.write_all(b"0\r\n\r\n")
 }
 
+/// A message with this gets a correction if its level is quick (change
+/// `fit-answers-to-the-reader`).
+pub const WRONG: &str = "That is wrong";
 /// A message with this gets [`SLOW_ANSWER`] in pieces, whose last word waits
 /// for [`go_on`].
 pub const SLOWLY: &str = "Answer slowly";
@@ -676,7 +679,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// One that asks [`WHICH`] gets the name of the model asked for, and the
 /// number of the user's messages so far (change `add-web-models`).
 /// One that begins with `js: ` is answered with a call to `run_js` with the
-/// rest as its code, and one without tools gets the number of the user's
+/// rest as its code, with `py: ` to `run_python`, and one without tools gets the number of the user's
 /// messages so far (change `add-chat-tools`). One that begins with `call: `
 /// gets the call of the JSON that follows, `name` and `arguments`.
 /// One that asks for [`CALLING`] gets calls until none is offered, and the
@@ -684,18 +687,25 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
-    let hash = fnv(body["messages"].to_string().as_bytes());
+    // Nor does what the agent is told of its work.
     let said = body["messages"].as_array().map_or(&[][..], |all| all);
+    let talk: Value = said
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .cloned()
+        .collect();
+    let hash = fnv(talk.to_string().as_bytes());
     let last = said.last().unwrap_or(&Value::Null);
     let content = last["content"].as_str().unwrap_or_default();
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
     let going = said.iter().any(|m| m["content"] == CALLING);
-    let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
-    let code = code.flatten().map(|code| {
-        let code = serde_json::json!({ "code": code });
-        serde_json::json!({ "name": "run_js", "arguments": code })
+    let code = [("js: ", "run_js"), ("py: ", "run_python")].map(|(word, name)| {
+        let code = (last["role"] == "user").then(|| content.strip_prefix(word));
+        let code = serde_json::json!({ "code": code.flatten()? });
+        Some(serde_json::json!({ "name": name, "arguments": code }))
     });
+    let code = code.into_iter().flatten().next();
     let call = (last["role"] == "user").then(|| content.strip_prefix("call: "));
     let call = call.flatten().and_then(|c| serde_json::from_str(c).ok());
     let message = match last["role"].as_str() {
@@ -707,8 +717,12 @@ fn chat_answer(body: &[u8], served: u32) -> String {
             let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
             format!(r#""content": {}"#, Value::from(answer))
         }
-        _ if asked("as a senior colleague") => format!(r#""content": "{REVIEWED}""#),
+        // It comes at the end of a tool's result.
+        _ if content.contains("as a senior colleague") => format!(r#""content": "{REVIEWED}""#),
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
+        _ if asked(WRONG) && asked("[not from the user: they are in a hurry") => {
+            r#""content": "[correction] 4 -> 5\nIt is 5.""#.to_string()
+        }
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
             format!(r#""content": "No tools: message {n}.""#)

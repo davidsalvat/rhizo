@@ -3,6 +3,223 @@
 //! linked programs, packages, Node.js), decoded once and shared.
 
 use super::*;
+use rhizo_fs::{Files, HeldFile, Spot, Sums};
+
+/// The files of a live cell: its own, or those of the crew it is a process of
+/// (design D5 of `add-cell-processes`). Its system calls know which from
+/// their beginning; as [`Files`], for what is not worth it, each access looks.
+#[derive(Debug)]
+pub(super) enum CellFiles {
+    One(Fs),
+    Crew(Box<CrewFiles>),
+}
+
+/// A process's hold on the files of its crew.
+pub(super) type CrewFiles = rhizo_fs::Process<CrewLock>;
+
+/// The lock they are behind: after the sockets', before the frames'.
+#[derive(Debug)]
+pub(super) struct CrewLock(Global<rhizo_fs::Crew>);
+
+impl rhizo_fs::CrewLock for CrewLock {
+    fn with<R>(&self, f: impl FnOnce(&mut rhizo_fs::Crew) -> R) -> R {
+        self.0.with(f)
+    }
+
+    fn into_inner(self) -> rhizo_fs::Crew {
+        self.0.into_inner()
+    }
+}
+
+/// `$body` with the files `$fs` as what they are.
+macro_rules! whichever {
+    ($files:expr, $fs:ident => $body:expr) => {
+        match $files {
+            CellFiles::One($fs) => $body,
+            CellFiles::Crew($fs) => $body,
+        }
+    };
+}
+
+impl CellFiles {
+    /// The files of a cell that is no process of a crew, as one that has not
+    /// run yet, or is about to be captured, is not.
+    pub(super) fn sole(&self) -> &Fs {
+        match self {
+            Self::One(fs) => fs,
+            Self::Crew(_) => unreachable!("a crew's files"),
+        }
+    }
+
+    /// [`sole`](Self::sole), to change them.
+    pub(super) fn sole_mut(&mut self) -> &mut Fs {
+        self.one().expect("a crew's files")
+    }
+
+    /// [`sole`](Self::sole), as the cell ends.
+    #[inline(always)]
+    pub(super) fn into_sole(mut self) -> Fs {
+        let _ = self.one();
+        match self {
+            Self::One(fs) => fs,
+            Self::Crew(_) => unreachable!("a crew's files"),
+        }
+    }
+
+    /// The files as a cell's of one process, which they are again once it is
+    /// alone in its crew; `None` if it is not.
+    #[inline(always)]
+    pub(super) fn one(&mut self) -> Option<&mut Fs> {
+        if let Self::Crew(_) = self {
+            self.end_crew();
+        }
+        match self {
+            Self::One(fs) => Some(fs),
+            Self::Crew(_) => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_crew(&mut self) {
+        if let Self::Crew(process) = core::mem::replace(self, Self::One(no_files())) {
+            *self = match process.alone() {
+                Ok(fs) => Self::One(fs),
+                Err(process) => Self::Crew(process),
+            };
+        }
+    }
+
+    /// Makes them those of a crew, of which the cell is the first process.
+    /// `false` if it is one already, or shares its tables.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "no cell makes processes yet")
+    )]
+    pub(super) fn start_crew(&mut self) -> bool {
+        let own = matches!(self, Self::One(fs) if !fs.is_shared());
+        if own && let Self::One(fs) = core::mem::replace(self, Self::One(no_files())) {
+            let lock = |crew| CrewLock(Global::new(crew));
+            *self = Self::Crew(Box::new(CrewFiles::first(fs, lock)));
+        }
+        own
+    }
+
+    /// Bytes the files take that count against the cell's memory quota
+    /// ([`rhizo_abi::files_hold`]). Of this, and of the two below, a crew's
+    /// say only what changed between two readings.
+    pub(super) fn hold(&mut self) -> u64 {
+        match self {
+            Self::One(fs) => rhizo_abi::files_hold(fs),
+            Self::Crew(process) => rhizo_abi::sums_hold(process.sums()),
+        }
+    }
+
+    /// Bytes of names, [`Tables::names`].
+    pub(super) fn names(&mut self) -> u64 {
+        match self {
+            Self::One(fs) => fs.names(),
+            Self::Crew(process) => process.sums().names,
+        }
+    }
+
+    /// Bytes of file data, [`Tables::kept`].
+    pub(super) fn kept(&mut self) -> u64 {
+        match self {
+            Self::One(fs) => fs.kept(),
+            Self::Crew(process) => process.sums().kept,
+        }
+    }
+
+    /// [`Fs::set_limits`].
+    pub(super) fn set_limits(&mut self, files: usize, sockets: usize) {
+        match self {
+            Self::One(fs) => fs.set_limits(files, sockets),
+            Self::Crew(process) => process.on(|t| t.set_limits(files, sockets)),
+        }
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Host {
+    /// Makes the files of live cell `id` a crew's, of which it is the only
+    /// process.
+    pub fn start_crew_files(&mut self, id: u32) -> bool {
+        let start = |l: &mut Live| {
+            l.fs.sole_mut().own();
+            l.fs.start_crew()
+        };
+        self.with_live(id, start) == Some(true)
+    }
+}
+
+impl Files for CellFiles {
+    fn look<R>(&mut self, piece: impl FnOnce(&Tables) -> R) -> R {
+        whichever!(self, fs => fs.look(piece))
+    }
+    fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
+        whichever!(self, fs => fs.on(piece))
+    }
+    fn whole<R>(&mut self, piece: impl FnOnce(&mut Fs) -> R) -> R {
+        whichever!(self, fs => fs.whole(piece))
+    }
+    fn turn<R>(
+        &mut self,
+        tid: u32,
+        of: impl FnOnce(&Tables) -> Spot,
+        piece: impl FnOnce(&mut Tables) -> (R, bool),
+    ) -> rhizo_fs::Result<R> {
+        whichever!(self, fs => fs.turn(tid, of, piece))
+    }
+    fn begins(&mut self) {
+        whichever!(self, fs => fs.begins())
+    }
+    fn waits(&mut self) {
+        whichever!(self, fs => fs.waits())
+    }
+    fn in_turn(&self) -> bool {
+        whichever!(self, fs => fs.in_turn())
+    }
+    fn end_turns(&mut self, goes_on: impl Fn(u32) -> bool) -> bool {
+        whichever!(self, fs => fs.end_turns(goes_on))
+    }
+    fn spare(&mut self, blocks: usize) {
+        whichever!(self, fs => fs.spare(blocks))
+    }
+    fn alone(&mut self) -> Option<&mut Fs> {
+        match self {
+            Self::One(fs) => Some(fs),
+            Self::Crew(_) => None,
+        }
+    }
+    fn is_shared(&self) -> bool {
+        whichever!(self, fs => fs.is_shared())
+    }
+    fn sums(&mut self) -> Sums {
+        whichever!(self, fs => fs.sums())
+    }
+    fn copied(&mut self) -> u64 {
+        whichever!(self, fs => fs.copied())
+    }
+    fn sockets_left(&mut self) -> usize {
+        whichever!(self, fs => fs.sockets_left())
+    }
+    fn exec(&mut self, file: &HeldFile) -> rhizo_fs::Result<()> {
+        whichever!(self, fs => fs.exec(file))
+    }
+    fn lend(&mut self, paid: u64) {
+        whichever!(self, fs => fs.lend(paid))
+    }
+    fn end_lend(&mut self) -> u64 {
+        whichever!(self, fs => fs.end_lend())
+    }
+    fn may_have_back(&mut self, short: bool) -> bool {
+        whichever!(self, fs => fs.may_have_back(short))
+    }
+    fn lent_back(&mut self) -> u64 {
+        whichever!(self, fs => fs.lent_back())
+    }
+}
 
 /// The file system of a cell given no files, and its encoding: built once,
 /// then shared copy-on-write by every such cell, so spawning or resuming one

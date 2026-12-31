@@ -5,14 +5,18 @@
 
 import page from "../index.html";
 import type {
+  Both,
   Card,
   Event,
+  File,
+  Files,
   Group,
   Model,
   Models,
   Rules,
   RulesCard,
   Said,
+  Session,
   Sheet,
   Task,
 } from "../src/server.ts";
@@ -43,6 +47,9 @@ type Asked = {
   answer?: string;
   rules?: Rules;
   name?: string;
+  id?: string;
+  /** Who asks, which the real server knows by the session. */
+  by?: string;
 };
 
 /** What Ollama may tell of a model, but for what `more` says. */
@@ -52,7 +59,14 @@ export function model(name: string, more?: Partial<Model>): Model {
   return { name, hosted: false, loaded: null, ...known, ...more };
 }
 
+/** A file with nothing to say of it, but for what `more` does. */
+export function file(path: string, more?: Partial<File>): File {
+  return { path, at: path, kind: "file", size: 0, change: null, ...more };
+}
+
 const SERVER = "http://127.0.0.1:11434";
+/** A certificate of the tests, which no browser trusts. */
+const PEM = (name: string) => Bun.file(`${import.meta.dir}/../../testdata/proxy/${name}`);
 
 export class Pretend {
   readonly token = "pretend";
@@ -82,10 +96,35 @@ export class Pretend {
     cut: false,
     models: [model("gpt-oss:20b"), model("qwen3:8b", { size: 5.2e9, parameters: "8.2B" })],
   };
+  /** Who is inside, once it is on a network. */
+  sessions?: Session[];
+  /** Whether so many passwords were wrong that none is looked at. */
+  tired = false;
   /** Why no answer can be stopped, if so. */
   noStop?: string;
   /** How many answers of each task were stopped. */
   private stops = new Map<number, number>();
+  /** What every task has as files, or why they are not read. */
+  files: Files | string = {
+    files: [
+      file("/tmp", { kind: "directory", size: null }),
+      file("/tmp/notes.md", { change: "changed", size: 34 }),
+      file("/tmp/plan.md", { change: "added", size: 11 }),
+      file("/tmp/ship.txt", { size: 7 }),
+      file("/tmp/old.txt", { change: "removed", size: 5 }),
+    ],
+    more: false,
+  };
+  /** What is in them. */
+  readonly contents: Record<string, Both> = {
+    "/tmp/notes.md": {
+      is: { text: "# The ship\nIts name is Ada.\n" },
+      was: { text: "# The ship\nIt has no name.\n" },
+    },
+    "/tmp/plan.md": { is: { text: "Set sail.\n" }, was: null },
+    "/tmp/ship.txt": { is: { text: "a ship\n" }, was: { text: "a ship\n" } },
+    "/tmp/old.txt": { is: { why: "no such file" }, was: { text: "gone\n" } },
+  };
   /** Whether every request fails. */
   down = false;
 
@@ -135,10 +174,10 @@ export class Pretend {
     this.stands(task, { state: "suspended" });
   }
 
-  private async answer(task: number, text: string, was: number) {
+  private async answer(task: number, text: string, was: number, by?: string) {
     const stops = this.stops.get(task);
     const stopped = () => this.stops.get(task) !== stops;
-    this.says(task, "you", text, { was });
+    this.says(task, "you", text, { was, by });
     const { noStop } = this;
     this.stands(task, { state: "working", busy_ms: 0, stop: !noStop, no_stop: noStop });
     await Bun.sleep(this.slow);
@@ -279,6 +318,11 @@ export class Pretend {
   }
 
   private command(asked: Asked): Response {
+    if (asked.do === "sessions") return Response.json({ sessions: this.sessions });
+    if (asked.do === "end-session") {
+      this.sessions = this.sessions!.filter((s) => s.id !== asked.id);
+      return Response.json({});
+    }
     if (asked.do === "choices")
       return Response.json({
         images: ["oven/bun:1.5.0-distroless"],
@@ -374,18 +418,19 @@ export class Pretend {
         model: asked.model ?? this.models?.given,
       });
     }
-    const n = this.says(id, "waiting", asked.text);
+    const n = this.says(id, "waiting", asked.text, { by: asked.by });
     if (this.tasks.get(id)?.state === "unstarted") return Response.json({ n });
     const before = this.turns.get(id) ?? Promise.resolve();
     this.turns.set(
       id,
-      before.then(() => this.answer(id, asked.text, n)),
+      before.then(() => this.answer(id, asked.text, n, asked.by)),
     );
     return Response.json(asked.do === "new" ? { task: id } : { n });
   }
 
   private administer(asked: Asked): Response {
     const { models } = this;
+    if (!["models", "unload", "new-with", "model"].includes(asked.do)) return this.command(asked);
     if (!models) return new Response(null, { status: 403 });
     if (asked.do === "models") return Response.json(models);
     const refuse = (why: string) => Response.json({ why }, { status: 409 });
@@ -403,7 +448,7 @@ export class Pretend {
     }
     if (!models.models.some((m) => m.name === asked.model && !m.hosted))
       return refuse("the model server does not have that model now");
-    if (asked.do === "new") return this.command(asked);
+    if (asked.do === "new-with") return this.command({ ...asked, do: "new" });
     const id = asked.task!;
     if (this.tasks.get(id)?.state === "working")
       return refuse("it is answering: wait until it ends");
@@ -413,12 +458,12 @@ export class Pretend {
   }
 
   private events(over: AbortSignal): Response {
-    const { listeners, tasks } = this;
+    const { listeners, tasks, sessions } = this;
     const body = new ReadableStream<Uint8Array>({
       start(to) {
         const line = (event?: Event) =>
           to.enqueue(new TextEncoder().encode(`${event ? JSON.stringify(event) : ""}\n`));
-        line({ fresh: true, tasks: [...tasks.values()] });
+        line({ fresh: true, tasks: [...tasks.values()], ...(sessions && { shared: true }) });
         listeners.add(line);
         const pulse = setInterval(line, 1000);
         over.addEventListener("abort", () => {
@@ -436,10 +481,14 @@ export class Pretend {
     return this.listeners.size;
   }
 
-  serve(port: number) {
+  /** Serves it, `secure` as on a local network: there "pretend" is the
+   * password, and each token is a name. */
+  serve(port: number, secure = false) {
+    const token = (request: Request) => request.headers.get("X-Rhizo-Token") ?? "";
+    const inside = (name: string) => this.sessions?.some((s) => s.name === name);
     const mine = async (request: Request, does: () => Response | Promise<Response>) => {
       if (this.down) return new Response(null, { status: 500 });
-      const known = request.headers.get("X-Rhizo-Token") === this.token;
+      const known = secure ? inside(token(request)) : token(request) === this.token;
       return known ? does() : new Response(null, { status: 403 });
     };
     return Bun.serve({
@@ -447,11 +496,21 @@ export class Pretend {
       hostname: "127.0.0.1",
       idleTimeout: 0,
       development: { hmr: true },
+      ...(secure && { tls: { cert: PEM("upstream.pem"), key: PEM("upstream.key") } }),
       routes: {
         "/": page,
         "/enter": {
           POST: async (request) => {
-            const asked = (await request.json()) as { secret: string };
+            const asked = (await request.json()) as { secret: string; name: string };
+            if (secure) {
+              if (this.tired) return new Response(null, { status: 429 });
+              if (asked.secret !== "pretend") return new Response(null, { status: 403 });
+              const { name } = asked;
+              const address = "192.168.1.9";
+              const session = { id: name, you: true, name, address, since_ms: Date.now() };
+              this.sessions = [...(this.sessions ?? []), session];
+              return Response.json({ token: name });
+            }
             if (!this.secret || asked.secret !== this.secret)
               return new Response(null, { status: 403 });
             this.secret = "";
@@ -465,14 +524,25 @@ export class Pretend {
             const id = Number(new URL(request.url).searchParams.get("id"));
             return Response.json({ said: this.said.filter((s) => s.task === id) });
           }),
+        "/files": (request) =>
+          mine(request, () => {
+            const at = new URL(request.url).searchParams.get("at");
+            if (typeof this.files === "string")
+              return Response.json({ why: this.files }, { status: 409 });
+            return Response.json(at === null ? this.files : this.contents[at]);
+          }),
         "/administer": {
           POST: (request) =>
-            mine(request, async () => this.administer((await request.json()) as Asked)),
+            mine(request, async () => {
+              if (secure) throw new Error("a guest asks to administer");
+              return this.administer((await request.json()) as Asked);
+            }),
         },
         "/do": {
           POST: (request) =>
             mine(request, async () => {
               const asked = (await request.json()) as Asked;
+              if (secure) asked.by = token(request);
               try {
                 if (asked.do === "new") await this.begins;
               } catch {

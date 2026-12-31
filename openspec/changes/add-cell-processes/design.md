@@ -33,9 +33,14 @@ from a cell's files. So:
   the calls that make a process return `ENOSYS`, as today. `execve` needs no
   flag: it makes no cell and gives none.
 
-A cell with the flag is a lead from its first instruction: it has an account
-and shared files (D5) before it ever forks. So nothing is converted at a first
-`fork`, and a cell without the flag has nothing new to look at.
+A cell with the flag is a lead from its first instruction, but has its account
+and its files as any cell has them while it is alone. The first process it
+makes gives it an account and puts its files behind the crew's lock (D5): the
+tables stay where they are, and only the half that is the lead's own moves.
+They are a cell's again when it is alone and something needs them whole, as a
+suspend does. So a lead without processes costs what a cell does, all that
+holds a cell's files knows one that is alone, and a cell without the flag has
+nothing new to look at but which of the two its files are, once a call.
 
 **The place in the tree is flat.** Every process of a crew is a child of the
 lead's node, whatever process made it. The parent that `getppid` and `wait4`

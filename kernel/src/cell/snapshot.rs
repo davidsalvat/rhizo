@@ -53,7 +53,7 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
-        if !frames::counts_alone(&mut live) || !undo_cut(&mut live) {
+        if live.fs.one().is_none() || !frames::counts_alone(&mut live) || !undo_cut(&mut live) {
             self.requeue(live, wake);
             return None;
         }
@@ -90,14 +90,14 @@ impl Host {
             true => self.with_handles(|_, _, grants| grants.held_by(id).count()),
             false => 0,
         };
-        bytes += pending + Snapshot::capture_room(&live.cell, pages, &live.fs, handles);
-        if live.fs.has_sockets() {
-            bytes += live.fs.rhizo_cost(); // files of its own, to number them
+        bytes += pending + Snapshot::capture_room(&live.cell, pages, live.fs.sole(), handles);
+        if live.fs.sole().has_sockets() {
+            bytes += live.fs.sole().rhizo_cost(); // files of its own, to number them
         }
         if accel::any_session() && handles > 0 {
             bytes += accel::sessions_room(id);
         }
-        let to_note = live.fs.blocks_to_note();
+        let to_note = live.fs.sole().blocks_to_note();
         if let Some(most) = to_note {
             bytes += rhizo_fs::Uncounted::room(most);
         }
@@ -120,9 +120,13 @@ impl Host {
             self.requeue(live, wake);
             return None;
         }
-        let on_disk = live.fs.on_disk();
+        let on_disk = live.fs.sole().on_disk();
         // Counted while it is suspended only.
-        let parked = if on_disk { live.fs.parked_cost() } else { 0 };
+        let parked = if on_disk {
+            live.fs.sole().parked_cost()
+        } else {
+            0
+        };
         if on_disk && !volumes::may_park(&live) {
             self.requeue(live, wake);
             return None;
@@ -135,7 +139,7 @@ impl Host {
         // Its handles first, while its sockets still hold their endpoints
         // (format versions 12 and 13, design D13 of `add-cell-hierarchy`).
         let mut handles = match any_handles() {
-            true => self.handles_of(id, &live.fs),
+            true => self.handles_of(id, live.fs.sole()),
             false => rhizo_snapshot::Handles::default(),
         };
         // Its model sessions, their KV mapped for the capture (design D10
@@ -153,8 +157,8 @@ impl Host {
                 });
             }
         }
-        let (files, sockets) = export_sockets(&live.fs, id);
-        let uncounted = to_note.map(|most| live.fs.uncounted_data(most));
+        let (files, sockets) = export_sockets(live.fs.sole(), id);
+        let uncounted = to_note.map(|most| live.fs.sole().uncounted_data(most));
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -187,11 +191,11 @@ impl Host {
         self.pause_deadline(id);
         // Nobody waits for a lock of a cell that may never come back: the
         // descriptors that held one were captured as failed.
-        if live.fs.locks_volumes() {
+        if live.fs.sole().locks_volumes() {
             without_locks(&mut live, |fs| fs.lose_locks(None));
         }
         if on_disk {
-            volumes::park(id, &mut live.fs);
+            volumes::park(id, live.fs.sole_mut());
         }
         // Files never changed: its resume shares them again without
         // comparing their bytes.
@@ -208,8 +212,8 @@ impl Host {
         }
         let (used, limit) = (live.frames.used(), live.frames.limit());
         let queues = live.frames.queues();
-        let heap =
-            (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes() + live.fs.lent());
+        let heap = (live.frames.heap())
+            .saturating_sub(parked + live.fs.sole().own_bytes() + live.fs.sole().lent());
         let noted = uncounted.is_some();
         // At most this many tables; of its pages, only a family tells.
         let most = 1 + 3 * snapshot.pages() as u64;
@@ -227,7 +231,7 @@ impl Host {
             heap,
             queues,
             uncounted,
-            sockets: live.fs.sockets_held(),
+            sockets: live.fs.sole().sockets_held(),
             resized: false,
         });
         // What its limit leaves stays set aside for it (design D4).

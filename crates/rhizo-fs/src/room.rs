@@ -8,6 +8,8 @@ use super::*;
 pub struct Sums {
     /// [`Tables::charged`].
     pub charged: u64,
+    /// [`Tables::names`], which `charged` has too.
+    pub names: u64,
     /// [`Tables::kept`].
     pub kept: u64,
     /// [`Tables::socket_count`].
@@ -21,6 +23,7 @@ impl Tables {
     pub(crate) fn sums(&self) -> Sums {
         Sums {
             charged: self.charged(),
+            names: self.names(),
             kept: self.kept(),
             sockets: self.socket_count().into(),
             pipes: self.pipe_count().into(),

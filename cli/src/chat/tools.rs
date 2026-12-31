@@ -1,6 +1,7 @@
-//! The tools' cell of `--tools bun` (change `add-chat-tools`, design D2 to
-//! D5): a child of the agent's cell, from a warm Bun that every chat of the
-//! VM copies, and the channel between the two.
+//! The tools' cell of `--tools bun` and `--tools python` (change
+//! `add-chat-tools`, design D2 to D5 and D10 to D14): a child of the agent's
+//! cell, from a warm Bun or Python that every chat of the VM copies, and the
+//! channel between the two.
 //!
 //! What changes an agent's tools holds [`locked`], so that no two of them,
 //! in one `rhizo` or in several, are half way at once. One that is killed
@@ -17,22 +18,106 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// `oven/bun:1.5.0-distroless`. Its warm copy is shared by all chats, so it is
-/// this one and no other that a name could stand for.
-const IMAGE: &str =
-    "oven/bun@sha256:68cb4fac8a13b70a8f4921ef471fef7978959debf5b7381210665a873b354df2";
-/// What a pull of it fetches.
-const FETCHED: usize = 84 << 20;
-const SERVER: &str = include_str!("../../../cells/bun/tools.js");
-/// What keeps Bun small: the address space it sets aside for its heap, and
-/// memory it would ask for before it needs it.
-const ENV: [&str; 4] = [
-    "BUN_JSC_markedBlockCageSizeInMB=64",
-    "BUN_JSC_structureHeapSizeInKB=8192",
-    "MIMALLOC_ARENA_EAGER_COMMIT=0",
-    "HOME=/tmp",
-];
-/// How long Bun may take to be warm: 14 s emulated.
+/// What a chat's tools run (design D14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Bun,
+    Python,
+}
+
+/// What differs between the languages.
+struct Kit {
+    /// As people call it, and as `--tools` and the agent's program do.
+    name: &'static str,
+    word: &'static str,
+    /// Of the agent's cell, for the next `rhizo` that gives it tools.
+    label: &'static [u8],
+    /// Its warm copy is shared by all chats, so it is this one and no other
+    /// that a name could stand for.
+    image: &'static str,
+    /// What a pull of it fetches.
+    fetched: usize,
+    /// Memory the image and the warm copy take, once in a VM.
+    once: u64,
+    /// Where the server is, and its text.
+    server: (&'static str, &'static str),
+    /// The arguments of the image's program.
+    args: &'static [&'static str],
+    env: &'static [&'static str],
+}
+
+const BUN: Kit = Kit {
+    name: "Bun",
+    word: "bun",
+    label: b"chat-bun",
+    // `oven/bun:1.5.0-distroless`.
+    image: "oven/bun@sha256:68cb4fac8a13b70a8f4921ef471fef7978959debf5b7381210665a873b354df2",
+    fetched: 84 << 20,
+    once: 402 << 20,
+    server: ("/app/tools.js", include_str!("../../../cells/bun/tools.js")),
+    args: &["/app/tools.js", "--in-a-cell"],
+    // What keeps Bun small: the address space it sets aside for its heap, and
+    // memory it would ask for before it needs it.
+    env: &[
+        "BUN_JSC_markedBlockCageSizeInMB=64",
+        "BUN_JSC_structureHeapSizeInKB=8192",
+        "MIMALLOC_ARENA_EAGER_COMMIT=0",
+        "HOME=/tmp",
+    ],
+};
+
+const PYTHON: Kit = Kit {
+    name: "Python",
+    word: "python",
+    label: b"chat-python",
+    // `gcr.io/distroless/python3-debian13`: Python 3.13.
+    image: "gcr.io/distroless/python3-debian13@sha256:\
+            d8a7b1a5a8bacc87574b8e37fafaa834f87acfca20ee2cbeddda6f4c8fa4764d",
+    fetched: 22 << 20,
+    once: 141 << 20,
+    server: (
+        "/app/tools.py",
+        include_str!("../../../cells/python/tools.py"),
+    ),
+    args: &["-I", "/app/tools.py", "--in-a-cell"],
+    env: &["HOME=/tmp"],
+};
+
+impl Language {
+    const ALL: [Self; 2] = [Self::Bun, Self::Python];
+
+    fn kit(self) -> &'static Kit {
+        match self {
+            Self::Bun => &BUN,
+            Self::Python => &PYTHON,
+        }
+    }
+
+    /// The one that `--tools` calls `word`.
+    pub fn called(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.word() == word)
+    }
+
+    pub fn word(self) -> &'static str {
+        self.kit().word
+    }
+
+    pub fn name(self) -> &'static str {
+        self.kit().name
+    }
+
+    pub fn label(self) -> &'static [u8] {
+        self.kit().label
+    }
+
+    /// That of an agent with this label. The first ones had none, and Bun.
+    fn of(label: &[u8]) -> Self {
+        let is = |l: &Self| l.label() == label;
+        Self::ALL.into_iter().find(is).unwrap_or(Self::Bun)
+    }
+}
+
+/// How long they may take to be warm: Bun 14 s emulated.
 const WARM: Duration = Duration::from_secs(120);
 
 /// The agent's own limits, without what its tools' cell takes of them. A
@@ -47,8 +132,6 @@ const AGENT: Limits = Limits {
 /// The sockets of the tools' cell: its channel, and what a snippet opens
 /// within the cell.
 const SOCKETS: u32 = 4;
-/// Memory the image and the warm Bun take, once in a VM.
-const ONCE: u64 = 402 << 20;
 
 /// What a chat's tools' cell gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +150,8 @@ pub const SIZE: Size = Size {
 /// The VM, as what changes an agent's tools needs it.
 pub trait Kernel {
     fn ask(&mut self, request: &Request) -> Result<Body, String>;
-    /// The template of the warm Bun, for a tools' cell of this memory.
-    fn warm(&mut self, memory: u64) -> Result<u32, String>;
+    /// The template of the warm copy, for a tools' cell of this memory.
+    fn warm(&mut self, language: Language, memory: u64) -> Result<u32, String>;
 }
 
 impl Kernel for Client {
@@ -80,17 +163,18 @@ impl Kernel for Client {
         reply.map(|r| r.body)
     }
 
-    fn warm(&mut self, memory: u64) -> Result<u32, String> {
-        template(self, memory, unasked, screen::warn)
+    fn warm(&mut self, language: Language, memory: u64) -> Result<u32, String> {
+        let unasked = |_: &str| Err(unasked(language));
+        template(self, language, memory, unasked, screen::warn)
     }
 }
 
-/// The answer where no question can be put.
-pub fn unasked(_: &str) -> Result<Option<bool>, String> {
-    Err(
-        "Bun has not run here yet: `rhizo chat --llm URL --model NAME --tools bun`, from a \
-         terminal, asks to fetch it"
-            .into(),
+/// Why it is not fetched where no question can be put.
+fn unasked(language: Language) -> String {
+    let (name, word) = (language.name(), language.word());
+    format!(
+        "{name} has not run here yet: `rhizo chat --llm URL --model NAME --tools {word}`, from \
+         a terminal, asks to fetch it"
     )
 }
 
@@ -115,9 +199,9 @@ fn lock(dir: &Dir, name: &str) -> Result<File, String> {
     audit::locked(&dir.0)
 }
 
-/// What the warm Bun is listed as: another server is another template.
-fn name() -> Vec<u8> {
-    let sum = SERVER.bytes().chain(IMAGE.bytes());
+/// What the warm copy is listed as: another server is another template.
+fn name(kit: &Kit) -> Vec<u8> {
+    let sum = kit.server.1.bytes().chain(kit.image.bytes());
     // FNV-1a: it tells versions of `rhizo` apart, not hostile files.
     let sum = sum.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -132,15 +216,17 @@ pub fn cells(kernel: &mut impl Kernel) -> Result<Vec<CellInfo>, String> {
     }
 }
 
-/// The template of the warm Bun, made if the VM has none. `ask` answers
+/// The template of the warm copy, made if the VM has none. `ask` answers
 /// whether the image may be fetched and run, `None` for nobody there.
 pub fn template(
     client: &mut Client,
+    language: Language,
     memory: u64,
     ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
     say: fn(&str),
 ) -> Result<u32, String> {
-    let name = name();
+    let kit = language.kit();
+    let name = name(kit);
     let find = |client: &mut Client| -> Result<Option<u32>, String> {
         let is = |c: &&CellInfo| c.state == State::Template && c.image == name;
         let found = cells(client)?.iter().find(is).map(|c| c.id);
@@ -162,22 +248,24 @@ pub fn template(
     if let Some(template) = find(client)? {
         return Ok(template);
     }
-    room(client, memory)?;
-    let image = Name::parse(IMAGE)?;
+    room(client, language, memory)?;
+    let image = Name::parse(kit.image)?;
     // The image for this host, by the digest that its template and the answer
-    // to it are kept under: `IMAGE` names all architectures'.
+    // to it are kept under: the name is of all architectures'.
     let digest = |dir: &Dir| -> Result<String, String> {
-        let file = pull::found(dir, IMAGE.as_ref())?;
+        let file = pull::found(dir, kit.image.as_ref())?;
         Ok(Saved::open(&file, host().0)?.digest.to_string())
     };
     let agreed = |digest: String| ask::answer(&dir, &digest, &client.info.arch).is_file();
     if !digest(&dir).is_ok_and(agreed) {
         let question = format!(
-            "the tools of a chat run in Bun, in a cell with no network, from an image that has \
-             not run here\n  image  {IMAGE}\n  to fetch  {}, once\n  it takes  {} of the VM's \
+            "the tools of a chat run in {}, in a cell with no network, from an image that has \
+             not run here\n  image  {}\n  to fetch  {}, once\n  it takes  {} of the VM's \
              memory, once, and {} for each chat",
-            size(FETCHED),
-            size(ONCE as usize),
+            kit.name,
+            kit.image,
+            size(kit.fetched),
+            size(kit.once as usize),
             size((AGENT.memory + memory) as usize)
         );
         match ask(&question)? {
@@ -191,19 +279,19 @@ pub fn template(
                 );
             }
         }
-        say(&format!("fetching Bun, {}", size(FETCHED)));
+        say(&format!("fetching {}, {}", kit.name, size(kit.fetched)));
         let agent = proxy::direct(&proxy::roots(&proxy::Config::default())?)?;
         pull::pull(&dir, &image, host().0, agent).map_err(|e| format!("{image}: {e}"))?;
     }
-    say("loading Bun into the VM");
+    say(&format!("loading {} into the VM", kit.name));
     let args = args::Run {
-        args: vec!["/app/tools.js".into(), "--in-a-cell".into()],
-        env: ENV.map(String::from).into(),
+        args: kit.args.iter().map(|a| a.to_string()).collect(),
+        env: kit.env.iter().map(|e| e.to_string()).collect(),
         ..args::Run::default()
     };
     let request = Run {
         image: name,
-        files: vec![(b"/app/tools.js".to_vec(), SERVER.into())],
+        files: vec![(kit.server.0.into(), kit.server.1.into())],
         watch: true,
         ..Run::default()
     };
@@ -218,7 +306,7 @@ pub fn template(
         })?;
     }
     let from = run::Image {
-        file: PathBuf::from(IMAGE),
+        file: PathBuf::from(kit.image),
         ..run::Image::default()
     };
     let server = Unfinished::new(&dir);
@@ -228,7 +316,7 @@ pub fn template(
                 cell,
                 attest: false,
             })?;
-            say("starting Bun");
+            say(&format!("starting {}", kit.name));
             Ok(())
         };
         let yes = |_: &str| Ok(Some(true)); // asked above
@@ -246,15 +334,16 @@ pub fn template(
         .map_err(|e| format!("the chat's tools did not start: {e}"))?;
     server.keep();
     say(&format!(
-        "Bun is ready as template {id} after {}: the next chats of this VM share it",
+        "{} is ready as template {id} after {}: the next chats of this VM share it",
+        kit.name,
         duration(started.elapsed().as_nanos() as u64)
     ));
     Ok(id)
 }
 
-/// Whether the VM has the memory for the warm Bun and one chat, before
+/// Whether the VM has the memory for the warm copy and one chat, before
 /// anything is fetched.
-fn room(client: &mut Client, memory: u64) -> Result<(), String> {
+fn room(client: &mut Client, language: Language, memory: u64) -> Result<(), String> {
     let Body::Stats(stats) = client.call(&Request::Stats)?.body else {
         return Err("no figures from the kernel".into());
     };
@@ -264,17 +353,17 @@ fn room(client: &mut Client, memory: u64) -> Result<(), String> {
         stats.memory_free,
         u64::from(info.memory_mib) << 20,
         cpus,
-        memory,
+        (language.kit().once, memory),
     )
 }
 
-fn fits(free: u64, vm: u64, cpus: u32, memory: u64) -> Result<(), String> {
+fn fits(free: u64, vm: u64, cpus: u32, (once, memory): (u64, u64)) -> Result<(), String> {
     let chat = agent_limits(memory, 1).memory;
-    if free >= ONCE + chat {
+    if free >= once + chat {
         return Ok(());
     }
     // A chat, a branch of it, and what the fork takes meanwhile.
-    let wanted = (vm - free.min(vm)) + ONCE + 2 * chat + memory;
+    let wanted = (vm - free.min(vm)) + once + 2 * chat + memory;
     let wanted = wanted.div_ceil(1 << 20).next_multiple_of(64).max(1024);
     let cpus = match cpus {
         1 => String::new(),
@@ -284,7 +373,7 @@ fn fits(free: u64, vm: u64, cpus: u32, memory: u64) -> Result<(), String> {
         "the chat's tools need {} of the VM's memory and {} is free. Nothing was fetched. A chat \
          and a fork of it fit after `rhizo down`, which ends every cell, and `rhizo up \
          --memory {wanted}{cpus}`; `--tools none` needs none of it",
-        size((ONCE + chat) as usize),
+        size((once + chat) as usize),
         size(free as usize)
     ))
 }
@@ -352,6 +441,7 @@ const LABEL_TAKEN: &str = "has that label taken";
 /// An agent and its tools as the kernel has them.
 #[derive(Debug, PartialEq, Eq)]
 struct Found {
+    language: Language,
     limits: Limits,
     /// What a tools' cell of its takes.
     memory: u64,
@@ -412,6 +502,7 @@ fn look(kernel: &mut impl Kernel, agent: u32) -> Result<Option<Found>, String> {
         Ok((c.id, theirs.iter().any(shares)))
     });
     Ok(Some(Found {
+        language: Language::of(&tree.label),
         limits: tree.limits,
         memory: (tree.limits.memory.saturating_sub(AGENT.memory)) / u64::from(room),
         number: own.iter().map(|(_, n)| *n).max().unwrap_or(0),
@@ -446,7 +537,7 @@ pub fn settle(kernel: &mut impl Kernel, agent: u32, cpus: u32, used: u64) -> Res
     }
     if own.is_none() {
         let memory = found.memory;
-        let template = kernel.warm(memory)?;
+        let template = kernel.warm(found.language, memory)?;
         let size = Size { memory, cpus };
         give(kernel, agent, template, size, found.number.max(used) + 1)?;
     }
@@ -524,7 +615,18 @@ mod tests {
     use rhizo_control::{GrantInfo, cell::Modules};
     use std::sync::{Arc, Mutex};
 
-    const TEMPLATE: u32 = 1;
+    /// The template of a language's warm copy.
+    fn warm(language: Language) -> u32 {
+        1 + Language::ALL.iter().position(|l| *l == language).unwrap() as u32
+    }
+
+    /// `check` of a VM with an agent of each language and its tools.
+    fn each(check: impl Fn(Vm, u32)) {
+        for language in Language::ALL {
+            let (vm, agent) = Vm::new(language);
+            check(vm, agent);
+        }
+    }
 
     /// The cells of a VM, as far as chats with tools need them.
     #[derive(Debug, Clone, Default)]
@@ -545,21 +647,24 @@ mod tests {
 
     impl Vm {
         /// With an agent and its tools.
-        fn new() -> (Self, u32) {
+        fn new(language: Language) -> (Self, u32) {
             let mut vm = Vm {
-                next: TEMPLATE + 1,
+                next: 10,
                 ..Vm::default()
             };
-            vm.cell(TEMPLATE, &name(), State::Template, Placement::root());
+            for l in Language::ALL {
+                vm.cell(warm(l), &name(l.kit()), State::Template, Placement::root());
+            }
             let limits = agent_limits(SIZE.memory, 1);
             let agent = vm.made(
                 b"chat",
                 Placement {
                     limits,
+                    label: language.label().into(),
                     ..Placement::root()
                 },
             );
-            give(&mut vm, agent, TEMPLATE, SIZE, 1).unwrap();
+            give(&mut vm, agent, warm(language), SIZE, 1).unwrap();
             (vm, agent)
         }
 
@@ -610,11 +715,16 @@ mod tests {
             under.len() < all.cells as usize && taken + limits.memory <= all.memory
         }
 
-        /// Asserts that `agent` is as a new chat's, with one tools' cell.
+        /// Asserts that `agent` is as a new chat's, with one tools' cell, of
+        /// its language.
         fn whole(&mut self, agent: u32) {
             assert_eq!(self.tree(agent).limits, agent_limits(SIZE.memory, 1));
             let found = look(self, agent).unwrap().unwrap();
-            assert_eq!(found.tools, [(found.own().unwrap(), true)], "{self:?}");
+            let own = found.own().unwrap();
+            assert_eq!(found.tools, [(own, true)], "{self:?}");
+            let label = self.tree(agent).label.clone();
+            let image = &self.cells.iter().find(|c| c.id == own).unwrap().image;
+            assert_eq!(*image, name(Language::of(&label).kit()));
         }
     }
 
@@ -714,8 +824,8 @@ mod tests {
             }
         }
 
-        fn warm(&mut self, _: u64) -> Result<u32, String> {
-            Ok(TEMPLATE)
+        fn warm(&mut self, language: Language, _: u64) -> Result<u32, String> {
+            Ok(warm(language))
         }
     }
 
@@ -731,87 +841,92 @@ mod tests {
 
     #[test]
     fn each_branch_has_its_own_tools() {
-        let (mut vm, agent) = Vm::new();
-        let made = fork(&mut vm, agent, 3).unwrap();
-        assert_eq!(made.len(), 3);
-        for branch in made.iter().chain([&agent]) {
-            vm.whole(*branch);
-        }
-        let number = |vm: &mut Vm, agent| look(vm, agent).unwrap().unwrap().number;
-        assert_eq!([number(&mut vm, agent), number(&mut vm, made[0])], [1, 2]);
-        // A branch of a branch: never a number its agent has used.
-        let again = fork(&mut vm, made[0], 1).unwrap();
-        assert_eq!(number(&mut vm, again[0]), 3);
-        // Settling what is whole changes nothing.
-        let before = all(&vm);
-        settle(&mut vm, agent, 1000, 0).unwrap();
-        assert_eq!(all(&vm), before);
+        each(|mut vm, agent| {
+            let made = fork(&mut vm, agent, 3).unwrap();
+            assert_eq!(made.len(), 3);
+            for branch in made.iter().chain([&agent]) {
+                vm.whole(*branch);
+            }
+            let number = |vm: &mut Vm, agent| look(vm, agent).unwrap().unwrap().number;
+            assert_eq!([number(&mut vm, agent), number(&mut vm, made[0])], [1, 2]);
+            // A branch of a branch: never a number its agent has used.
+            let again = fork(&mut vm, made[0], 1).unwrap();
+            assert_eq!(number(&mut vm, again[0]), 3);
+            // Settling what is whole changes nothing.
+            let before = all(&vm);
+            settle(&mut vm, agent, 1000, 0).unwrap();
+            assert_eq!(all(&vm), before);
+        });
     }
 
     /// A branch that plain `rhizo fork` made has no tools until a chat joins it.
     #[test]
     fn a_branch_without_tools_gets_them() {
-        let (mut vm, agent) = Vm::new();
-        let branch = one(vm.ask(&Request::fork(agent, 1)).unwrap()).unwrap();
-        settle(&mut vm, branch, 1000, 0).unwrap();
-        vm.whole(branch);
-        assert_eq!(look(&mut vm, branch).unwrap().unwrap().number, 2);
+        each(|mut vm, agent| {
+            let branch = one(vm.ask(&Request::fork(agent, 1)).unwrap()).unwrap();
+            settle(&mut vm, branch, 1000, 0).unwrap();
+            vm.whole(branch);
+            assert_eq!(look(&mut vm, branch).unwrap().unwrap().number, 2);
+        });
     }
 
     /// Two branches take 9 requests: whichever is refused, nothing of the
     /// fork stays.
     #[test]
     fn a_fork_refused_leaves_nothing() {
-        let (whole, agent) = Vm::new();
-        for left in 0..9 {
-            let mut vm = whole.clone();
-            vm.left = Some(left);
-            let why = fork(&mut vm, agent, 2).unwrap_err();
-            assert!(why.starts_with(Error::NoMemory.as_str()), "{left}: {why}");
-            assert_eq!(all(&vm), all(&whole), "request {left} refused");
-            vm.whole(agent);
-        }
-        let mut vm = whole;
-        vm.left = Some(9);
-        assert!(fork(&mut vm, agent, 2).is_ok(), "it takes 9 requests");
+        each(|whole, agent| {
+            for left in 0..9 {
+                let mut vm = whole.clone();
+                vm.left = Some(left);
+                let why = fork(&mut vm, agent, 2).unwrap_err();
+                assert!(why.starts_with(Error::NoMemory.as_str()), "{left}: {why}");
+                assert_eq!(all(&vm), all(&whole), "request {left} refused");
+                vm.whole(agent);
+            }
+            let mut vm = whole;
+            vm.left = Some(9);
+            assert!(fork(&mut vm, agent, 2).is_ok(), "it takes 9 requests");
+        });
     }
 
     /// The kernel has other words when it cannot set the memory aside for the
     /// copy of the tools: they are said as those for the agent's.
     #[test]
     fn a_fork_without_memory_for_the_tools_says_so() {
-        let (whole, agent) = Vm::new();
-        let mut vm = whole.clone();
-        vm.full = true;
-        let why = fork(&mut vm, agent, 1).unwrap_err();
-        assert!(why.starts_with(Error::NoMemory.as_str()), "{why}");
-        assert_eq!(all(&vm), all(&whole));
+        each(|whole, agent| {
+            let mut vm = whole.clone();
+            vm.full = true;
+            let why = fork(&mut vm, agent, 1).unwrap_err();
+            assert!(why.starts_with(Error::NoMemory.as_str()), "{why}");
+            assert_eq!(all(&vm), all(&whole));
+        });
     }
 
     /// `rhizo` is killed after each request of a fork, and another one joins
     /// each agent that is left.
     #[test]
     fn a_fork_cut_short_is_settled() {
-        let (whole, agent) = Vm::new();
-        for left in 0..9 {
-            let mut vm = whole.clone();
-            (vm.left, vm.killed) = (Some(left), true);
-            assert!(fork(&mut vm, agent, 2).is_err());
-            (vm.left, vm.killed) = (None, false);
-            let own = look(&mut vm, agent).unwrap().unwrap().own();
-            let agents = vm.cells.iter().filter(|c| c.image == b"chat");
-            let agents: Vec<_> = agents.map(|c| c.id).collect();
-            for &a in &agents {
-                settle(&mut vm, a, 1000, 0).unwrap();
+        each(|whole, agent| {
+            for left in 0..9 {
+                let mut vm = whole.clone();
+                (vm.left, vm.killed) = (Some(left), true);
+                assert!(fork(&mut vm, agent, 2).is_err());
+                (vm.left, vm.killed) = (None, false);
+                let own = look(&mut vm, agent).unwrap().unwrap().own();
+                let agents = vm.cells.iter().filter(|c| c.image == b"chat");
+                let agents: Vec<_> = agents.map(|c| c.id).collect();
+                for &a in &agents {
+                    settle(&mut vm, a, 1000, 0).unwrap();
+                }
+                for &a in &agents {
+                    vm.whole(a);
+                }
+                let after = look(&mut vm, agent).unwrap().unwrap().own();
+                assert_eq!(after, own, "the first one keeps its tools");
+                // Nothing beside the agents, their tools and the templates.
+                assert_eq!(vm.cells.len(), 2 + 2 * agents.len(), "killed after {left}");
             }
-            for &a in &agents {
-                vm.whole(a);
-            }
-            let after = look(&mut vm, agent).unwrap().unwrap().own();
-            assert_eq!(after, own, "the first one keeps its tools");
-            // Nothing beside the agents, their tools and the template.
-            assert_eq!(vm.cells.len(), 1 + 2 * agents.len(), "killed after {left}");
-        }
+        });
     }
 
     /// Another `rhizo`, or `rhizo web`, joins the agent while one forks it.
@@ -823,11 +938,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
                 self.0.lock().unwrap().ask(request)
             }
-            fn warm(&mut self, memory: u64) -> Result<u32, String> {
-                self.0.lock().unwrap().warm(memory)
+            fn warm(&mut self, language: Language, memory: u64) -> Result<u32, String> {
+                self.0.lock().unwrap().warm(language, memory)
             }
         }
-        let (vm, agent) = Vm::new();
+        let (vm, agent) = Vm::new(Language::Python);
         let vm = Arc::new(Mutex::new(vm));
         let dir = Dir(temp("chat-tools"));
         let held = locked(&dir).unwrap();
@@ -847,27 +962,28 @@ mod tests {
 
     #[test]
     fn a_lost_cell_is_replaced_once() {
-        let (mut vm, agent) = Vm::new();
-        let first = look(&mut vm, agent).unwrap().unwrap().own();
-        renew(&mut vm, agent, 1000, 1).unwrap();
-        vm.whole(agent);
-        let found = look(&mut vm, agent).unwrap().unwrap();
-        assert_eq!(found.number, 2);
-        assert_ne!(found.own(), first);
-        // A second `rhizo` heard it too.
-        renew(&mut vm, agent, 1000, 1).unwrap();
-        assert_eq!(look(&mut vm, agent).unwrap().unwrap(), found);
-        // The kernel forgot the channels of a copy: the agent's number counts.
-        vm.grants.clear();
-        renew(&mut vm, agent, 1000, 7).unwrap();
-        assert_eq!(look(&mut vm, agent).unwrap().unwrap().number, 8);
+        each(|mut vm, agent| {
+            let first = look(&mut vm, agent).unwrap().unwrap().own();
+            renew(&mut vm, agent, 1000, 1).unwrap();
+            vm.whole(agent);
+            let found = look(&mut vm, agent).unwrap().unwrap();
+            assert_eq!(found.number, 2);
+            assert_ne!(found.own(), first);
+            // A second `rhizo` heard it too.
+            renew(&mut vm, agent, 1000, 1).unwrap();
+            assert_eq!(look(&mut vm, agent).unwrap().unwrap(), found);
+            // The kernel forgot the channels of a copy: the agent's number counts.
+            vm.grants.clear();
+            renew(&mut vm, agent, 1000, 7).unwrap();
+            assert_eq!(look(&mut vm, agent).unwrap().unwrap().number, 8);
+        });
     }
 
     /// An agent that says without pause that its tools are lost gets so many
     /// cells for a message, then a line that says so, and more for the next.
     #[test]
     fn cells_are_not_replaced_without_end() {
-        let (mut vm, agent) = Vm::new();
+        let (mut vm, agent) = Vm::new(Language::Python);
         let mut heard = Heard::default();
         for message in 0..2 {
             heard.ask(agent, Instant::now());
@@ -895,7 +1011,7 @@ mod tests {
 
     #[test]
     fn other_agents_have_no_tools_cell() {
-        let (mut vm, agent) = Vm::new();
+        let (mut vm, agent) = Vm::new(Language::Python);
         assert_eq!(are_apart(&mut vm, agent), Ok(true));
         vm.tree(agent).modules = Some(Box::new(Modules::default()));
         assert_eq!(
@@ -913,13 +1029,18 @@ mod tests {
     #[test]
     fn too_little_memory_is_said_with_the_line_to_use() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(fits(562 * MIB, 640 * MIB, 1, SIZE.memory), Ok(()));
-        let why = fits(561 * MIB, 640 * MIB, 4, SIZE.memory).unwrap_err();
+        let [bun, python] = Language::ALL.map(|l| (l.kit().once, SIZE.memory));
+        assert_eq!(fits(562 * MIB, 640 * MIB, 1, bun), Ok(()));
+        let why = fits(561 * MIB, 640 * MIB, 4, bun).unwrap_err();
         assert!(why.contains("need 562.0 MiB"), "{why}");
         assert!(why.contains("Nothing was fetched"), "{why}");
         assert!(why.contains("`rhizo up --memory 1024 --cpus 4`"), "{why}");
         // Others' cells hold the memory, or the tools are given more.
-        let why = fits(100 * MIB, 1024 * MIB, 1, SIZE.memory).unwrap_err();
+        let why = fits(100 * MIB, 1024 * MIB, 1, bun).unwrap_err();
         assert!(why.contains("`rhizo up --memory 1792`"), "{why}");
+        // Python takes less.
+        assert_eq!(fits(301 * MIB, 640 * MIB, 1, python), Ok(()));
+        let why = fits(300 * MIB, 640 * MIB, 1, python).unwrap_err();
+        assert!(why.contains("need 301.0 MiB"), "{why}");
     }
 }

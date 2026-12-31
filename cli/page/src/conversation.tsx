@@ -29,8 +29,8 @@ export function Mark({ is }: { is: "working" | "news" | "" }) {
 }
 
 /** Something said, by `who` in the compact mode, where nothing else tells. */
-function Turn({ who, children }: { who: "You" | "Agent"; children: ReactNode }) {
-  const mine = who === "You";
+function Turn({ who, children }: { who: string; children: ReactNode }) {
+  const mine = who !== "Agent";
   return (
     <div
       className={`mb-6 compact:mb-2 compact:flex compact:max-w-none compact:gap-3 compact:rounded-md compact:px-2 compact:py-1 ${
@@ -40,7 +40,8 @@ function Turn({ who, children }: { who: "You" | "Agent"; children: ReactNode }) 
       }`}
     >
       <span
-        className={`hidden w-11 shrink-0 text-sm/[1.6] compact:block ${mine ? "font-semibold text-accent" : "text-muted"}`}
+        title={who}
+        className={`hidden w-11 shrink-0 text-sm/[1.6] truncate compact:block ${mine ? "font-semibold text-accent" : "text-muted"}`}
       >
         {who}
       </span>
@@ -49,9 +50,19 @@ function Turn({ who, children }: { who: "You" | "Agent"; children: ReactNode }) 
   );
 }
 
-function You({ text, children }: { text: string; children?: ReactNode }) {
+/** What somebody wrote: `who`, if not who looks. */
+function You({
+  text,
+  who = "You",
+  children,
+}: {
+  text: string;
+  who?: string;
+  children?: ReactNode;
+}) {
   return (
-    <Turn who="You">
+    <Turn who={who}>
+      {who !== "You" && <p className="text-sm wrap-anywhere text-accent compact:hidden">{who}</p>}
       <p className="wrap-anywhere whitespace-pre-wrap">{text}</p>
       {children}
     </Turn>
@@ -298,6 +309,7 @@ function Proposed({ of, store }: { of: Said; store: Store }) {
       : outside && !answer
         ? "It asks for more than the rules allow"
         : "A cell to look at";
+  const { guest } = store.server;
   const group = (outside && store.task(of.task)?.group) || "";
   return (
     <div className="rounded-lg border border-line px-3.5 py-2.5">
@@ -311,28 +323,35 @@ function Proposed({ of, store }: { of: Said; store: Store }) {
         <p className="text-sm text-muted">Without asking: it is within the rules of its group.</p>
       )}
       {outside && <Beyonds of={outside} />}
-      {answer === "no" && <p className="mt-2 text-sm text-muted">You said no.</p>}
+      {answer === "no" && (
+        <p className="mt-2 text-sm text-muted">{guest ? "The answer was no." : "You said no."}</p>
+      )}
       {answer === "late" && (
         <p className="mt-2 text-sm text-muted">Nobody answered in a day: it was not made.</p>
       )}
-      {outside && !answer && <Answers of={of} store={store} />}
-      <button
-        className="button mt-2"
-        onClick={() => {
-          if (cell !== undefined) return store.go(cell);
-          if (!sheet) return;
-          store.setMaker({ sheet, group });
-          store.show("cell");
-        }}
-      >
-        {cell !== undefined
-          ? "See what it prints"
-          : why
-            ? "Go on in the form"
-            : outside
-              ? "See all it gets"
-              : "See what it gets"}
-      </button>
+      {outside && !answer && !guest && <Answers of={of} store={store} />}
+      {outside && !answer && guest && (
+        <p className="mt-2 text-sm text-muted">It is answered on the server's computer.</p>
+      )}
+      {(cell !== undefined || !guest) && (
+        <button
+          className="button mt-2"
+          onClick={() => {
+            if (cell !== undefined) return store.go(cell);
+            if (!sheet) return;
+            store.setMaker({ sheet, group });
+            store.show("cell");
+          }}
+        >
+          {cell !== undefined
+            ? "See what it prints"
+            : why
+              ? "Go on in the form"
+              : outside
+                ? "See all it gets"
+                : "See what it gets"}
+        </button>
+      )}
     </div>
   );
 }
@@ -491,7 +510,13 @@ function Agent({
           if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
-          return <Formatted key={i} text={part.text.join("\n").trim()} />;
+          return (
+            <Formatted
+              key={i}
+              text={part.text.join("\n").trim()}
+              going={busy !== undefined && part === last}
+            />
+          );
         })}
         {busy && !(last && "work" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
@@ -523,7 +548,7 @@ function Unstarted({ store, task }: { store: Store; task: Task }) {
 }
 
 /** The shape of what comes, seen only when it is late. */
-function Shape() {
+export function Shape() {
   return (
     <div role="status" aria-label="Loading" className="shape mx-auto grid max-w-3xl gap-2.5 p-6">
       {["w-2/5", "w-11/12", "w-4/5", "w-3/5"].map((width) => (
@@ -535,6 +560,7 @@ function Shape() {
 
 export function Conversation({ store, task }: { store: Store; task: Task }) {
   const { talk, asked, mine } = store.open(task.id);
+  const own = mine.filter((m) => !m.told);
   const view = useRef<HTMLDivElement>(null);
   // What is sent is seen, wherever one was reading. An answer moves nobody.
   useEffect(() => void view.current?.scrollTo(0, 0), [store.sent]);
@@ -590,7 +616,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
         </p>
       );
     return (
-      <You key={line.n} text={line.text}>
+      <You key={line.n} text={line.text} who={store.who(line.by)}>
         {line.kind === "waiting" && begun && (
           <p className="text-sm text-muted">Waits for the answer before it</p>
         )}
@@ -631,7 +657,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           </p>
         )}
         {waiting.map(show)}
-        {mine.map((m) => (
+        {own.map((m) => (
           <You key={`mine ${m.key}`} text={m.text}>
             <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
           </You>

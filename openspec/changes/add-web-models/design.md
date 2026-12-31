@@ -128,10 +128,12 @@ commands. One place in the server asks whether the session is **here**, before
 the request's content is read, and answers 403 if not. A command added later has
 to be put on one side or the other to compile.
 
-- **A network session** cannot administer. As `--lan` serves only the network
-  (`add-web-chat`, D5), a `rhizo web` started so has no administration: its
-  tasks use the model of its arguments, which is local. No hosted model is
-  offered, so nobody on the network spends the owner's money.
+- **A network session** cannot administer. `--lan` serves the network besides
+  127.0.0.1 (`add-web-chat`, D5), so the owner goes on administering from this
+  computer meanwhile. A task that a network session begins uses the model of
+  the arguments, which is local. In a task with a hosted model it reads and
+  does not write, nor tries ideas: nobody on the network spends the owner's
+  money. That comes with the first hosted model.
 - **After a restart** no session is left, so none has a right left over.
 - **A cell** reaches the gate's port and not the page's, has no link, and the
   gate has no such function. What it prints is shown as text (`add-web-chat`,
@@ -408,4 +410,4 @@ directory for each account.
 ## For the owner to decide
 
 1. 200,000 tokens as the limit a task starts with.
-2. That with `--lan` the page administers nothing, not even from this computer.
+2. That a network session only reads in a task with a hosted model.

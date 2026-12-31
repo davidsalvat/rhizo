@@ -12,7 +12,7 @@ use crate::unfinished::Unfinished;
 use crate::{agent, describe, volume};
 use rhizo_control::cell::{Allow, Modules, allow};
 use rhizo_control::{
-    Body, Budgets, Egress, Error, Limits, Message, OnDeadline, Request, Run, State,
+    Body, Budgets, Egress, Error, Limits, MAX_INPUT, Message, OnDeadline, Request, Run, State,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -165,11 +165,29 @@ pub enum Event {
     },
     /// Its agent proposes the cell of `sheet`, and waits for a line that says
     /// what of it is wrong. Any cell can print this: it grants nothing.
-    Proposed { cell: u32, sheet: String },
+    Proposed {
+        cell: u32,
+        sheet: String,
+    },
+    /// What of its last answer it can explain, one thing each, and what the
+    /// user may reply: one line without control characters.
+    Explain {
+        cell: u32,
+        text: String,
+    },
+    Reply {
+        cell: u32,
+        text: String,
+    },
     /// Its agent reads its input from now on.
-    Ready { cell: u32 },
+    Ready {
+        cell: u32,
+    },
     /// Its tools' cell, behind the channel of this number, is of no use.
-    Lost { cell: u32, channel: u64 },
+    Lost {
+        cell: u32,
+        channel: u64,
+    },
     /// The answer to the message given to it is whole, `total` after it.
     Turn {
         cell: u32,
@@ -177,7 +195,10 @@ pub enum Event {
         times: ChatTurn,
     },
     /// Its cell ended.
-    Ended { cell: u32, state: State },
+    Ended {
+        cell: u32,
+        state: State,
+    },
 }
 
 /// What a line the agent prints is.
@@ -188,16 +209,56 @@ pub enum Kind {
     Thought,
     /// What it said of its own work so far, when asked to doubt it.
     Review,
+    /// What was wrong in an earlier answer and what is right, a whole line.
+    Correction,
     /// It is for `rhizo`, whole.
     Mark,
+}
+
+/// How much the answer to a message is to say (change
+/// `fit-answers-to-the-reader`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Level {
+    Quick,
+    #[default]
+    Normal,
+    Detailed,
+}
+
+impl Level {
+    pub fn called(name: &str) -> Option<Self> {
+        match name {
+            "quick" => Some(Self::Quick),
+            "normal" => Some(Self::Normal),
+            "detailed" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+
+    /// The line that gives the static agent `text` at this level. Only this
+    /// says what level a message is.
+    pub fn line(self, text: &str) -> String {
+        let text = text.trim_start_matches('\x1e');
+        match self {
+            Self::Quick => format!("\x1equick {text}\n"),
+            Self::Normal => format!("{text}\n"),
+            Self::Detailed => format!("\x1edetailed {text}\n"),
+        }
+    }
 }
 
 /// How a line of thinking starts.
 const THINK: &str = "\x1ethink ";
 /// How a line of a review does.
 const REVIEW: &str = "\x1ereview ";
+/// How a correction does, and how it reads.
+const CORRECTION: &str = "\x1ecorrection ";
+const CORRECTS: &str = "Correction: ";
 /// How a line with a proposal does.
 const PROPOSE: &str = "\x1epropose ";
+/// How one with a thing to explain does, and with what the user may reply.
+const EXPLAIN: &str = "\x1eexplain ";
+const REPLY: &str = "\x1ereply ";
 
 impl Kind {
     /// What the line that starts with `text` is, if that says it already. One
@@ -206,6 +267,7 @@ impl Kind {
         match text.chars().next() {
             _ if text.starts_with(THINK) => Some(Kind::Thought),
             _ if text.starts_with(REVIEW) => Some(Kind::Review),
+            _ if text.starts_with(CORRECTION) => Some(Kind::Correction),
             _ if text.len() > MAX_LINE => Some(Kind::Said),
             Some('\x1e') => whole.then_some(Kind::Mark),
             None | Some(' ') => whole.then_some(Kind::Said),
@@ -256,6 +318,7 @@ impl Partial {
                 match kind {
                     Kind::Thought => _ = self.text.drain(..THINK.len()),
                     Kind::Review => _ = self.text.drain(..REVIEW.len()),
+                    Kind::Correction => self.text.replace_range(..CORRECTION.len(), CORRECTS),
                     _ => {}
                 }
                 kind
@@ -326,6 +389,12 @@ impl Heard {
                     } else if let Some(sheet) = text.strip_prefix(PROPOSE) {
                         let sheet = sheet.into();
                         Event::Proposed { cell, sheet }
+                    } else if let Some(text) = text.strip_prefix(EXPLAIN) {
+                        let text = text.into();
+                        Event::Explain { cell, text }
+                    } else if let Some(text) = text.strip_prefix(REPLY) {
+                        let text = text.into();
+                        Event::Reply { cell, text }
                     } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
@@ -446,13 +515,14 @@ impl<'a> Session<'a> {
 
     /// Starts an agent in a cell of its own: the new branch, which is
     /// [`Event::Ready`] later, the agent it is and its way to the model. It has
-    /// `steps` requests for a message, or its own number of them. `say` gets
-    /// what is done meanwhile.
+    /// `steps` requests for a message, or its own number of them. Its
+    /// answers are for a `page` or a terminal. `say` gets what is done
+    /// meanwhile.
     pub fn start(
         &mut self,
         llm: &str,
         model: &str,
-        (agent, steps): (Agent, Option<u32>),
+        (agent, steps, page): (Agent, Option<u32>, bool),
         say: fn(&str),
     ) -> Result<(u32, Agent, Way), Unstarted> {
         let agent = match agent {
@@ -463,12 +533,17 @@ impl<'a> Session<'a> {
             agent => agent,
         };
         let warm = match agent {
-            Agent::Bun { size, yes } => {
+            Agent::Apart {
+                language,
+                size,
+                yes,
+            } => {
                 let asked = |question: &str| match yes {
                     true => Ok(Some(true)),
                     false => ask::at_terminal(question),
                 };
-                Some((tools::template(self.client, size.memory, asked, say)?, size))
+                let made = tools::template(self.client, language, size.memory, asked, say)?;
+                Some((made, size))
             }
             _ => None,
         };
@@ -481,7 +556,8 @@ impl<'a> Session<'a> {
             let steps = steps.iter().flat_map(|n| ["--steps", n]);
             words(
                 &[
-                    &["chat"],
+                    &["chat"][..],
+                    if page { &["--page"] } else { &[] },
                     &steps.collect::<Vec<_>>()[..],
                     &[url, model],
                     tools,
@@ -508,12 +584,13 @@ impl<'a> Session<'a> {
                 },
                 ..Run::default()
             },
-            Agent::Bun { size, .. } => Run {
+            Agent::Apart { language, size, .. } => Run {
                 image: b"chat".to_vec(),
-                argv: chat(&["bun"]),
+                argv: chat(&[language.word()]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: tools::agent_limits(size.memory, 1),
+                    label: language.label().into(),
                     ..placement
                 },
                 ..Run::default()
@@ -551,10 +628,13 @@ impl<'a> Session<'a> {
             }
         };
         let what = match agent {
-            Agent::Python => "CPython with `agent_chat.py`",
-            Agent::Static => "the static agent",
-            Agent::Bare => "the static agent without tools",
-            Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
+            Agent::Python => "CPython with `agent_chat.py`".into(),
+            Agent::Static => "the static agent".into(),
+            Agent::Bare => "the static agent without tools".into(),
+            Agent::Apart { language, .. } => format!(
+                "the static agent, its tools in a cell with {}",
+                language.name()
+            ),
         };
         let what = format!("{what}, model `{model}` at {llm}");
         let id = self.begin(run, warm, &what, say)?;
@@ -732,12 +812,13 @@ impl<'a> Session<'a> {
     }
 
     /// Gives branch `cell` a message; [`Event::Turn`] ends its answer.
-    pub fn send(&mut self, cell: u32, text: &str) -> Result<(), String> {
+    pub fn send(&mut self, cell: u32, level: Level, text: &str) -> Result<(), String> {
+        let data = level.line(text).into_bytes();
+        if data.len() > MAX_INPUT {
+            return Err("the message is too long for its level".into());
+        }
         let asked = Instant::now();
-        self.client.call(&Request::Input {
-            cell,
-            data: format!("{text}\n").into_bytes(),
-        })?;
+        self.client.call(&Request::Input { cell, data })?;
         self.heard.ask(cell, asked);
         Ok(())
     }
@@ -892,6 +973,43 @@ mod tests {
         };
         let expected = [lost, line(1, " a \u{1e}tools lost 4")];
         assert_eq!(Vec::from(heard.events), expected);
+    }
+
+    /// Spec `fitted-answers`: a correction is told apart, in words, and one
+    /// line; a message says its level, whatever its text begins with.
+    #[test]
+    fn a_correction_and_a_level_are_lines_of_their_own() {
+        let mut heard = Heard::default();
+        for piece in ["\x1ecorr", "ection 4 ->", " 5\nIt is 5.\n"] {
+            heard.hear(output(1, piece), Instant::now()).unwrap();
+        }
+        let expected = [
+            (Kind::Correction, "Correction: 4 -> 5".into(), true),
+            (Kind::Said, "It is 5.".into(), true),
+        ];
+        assert_eq!(together(heard.events), expected);
+
+        // What may come next is told by itself, and ends no line of an answer.
+        let mut heard = Heard::default();
+        let lines = "\x1eexplain How\n\x1ereply Now 6\n\x1eother\n";
+        heard.hear(output(1, lines), Instant::now()).unwrap();
+        let expected = [
+            Event::Explain {
+                cell: 1,
+                text: "How".into(),
+            },
+            Event::Reply {
+                cell: 1,
+                text: "Now 6".into(),
+            },
+        ];
+        assert_eq!(Vec::from(heard.events), expected);
+
+        let line = |level: &str| Level::called(level).unwrap().line("\x1equick a");
+        assert_eq!(line("quick"), "\x1equick quick a\n");
+        assert_eq!(line("normal"), "quick a\n");
+        assert_eq!(line("detailed"), "\x1edetailed quick a\n");
+        assert_eq!(Level::called("loud"), None);
     }
 
     /// A line without an end is not kept, and nothing in it ends a turn.

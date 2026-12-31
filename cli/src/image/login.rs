@@ -92,7 +92,7 @@ fn login(dir: &Dir, at: &str, credential: Credential, agent: ureq::Agent) -> Res
     if credential.secret.is_empty() || credential.secret.contains(char::is_control) {
         return Err("a password or token is one line of text".into());
     }
-    let mut asked = Registry::new(agent, at, "", Some(credential.clone()));
+    let asked = Registry::new(agent, at, "", Some(credential.clone()));
     asked.check().map_err(|e| format!("{at}: {e}"))?;
     change(dir, |all| all.insert(at.into(), credential))?;
     Ok(())

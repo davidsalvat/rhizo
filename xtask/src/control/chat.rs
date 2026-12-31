@@ -165,7 +165,13 @@ pub(super) fn as_many_steps_as_told(
     let started = talk.until("[rhizo] ready")?;
     let cell = between(&started, "[rhizo] chat cell ", ":")?;
     let said = talk.send(crate::hostnet::CALLING, "[rhizo] model ")?;
+    // Spec `fitted-answers`: a level typed goes with the next message.
+    let wrong = format!("/level quick\n{}", crate::hostnet::WRONG);
+    let right = talk.send(&wrong, "[rhizo] model ")?;
     drop(talk);
+    if !right.contains("Correction: 4 -> 5\nIt is 5.\n") {
+        return Err(format!("no correction at the quick level: {right}"));
+    }
     ok(&["kill", &cell])?;
     let told = [
         ("[tool] run_python\n", 6),
@@ -318,6 +324,37 @@ fn between(said: &str, before: &str, after: &str) -> Result<String> {
     .ok_or_else(|| format!("no `{before}`: {said}"))
 }
 
+/// The answer to a snippet in `language`, `js` or `py`, as the model read it,
+/// without the quotes a string is shown in.
+fn snippet(talk: &mut Chat, language: &str, code: &str) -> Result<String> {
+    let seen = talk.send(&format!("{language}: {code}"), "[rhizo] model ")?;
+    let (_, printed) = (seen.split_once("The snippet printed "))
+        .ok_or_else(|| format!("no answer after `{code}`: {seen}"))?;
+    let end = printed.rfind(".\n[rhizo]").unwrap_or(printed.len());
+    Ok(printed[..end].trim_matches('\'').to_string())
+}
+
+fn gives(talk: &mut Chat, language: &str, code: &str, expected: &str) -> Result {
+    match snippet(talk, language, code)? {
+        got if got == expected => Ok(()),
+        got => Err(format!("`{code}` gave `{got}`, not `{expected}`")),
+    }
+}
+
+/// The row of `agent` in `rhizo ps --tree`, and its tools' cell, the next one.
+fn rows(ok: &dyn Fn(&[&str]) -> Result<String>, agent: &str) -> Result<(String, String)> {
+    let tree = ok(&["ps", "--tree"])?;
+    let id = |l: &str| l.split(' ').next().unwrap_or_default().to_string();
+    let mut rows = tree.lines().map(str::trim_start);
+    let row = (rows.find(|l| id(l) == agent)).ok_or_else(|| format!("no cell {agent}: {tree}"))?;
+    Ok((row.into(), rows.next().map(id).unwrap_or_default()))
+}
+
+/// Where the agent of `row` gets its model, the one address it may reach.
+fn model_of(row: &str) -> Result<(String, String)> {
+    Ok((between(row, "tcp:", "/32:")?, between(row, "/32:", " ")?))
+}
+
 /// `rhizo chat --tools bun` in a VM without room for it: refused before
 /// anything is fetched, with the line that starts one large enough.
 pub(super) fn no_room_for_bun(state: &Path, rhizo: super::sheets::Run) -> Result {
@@ -341,21 +378,8 @@ pub(super) fn with_bun(
     log: &std::cell::RefCell<String>,
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
-    // The answer to a snippet, as the model read it, without the quotes a
-    // string is shown in.
-    let js = |talk: &mut Chat, code: &str| -> Result<String> {
-        let seen = talk.send(&format!("js: {code}"), "[rhizo] model ")?;
-        let (_, printed) = (seen.split_once("The snippet printed "))
-            .ok_or_else(|| format!("no answer after `{code}`: {seen}"))?;
-        let end = printed.rfind(".\n[rhizo]").unwrap_or(printed.len());
-        Ok(printed[..end].trim_matches('\'').to_string())
-    };
-    let is = |talk: &mut Chat, code: &str, expected: &str| -> Result {
-        match js(talk, code)? {
-            got if got == expected => Ok(()),
-            got => Err(format!("`{code}` gave `{got}`, not `{expected}`")),
-        }
-    };
+    let js = |talk: &mut Chat, code: &str| snippet(talk, "js", code);
+    let is = |talk: &mut Chat, code: &str, expected: &str| gives(talk, "js", code, expected);
     let new = ["chat", "--llm", llm, "--model", "fake", "--tools", "bun"];
     let first = [&new[..], &["--yes"]].concat();
     let mut talk = Chat::start(rhizo, state, &first, log)?;
@@ -382,12 +406,7 @@ pub(super) fn with_bun(
     )?;
     // The program is mapped without its file, and starts a thread again.
     is(&mut talk, "n + 2", "42")?;
-    // Where the agent gets its model, the one address it may reach.
-    let tree = ok(&["ps", "--tree"])?;
-    let row = (tree.lines().map(str::trim_start))
-        .find(|l| l.split(' ').next() == Some(&agent))
-        .ok_or_else(|| format!("no cell {agent}: {tree}"))?;
-    let (ip, port) = (between(row, "tcp:", "/32:")?, between(row, "/32:", " ")?);
+    let (ip, port) = model_of(&rows(ok, &agent)?.0)?;
     let host = format!("http://{ip}:{port}");
     let out = js(
         &mut talk,
@@ -435,12 +454,7 @@ pub(super) fn with_bun(
     talk.until("[rhizo] talking to cell")?;
     is(&mut talk, both, "43,one")?;
     // Its tools' cell ends: the next has nothing of it, and is told.
-    let tree = ok(&["ps", "--tree"])?;
-    let mut rows = tree.lines().map(str::trim_start);
-    rows.find(|l| l.split(' ').next() == Some(&branch))
-        .ok_or_else(|| format!("no cell {branch}: {tree}"))?;
-    let tools = rows.next().and_then(|l| l.split(' ').next());
-    ok(&["kill", tools.unwrap_or_default()])?;
+    ok(&["kill", &rows(ok, &branch)?.1])?;
     let lost = js(&mut talk, "n")?;
     let next = js(&mut talk, "typeof n")?;
     if !lost.contains("no tools' cell") || !next.contains("earlier variables and files are gone") {
@@ -462,14 +476,117 @@ pub(super) fn with_bun(
             return Err(format!("a chat that gave new tools: `{got}`"));
         }
         drop(talk);
-        let tree = ok(&["ps", "--tree"])?;
-        let mut rows = tree.lines().map(str::trim_start);
-        rows.find(|l| l.split(' ').next() == Some(&alone));
-        let tools = rows.next().and_then(|l| l.split(' ').next());
-        ok(&["kill", tools.unwrap_or_default()])?;
+        ok(&["kill", &rows(ok, &alone)?.1])?;
     }
     ok(&["kill", &alone])?;
     for id in [&agent, &branch] {
+        ok(&["kill", id])?;
+    }
+    Ok(())
+}
+
+/// `rhizo chat --tools python`, in the VM of [`with_bun`] and with nothing of
+/// the kernel's CPython: what that one shows of Bun, that the modules answer
+/// whose files its server removed, that a snippet without end is stopped, and
+/// that a chat in each language gets back tools of its own.
+pub(super) fn with_python(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    log: &std::cell::RefCell<String>,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let py = |talk: &mut Chat, code: &str| snippet(talk, "py", code);
+    let is = |talk: &mut Chat, code: &str, expected: &str| gives(talk, "py", code, expected);
+    let new = |tools| ["chat", "--llm", llm, "--model", "fake", "--tools", tools];
+    let cell = |said: &str| between(said, "[rhizo] chat cell ", ": the static agent, its tools");
+    let first = [&new("python")[..], &["--yes"]].concat();
+    let mut talk = Chat::start(rhizo, state, &first, log)?;
+    let started = talk.until("[rhizo] ready")?;
+    for step in ["fetching", "loading", "starting"].map(|s| format!("{s} Python")) {
+        if !started.contains(&step) {
+            return Err(format!("not told of `{step}`: {started}"));
+        }
+    }
+    let agent = cell(&started)?;
+    is(
+        &mut talk,
+        "n = 40; open('/tmp/f', 'w').write('one'); n + 1",
+        "41",
+    )?;
+    is(
+        &mut talk,
+        "import ctypes, sqlite3, ssl, zoneinfo; \
+         sql = sqlite3.connect(':memory:').execute('select 6 * 7'); \
+         [ctypes.CDLL(None).abs(-3), *sql.fetchone(), len(ssl.RAND_bytes(4)), \
+         zoneinfo.ZoneInfo('Europe/Madrid').key]",
+        "[3, 42, 4, 'Europe/Madrid']",
+    )?;
+    let (ip, port) = model_of(&rows(ok, &agent)?.0)?;
+    let connects = format!(
+        "import socket; s = socket.socket(); s.settimeout(5); s.connect_ex(('{ip}', {port})) == 0"
+    );
+    is(&mut talk, &connects, "False")?;
+    let both = "n += 1; f\"{n},{open('/tmp/f').read()}\"";
+    let draw = "import random, ssl, uuid; \
+                f'{random.random()},{uuid.uuid4()},{ssl.RAND_bytes(8).hex()}'";
+    let mut drawn = vec![py(&mut talk, draw)?];
+    let forked = talk.send("/fork 1", "[rhizo] forked")?;
+    let branch = between(&forked, "into [", "]")?;
+    is(&mut talk, both, "41,one")?;
+    is(&mut talk, "return open('/tmp/f', 'w').write('two')", "3")?;
+    drawn.push(py(&mut talk, draw)?);
+    talk.send(&format!("/switch {branch}"), "[rhizo] now talking")?;
+    is(&mut talk, both, "41,one")?;
+    drawn.push(py(&mut talk, draw)?);
+    let parts: Vec<_> = drawn.iter().flat_map(|d| d.split(',')).collect();
+    let unlike: std::collections::HashSet<_> = parts.iter().collect();
+    if (parts.len(), unlike.len()) != (9, 9) {
+        return Err(format!("copies draw the same: {drawn:?}"));
+    }
+    is(
+        &mut talk,
+        "while True: pass",
+        "[stopped after 10 seconds; variables and files are kept]",
+    )?;
+    is(&mut talk, both, "42,one")?;
+    // Suspended, and talked to again by another `rhizo`.
+    talk.send("/suspend", "[rhizo] suspended cell")?;
+    let mut talk = Chat::start(rhizo, state, &["chat", &branch], log)?;
+    talk.until("[rhizo] talking to cell")?;
+    is(&mut talk, both, "43,one")?;
+    // One that its server cannot stop costs the cell.
+    let gone = "earlier variables and files are gone";
+    let lost = py(
+        &mut talk,
+        "import signal; signal.setitimer(signal.ITIMER_REAL, 0); exec('while True: pass')",
+    )?;
+    let next = py(&mut talk, "'n' in globals()")?;
+    if !lost.contains("did not answer in 20 seconds") || !next.contains(gone) {
+        return Err(format!(
+            "a snippet without end gave `{lost}`, then `{next}`"
+        ));
+    }
+    // Each language's cell is replaced by one of its own.
+    let mut other = Chat::start(rhizo, state, &new("bun"), log)?;
+    let bun = cell(&other.until("[rhizo] ready")?)?;
+    gives(&mut other, "js", "typeof Bun", "object")?;
+    for agent in [&branch, &bun] {
+        ok(&["kill", &rows(ok, agent)?.1])?;
+    }
+    for (talk, language, code, expected) in [
+        (&mut talk, "py", "import sys; sys.version_info.major", "3"),
+        (&mut other, "js", "typeof Bun", "object"),
+    ] {
+        let lost = snippet(talk, language, code)?;
+        let next = snippet(talk, language, code)?;
+        if !lost.contains("no tools' cell") || !next.contains(gone) {
+            return Err(format!("a lost cell gave `{lost}`, then `{next}`"));
+        }
+        gives(talk, language, code, expected)?;
+    }
+    drop((talk, other));
+    for id in [&agent, &branch, &bun] {
         ok(&["kill", id])?;
     }
     Ok(())
