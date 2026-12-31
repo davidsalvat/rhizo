@@ -37,7 +37,7 @@ designer or by hand:
 rhizo-cell = 1
 name = "csv"
 purpose = "Analyse CSV files"      # words, shown as words; they decide nothing
-program = "python"                 # or image = "name@sha256:..."
+program = "python"                 # or image = "oven/bun:1.5.0-distroless"
 memory = "256M"
 cpus = 1
 cpu-time = "10m"
