@@ -525,14 +525,15 @@ impl Tasks {
         self.find(id)?.cell
     }
 
-    /// Forgets task `id`, and all that was said in it.
-    pub fn delete(&mut self, id: u32) {
-        let Some(at) = self.tasks.iter().position(|t| t.id == id) else {
-            return;
-        };
-        self.size -= self.tasks.remove(at).size;
+    /// Forgets task `id`, and all that was said in it. Gives the cell it had,
+    /// which nobody can end from here afterwards.
+    pub fn delete(&mut self, id: u32) -> Option<u32> {
+        let at = self.tasks.iter().position(|t| t.id == id)?;
+        let task = self.tasks.remove(at);
+        self.size -= task.size;
         self.cards.retain(|c| c.task != id);
         self.change(&json!({ "gone": id }));
+        task.cell
     }
 
     /// Somebody writes `text` in task `id`: the message's number, and what is
@@ -1208,7 +1209,7 @@ mod tests {
         let give = given(tasks.say(id, "first", now).unwrap().1);
         let before = tasks.count();
         assert_eq!(tasks.cell(id), Some(7));
-        tasks.delete(id);
+        assert_eq!(tasks.delete(id), Some(7));
         assert_eq!(tasks.changes(before).unwrap(), "{\"gone\":1}");
         assert_eq!(tasks.size, 0);
         assert_eq!(tasks.conversation(id), None);
@@ -1218,9 +1219,19 @@ mod tests {
         tasks.ended(id, "killed", now);
         assert!(tasks.say(id, "more", now).is_err());
         assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
-        tasks.delete(id + 1);
+        assert_eq!(tasks.delete(id + 1), None);
         assert!(!tasks.started(id + 1, 8, false, now), "its cell is to end");
-        tasks.delete(id);
+        assert_eq!(tasks.delete(id), None);
+    }
+
+    /// The agent starts once somebody who deletes the task has seen none.
+    #[test]
+    fn an_agent_that_starts_while_its_task_is_deleted_is_told_of() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.new_task("first", now).unwrap();
+        assert_eq!(tasks.cell(id), None);
+        assert!(tasks.started(id, 7, false, now));
+        assert_eq!(tasks.delete(id), Some(7));
     }
 
     /// As many tasks as there may be, deleted, leave room for as many more.
