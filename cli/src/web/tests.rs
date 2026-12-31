@@ -793,11 +793,12 @@ fn a_hostile_cell_only_shows_text() {
             r"$\text{a}$",
             "<img\u{a0}src=x\u{a0}onerror=alert(16)>".into(),
         ),
+        // A long name makes the bars lie down in both.
         (
             format!(
                 "```chart\n{{\"type\":\"bar\",\"title\":\"<img src={evil}/k>\",\"x\":[\"<script>alert(17)</script>\",\"b\",\"c\",\"d\"],\"series\":[{{\"name\":\"</svg><b onclick=alert(18)>\",\"y\":[1,2,3,4],\"onload\":\"alert(19)\"}}],\"__proto__\":{{\"a\":1}}}}\n```"
             ),
-            "```chart\n{\"type\":\"bar\",\"title\":\"a\",\"x\":[\"a\",\"b\",\"c\",\"d\"],\"series\":[{\"name\":\"e\",\"y\":[1,2,3,4]}]}\n```",
+            "```chart\n{\"type\":\"bar\",\"title\":\"a\",\"x\":[\"a name as long as that one\",\"b\",\"c\",\"d\"],\"series\":[{\"name\":\"e\",\"y\":[1,2,3,4]}]}\n```",
             format!("<img src={evil}/k>"),
         ),
         (
