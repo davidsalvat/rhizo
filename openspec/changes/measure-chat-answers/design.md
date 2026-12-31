@@ -66,7 +66,7 @@ There are three results: **right**, **wrong**, and **no answer in that form**. T
 |---|---|
 | Time | From the question to the last line; the model's and the agent's part, from the chat's own `turn` line |
 | Tokens | Read and written, as the model's server counts them, over all requests of the question |
-| Requests | Those sent to the model for the question, 8 at most |
+| Requests | Those sent to the model for the question, as many as come. The table names the limit the agent ran with |
 | Without a tool | Right or wrong, with no call made |
 | Repeated calls | A call with the same name and arguments, spaces apart, as an earlier one of the conversation |
 | Failures | Calls the model's server could not read, results that start with `error:`, snippets stopped for time, and results that show an exception |
@@ -95,6 +95,8 @@ Three rounds of 30 tasks are few. If a model gets 60 of 90 right, chance alone m
 
 **Words stay if they are better than no words by that rule.** If no difference shows, they stay only when the same rule, applied to the requests of each task, shows that they need fewer. Otherwise they go: shorter is the default. This is asked for each model.
 
+**One text is outside this rule.** The instructions taken from OpenCode are there because the owner asked for them, so "no difference shown" does not take them out. The table goes to the owner with a recommendation, and the owner decides.
+
 **Tasks are not there to be learnt.** Words are tried out on the odd ones (`--only odd`) and judged on all, and the table also shows the even ones alone. If words help the odd ones only, they were fitted to them. No text may hold a hint for a single task.
 
 ## D7. The texts
@@ -107,7 +109,9 @@ Three rounds of 30 tasks are few. If a model gets 60 of 90 right, chance alone m
 
 ## D8. The first runs
 
-With gpt-oss, on the owner's machine:
+With gpt-oss, on the owner's machine. **First a short one:** one round of the 30 tasks with one text (`--rounds 1` and one `--words`), to see that the command and the model work. It compares nothing. It says how long it will take before it asks the first task, from one request to the model, and corrects that as it goes.
+
+Then the comparisons, each of 180 conversations. At a minute each, all three are **some nine hours of the owner's card**. They are for the night, and each can be stopped and gone on with (D5):
 
 1. **Before** against the agent's own, with Bun's tools.
 2. The better one against none; if no difference shows, the shorter one against none.

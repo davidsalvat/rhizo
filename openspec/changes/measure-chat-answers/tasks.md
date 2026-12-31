@@ -10,5 +10,6 @@
 
 ## 2. The runs
 
-- [ ] 2.1 The words with Bun's tools (D8, 1 and 2), on the owner's machine; verify the tables are in this design, and that the agent's words are what they say
-- [ ] 2.2 JavaScript against Python (D8, 3), after `add-chat-tools` 3.4; verify the table is in this design
+- [ ] 2.1 The short run of D8, on the owner's machine; verify its table, and that its time was near the one told
+- [ ] 2.2 The words with Bun's tools (D8, 1 and 2), on the owner's machine; verify the tables are in this design, and that the agent's words are what the owner decided on them
+- [ ] 2.3 JavaScript against Python (D8, 3), after `add-chat-tools` 3.4; verify the table is in this design

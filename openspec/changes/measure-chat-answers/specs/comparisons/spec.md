@@ -12,6 +12,10 @@ gives.
 - **WHEN** a user gives two files of instructions
 - **THEN** every task is asked as often with one as with the other, and a table shows both sides and whether a difference is shown
 
+#### Scenario: One text alone
+- **WHEN** a user gives one text and one round
+- **THEN** every task is asked once, the time it takes is told before the first one, and nothing is compared
+
 #### Scenario: A run that is stopped
 - **WHEN** the command is stopped and started again with the same model and instructions
 - **THEN** it goes on after the last conversation that ended, and asks none of those again
