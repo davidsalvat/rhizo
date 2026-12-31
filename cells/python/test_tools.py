@@ -52,6 +52,17 @@ class Tools(unittest.TestCase):
         self.assertEqual(py("n = 6; f()"), "7\n")
         self.assertEqual(py("math.floor(2.5)"), "2\n")
 
+    def test_a_return_of_the_snippet_ends_it_and_shows_its_value(self):
+        self.assertEqual(py("n = 5\nif n > 3:\n  return n * 2\nn = 0"), "10\n")
+        self.assertEqual(py("n"), "5\n")
+        self.assertEqual(py("print('a')\nreturn"), "a\n")
+        self.assertEqual(py("return"), "(no output)")
+        # Whatever else would run after it, and those of functions are theirs.
+        self.assertEqual(py("try:\n  return 1\nfinally:\n  print(2)"), "1\n2\n")
+        self.assertEqual(py("def f():\n  return 3\nf()"), "3\n")
+        self.assertIn("ZeroDivisionError", py("return 1 / 0"))
+        self.assertIn("SyntaxError", py("class A:\n  return 1"))
+
     def test_the_names_are_those_of_main(self):
         py("import dataclasses, pickle\n@dataclasses.dataclass\nclass P:\n  x: int")
         self.assertEqual(py("pickle.loads(pickle.dumps(P(3)))"), "P(x=3)\n")

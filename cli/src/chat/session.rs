@@ -463,12 +463,17 @@ impl<'a> Session<'a> {
             agent => agent,
         };
         let warm = match agent {
-            Agent::Bun { size, yes } => {
+            Agent::Apart {
+                language,
+                size,
+                yes,
+            } => {
                 let asked = |question: &str| match yes {
                     true => Ok(Some(true)),
                     false => ask::at_terminal(question),
                 };
-                Some((tools::template(self.client, size.memory, asked, say)?, size))
+                let made = tools::template(self.client, language, size.memory, asked, say)?;
+                Some((made, size))
             }
             _ => None,
         };
@@ -508,12 +513,13 @@ impl<'a> Session<'a> {
                 },
                 ..Run::default()
             },
-            Agent::Bun { size, .. } => Run {
+            Agent::Apart { language, size, .. } => Run {
                 image: b"chat".to_vec(),
-                argv: chat(&["bun"]),
+                argv: chat(&[language.word()]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: tools::agent_limits(size.memory, 1),
+                    label: language.label().into(),
                     ..placement
                 },
                 ..Run::default()
@@ -551,10 +557,13 @@ impl<'a> Session<'a> {
             }
         };
         let what = match agent {
-            Agent::Python => "CPython with `agent_chat.py`",
-            Agent::Static => "the static agent",
-            Agent::Bare => "the static agent without tools",
-            Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
+            Agent::Python => "CPython with `agent_chat.py`".into(),
+            Agent::Static => "the static agent".into(),
+            Agent::Bare => "the static agent without tools".into(),
+            Agent::Apart { language, .. } => format!(
+                "the static agent, its tools in a cell with {}",
+                language.name()
+            ),
         };
         let what = format!("{what}, model `{model}` at {llm}");
         let id = self.begin(run, warm, &what, say)?;
