@@ -1,5 +1,6 @@
 import { memo, type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  axes,
   axis,
   change,
   type Chart,
@@ -101,13 +102,14 @@ function Plot({
     );
   const values = valuesOf(false);
   const bars = of.type === "bar";
-  const scale = axis(values, bars || !!of.stack, 3);
+  // The series that have a scale of their own, at the right.
+  const others = valuesOf(true);
+  const [scale, second] = others.length
+    ? axes(values, bars || !!of.stack, others, 3)
+    : [axis(values, bars || !!of.stack, 3)];
   const most = Math.max(Math.abs(scale.from), Math.abs(scale.to));
   const marks = scale.at.map((v) => short(v, most));
   const side = Math.max(...marks.map(wide)) + 10;
-  // The scale of the series that have their own, at the right.
-  const others = valuesOf(true);
-  const second = others.length ? axis(others, false, 3) : undefined;
   const seconds = second?.at.map((v) =>
     short(v, Math.max(Math.abs(second.from), Math.abs(second.to))),
   );
