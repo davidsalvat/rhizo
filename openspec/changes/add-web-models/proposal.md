@@ -12,9 +12,9 @@ administer, how the server checks it, and what is written down.
 
 ## What Changes
 
-- **A gate** in `rhizo web` between each task's agent and its model. The agent
-  reaches the model of its own task and nothing else of the model server. The
-  gate puts in the model's name and, for a hosted one, the key.
+- **A gate** between each agent that `rhizo` starts and its model, for
+  `rhizo chat` too. An agent reaches only the model given to it. The gate puts
+  in the model's name and, for a hosted one, the key.
 - **The models**, listed: which are there, which are loaded, their size, how
   much of each is on the graphics card, and whether another should fit.
 - **Choosing** for a new task, and changing within a conversation. Two tasks can
@@ -41,7 +41,7 @@ administer, how the server checks it, and what is written down.
   another change.
 - GitHub Copilot (design D11 says why).
 - Limits in money, and answers shown word by word.
-- `rhizo chat`, which goes on as it is.
+- Choosing models from `rhizo chat`, whose commands do not change.
 
 ## Capabilities
 
@@ -52,9 +52,9 @@ administer, how the server checks it, and what is written down.
 
 ## Impact
 
-- `cli`: new parts under `src/web/` (the gate, the models, the rights), and the
-  page. `chat/session.rs` keeps the path of the model's address, which it cuts
-  today. The agents do not change.
+- `cli`: the gate, a process that `rhizo up` starts; new parts under `src/web/`
+  (the models, the rights), and the page. `chat/session.rs` and `agent.rs` ask
+  the gate for the address they give an agent. The agents do not change.
 - No change to the kernel, the control protocol or the snapshot format.
 - Dependencies: none for sections 1 and 2. Section 3 names `ring` directly
   (Apache-2.0 AND ISC), which is already built beneath `rustls`.

@@ -1,10 +1,11 @@
 ## ADDED Requirements
 
-### Requirement: An agent reaches only the model of its task
-The agent of a task of `rhizo web` SHALL reach the model given to that task, and
-nothing else of the server that has it. The host SHALL decide the model, the key
-and the limit of each request, whatever the request says. A task and the copies
-made of it SHALL have the same model and one limit between them.
+### Requirement: An agent reaches only the model given to it
+An agent that `rhizo chat`, `rhizo web` or `rhizo run python-agent` starts SHALL
+reach only the model given to it. The host SHALL decide the model, the key and
+the limit of each request, whatever the request says. A task and the copies made
+of it SHALL have the same model and one limit between them. An agent SHALL keep
+its model when the command that started it ends, and while the VM runs.
 
 #### Scenario: Another model asked for
 - **WHEN** a cell sends a request that names another model and has fields the agent does not use
@@ -13,6 +14,14 @@ made of it SHALL have the same model and one limit between them.
 #### Scenario: Another path
 - **WHEN** a cell asks for anything but its task's conversation, or uses a path that is no task's
 - **THEN** it gets 404 and the model server gets nothing
+
+#### Scenario: Another task's path
+- **WHEN** the cell of one task asks for paths that another task's begins with, or that are nobody's
+- **THEN** it gets the same answer to all, and nothing tells whether the other exists
+
+#### Scenario: Left and found again
+- **WHEN** `rhizo chat` is ended with Ctrl-C and `rhizo chat N` talks to its cell again
+- **THEN** the agent answers with the same model
 
 #### Scenario: A page in the browser
 - **WHEN** a page of another origin sends a request to a task's path
@@ -76,6 +85,10 @@ bounded and shown as text.
 #### Scenario: A server that only tells names
 - **WHEN** the server answers `/v1/models` and not `/api/tags`
 - **THEN** the page shows the names and offers no unloading
+
+#### Scenario: A short context
+- **WHEN** a task with tools uses a model that Ollama loaded with 4,096 tokens of context
+- **THEN** the page says that it is short for an agent, and how to set a longer one in Ollama
 
 #### Scenario: A hostile answer
 - **WHEN** the server answers without end, or with markup and control characters in a name

@@ -16,10 +16,54 @@ server. That makes the rest simple.
 
 ## D1. The gate
 
-`rhizo web` listens on one more port, on the address by which cells see the
-host. Each task gets an address there with 128 random bits in its path, and its
+A process of its own, `rhizo gate`, stands between every agent that `rhizo`
+gives a model to (`chat`, `web` and `run python-agent`) and that model. It
+listens on one port, on the address by which cells see the host. Each
+conversation gets an address there with 128 random bits in its path, and its
 cell may reach only that port. For the agent it is a model server like any
-other, so **the agent does not change**.
+other, so **the agent does not change**. `rhizo run --egress model`, by hand,
+stays as it is.
+
+### Where it lives
+
+| | (a) In `rhizo web` and in `rhizo chat`, each for its own | (b) In what `rhizo up` leaves running |
+|---|---|---|
+| An agent left by Ctrl-C or a closed page | has no model | keeps it |
+| `rhizo chat N` and `rhizo web N` later | cannot give it back: the agent has an address that nobody serves, unless both keep ports and paths in files | work as today |
+| A cell saved, and loaded in the next `rhizo up` | has no model | keeps it, if the list of paths is kept (below) |
+| Two programs with the same model | two gates, two sets of keys and counts | one |
+| Code, beyond the gate itself (some 400 lines in both) | some 100: a gate per command, and keys and counts that two processes write | some 250: a socket with its requests, a process that is started and ended, the kept list |
+| When it fails | with its command | is started again |
+
+**(b), in a process of its own.** The second row decides: (a) breaks
+`rhizo chat N`, which works today. And not inside the background server: that
+process holds the channel that controls every cell, and the gate reads what
+cells send and holds the keys. Apart, a fault in one gives nothing of the other.
+The lines are guesses.
+
+- **Started** by the background server once the VM runs, and ended with it.
+  Should it end alone, it is started again, and goes on from its list.
+- **Asked** through a socket of its own in the state directory (0700), a line of
+  JSON for each request: `open` (the server's address and the model: gives the
+  path), `model` (another for a path), `close`, `used`; and, with section 2, to
+  keep, replace and remove a key. **None gives a key back.** The control
+  protocol does not change, and `rhizo scope` does not pass this socket on.
+- **Confined** as the package proxy is, but that it may open connections: no
+  file but its own and the audit log, no other program.
+- **What it keeps**, in `gate.json` (0600): its port and, for each path, the
+  server, the model, the limit and what was used. So a limit holds after a
+  restart, and a cell saved and loaded in a later VM finds its model. If another
+  program has the port, the agents from before have none, and `rhizo up` says
+  so. On another computer a saved agent has no model.
+- **A path ends** when its task is deleted. The gate does not know when a cell
+  ends: at 1,024 paths, the one unused for longest goes.
+- **A background server from before this change** has no gate: the commands say
+  to run `rhizo down` and `rhizo up`, and never go around it.
+- **Rights and records** (D2): `rhizo web` checks the session, as only it knows
+  sessions. The gate writes the record before it acts, whoever asks. Who can
+  open the socket can open the control socket too: they are the owner.
+
+### What it takes
 
 The gate takes one kind of request, `POST <path>/v1/chat/completions`, and
 answers everything else with 404. Of the request it reads only `messages` (text,
@@ -30,7 +74,8 @@ have the provider fetch an address.
 The answer is built anew too: the message, its tool calls and nothing else.
 
 - **What a cell holds** is its task's path. It is no key: it opens one task's
-  model, within its limit, from this computer, until `rhizo web` ends.
+  model, within its limit, from this computer. The answer to a path that is
+  another's in part, or nobody's, is the same, so it tells nothing.
 - **A task and the copies made of it share the path**, as a copy has its
   origin's memory. So they share the model and the limit: six ideas do not have
   six limits. Comparing two models is done with two tasks.
@@ -41,9 +86,6 @@ The answer is built anew too: the message, its tool calls and nothing else.
 - **When the agent goes away** (Stop, or its cell ends), the connection to a
   local server is closed, which is how it learns to stop. A hosted request is
   let finish and is counted, as it may be charged.
-- **When `rhizo web` ends**, the agents it leaves have no model. Today they keep
-  it, though no page shows them. The change that keeps conversations keeps the
-  paths too.
 
 **Considered: the accelerator broker's `api` engine.** It already keeps a key on
 the host. But it speaks tokens of one byte, with no system message and no tools;
@@ -181,12 +223,26 @@ and the conversation stay. What it costs, said before accepting:
   with a hosted one, charged.
 - What the old one had computed is of no use to the new one.
 - If the new one's context is known and smaller than the conversation, the page
-  says so: Ollama gives 4,096 tokens by default on cards of less than 24 GiB.
+  says so.
 - It is changed for the copies of the task too (D1), which are named.
 
 It is refused while the task, or a copy, is answering. A line in the
 conversation says from where another model answers. Whether models take each
 other's tool calls well is to try.
+
+**A short context.** Ollama gives 4,096 tokens by default on cards of less than
+24 GiB, the owner's among them. Its documentation asks for 64,000 at least
+for agents, which a card of 16 GiB may not hold beside the model. With tools
+4,096 are a few questions; what happens to the rest is to try. So the page says it of a task with tools
+whose model is loaded with less than 16,384 (`context_length` of `/api/ps`; the figure is ours).
+The gate cannot ask for more: Ollama's page of its OpenAI interface says there
+is no way to set it there. It is set in Ollama, and the page and the guide say
+how, and that it takes more memory:
+
+- for one model, a file with `FROM NAME` and `PARAMETER num_ctx 16384`, and
+  `ollama create NAME-16k -f FILE`, which the list then shows;
+- for all, the slider in the settings of Ollama's application, or
+  `OLLAMA_CONTEXT_LENGTH=16384` where `ollama serve` is started.
 
 **Two tasks, two models at once** needs nothing more: each has its own path.
 Whether both stay loaded is Ollama's to decide (3 for each card unless
@@ -274,7 +330,7 @@ proposal; it can be changed before starting and raised later.
   the limit of the answer. Said in the guide.
 
 At the limit the agent's question fails, the page says why, and an administrator
-may raise it. The counts are lost when `rhizo web` ends, as the tasks are.
+may raise it. The counts are kept with the paths (D1).
 
 ## D11. Plans one signs in with
 
@@ -331,11 +387,11 @@ be in the cell.
 
 ## Risks
 
-- **The gate is a new door towards cells**, in the process that holds the
-  control socket. One path, few fields, everything bounded, no `unsafe`, and
-  tests with hostile requests. The review reads it whole.
-- **A key in that same process.** Who takes it over has the key; they would
-  already have every cell and the owner's account.
+- **The gate is a new door towards cells**, in the process that holds the keys.
+  One path, few fields, everything bounded, no `unsafe`, confined, and tests
+  with hostile requests. The review reads it whole.
+- **One process for all the models.** If it is stuck, no agent answers. It has a
+  time for all but the model's answer, and `rhizo down` ends it.
 - **A hosted model can tell the agent anything**, as a local one can. The agent
   is in its cell. New is that what it reads can leave through the provider, which
   is what D9 says.
@@ -346,5 +402,4 @@ be in the cell.
 
 1. 200,000 tokens as the limit a task starts with.
 2. That with `--lan` the page administers nothing, not even from this computer.
-3. That an agent left behind by a `rhizo web` that ended has no model.
-4. ChatGPT last, and Copilot not in this way.
+3. ChatGPT last, and Copilot not in this way.
