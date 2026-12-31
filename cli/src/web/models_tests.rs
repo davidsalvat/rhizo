@@ -1,4 +1,6 @@
 use super::*;
+use crate::state::Dir;
+use crate::web::{Board, Work};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -153,9 +155,33 @@ fn a_model_seen_loaded_is_known_better() {
     };
     // Our guess for it, 8.2 GiB, is more than what it took.
     let models = models(server, program("took", "echo '0, RTX, 16384, 8192'"));
-    let mut took = HashMap::new();
-    assert_eq!(of(&models.read(&mut took), "half")["fits"], "unknown");
-    assert_eq!(of(&models.read(&mut took), "half")["fits"], "yes");
+    let mut last = Last::default();
+    assert_eq!(of(&models.read(&mut last), "half")["fits"], "unknown");
+    assert_eq!(of(&models.read(&mut last), "half")["fits"], "yes");
+}
+
+/// A task may only have a model that the server has, on this computer, by
+/// the name that the page shows.
+#[test]
+fn a_model_is_chosen_from_the_list() {
+    let names = |path: &str| match path {
+        "/v1/models" => Some(r#"{"data":[{"id":"one"},{"id":"a\u001b"}]}"#.into()),
+        _ => None,
+    };
+    let names = models(server(names).0, "/nowhere");
+    assert_eq!(names.choose("one"), Ok("one".into()));
+    assert_eq!(names.choose(r"a\u{1b}"), Ok("a\u{1b}".into()));
+    let ollama = models(server(ollama).0, "/nowhere");
+    assert_eq!(ollama.choose("small"), Ok("small".into()));
+    for (name, why) in [
+        ("embed", "does not have"),
+        ("nobody's", "does not have"),
+        ("", "does not have"),
+        ("cloud", "this computer"),
+        ("odd", "this computer"),
+    ] {
+        assert!(ollama.choose(name).unwrap_err().contains(why), "{name}");
+    }
 }
 
 /// Spec `web-models`, "A server that only tells names". One that answers
@@ -307,4 +333,49 @@ fn another_computer_has_other_cards() {
     assert!(models("http://127.0.0.1:1").here);
     // An address of documentation: nobody's.
     assert!(!models("http://192.0.2.1:1").here);
+}
+
+/// Spec `web-models`, "Choosing a model" and "A record of each action": the
+/// record is there before the agent, and without it there is no task.
+#[test]
+fn a_task_with_a_chosen_model_is_recorded_first() {
+    let names = |path: &str| {
+        let names = r#"{"data":[{"id":"one"},{"id":"two"}]}"#;
+        (path == "/v1/models").then(|| names.to_string())
+    };
+    let dir = std::env::temp_dir().join(format!("rhizo-chosen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = Dir(dir);
+    dir.create().unwrap();
+    let work = Arc::new(Work {
+        dir: dir.clone(),
+        board: Arc::new(Board::default()),
+        agent: Some((
+            models(server(names).0, "/nowhere"),
+            crate::args::Agent::Bare,
+        )),
+        starting: Mutex::default(),
+        python: std::sync::OnceLock::new(),
+    });
+    let tasks = || lock(&work.board.tasks).whole(Instant::now()).0;
+
+    assert!(work.new_with("Hi", "three").is_err());
+    let audit = crate::audit::dir(&dir.0);
+    assert!(!audit.exists(), "nothing was done, nothing is recorded");
+
+    // The log cannot be written: a file is where it goes.
+    std::fs::write(&audit, "").unwrap();
+    assert!(work.new_with("Hi", "two").is_err());
+    assert!(!tasks().contains("Hi"), "{}", tasks());
+    std::fs::remove_file(&audit).unwrap();
+
+    let id = work.new_with("Hi", "two").unwrap()["task"].clone();
+    assert!(tasks().contains(r#""model":"two""#), "{}", tasks());
+    let logs = std::fs::read_dir(&audit).unwrap().flatten();
+    let text: String = logs
+        .filter_map(|f| std::fs::read_to_string(f.path()).ok())
+        .collect();
+    let record = json!({ "kind": "task-model", "task": id, "model": "two" });
+    assert!(text.contains(&record.to_string()), "{text}");
+    let _ = std::fs::remove_dir_all(&dir.0);
 }

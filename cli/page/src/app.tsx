@@ -4,6 +4,7 @@ import { Conversation, Mark } from "./conversation.tsx";
 import { Groups } from "./groups.tsx";
 import { Logo } from "./logo.tsx";
 import { Maker } from "./maker.tsx";
+import { Little } from "./models.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -173,6 +174,12 @@ function Head({ store, task }: { store: Store; task: Task }) {
         <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold compact:text-[15px]">
           {task.name}
         </h1>
+        {task.model && (
+          <p className="max-w-2/5 truncate text-sm text-muted">
+            <span className="sr-only">Model: </span>
+            {task.model}
+          </p>
+        )}
         {task.id > NEW && asks !== "yes" && (
           <button
             className="button flex shrink-0 items-center gap-1.5 text-muted hover:text-text"
@@ -331,6 +338,7 @@ export function App({ store }: { store: Store }) {
                       : "It proposes a cell for what you say. It makes none: you do, once you have seen what the cell gets."}
                   </p>
                 )}
+                <Little store={store} task={task} />
                 {task.bare && !task.designer && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.
