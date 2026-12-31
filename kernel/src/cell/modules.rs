@@ -280,27 +280,29 @@ impl Host {
             // Its names count for the cell, past the limit of a child that
             // did not ask for them.
             let fits = |l: &mut Live| {
-                let names = l.fs.write_file_cost(&at, 0).1 + files.view.names();
+                let names = l.fs.look(|t| t.write_file_cost(&at, 0).1) + files.view.names();
                 changes::has_room(l, names)
             };
             if cell == by && self.with_live(by, fits) == Some(false) {
                 return Err(ENOMEM);
             }
             for dir in [&b"/opt"[..], b"/opt/modules"] {
-                let adds = |fs: &Fs| names(cell, fs.write_file_cost(dir, 0).1);
-                match self.change_counted(cell, adds, |l| l.fs.mkdir(None, dir)) {
+                let adds = |t: &Tables| names(cell, t.write_file_cost(dir, 0).1);
+                match self.change_counted(cell, adds, |l| l.fs.on(|t| t.mkdir(None, dir))) {
                     Some(Ok(()) | Err(rhizo_fs::Error::Exists)) => {}
                     Some(Err(e)) => return Err(fs_errno(e)),
                     None => return Err(ENOENT),
                 }
             }
-            let adds = |fs: &Fs| {
-                let more = fs.write_file_cost(&at, 0).1 + files.view.names();
+            let adds = |t: &Tables| {
+                let more = t.write_file_cost(&at, 0).1 + files.view.names();
                 names(cell, more)
             };
-            self.change_counted(cell, adds, |l| l.fs.mount_snapshot(&at, &files.view))
-                .ok_or(ENOENT)?
-                .map_err(fs_errno)?;
+            self.change_counted(cell, adds, |l| {
+                l.fs.on(|t| t.mount_snapshot(&at, &files.view))
+            })
+            .ok_or(ENOENT)?
+            .map_err(fs_errno)?;
         }
         Ok(())
     }
@@ -426,7 +428,7 @@ impl Host {
         let chan = Place::Chan(name.as_bytes());
         let (at_cell, at_chan) = (path(cell), path(chan));
         let used = |l: &mut Live| {
-            let held = |p: &[u8]| l.fs.rhizo_entry(None, p).is_ok();
+            let mut held = |p: &[u8]| l.fs.look(|t| t.rhizo_entry(None, p)).is_ok();
             held(&at_cell) || held(&at_chan)
         };
         match self.with_live(by, used) {
@@ -610,7 +612,7 @@ impl Host {
         let put = self.put_entry(by, chan, Kept::Socket(mine));
         if put != Some(Ok(())) {
             with_net(|net| net.release(mine));
-            let _ = self.change_files(by, |l| l.fs.rhizo_take(cell));
+            let _ = self.change_files(by, |l| l.fs.on(|t| t.rhizo_take(cell)));
             self.abandon(&child);
             return Err(ENOMEM.into());
         }
@@ -694,7 +696,7 @@ impl Host {
         {
             return Err(EEXIST);
         }
-        match self.change_files(by, |l| l.fs.rhizo_take(Place::Approvals)) {
+        match self.change_files(by, |l| l.fs.on(|t| t.rhizo_take(Place::Approvals))) {
             Some(Ok(Kept::Socket(old))) => with_net(|net| net.release(old)),
             Some(Err(rhizo_fs::Error::NoMemory)) => return Err(ENOMEM),
             _ => {}

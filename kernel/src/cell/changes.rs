@@ -3,7 +3,7 @@
 //! do, so the memory is asked for first and a change without it is refused.
 
 use super::*;
-use rhizo_fs::{Copies, Error, Kept, Place, Result};
+use rhizo_fs::{BLOCK, Copies, Error, Files, Kept, Place, Result, Tables};
 
 /// Times a change is tried while other cells take the memory it was given.
 const TRIES: usize = 4;
@@ -74,18 +74,19 @@ pub(super) enum Adds {
 pub(super) fn change_with<R>(
     live: &mut Live,
     aside: impl Fn(u64, u64, u64, u64) -> bool,
-    adds: impl Fn(&Fs) -> Adds,
+    adds: impl Fn(&Tables) -> Adds,
     op: impl FnMut(&mut Live) -> Result<R>,
 ) -> Result<R> {
     if live.fs.is_shared() {
-        let (lent, list) = take_copy(live, live.fs.own_copies(), &aside).ok_or(Error::NoMemory)?;
-        live.fs.own_lent(lent);
+        let copies = live.fs.sole().own_copies();
+        let (lent, list) = take_copy(live, copies, &aside).ok_or(Error::NoMemory)?;
+        live.fs.sole_mut().own_lent(lent);
         if list > 0 {
             live.frames.credit(list);
         }
         memory::release_aside();
     }
-    match adds(&live.fs) {
+    match live.fs.look(adds) {
         // Only a crew's other processes take between a look and the change.
         Adds::Names(most) if live.frames.account().is_some() => {
             change_in_crew(live, aside, most, op)
@@ -134,8 +135,9 @@ fn change_adding<R>(
             false => (0, 0),
         };
         let (before, gave) = (holds(live), kept(live));
+        live.fs.spare(bytes as usize / BLOCK);
         if copies.is_some() {
-            let counted = live.fs.grant();
+            let counted = live.fs.on(|t| t.grant());
             live.frames.credit(counted);
             live.fs.lend(lent);
         }
@@ -144,15 +146,17 @@ fn change_adding<R>(
             _ => count_names_of(live, counted, &mut op),
         };
         if copies.is_some() {
-            live.fs.end_grant();
-            live.frames.credit(live.fs.end_lend() + list);
+            live.fs.on(|t| t.end_grant());
+            let back = live.fs.end_lend();
+            live.frames.credit(back + list);
         }
         if need.bytes > 0 {
             memory::release_aside();
         }
         if let Adds::Files(_) = more {
             let after = holds(live);
-            (live.frames).gave_up_files((kept(live) - gave) / FRAME_SIZE);
+            let gave = (kept(live) - gave) / FRAME_SIZE;
+            live.frames.gave_up_files(gave);
             // In one change, so that none of it is promised in between.
             let less = counted + before.saturating_sub(after);
             let more = after.saturating_sub(before);
@@ -164,7 +168,7 @@ fn change_adding<R>(
         // A volume's tables come first, then what is in them.
         match done {
             Err(Error::NoMemory) => {
-                copies = Some(live.fs.copies());
+                copies = Some(live.fs.look(|t| t.copies()));
             }
             done => return done,
         }
@@ -200,12 +204,12 @@ fn limited(live: &Live) -> bool {
 /// what they gave back that others hold, which freed nothing (as a call of
 /// the cell counts it, design D3 of `finite-default-limits`). Its tables are
 /// its own: a copy's say what its source counts.
-fn holds(live: &Live) -> u64 {
+fn holds(live: &mut Live) -> u64 {
     debug_assert!(!live.fs.is_shared());
-    rhizo_abi::files_hold(&live.fs) + kept(live)
+    live.fs.hold() + kept(live)
 }
 
-fn kept(live: &Live) -> u64 {
+fn kept(live: &mut Live) -> u64 {
     match limited(live) && !live.frames.shares_files() {
         true => 0,
         false => live.fs.kept(),
@@ -221,10 +225,10 @@ pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>)
 /// Puts `kept` at `place` of the `/run/rhizo` of `child`, which no other CPU
 /// knows yet, as [`Host::put_entry`] does.
 pub(super) fn put_entry(child: &mut Live, place: Place<'_>, kept: Kept) -> Result<()> {
-    let adds = |fs: &Fs| Adds::Names(fs.rhizo_put_cost(place));
+    let adds = |t: &Tables| Adds::Names(t.rhizo_put_cost(place));
     memory::beside(|| {
         change_with(child, image::set_aside, adds, |l| {
-            l.fs.rhizo_put(place, kept)
+            l.fs.on(|t| t.rhizo_put(place, kept))
         })
     })
 }
@@ -414,8 +418,8 @@ impl Host {
         place: Place<'_>,
         kept: Kept,
     ) -> Option<Result<()>> {
-        let adds = |fs: &Fs| Adds::Names(fs.rhizo_put_cost(place));
-        self.change_counted(id, adds, |l| l.fs.rhizo_put(place, kept))
+        let adds = |t: &Tables| Adds::Names(t.rhizo_put_cost(place));
+        self.change_counted(id, adds, |l| l.fs.on(|t| t.rhizo_put(place, kept)))
     }
 
     /// [`change_files`](Self::change_files) for a change that adds at most
@@ -423,7 +427,7 @@ impl Host {
     pub(super) fn change_counted<R>(
         &mut self,
         id: u32,
-        adds: impl Fn(&Fs) -> Adds,
+        adds: impl Fn(&Tables) -> Adds,
         mut op: impl FnMut(&mut Live) -> Result<R>,
     ) -> Option<Result<R>> {
         for _ in 0..TRIES {

@@ -218,8 +218,12 @@ written on lines of a change SHALL be sent together, as one message.
 - **THEN** the copy answers without waiting for the origin's files to be read, and the origin's message, held until then, is not part of what the copy is compared with
 
 #### Scenario: Too much to compare
-- **WHEN** a branch held more than 16 MiB of files at its fork
-- **THEN** the page lists its files and says that it cannot tell what changed
+- **WHEN** a branch held more than 16 MiB of files at its fork, or reading them takes more than 10 seconds
+- **THEN** the page lists its files and says that it cannot tell what changed, and the origin's message waits no longer
+
+#### Scenario: Notes on two files
+- **WHEN** notes are written on lines of two files and sent
+- **THEN** the agent gets one message with the path, the number, the line and the note of each
 
 ### Requirement: This computer only by default
 Without `--lan`, `rhizo web` SHALL listen on 127.0.0.1 only and print a link

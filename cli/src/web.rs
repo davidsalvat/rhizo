@@ -5,6 +5,7 @@
 
 mod confirm;
 mod door;
+mod files;
 pub(crate) mod http;
 mod kept;
 mod maker;
@@ -417,7 +418,10 @@ impl Work {
                     None => Reply::status(404),
                 };
             }
-            Asked::Files(_) => return Reply::status(404),
+            Asked::Files(query) => match self.files(query) {
+                Some(files) => files,
+                None => return Reply::status(404),
+            },
             Asked::Do(command) => {
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
@@ -663,7 +667,7 @@ impl Work {
         let noted = copies.as_ref().map_or(Ok(()), |copies| {
             (copies.iter()).try_for_each(|&copy| unused::goes_on(&self.dir, cell, copy))
         });
-        let (ideas, give) = self.board.with(|t| {
+        let ideas = self.board.with(|t| {
             let mut there = copies.clone().unwrap_or_default();
             if noted.is_err() {
                 t.over.append(&mut there);
@@ -680,9 +684,18 @@ impl Work {
                 Ok(())
             });
         }
-        if let Some(give) = give {
-            self.give(give);
-        }
+        let work = Arc::clone(self);
+        let made: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
+        // The copies answer meanwhile.
+        std::thread::spawn(move || {
+            if !made.is_empty() {
+                let held = work.held(cell);
+                work.board.with(|t| t.holds(&made, held));
+            }
+            if let Some(give) = work.board.with(|t| t.goes_on(id, Instant::now())) {
+                work.give(give);
+            }
+        });
         noted?;
         copies.map_err(|why| match is_full(&why) {
             true => {
@@ -694,6 +707,38 @@ impl Work {
         })?;
         let ideas: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
         Ok(json!({ "tasks": ideas }))
+    }
+
+    /// The files of `cell` now.
+    fn held(&self, cell: u32) -> Result<files::Held, String> {
+        let mut client = Client::connect(&self.dir)?;
+        let end = Instant::now() + files::MAX_TIME;
+        files::held(&mut |r| Ok(client.call(r)?.body), cell, end)
+    }
+
+    /// The files of the task that `query` names, or the one there that it
+    /// names too; nothing if it is no such query or task.
+    fn files(&self, query: &str) -> Option<Result<Value, String>> {
+        let query = query.strip_prefix("id=")?;
+        let (id, path) = match query.split_once("&at=") {
+            Some((id, at)) => (id, Some(files::path(at)?)),
+            None => (query, None),
+        };
+        let id = id.parse().ok()?;
+        let mut tasks = lock(&self.board.tasks);
+        if !tasks.has(id) {
+            return None;
+        }
+        let found = tasks.files(id);
+        drop(tasks);
+        Some(found.and_then(|(cell, was)| {
+            let mut client = Client::connect(&self.dir)?;
+            let ask = &mut |r: &Request| Ok(client.call(r)?.body);
+            match path {
+                Some(path) => Ok(files::both(ask, cell, &path, was.as_deref().ok())),
+                None => files::list(ask, cell, was.as_deref().map_err(|why| &why[..])),
+            }
+        }))
     }
 
     /// Does `go`. If the VM has no room for what it `needs`, which is given
@@ -867,6 +912,10 @@ impl Work {
                 };
                 let mut give = (work.board).with(|t| t.hear(id, message, Instant::now()));
                 work.look(id);
+                if let Some(cell) = work.board.with(|t| t.begun(id)) {
+                    let held = work.held(cell);
+                    work.board.with(|t| t.holds(&[id], held));
+                }
                 if let Some((cell, channel)) = work.board.with(|t| t.take_lost(id))
                     && let Err(why) = tools::replace(&mut client, cell, cpus, channel)
                 {
