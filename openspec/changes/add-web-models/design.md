@@ -150,7 +150,7 @@ cannot be written, nothing is done:
 
 | Action | What the record says |
 |---|---|
-| Model of a task, at its start or changed | the task, from which model to which |
+| Model of a task, chosen at its start or changed | the task, from which model to which |
 | Unload | the model, and the tasks that used it |
 | Key kept or removed | the provider's name and address, never the key |
 | Hosted model accepted for a task | the task, the provider, the limit |
@@ -175,7 +175,8 @@ For the server of `--llm`, asked while the list is open, at most every 5 s:
 **Some of Ollama's models are not on this computer.** Its cloud models are in
 the same list, with a `remote_host`. The page treats those as hosted: the
 warning and the limit of D9 and D10. One whose `remote_host` it does not
-understand counts as hosted too.
+understand counts as hosted too. Until there is a way to accept one (D9), they
+are shown and cannot be chosen.
 
 When Ollama says what a model can do (`capabilities`), those that do not chat
 are left out, and one without `tools` says so.

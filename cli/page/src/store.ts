@@ -3,6 +3,7 @@
 
 import {
   type Event,
+  type Models,
   type More,
   Outside,
   Refused,
@@ -88,6 +89,10 @@ export class Store {
   view: "task" | "cell" | "groups" = "task";
   /** The form of a new cell. */
   maker = { sheet: BLANK, group: "" };
+  /** What models there are, once this browser asked and may choose. */
+  models?: Models;
+  /** The model chosen for new tasks, if not that of the arguments. */
+  model?: string;
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -101,6 +106,7 @@ export class Store {
     private visible: () => boolean = () => true,
   ) {
     this.mode = kept.getItem("mode") === "compact" ? "compact" : "comfortable";
+    this.model = kept.getItem("model") || undefined;
     this.seen = JSON.parse(kept.getItem("seen") ?? "{}") as Record<number, number>;
   }
 
@@ -266,6 +272,25 @@ export class Store {
     this.setList(false);
   }
 
+  /** Asks what models there are, for who may choose one. */
+  async askModels(): Promise<void> {
+    const models = await this.server.models().catch(() => undefined);
+    if (!models) return;
+    this.models = models;
+    // The one chosen before is not there any more.
+    const there = models.models.some((m) => m.name === this.model && !m.hosted);
+    if (this.model && models.kind !== "none" && !there) this.setModel(undefined);
+    this.changed();
+  }
+
+  /** The model of new tasks from now on, `undefined` for that of the
+   * arguments. */
+  setModel(model?: string) {
+    this.model = model;
+    this.kept.setItem("model", model ?? "");
+    this.changed();
+  }
+
   /** Has an agent propose the cell for `text`, and goes to it. */
   async design(text: string, group: string): Promise<void> {
     this.go(await this.server.design(text, group));
@@ -385,7 +410,7 @@ export class Store {
       if (this.current === id) this.current = to;
     };
     try {
-      const task = await this.server.start(text);
+      const task = await this.server.start(text, this.model);
       // Its first message is in what the server has of it.
       await this.ask(task);
       const later = open.mine.slice(1);

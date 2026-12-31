@@ -130,6 +130,8 @@ struct Task {
     designer: Option<Designer>,
     /// The group its agent proposes them for, if any.
     group: Option<String>,
+    /// The model of its agent, if it began here.
+    model: Option<String>,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
@@ -229,6 +231,9 @@ impl Task {
         if self.made {
             summary["made"] = json!(true);
         }
+        if let Some(model) = &self.model {
+            summary["model"] = shown(model.as_bytes()).into();
+        }
         if let Some(why) = &self.unstarted {
             summary["why"] = why.as_str().into();
         }
@@ -280,6 +285,19 @@ impl Tasks {
         self.at(id).group = group.map(String::from);
         self.tell(id, now);
         Ok(id)
+    }
+
+    /// The model of task `id`, which is `model` if it had none yet.
+    pub fn model(&mut self, id: u32, model: &str, now: Instant) -> String {
+        let Some(task) = self.find(id) else {
+            return model.into();
+        };
+        let new = task.model.is_none();
+        let has = task.model.get_or_insert(model.into()).clone();
+        if new {
+            self.tell(id, now);
+        }
+        has
     }
 
     /// Whether the agent of task `id` only proposes cells.
@@ -474,6 +492,7 @@ impl Tasks {
             made: false,
             designer: None,
             group: None,
+            model: None,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             unstarted: None,
