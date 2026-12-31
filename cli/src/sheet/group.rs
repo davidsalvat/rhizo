@@ -39,10 +39,10 @@ pub struct Rules {
 /// What a sheet asks for that its group's rules do not give.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outside {
-    what: &'static str,
-    asks: String,
+    pub what: &'static str,
+    pub asks: String,
     /// What the rules allow, or why it is always asked.
-    allowed: String,
+    pub allowed: String,
 }
 
 impl Rules {
@@ -283,6 +283,9 @@ impl Rules {
 
 /// The lines of `outside`, for people.
 pub(super) fn said(outside: &[Outside]) -> String {
+    if outside.is_empty() {
+        return String::new();
+    }
     let mut out = String::from("outside the group's rules\n");
     for o in outside {
         out += &row(o.what, &foreign(o.asks.as_bytes()));
@@ -374,6 +377,16 @@ pub fn stop(dir: &Dir, name: &str) -> Result<(), String> {
     client.call(&Request::KillTree(cell))?;
     println!("the group {name} ended, and all its cells");
     Ok(())
+}
+
+/// The names of the groups whose rules are kept.
+pub fn names(dir: &Dir) -> Vec<String> {
+    let kept = std::fs::read_dir(dir.0.join("groups"));
+    let files = kept.into_iter().flatten().flatten();
+    let names = files.filter_map(|f| Some(f.file_name().to_str()?.strip_suffix(".toml")?.into()));
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable();
+    names
 }
 
 /// The group `name` and its cell, for a sheet to be made in.
