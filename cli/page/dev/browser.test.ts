@@ -716,7 +716,7 @@ test("nothing moves by itself for who asked for less motion", async () => {
   const { page, pretend } = at;
   await row(page, "The checkout test").click();
   await log(page).getByText("Ten of ten pass.").waitFor();
-  const text = "\n```mermaid\nflowchart LR\nA[One] --> B[Two] --> C[Three]\n```";
+  const text = "\n```mermaid\nflowchart LR\nA[One] -->|asks| B[Two] --> C[Three]\n```";
   pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
   const figure = log(page).getByRole("figure");
   await figure.waitFor();
@@ -726,6 +726,21 @@ test("nothing moves by itself for who asked for less motion", async () => {
   await figure.getByRole("button", { name: "Step on" }).click();
   // It is there at once.
   expect(await figure.locator(".stroke-accent rect").count()).toBe(1);
+  expect(await figure.locator("circle").count()).toBe(0);
+});
+
+test("a chain whose arrows say nothing stands still", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = "\n```mermaid\nflowchart LR\nA[One] --> B[Two] --> C[Three]\n```";
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  await figure.getByRole("img", { name: "Diagram. One to Two. Two to Three" }).waitFor();
+  expect(await figure.getByRole("button", { name: /^(Pause|Play again|Step on)$/ }).count()).toBe(
+    0,
+  );
   expect(await figure.locator("circle").count()).toBe(0);
 });
 

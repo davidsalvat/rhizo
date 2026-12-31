@@ -31,6 +31,7 @@ use models::Models;
 use rhizo_control::{Body, CellInfo, Error, Message, Request, State};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -60,6 +61,15 @@ macro_rules! font {
             include_bytes!(concat!("../page/dist/KaTeX_", $name, ".woff2")),
         )
     };
+}
+
+/// What tells this page from that of another `rhizo`: one that is still open
+/// in a browser goes on with its own code when a new server answers it, until
+/// it is told of another here (`Store.take`).
+fn version() -> String {
+    let mut all = std::hash::DefaultHasher::new();
+    PAGE.hash(&mut all);
+    format!("{:016x}", all.finish())
 }
 
 /// The page, as `cli/page/build.ts` built it.
@@ -1286,6 +1296,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         .map(|ip| network(dir, SocketAddrV4::new(ip, web.port)));
     let network = network.transpose()?;
     let board = Arc::new(Board::default());
+    board.with(|t| t.page = Some(version()));
     let mut work = Work {
         dir: dir.clone(),
         board: Arc::clone(&board),

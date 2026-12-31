@@ -12,12 +12,13 @@ const MOST_NAME = 60;
 
 /** The line before a slide, also as those models write it who make a heading
  * of it. */
-const MARK = /^ {0,3}(?:#{1,6} +)?(?:\*\*)?\[slide\] *(.*?)(?:\*\*)? *$/i;
+const MARK =
+  /^ {0,3}(?:(?:#{1,6} +)?(?:\*\*)?\[slide\]|(?:#{1,6} +(?:\*\*)?|\*\*)slide *\d*:) *(.*?)(?:\*\*)? *$/i;
 
 /** The lines of `text`, each with the name of the slide that it begins. None
  * begins in code. */
 function marked(text: string): { line: string; name?: string }[] {
-  if (!/\[slide\]/i.test(text)) return [{ line: text }];
+  if (!/\[slide\]|slide *\d*:/i.test(text)) return [{ line: text }];
   const code = new Set<number>();
   let at = 0;
   const lines = text.split("\n");
@@ -30,12 +31,14 @@ function marked(text: string): { line: string; name?: string }[] {
   return lines.map((line, i) => ({ line, name: code.has(i) ? undefined : MARK.exec(line)?.[1] }));
 }
 
-/** `lines` without the empty ones around them. */
+/** `lines` without the empty ones around them, nor the line that parts them
+ * from the next slide. */
 const whole = (lines: string[]) =>
   lines
     .join("\n")
     .replace(/^\s*\n/, "")
-    .trimEnd();
+    .trimEnd()
+    .replace(/(?:^|\n\s*\n)-{3,}$/, "");
 
 /** `text` in slides, if it is: two at least, but for one that more follows
  * while it is `going`. */

@@ -19,6 +19,21 @@ since its model learned it and was not looked up, and to make up no figures.
   has no network
 - **THEN** its instructions ask it to say until when it knows
 
+### Requirement: What was asked
+The agent SHALL be told to take a question in its plainest sense, to read again one that
+has no answer as it was read, and to keep to the step and the range that were asked, or to
+begin with why it cannot. It SHALL be told to quote only words that it knows, to name a
+source only if it read it, to explain with the idea and an example first, and to write
+alone what a few sentences answer. On the page it SHALL be told what day it is.
+
+#### Scenario: Twice the age
+- **WHEN** a user of 10 asks how old a brother of 8 will be "when I am double"
+- **THEN** the instructions ask for the reading that has an answer, and for the other in one line
+
+#### Scenario: A step that was not given
+- **WHEN** figures are asked for every two years, and the model has them every five
+- **THEN** the instructions ask for the answer to begin with that
+
 ### Requirement: Language of an answer
 An agent of `rhizo chat` SHALL be told to answer in the language of the user's
 last message. On the page it SHALL be told so again after each message, for all

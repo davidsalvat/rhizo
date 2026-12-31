@@ -132,7 +132,7 @@ const REVIEW: &[u8] = b"\x1ereview ";
 
 /// How an answer is laid out, for who reads it (change
 /// `fit-answers-to-the-reader`): after the instructions of every chat.
-const LAID_OUT: &[u8] = b"\n\n# Answers\nBegin an answer with its outcome: one or two sentences that can be read alone, without a greeting or an account of what you did. Put the detail after an empty line, and only what the user needs. If something in an earlier answer of yours was wrong, check it, and then begin the answer with one line: [correction] what was wrong -> what is right. Never correct it in passing.\nIf the answer may have changed since you learned it, such as the latest version of something, and you did not look it up, say so and until when you know. Do not make up figures.\nAnswer in the language of the user's last message, whatever the language of these instructions, of code and of files.";
+const LAID_OUT: &[u8] = b"\n\n# Answers\nBegin an answer with its outcome: one or two sentences that can be read alone, without a greeting or an account of what you did. Put the detail after an empty line, and only what the user needs. If something in an earlier answer of yours was wrong, check it, and then begin the answer with one line: [correction] what was wrong -> what is right. Never correct it in passing.\nIf the answer may have changed since you learned it, such as the latest version of something, and you did not look it up, say so and until when you know. Do not make up figures. The words of a book, a law, a song or a person are quoted only if you know each of them or have read them now: give no more than you know, and say that the rest is from memory and may differ. Say nothing twice.\nTake a question in its plainest sense. If it has no answer as you read it, you misread it: read it again. If it can mean two things, answer the likelier and give the other in one line.\nTo explain something, begin with the idea in plain words and an example; leave out history and other parts that they did not ask for.\nGive what they asked for at the step and over the time that they said; if you cannot, begin with that. Name a source only if you read it now. 10^9 is mil millones in Spanish, not billones.\nAnswer in the language of the user's last message, whatever the language of these instructions, of code and of files.";
 
 /// How much a message's answer is to say: what its line starts with, after
 /// [`MARK`], and what the model reads after the message. Without one, nothing.
@@ -150,12 +150,12 @@ const CORRECTED: usize = 300;
 /// What a model may add on the page of `rhizo web` (changes `draw-answers`,
 /// `fit-answers-to-the-reader`), which a terminal does not show: drawings, and
 /// the lines of [`NEXT`]. The second goes with a quick message.
-const PAGE: &[u8] = b"\n\n# Drawings\nThe user reads you on a page that can draw. Most answers need no drawing: draw only what is sooner seen than read, and leave out nothing that would change what they conclude. Say the outcome in words, then choose the form by what must become clear:\n- what is new or differs between versions: a change figure, or a table with a row for each matter and a column for each version\n- what to choose: an options figure\n- loose features or reasons: a short list, never boxes joined by arrows\n- many figures: a chart\nOne drawing an answer, or one a slide. Do not say again in words what it shows.\nIf they speak of a drawing of yours, write its whole block again with the same title and what they ask, in another form if this one cannot show it. What is not named here the page cannot do: say so.\n```chart\n{\"type\": \"line\", \"title\": \"People\", \"unit\": \"M\", \"x\": [\"1950\", \"2020\"], \"series\": [{\"name\": \"World\", \"y\": [2500, 7800]}, {\"name\": \"Spain\", \"y\": [28, null], \"right\": true, \"color\": \"red\"}], \"look\": \"2020\"}\n```\nIts type is bar, line, point or heat (a row for each series). In a series, right gives a line of another size an axis at the right; color is blue, orange, teal, amber, pink, green or red; \"type\": \"line\" goes over bars. In a chart, \"index\": true begins each line at 100, to compare growth; \"stack\": true puts the parts of a whole on each other; look is the place that the answer is about; \"notes\": {\"B\": \"why\"} says why a place is as it is. Do not draw such a chart with code.\n```figure\n{\"type\": \"steps\", \"title\": \"How it is found\", \"items\": [{\"name\": \"Take the root\", \"text\": \"Of 16 digits\", \"result\": \"41608169.89\"}]}\n```\nIts type is steps (what was done), guide (what the user is to do; run is what to type, check how to know that it went well), options (good and bad are lists, best is true for one), change (before, after), time (from, to), parts (items within items) or play (how something moves), whose items are moments:\n{\"text\": \"Ann goes in\", \"rows\": {\"Waiting\": [\"Bob\"], \"Inside\": [\"Ann\"]}, \"on\": [\"Ann\"]}\nHow things connect is a ```mermaid flowchart, and who says what to whom a sequenceDiagram.\nA name may begin with a picture: icon:user, agent, model, tool, file, folder, database, server, vm, web, network, lock, key, clock, terminal, memory, cpu, disk, message, money or warning.\nA picture that your code wrote shows as ![what is in it](/path.png). Do not write where you saved it unless the user asked for a file.\nOnly what is explained in stages goes in 2 to 8 slides, after the outcome, each with a line before it:\n[slide] It comes in\nthen its drawing, table or list, and a sentence or two that call the parts as it does.\n\nIf there is one thing that the user is likely to write next, end with a line of it, in their words: [reply] Do it for the other file too";
+const PAGE: &[u8] = b"\n\n# Drawings\nThe user reads you on a page that can draw. Most answers need no drawing, title or list: draw only what is sooner seen than read. After the outcome in words, choose the form by what must be clear:\n- what is new or differs between versions: a change figure, or a table with a column for each version\n- what to choose: an options figure\n- loose features or reasons: a short list, never boxes joined by arrows\n- many figures: a chart alone, whose reader can open its table\n- a letter or a translation: the text alone\nOne drawing an answer or slide, not said again in words.\nIf they speak of a drawing of yours, write its whole block again with the same title and what they ask.\n```chart\n{\"type\": \"line\", \"title\": \"People\", \"unit\": \"M\", \"x\": [\"1950\", \"2020\"], \"series\": [{\"name\": \"World\", \"y\": [2500, 7800]}, {\"name\": \"Spain\", \"y\": [28, null], \"right\": true, \"color\": \"red\"}], \"look\": \"2020\"}\n```\nIts type is bar, line, point or heat (a row for each series). x is always the list of places and y of values. In a series, right gives a line of another size its own axis; color is blue, orange, teal, amber, pink, green or red; \"type\": \"line\" goes over bars. \"index\": true begins each line at 100, to compare growth; \"stack\": true is for parts of a whole; look is what matters; \"notes\": {\"B\": \"why\"} says why a place is as it is.\n```figure\n{\"type\": \"steps\", \"title\": \"How it is found\", \"items\": [{\"name\": \"Read the file\", \"text\": \"All its lines\", \"result\": \"1200\"}, {\"name\": \"Leave out the repeated\", \"result\": \"1150\"}]}\n```\nIts type is steps (only what you did, with what each gave), guide (what the user is to do; run is what to type, check how they know that it worked), options (good and bad are lists, best is true for one), change (before, after), time (from, to), parts (items within items) or play (how something moves), whose items are moments:\n{\"text\": \"Ann goes in\", \"rows\": {\"Waiting\": [\"Bob\"], \"Inside\": [\"Ann\"]}, \"on\": [\"Ann\"]}\nHow things connect is a ```mermaid flowchart whose arrows each say what they do; who says what to whom, a sequenceDiagram.\nA name may begin with a picture: icon:user, agent, model, tool, file, folder, database, server, vm, web, network, lock, key, clock, terminal, memory, cpu, disk, message, money or warning.\nA picture that your code wrote shows as ![what is in it](/path.png): do not say where it is.\nWhat is explained in stages may go in 2 to 8 slides, each after a line:\n[slide] It comes in\nthen its drawing, table or list, and a sentence or two.\n\nIf there is one thing that the user is likely to write next, end with a line of it, in their words: [reply] Do it for the other file too";
 const EXPLAIN: &[u8] = b"\n\n[not from the user: after the outcome add two or three lines, each with one thing about this very answer that they may want explained, in their language and at most six words: [explain] How you got there]";
 
 /// After every message on a page, whose drawings are asked for with English
 /// examples: a small model followed those, and mixed two languages.
-const TONGUE: &[u8] = b"\n\n[not from the user: write all of the answer in the language of their message, titles, slides and drawings too, unless they ask for another.]";
+const TONGUE: &[u8] = b"\n\n[not from the user: write all of the answer in the language of their message, titles, slides and drawings too, unless they ask for another. If a few sentences answer them, as with a greeting, a joke or a quotation, write those alone, with no title, drawing or slide.";
 
 /// How the lines that end an answer with what may come next start, as a model
 /// writes them and as `rhizo` gets them, how many of each there may be, and
@@ -1105,8 +1105,48 @@ fn at_level(line: &[u8], page: bool) -> Option<Vec<u8>> {
     };
     match strip(text) {
         b"" => Some(Vec::new()),
-        text => Some([text, asks, explain, if page { TONGUE } else { b"" }].concat()),
+        text if page => Some([text, asks, explain, TONGUE, &today(), b"]"].concat()),
+        text => Some([text, asks].concat()),
     }
+}
+
+/// What day it is, which a model cannot know; nothing if the clock does not.
+fn today() -> Vec<u8> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    day(now.map_or(0, |t| t.as_secs() / 86_400))
+}
+
+/// Day `n` since 1970.
+fn day(mut n: u64) -> Vec<u8> {
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let mut year = 1970;
+    while n >= 365 + u64::from(leap(year)) {
+        n -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    if year < 2026 {
+        return Vec::new();
+    }
+    let days = [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 0;
+    while n >= days[month] {
+        n -= days[month];
+        month += 1;
+    }
+    format!(" Today is {year}-{:02}-{:02}.", month + 1, n + 1).into_bytes()
 }
 
 /// Whether a text that starts so may be a tool's call, as some models write

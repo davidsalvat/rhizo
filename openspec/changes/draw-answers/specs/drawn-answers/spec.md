@@ -14,7 +14,7 @@ values SHALL be shown as that table.
 
 #### Scenario: Not a chart
 - **WHEN** the block has an unknown type, too many values or no JSON
-- **THEN** it is shown as code
+- **THEN** it is not drawn, and its JSON is folded
 
 ### Requirement: Lines of different sizes
 The page SHALL let the reader see the lines of a chart on one scale, on two, or
@@ -36,8 +36,8 @@ speaks of it, and to say what the page cannot do.
 
 ### Requirement: Figures
 The page SHALL draw a `figure` block as steps that were done, a guide for the user to
-follow, options, a change, a time line or parts, as its type says, and SHALL show a block that is none of them within the
-bounds as code.
+follow, options, a change, a time line or parts, as its type says, and SHALL NOT draw a block that is none of them within the
+bounds.
 
 #### Scenario: Which to choose
 - **WHEN** an answer has a figure of three options with one marked best
@@ -47,6 +47,35 @@ bounds as code.
 - **WHEN** an answer has a guide of three steps and the user presses the number of the first
 - **THEN** the second stands out, and what it says to type can be copied as it is shown
 
+### Requirement: A drawing that is not as it should be
+The page SHALL draw a block that has the form of a chart or a figure whatever it says
+that it is, and read one whose brackets are not all closed at its end if no value may be
+missing. The JSON of one that it cannot draw SHALL be folded under a line that says so. A
+figure that says only what the words of the answer say SHALL be left out, with the heading
+over it, and one of a single thing without more than a text SHALL be shown as words.
+
+#### Scenario: A greeting that is drawn
+- **WHEN** an answer greets the user, and then has a figure of one step with the same greeting, marked as `json`
+- **THEN** the page shows the greeting once, without the figure, its heading or its JSON
+
+#### Scenario: Cut within a number
+- **WHEN** a chart ends in the middle of its values
+- **THEN** it is not drawn
+
+### Requirement: Charts however they are written
+The page SHALL draw a chart whose series have points of their own, or whose `x` and `y`
+name its axes. It SHALL show a table of ten rows or more of figures over time as a line
+chart, whose table is a press away, once if the answer draws the same values too. A table
+whose numbers can be read in two ways SHALL stay a table.
+
+#### Scenario: Population over a century
+- **WHEN** an answer has a table of 22 years with a figure each, and then a chart of the same as pairs of year and figure
+- **THEN** the page shows one chart, with the title of the second
+
+#### Scenario: Two and a half, or two thousand five hundred
+- **WHEN** all the figures of such a table are as `2.500`
+- **THEN** the table is shown as it was written
+
 ### Requirement: Drawings that earn their place
 The agent SHALL be told to draw only what is understood sooner seen than read, to
 choose the form after what it explains, and not to repeat a drawing in words.
@@ -54,6 +83,10 @@ choose the form after what it explains, and not to repeat a drawing in words.
 #### Scenario: A sentence is enough
 - **WHEN** a question is answered by one sentence
 - **THEN** the instructions ask for no drawing
+
+#### Scenario: A greeting, and a text that was asked for
+- **WHEN** the user only greets, or asks for a quotation or a letter
+- **THEN** the instructions ask for one short sentence, or for the text alone
 
 ### Requirement: Pictures of the task
 The page SHALL show a picture that an answer names if it is a PNG, JPEG, GIF or
@@ -83,7 +116,7 @@ leave out an icon that it does not have, and SHALL fetch none.
 
 ### Requirement: Drawings that move
 The page SHALL move a `play` figure from moment to moment, and SHALL show the way
-through a diagram along its arrows. It SHALL let the reader pause, go back and go on
+through a diagram along its arrows, but of a chain whose arrows say nothing. It SHALL let the reader pause, go back and go on
 a step at a time, and SHALL start nothing by itself for who asked their system for less
 motion.
 
@@ -94,6 +127,10 @@ motion.
 #### Scenario: Less motion
 - **WHEN** the reader's system asks for less motion and a diagram comes
 - **THEN** nothing moves, and a step on shows the next arrow at once
+
+#### Scenario: A chain without words
+- **WHEN** a diagram is `A --> B --> C` and no arrow says anything
+- **THEN** it stands still, with nothing to press
 
 ### Requirement: Words tied to a drawing
 The page SHALL make the part of a drawing stand out while the reader points at its name

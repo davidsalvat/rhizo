@@ -11,7 +11,9 @@ history.replaceState(null, "", location.pathname);
 addEventListener("hashchange", () => location.reload());
 
 const seen = () => document.visibilityState === "visible";
-const store = new Store(new Server(location.origin, localStorage), localStorage, seen);
+const store = new Store(new Server(location.origin, localStorage), localStorage, seen, () =>
+  location.reload(),
+);
 document.addEventListener("visibilitychange", () => store.shown());
 // A page that gets wide has room for the list and a task.
 matchMedia("(width >= 48rem)").addEventListener("change", () => store.setList(false));

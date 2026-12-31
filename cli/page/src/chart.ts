@@ -1,6 +1,8 @@
 /** The data of a chart, as a model writes it in a block of its answer (design
  * D2 of `draw-answers`), and where its marks go. */
 
+import { parsed } from "./json.ts";
+
 export type Chart = {
   type: "bar" | "line" | "point" | "heat";
   title: string;
@@ -129,16 +131,53 @@ export function isChanged(of: Chart, next: Chart): boolean {
   return of.series.some((s) => names.includes(s.name) || values.includes(s.y.join()));
 }
 
+type Values = Record<string, unknown>;
+const isValues = (of: unknown): of is Values =>
+  typeof of === "object" && of !== null && !Array.isArray(of);
+
+/** A point as others write it: a pair, or an object of `x` and `y`. */
+function pointOf(of: unknown): [string | number, unknown] | undefined {
+  const [x, y] = Array.isArray(of) && of.length === 2 ? of : isValues(of) ? [of.x, of.y] : [];
+  return (isName(x) || isNumber(x)) && y !== undefined ? [x, y] : undefined;
+}
+
+/** `of` as the page is told to be given a chart, if it is as models know it
+ * from elsewhere: `x` and `y` are the names of the axes, or each series has
+ * points of its own. */
+function usual(of: Values): Values {
+  const axes = [of.x, of.y].map((a) => (isName(a) ? a : ""));
+  const named = axes.some(Boolean) && !of.axes ? { axes } : {};
+  const series = isList(of.series) ? of.series : [{ y: isList(of.y) ? of.y : of.data }];
+  if (!series.every(isValues)) return of;
+  const rows = series.map(({ data, points, ...s }) => ({ ...s, y: s.y ?? data ?? points }));
+  if (isList(of.x)) return { ...of, series: rows };
+  const drawn = rows.map((s) => (isList(s.y) ? s.y.map(pointOf) : [undefined]));
+  const all = drawn.flat();
+  if (all.length > MOST_VALUES * MOST_SERIES || !all.every((p) => p !== undefined)) return of;
+  const x = [...new Set(all.map((p) => p[0]))];
+  if (x.every(isNumber)) x.sort((a, b) => a - b);
+  return {
+    ...of,
+    ...named,
+    x,
+    series: rows.map((s, i) => {
+      const own = new Map(drawn[i] as [string | number, unknown][]);
+      return { ...s, y: x.map((at) => own.get(at) ?? null) };
+    }),
+  };
+}
+
 /** The chart that `text` says, or nothing if it is none within the bounds. */
 export function chart(text: string): Chart | undefined {
   if (text.length > MOST_CHART) return undefined;
   let of;
   try {
-    of = JSON.parse(text);
+    of = parsed(text);
   } catch {
     return undefined;
   }
-  if (typeof of !== "object" || of === null) return undefined;
+  if (!isValues(of)) return undefined;
+  of = usual(of);
   const { type, title = "", unit = "", x, series } = of;
   if (type !== "bar" && type !== "line" && type !== "point" && type !== "heat") return undefined;
   if (!isName(title) || !isName(unit) || !isList(x) || !isList(series)) return undefined;
@@ -204,6 +243,67 @@ export function chart(text: string): Chart | undefined {
     series: read,
   };
   return of.index === true && isIndexed(whole) ? { ...whole, index: true } : whole;
+}
+
+/** The numbers that the cells of a column say, or nothing if one is none, or
+ * if it cannot be told whether 2.500 is two and a half or as many thousands. */
+function numbersOf(cells: string[]): (number | null)[] | undefined {
+  const said = cells.map((c) => c.replace(/[*~≈%\s\u202f]/g, ""));
+  if (!said.every((c) => /^(?:[-−]?\d[\d.,]*|[-–—]?)$/.test(c))) return undefined;
+  const marks = (mark: string) => said.filter((c) => c.includes(mark));
+  const [dots, commas] = [marks("."), marks(",")];
+  const thousands = (all: string[], mark: string, other: string) =>
+    all.some(
+      (c) => c.split(mark).length > 2 || (c.includes(other) && c.indexOf(mark) < c.indexOf(other)),
+    );
+  const decimal = (all: string[], mark: string) =>
+    all.some((c) => (c.split(mark).at(-1) ?? "").length !== 3 || /^[-−]?0[.,]/.test(c));
+  let point = "";
+  if (dots.length && !thousands(dots, ".", ",")) point = ".";
+  if (commas.length && !thousands(commas, ",", ".")) {
+    if (point) return undefined;
+    point = ",";
+  }
+  if (point && !decimal(marks(point), point)) return undefined;
+  const read = said.map((c) => {
+    if (!/\d/.test(c)) return null;
+    const plain = c.replace("−", "-").replace(point === "," ? /\./g : /,/g, "");
+    return Number(point === "." ? plain : plain.replace(/\./g, "").replace(",", "."));
+  });
+  return read.every((v) => v === null || isNumber(v)) ? read : undefined;
+}
+
+/** Fewer rows than this are read as they are. */
+const LONG = 10;
+
+/** A long table of figures over time as the chart that shows them, whose
+ * table is a press away. */
+export function over(rows: string[][]): string | undefined {
+  const [head, ...body] = rows;
+  if (!head || body.length < LONG || body.length > MOST_VALUES) return undefined;
+  if (head.length < 2 || head.length > MOST_SERIES + 1) return undefined;
+  const x = body.map((r) => (r[0] ?? "").replace(/[*`]/g, "").trim());
+  const at = x.map((v) => /^\d{4}(?:-\d\d){0,2}$/.test(v) && Date.parse(v));
+  if (!at.every((v, i) => typeof v === "number" && !(i && v <= Number(at[i - 1]))))
+    return undefined;
+  const series = [];
+  for (const [i, name] of head.entries()) {
+    if (!i) continue;
+    const y = numbersOf(body.map((r) => r[i] ?? ""));
+    if (!y) return undefined;
+    series.push({ name: name.replace(/[*`]/g, ""), y });
+  }
+  const title = series.length === 1 ? series[0]!.name : "";
+  const text = JSON.stringify({ type: "line", title, axes: [head[0], ""], x, series });
+  return chart(text) && text;
+}
+
+/** Whether chart `a` has every value that chart `b` has. */
+export function holds(a: string, b: string): boolean {
+  const [one, other] = [chart(a), chart(b)];
+  if (!one || !other || one.x.map(String).join("\n") !== other.x.map(String).join("\n"))
+    return false;
+  return other.series.every((s) => one.series.some((o) => o.y.every((v, i) => v === s.y[i])));
 }
 
 /** The ends of an axis that has all of `values`, and the round numbers

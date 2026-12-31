@@ -54,6 +54,18 @@ type Part =
 /** A part, with the text it was read from. */
 export type Block = Part & { source: string };
 
+/** How a drawing begins, whatever the block says that it is of: small models
+ * write it as `json`, or as nothing. */
+const DRAWING =
+  /^\s*\{\s*"type"\s*:\s*"(?:(bar|line|point|heat)|(?:steps|guide|options|change|time|parts|play))"\s*,[^]*"(?:items|series|x)"\s*:/;
+
+/** What the code `text` is of, as its block says or as it is. */
+function kindOf(said: string, text: string): string {
+  const drawing = DRAWING.exec(text);
+  if (!drawing) return said;
+  return drawing[1] ? "chart" : "figure";
+}
+
 const FENCE = /^ {0,3}(```+|~~~+)([^`]*)$/;
 const HEADING = /^(#{1,6}) +(.*)$/;
 const RULE = /^(?:-{3,}|\*{3,}|_{3,})$/;
@@ -145,7 +157,8 @@ export function blocks(text: string): Block[] {
       const code = take((l) => !(l.trim().startsWith(end) && !l.trim().replaceAll(end[0]!, "")));
       at++;
       const open = at > lines.length;
-      return { kind: "code", text: code.join("\n"), of: fence[2]!.trim(), open };
+      const text = code.join("\n");
+      return { kind: "code", text, of: kindOf(fence[2]!.trim(), text), open };
     }
     const math = formula();
     if (math) {

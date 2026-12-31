@@ -22,4 +22,7 @@
 - [x] 3.13 The form chosen by what must become clear, slides only for stages, and chains in less room (D4, D6). Verify: the agent's test of what the model reads; a unit test and a browser test of a chain with and without room.
 - [x] 3.14 Two axes, lines from 100, colours by name, and time as far apart as it is (D2). Verify: unit tests; a browser test of the three ways; pictures.
 - [x] 3.15 The versions of a chart, and what the agent is told of changing one (D2). Verify: unit tests of what is a change and what is not; a browser test; the agent's test of what the model reads.
+- [x] 3.16 No JSON of a drawing before the reader, and no drawing that says again what the words say (D2, D5). Verify: unit tests of both answers that the owner sent (a greeting, a quotation), of blocks marked otherwise and of brackets left open; the agent's test of what the model reads.
+- [x] 3.17 Charts as other libraries write them, long tables over time as charts, and slides marked as headings (D2, D11). Verify: unit tests, with the answer that the owner sent.
+- [x] 3.18 A chain whose arrows say nothing stands still, and the model is told that each arrow says what it does (D4, D8). Verify: a browser test; the agent's test of what the model reads.
 - [ ] 4.1 The count of D7, and the owner's look at each form, on the owner's machine. Its table goes in this design.

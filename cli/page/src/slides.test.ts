@@ -80,3 +80,19 @@ test("no line is lost, whatever the text is", () => {
     expect(said(back).trim()).toBe(said(text).trim());
   }
 });
+
+test("a slide that is marked as a heading is one", () => {
+  const two =
+    "Son cuerdas.\n\n---\n\n**Slide: Conceptos**\n\na\n\n---\n\n### Slide 2: Historia\n\nb";
+  expect(slidesOf(two, false)).toEqual({
+    before: "Son cuerdas.",
+    slides: [
+      { name: "Conceptos", text: "a" },
+      { name: "Historia", text: "b" },
+    ],
+  });
+  // One alone is a heading, without the word.
+  expect(headed("**Slide: Conceptos**\n\na")).toContain("### Conceptos\n");
+  // Within a sentence it is no mark.
+  expect(slidesOf("Slide: a\n\nb\n\nSlide: c", false)).toBeUndefined();
+});

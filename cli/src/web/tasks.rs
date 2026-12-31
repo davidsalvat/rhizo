@@ -433,6 +433,8 @@ pub struct Tasks {
     pub fresh: bool,
     /// Whether others come in from a local network.
     pub shared: bool,
+    /// Which page the server gives out.
+    pub page: Option<String>,
     tasks: Vec<Task>,
     /// The number of the last task: none has that of one that was deleted.
     last_task: u32,
@@ -1742,6 +1744,9 @@ impl Tasks {
     pub fn whole(&self, now: Instant) -> (String, u64) {
         let tasks: Vec<Value> = self.tasks.iter().map(|t| t.summary(now)).collect();
         let mut whole = json!({ "tasks": tasks, "fresh": self.fresh });
+        if let Some(page) = &self.page {
+            whole["page"] = json!(page);
+        }
         if self.shared {
             whole["shared"] = true.into();
         }
@@ -2102,6 +2107,15 @@ mod tests {
         assert!(tasks.try_explain(id, n, now).is_err());
         tasks.delete(id);
         assert!(!tasks.has(copy));
+    }
+
+    /// Spec `web-chat`, "A page of its server".
+    #[test]
+    fn a_page_is_told_which_one_the_server_has() {
+        let (mut tasks, _, now) = joined();
+        tasks.page = Some("a1".into());
+        let whole: Value = serde_json::from_str(&tasks.whole(now).0).unwrap();
+        assert_eq!(whole["page"], "a1");
     }
 
     /// A copy that could not be made leaves its task as it was.

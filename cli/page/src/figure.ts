@@ -2,6 +2,7 @@
  * D5 of `draw-answers`). */
 
 import { named } from "./icons.tsx";
+import { parsed } from "./json.ts";
 
 export type Item = { name: string; text: string; icon?: string };
 /** What is where at one moment of a `play`, and what to look at. */
@@ -26,6 +27,8 @@ const MOST_OPTIONS = 6;
 const MOST_PARTS = 24;
 const MOST_NAME = 60;
 const MOST_TEXT = 200;
+/** What says more of an item: a paragraph, which the page can show. */
+const MOST_WORDS = 1000;
 const MOST_MOMENTS = 24;
 const MOST_ROWS = 6;
 /** What moves is short, as many are side by side. */
@@ -59,7 +62,7 @@ function item(of: unknown): { values: Values; said: Item } {
   const { text: name, icon } = named(text(values.name));
   const its = icon ? { icon } : {};
   if (!name || name.length > MOST_NAME) throw new None();
-  return { values, said: { name, text: text(values.text), ...its } };
+  return { values, said: { name, text: text(values.text, MOST_WORDS), ...its } };
 }
 
 const DATE = /^(\d{4})(-\d\d)?(-\d\d)?([T ]\d\d:\d\d)?(:\d\d)?Z?$/;
@@ -191,7 +194,7 @@ function slashed(text: string): string {
 export function figure(text: string): Figure | undefined {
   if (text.length > MOST_FIGURE) return undefined;
   try {
-    const of: unknown = JSON.parse(slashed(text));
+    const of: unknown = parsed(slashed(text));
     return typeof of === "object" && of !== null ? read(of as Values) : undefined;
   } catch (why) {
     if (why instanceof None || why instanceof SyntaxError) return undefined;

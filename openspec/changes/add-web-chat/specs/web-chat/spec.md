@@ -192,6 +192,14 @@ a contrast of at least 4.5, in light and in dark.
 - **WHEN** somebody with no pointer opens a task, unfolds a step and sends a message
 - **THEN** each is reached by Tab, arrows and Enter, and what has the focus can be seen
 
+### Requirement: A page of its server
+A page that is open while another `rhizo web` begins to answer it, with another page
+inside, SHALL load itself again.
+
+#### Scenario: A tab left open
+- **WHEN** a tab of an older `rhizo web` is open, and the user enters a newer one in another tab
+- **THEN** the older tab shows the newer page as soon as it is connected again
+
 ### Requirement: Built files that anybody can check
 The page's built files SHALL be in the repository, and CI SHALL build them
 again and fail when they differ. Building and using `rhizo` SHALL need none of
