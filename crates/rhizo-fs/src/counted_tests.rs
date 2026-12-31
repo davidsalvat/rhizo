@@ -230,7 +230,11 @@ proptest! {
                 Op::Resume => {
                     let mut bytes = Vec::new();
                     cell.fs.encode(&mut bytes);
-                    let uncounted = cell.fs.uncounted_data();
+                    let uncounted = cell.fs.blocks_to_note().map(|most| {
+                        let note = cell.fs.uncounted_data(most);
+                        assert_eq!(note.bytes(), Uncounted::room(most));
+                        note
+                    });
                     cell.fs = Fs::decode(&bytes).unwrap();
                     if let Some(uncounted) = uncounted {
                         cell.fs.set_uncounted_data(&uncounted);
