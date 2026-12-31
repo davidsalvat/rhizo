@@ -84,7 +84,7 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 **One at a time.** Who settles an agent, forks it or replaces its tools' cell holds a lock, a file in the state directory (`tools/lock`), so none ends what another is making. Making the warm Bun has a lock of its own: a chat that waits for it then finds it.
 
-**Channels.** A cell's entry for a channel stays after the channel's end, counts as one of its sockets, and is copied with it. Both programs remove the entries of older channels when they take a newer one. The newest stays, so that its label is not given again; a label already taken makes the host try the next. A new tools' cell gets one CPU whatever the first one had: the kernel's list does not say how many that was.
+**Channels.** A cell's entry for a channel stays after the channel's end, counts as one of its sockets, and is copied with it. Both programs remove the entries of older channels when they take a newer one. The newest stays, so that its label is not given again; a label already taken makes the host try the next. The host does not see the channels of a copy that plain `rhizo fork` made and counts from 1 again there, so an agent takes any number but the last it used for a new channel. A new tools' cell gets one CPU whatever the first one had: the kernel's list does not say how many that was.
 
 **`/suspend`** and resume act on the agent's subtree. Both cells came back and answered, with variables and files kept.
 
