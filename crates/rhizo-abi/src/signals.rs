@@ -1984,6 +1984,30 @@ mod tests {
         }
     }
 
+    /// The host makes the process a thread asked for: a signal that comes
+    /// meanwhile, for a handler or to end the cell, waits for its answer.
+    #[test]
+    fn signals_end_no_fork() {
+        for (sig, delivered) in [
+            (SIGUSR1, Delivered::Handler),
+            (SIGTERM, Delivered::Ends(SIGTERM)),
+        ] {
+            let (mut w, me, _) = two_threads(0);
+            w.services.forks = Some(vec![]);
+            let at = w.cell.regs().pc;
+            assert_eq!(w.call(CLONE, &[17, 0, 0, 0, 0]).1, Outcome::Block);
+            notify(&mut w, sig);
+            let t = w.cell.threads.get(me).unwrap();
+            assert_eq!((t.wait, t.regs.pc), (Wait::Reply, at - 4));
+            assert!(w.abi.replied(&mut w.cell, me, 5));
+            assert!(!w.abi.replied(&mut w.cell, me, 6), "it waits no more");
+            assert!(!w.abi.replied(&mut w.cell, 99, 6));
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!((w.cell.regs().gpr[0], w.cell.regs().pc), (5, at));
+            assert_eq!(w.deliver(), delivered);
+        }
+    }
+
     #[test]
     fn signals_eintr_nanosleep_with_time_left() {
         let (mut w, me, other) = two_threads(SA_RESTART);

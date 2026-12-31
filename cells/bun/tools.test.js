@@ -30,6 +30,14 @@ test("a last expression shows its value, and what is printed comes first", async
   expect(await js("undefined")).toBe("(no output)");
 });
 
+test("a snippet may return its value as a function does", async () => {
+  expect(await js("return Math.sqrt(16)")).toBe("4\n");
+  expect(await js("const root = 5;\nreturn { root }")).toBe("{ root: 5 }\n");
+  expect(await js("return 0")).toBe("0\n");
+  expect(await js("return")).toBe("(no output)");
+  expect(await js("root")).toBe("5\n");
+});
+
 test("a promise at the end is waited for", async () => {
   expect(await js("(async () => { await Bun.sleep(5); console.log('in'); return 3 })()")).toBe("in\n3\n");
   expect(await js("Promise.reject(new Error('no'))")).toContain("no");
@@ -44,7 +52,11 @@ test("TypeScript, await and import work, and names stay", async () => {
 
 test("errors are told", async () => {
   expect(await js("null.x")).toContain("TypeError");
-  expect(await js("throw 3")).toBe("3\n");
+  const own = await js("function f() { null.x }\nf()");
+  expect(own).toContain("at f ");
+  expect(own).not.toContain("tools.js");
+  expect(await js("throw 3")).toBe("error: 3\n");
+  expect(await js("console.log(7); null.x")).toMatch(/^error: [^]*TypeError[^]*\nPrinted before that:\n7\n$/);
   expect(await js("Bun.sleepSync(5000)")).toContain("Bun.sleep(ms)");
   expect(await js("let let let")).not.toBe("(no output)");
 });
