@@ -14,6 +14,20 @@ is not known SHALL be refused, naming the line.
 - **WHEN** a sheet has a line that `rhizo` does not know
 - **THEN** no cell is made and the line is named
 
+### Requirement: An agent from a sheet
+A sheet with a model SHALL make an agent that one can talk to, with its skills.
+Its cell SHALL reach the model named and nothing else. The card SHALL say when the
+model's server is on another computer, and no group's rules SHALL allow such a model
+without asking.
+
+#### Scenario: A model of the group
+- **WHEN** the rules of a group list a model of this computer and a sheet asks for it
+- **THEN** the agent is made without asking, answers with that model, and connects to nothing but the model gate
+
+#### Scenario: What it could not use
+- **WHEN** a sheet has a model and also a program, a network or a file
+- **THEN** no cell is made, and it is said why
+
 ### Requirement: What is approved is what is made
 A sheet SHALL be shown with its names resolved to digests and what it left out
 filled in. An approval SHALL be of the digest of that, and the cell SHALL be made
@@ -87,6 +101,18 @@ the owner and network SHALL always be asked.
 A new cell that is tested SHALL pass only by checks that `rhizo` runs, with made-up
 data, comparing the exit code and the text or file with what was written before.
 The agents that build and test SHALL NOT get the owner's data.
+
+#### Scenario: A file of the owner
+- **WHEN** a sheet has a file of the owner and the checks have no made-up data for its place
+- **THEN** nothing runs, and it is said which file lacks it
+
+#### Scenario: A program that agents write
+- **WHEN** an agent writes the checks of a program and another agent writes the program
+- **THEN** the checks are kept before the program is begun, the program only once it passes them, and neither agent gets the name or the data of a file of the owner
+
+#### Scenario: A check without end
+- **WHEN** a program does not end within the time of its check
+- **THEN** the kernel ends its cell, and the check has failed
 
 #### Scenario: An opinion
 - **WHEN** a tester says that a cell works and a check gives another text

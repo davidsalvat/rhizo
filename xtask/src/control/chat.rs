@@ -151,6 +151,68 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
     }
 }
 
+/// Asks the gate for each path it is given: how many answers there are, and
+/// the first line of one.
+const ASKS: &str = "import socket, sys
+body = b'{\"messages\": []}'
+said = set()
+for path in sys.argv[3:]:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+    head = 'POST /%s/v1/chat/completions HTTP/1.1\\r\\nHost: a\\r\\n' % path
+    head += 'Content-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n' % len(body)
+    s.sendall(head.encode() + body)
+    got = b''
+    while more := s.recv(4096):
+        got += more
+    said.add(got)
+print(len(said), 'answer:', said.pop().split(b'\\r\\n')[0].decode())
+";
+
+/// Spec `web-models`, "Another task's path": a cell that reaches the gate
+/// gets the same for a path that is nobody's and for all that the host's
+/// files say of the paths there are.
+pub(super) fn others_paths_say_nothing(
+    state: &Path,
+    host: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let read = |name: &str| {
+        let file = state.join(name);
+        std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))
+    };
+    let port = read("gate.port")?;
+    let port = port.trim();
+    let paths: serde_json::Value =
+        serde_json::from_str(&read("gate/gate.json")?).map_err(|e| format!("gate.json: {e}"))?;
+    let kept = paths[0]["path"].as_str().ok_or("no path is kept")?;
+    let gate = format!("http://{host}:{port}");
+    let file = format!("/app/asks.py={ASKS}");
+    let nobody = "0".repeat(32);
+    let out = ok(&[
+        "run",
+        "python",
+        "--egress",
+        "model",
+        "--llm",
+        &gate,
+        "--file",
+        &file,
+        "--",
+        "/app/asks.py",
+        host,
+        port,
+        &nobody,
+        kept,
+        &kept[..32],
+        &kept[..1],
+        "",
+    ])?;
+    match out.contains("1 answer: HTTP/1.1 404 ") {
+        true => Ok(()),
+        false => Err(format!("a path is told from another: {out}")),
+    }
+}
+
 /// `rhizo chat --tools none`, which needs no CPython in the kernel: the
 /// conversation goes on over a fork, the agent may add nothing, and no
 /// module is loaded for it. With no CPython, a chat with no `--tools` is
@@ -214,6 +276,125 @@ pub(super) fn without_tools(
         true => Ok(()),
         false => Err("the agent did not end with its input".into()),
     }
+}
+
+/// What `said` has between `before` and `after`, a cell's number for one.
+fn between(said: &str, before: &str, after: &str) -> Result<String> {
+    (said
+        .split_once(before)
+        .and_then(|(_, rest)| rest.split_once(after)))
+    .map(|(id, _)| id.to_string())
+    .ok_or_else(|| format!("no `{before}`: {said}"))
+}
+
+/// `rhizo chat --tools bun` in a VM without room for it: refused before
+/// anything is fetched, with the line that starts one large enough.
+pub(super) fn no_room_for_bun(state: &Path, rhizo: super::sheets::Run) -> Result {
+    let bun = ["chat", "--llm", "http://127.0.0.1:9", "--model", "fake"];
+    let (began, said) = rhizo(&[&bun[..], &["--tools", "bun", "--yes"]].concat())?;
+    let fetched = state.join("images/pins.json").exists();
+    match !began && said.contains("`rhizo up --memory 1024") && !fetched {
+        true => Ok(()),
+        false => Err(format!("a VM too small (fetched: {fetched}): {said}")),
+    }
+}
+
+/// `rhizo chat --tools bun`, whose image is fetched here: variables and files
+/// last from one message to the next, nothing is in reach of a snippet, and
+/// the next chat has a copy of the same Bun with its own random numbers.
+pub(super) fn with_bun(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    log: &std::cell::RefCell<String>,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    // The answer to a snippet, as the model read it, without the quotes a
+    // string is shown in.
+    let js = |talk: &mut Chat, code: &str| -> Result<String> {
+        let seen = talk.send(&format!("js: {code}"), "[rhizo] model ")?;
+        let (_, printed) = (seen.split_once("The snippet printed "))
+            .ok_or_else(|| format!("no answer after `{code}`: {seen}"))?;
+        let end = printed.rfind(".\n[rhizo]").unwrap_or(printed.len());
+        Ok(printed[..end].trim_matches('\'').to_string())
+    };
+    let is = |talk: &mut Chat, code: &str, expected: &str| -> Result {
+        match js(talk, code)? {
+            got if got == expected => Ok(()),
+            got => Err(format!("`{code}` gave `{got}`, not `{expected}`")),
+        }
+    };
+    let new = ["chat", "--llm", llm, "--model", "fake", "--tools", "bun"];
+    let first = [&new[..], &["--yes"]].concat();
+    let mut talk = Chat::start(rhizo, state, &first, log)?;
+    let started = talk.until("[rhizo] ready")?;
+    for step in [
+        "fetching Bun",
+        "loading Bun",
+        "starting Bun",
+        "Bun is ready",
+    ] {
+        if !started.contains(step) {
+            return Err(format!("not told of `{step}`: {started}"));
+        }
+    }
+    let agent = between(
+        &started,
+        "[rhizo] chat cell ",
+        ": the static agent, its tools",
+    )?;
+    is(
+        &mut talk,
+        "let n = 40; await Bun.write('/tmp/f', 'one'); n + 1",
+        "41",
+    )?;
+    // The program is mapped without its file, and starts a thread again.
+    is(&mut talk, "n + 2", "42")?;
+    // Where the agent gets its model, the one address it may reach.
+    let tree = ok(&["ps", "--tree"])?;
+    let row = (tree.lines().map(str::trim_start))
+        .find(|l| l.split(' ').next() == Some(&agent))
+        .ok_or_else(|| format!("no cell {agent}: {tree}"))?;
+    let (ip, port) = (between(row, "tcp:", "/32:")?, between(row, "/32:", " ")?);
+    let host = format!("http://{ip}:{port}");
+    let out = js(
+        &mut talk,
+        &format!("fetch('{host}').then(() => 'out', e => 'no way')"),
+    )?;
+    if out != "no way" {
+        return Err(format!("a snippet that connects gave `{out}`"));
+    }
+    is(&mut talk, "await Bun.file('/tmp/f').text()", "one")?;
+    // What would leave the tools behind is refused, and the chat goes on.
+    for (command, refused) in [("/fork 1", "forked yet"), ("/suspend", "suspended yet")] {
+        match talk.send(command, "[rhizo] ") {
+            Err(e) if e.contains(refused) => {}
+            other => return Err(format!("`{command}` gave {other:?}, not `{refused}`")),
+        }
+    }
+    let draw = "[crypto.randomUUID(), Math.random()].join()";
+    let mut drawn = vec![js(&mut talk, draw)?];
+    let mut other = Chat::start(rhizo, state, &new, log)?;
+    let started = other.until("[rhizo] ready")?;
+    if started.contains("Bun is ready") {
+        return Err(format!("the second chat makes Bun again: {started}"));
+    }
+    let second = between(
+        &started,
+        "[rhizo] chat cell ",
+        ": the static agent, its tools",
+    )?;
+    drawn.push(js(&mut other, draw)?);
+    let parts: Vec<_> = drawn.iter().flat_map(|d| d.split(',')).collect();
+    let unlike: std::collections::HashSet<_> = parts.iter().collect();
+    if (parts.len(), unlike.len()) != (4, 4) {
+        return Err(format!("copies draw the same: {drawn:?}"));
+    }
+    drop((talk, other));
+    for id in [&agent, &second] {
+        ok(&["kill", id])?;
+    }
+    Ok(())
 }
 
 /// Reads frames from `stream` until the reply to request `id`.

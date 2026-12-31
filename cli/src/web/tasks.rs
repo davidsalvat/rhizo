@@ -8,7 +8,7 @@ use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Most tasks, those that ended included.
 const MAX_TASKS: usize = 256;
@@ -126,8 +126,16 @@ struct Task {
     bare: bool,
     /// It was made from a sheet: it only prints, and nobody writes to it.
     made: bool,
+    /// One that is an agent, which is written to as any other.
+    talks: bool,
     /// Its agent only proposes cells.
     designer: Option<Designer>,
+    /// The group its agent proposes them for, if any.
+    group: Option<String>,
+    /// The model of its agent, if it began here.
+    model: Option<String>,
+    /// Its path at the model gate. It is a secret: no page gets it.
+    path: Option<String>,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
@@ -135,6 +143,8 @@ struct Task {
     /// Why its agent did not start: its messages wait until one does.
     unstarted: Option<String>,
     ended: bool,
+    /// Its cell is suspended, as nobody used it or by somebody.
+    suspended: bool,
     heard: Heard,
     part: Part,
     going: Option<Going>,
@@ -168,12 +178,43 @@ const TRIES: usize = 3;
 pub const NO_MORE: &str =
     "Propose nothing more now: say in one or two sentences what you proposed.";
 
+/// Most sheets that wait for an answer in a group, how long each does, and how
+/// long a no is remembered.
+const MAX_CARDS: usize = 8;
+const DAY: Duration = Duration::from_secs(24 * 3600);
+/// Most noes remembered.
+const MAX_NOES: usize = 256;
+
+/// A sheet for a group that is outside its rules, and waits for the owner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    /// Its line, in the conversation of its task.
+    pub task: u32,
+    pub n: u64,
+    pub group: String,
+    /// As the form has it, and the code of what was read in it.
+    pub sheet: Value,
+    pub code: String,
+    /// What is outside, in one text: a no is to this, not to a name.
+    pub asks: String,
+    since: Instant,
+}
+
+/// What the owner said to a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// Yes: the cell is that of this task.
+    Yes(u32),
+    No,
+}
+
 impl Task {
     /// What the list of tasks shows of it.
     fn summary(&self, now: Instant) -> Value {
         let state = match (self.ended, self.busy) {
             (true, _) => "ended",
             _ if self.unstarted.is_some() => "unstarted",
+            _ if self.suspended => "suspended",
             (_, Some(_)) => "working",
             _ => "idle",
         };
@@ -189,9 +230,13 @@ impl Task {
         });
         if self.designer.is_some() {
             summary["designer"] = json!(true);
+            summary["group"] = json!(self.group);
         }
-        if self.made {
+        if self.made && !self.talks {
             summary["made"] = json!(true);
+        }
+        if let Some(model) = &self.model {
+            summary["model"] = shown(model.as_bytes()).into();
         }
         if let Some(why) = &self.unstarted {
             summary["why"] = why.as_str().into();
@@ -220,6 +265,9 @@ pub struct Tasks {
     changes: VecDeque<String>,
     changes_size: usize,
     before: u64,
+    cards: Vec<Card>,
+    /// What was asked of a group and answered no, and when.
+    noes: VecDeque<(String, String, Instant)>,
 }
 
 impl Tasks {
@@ -233,17 +281,81 @@ impl Tasks {
         Ok(id)
     }
 
-    /// As [`new_task`](Self::new_task), for the agent that only proposes cells.
-    pub fn design(&mut self, text: &str, now: Instant) -> Result<u32, String> {
+    /// As [`new_task`](Self::new_task), for the agent that only proposes cells,
+    /// for `group` if there is one.
+    pub fn design(&mut self, text: &str, group: Option<&str>, now: Instant) -> Result<u32, String> {
         let id = self.new_task(text, now)?;
         self.at(id).designer = Some(Designer::default());
+        self.at(id).group = group.map(String::from);
         self.tell(id, now);
         Ok(id)
+    }
+
+    /// The model of task `id`, which is `model` if it had none yet.
+    pub fn model(&mut self, id: u32, model: &str, now: Instant) -> String {
+        let Some(task) = self.find(id) else {
+            return model.into();
+        };
+        let new = task.model.is_none();
+        let has = task.model.get_or_insert(model.into()).clone();
+        if new {
+            self.tell(id, now);
+        }
+        has
+    }
+
+    /// The path and the model of task `id`, if its model can be changed now.
+    pub fn path(&mut self, id: u32) -> Result<(String, String), String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        match (&task.path, &task.model) {
+            _ if task.ended => Err("its agent has ended".into()),
+            _ if task.busy.is_some() => Err("it is answering: wait until it ends".into()),
+            (Some(path), Some(model)) => Ok((path.clone(), model.clone())),
+            _ => Err("its agent was not started from this page".into()),
+        }
+    }
+
+    /// The tasks that use `model`, or may, as their model is not known here;
+    /// an error while one of the first is answering.
+    pub fn users(&self, model: &str) -> Result<Vec<Value>, String> {
+        let mut users = Vec::new();
+        for task in self
+            .tasks
+            .iter()
+            .filter(|t| !t.ended && (!t.made || t.talks))
+        {
+            let known = task.model.as_deref();
+            // How Ollama lists a name without a tag.
+            let is = |m: &str| m == model || model.strip_suffix(":latest") == Some(m);
+            if !known.is_none_or(is) {
+                continue;
+            }
+            if known.is_some() && task.busy.is_some() {
+                let name = &task.name;
+                return Err(format!("it is answering in “{name}”: wait until it ends"));
+            }
+            users.push(json!({ "task": task.id, "name": task.name, "known": known.is_some() }));
+        }
+        Ok(users)
+    }
+
+    /// Task `id` has `model` from now on.
+    pub fn changed(&mut self, id: u32, model: &str, now: Instant) {
+        if let Some(task) = self.find(id) {
+            task.model = Some(model.into());
+            self.add(id, "model", model, json!({}), now);
+            self.tell(id, now);
+        }
     }
 
     /// Whether the agent of task `id` only proposes cells.
     pub fn designs(&mut self, id: u32) -> bool {
         self.find(id).is_some_and(|t| t.designer.is_some())
+    }
+
+    /// The group that the agent of task `id` proposes cells for.
+    pub fn group(&mut self, id: u32) -> Option<String> {
+        self.find(id)?.group.clone()
     }
 
     /// The sheet that the agent of task `id` proposed and nobody looked at,
@@ -277,18 +389,117 @@ impl Tasks {
             Some(why) => format!("error: {why}. The user goes on in a form. {NO_MORE}"),
             None => format!("The user sees what it gets, and decides. {NO_MORE}"),
         };
-        designer.shown = true;
-        let name = sheet["name"].as_str().unwrap_or_default().to_string();
         let why = why.map(|w| shown_lines(w.as_bytes()));
-        self.at(id).going = None;
-        self.add(
-            id,
-            "sheet",
-            &name,
-            json!({ "sheet": sheet, "why": why }),
-            now,
-        );
+        self.sheet(id, json!({ "sheet": sheet, "why": why }), now);
         Some(told)
+    }
+
+    /// Shows a sheet in task `id`, `more` with what there is to say of it: the
+    /// number of its line.
+    fn sheet(&mut self, id: u32, more: Value, now: Instant) -> u64 {
+        let name = (more["sheet"]["name"].as_str().unwrap_or_default()).to_string();
+        let task = self.at(id);
+        task.going = None;
+        if let Some(designer) = &mut task.designer {
+            designer.shown = true;
+        }
+        self.add(id, "sheet", &name, more, now)
+    }
+
+    /// The cell of `sheet`, within the rules of the group of task `id`, is
+    /// being made in task `made`: what the agent is told.
+    pub fn made(&mut self, id: u32, sheet: &Value, made: u32, now: Instant) -> Option<String> {
+        self.find(id)?;
+        self.sheet(id, json!({ "sheet": sheet, "made": made }), now);
+        Some(format!(
+            "The cell is made: it is within the rules of the group. {NO_MORE}"
+        ))
+    }
+
+    /// The agent of task `id` proposed `sheet` for its group, with the code
+    /// `code`, and `outside` is not within the rules: it waits for the owner,
+    /// unless they said no to the same or too many wait. What the agent is
+    /// told.
+    pub fn ask(
+        &mut self,
+        id: u32,
+        sheet: Value,
+        (code, outside): (String, Value),
+        now: Instant,
+    ) -> Option<String> {
+        let group = self.find(id)?.group.clone()?;
+        let old = |since: Instant| now.duration_since(since) >= DAY;
+        while let Some(card) = self.cards.iter().find(|c| old(c.since)).cloned() {
+            self.close(&card, json!("late"));
+        }
+        self.noes.retain(|(_, _, since)| !old(*since));
+        let asks = outside.to_string();
+        let no = (self.noes.iter()).any(|(of, what, _)| (of, what) == (&group, &asks));
+        let why = if no {
+            "the user said no to this today: stay within the rules of the group"
+        } else if self.cards.iter().filter(|c| c.group == group).count() == MAX_CARDS {
+            "too many proposals wait for the user: stay within the rules of the group"
+        } else {
+            let more = json!({ "sheet": sheet, "outside": outside });
+            let n = self.sheet(id, more, now);
+            self.cards.push(Card {
+                task: id,
+                n,
+                group,
+                sheet,
+                code,
+                asks,
+                since: now,
+            });
+            return Some(format!(
+                "It is outside the rules of the group: the user is asked. {NO_MORE}"
+            ));
+        };
+        self.looked_at(id, &sheet, Some(why.into()), now)
+    }
+
+    /// The card in line `n` of task `id`, if it waits still. Who takes it
+    /// answers it, or gives it back.
+    pub fn take_card(&mut self, id: u32, n: u64) -> Option<Card> {
+        let at = (self.cards.iter()).position(|c| (c.task, c.n) == (id, n))?;
+        Some(self.cards.remove(at))
+    }
+
+    pub fn give_back(&mut self, card: Card) {
+        if self.find(card.task).is_some() {
+            self.cards.push(card);
+        }
+    }
+
+    /// The owner said `said` to `card`.
+    pub fn answered(&mut self, card: &Card, said: Said, now: Instant) {
+        if said == Said::No {
+            if self.noes.len() == MAX_NOES {
+                self.noes.pop_front();
+            }
+            let no = (card.group.clone(), card.asks.clone(), now);
+            self.noes.push_back(no);
+        }
+        self.close(
+            card,
+            match said {
+                Said::Yes(task) => json!(task),
+                Said::No => json!("no"),
+            },
+        );
+    }
+
+    /// Nobody can answer `card` any more, and its line says so.
+    fn close(&mut self, card: &Card, answer: Value) {
+        self.cards.retain(|c| c.n != card.n);
+        let Some(task) = self.find(card.task) else {
+            return;
+        };
+        if let Some(line) = task.said.iter_mut().find(|l| l.n == card.n) {
+            line.more["answer"] = answer;
+            let told = line.told(card.task);
+            self.change(&json!({ "said": told }));
+        }
     }
 
     /// A task on the agent in `cell`, which is there already.
@@ -296,10 +507,11 @@ impl Tasks {
         self.open(&format!("Cell {cell}"), Some(cell), now)
     }
 
-    /// A task on a cell being made from the sheet `name`.
-    pub fn make(&mut self, name: &str, now: Instant) -> Result<u32, String> {
+    /// A task on a cell being made from the sheet `name`: an agent if it
+    /// `talks`.
+    pub fn make(&mut self, name: &str, talks: bool, now: Instant) -> Result<u32, String> {
         let id = self.open(name, None, now)?;
-        self.at(id).made = true;
+        (self.at(id).made, self.at(id).talks) = (true, talks);
         self.tell(id, now);
         Ok(id)
     }
@@ -327,11 +539,16 @@ impl Tasks {
             cell,
             bare: false,
             made: false,
+            talks: false,
             designer: None,
+            group: None,
+            model: None,
+            path: None,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             unstarted: None,
             ended: false,
+            suspended: false,
             heard: Heard::default(),
             part: Part::default(),
             going: None,
@@ -347,13 +564,14 @@ impl Tasks {
         Ok(id)
     }
 
-    /// The agent of task `id` runs in `cell`, and has no tools if `bare`;
-    /// whether there is still such a task.
-    pub fn started(&mut self, id: u32, cell: u32, bare: bool, now: Instant) -> bool {
+    /// The agent of task `id` runs in `cell`, with `path` at the model gate,
+    /// and has no tools if `bare`; whether there is still such a task.
+    pub fn started(&mut self, id: u32, cell: u32, path: &str, bare: bool, now: Instant) -> bool {
         let Some(task) = self.find(id) else {
             return false;
         };
         task.cell = Some(cell);
+        task.path = Some(path.into());
         task.bare = bare;
         if bare {
             self.tell(id, now);
@@ -382,13 +600,15 @@ impl Tasks {
         self.find(id)?.cell
     }
 
-    /// Forgets task `id`, and all that was said in it.
-    pub fn delete(&mut self, id: u32) {
-        let Some(at) = self.tasks.iter().position(|t| t.id == id) else {
-            return;
-        };
-        self.size -= self.tasks.remove(at).size;
+    /// Forgets task `id`, and all that was said in it. Gives the cell it had,
+    /// which nobody can end from here afterwards.
+    pub fn delete(&mut self, id: u32) -> Option<u32> {
+        let at = self.tasks.iter().position(|t| t.id == id)?;
+        let task = self.tasks.remove(at);
+        self.size -= task.size;
+        self.cards.retain(|c| c.task != id);
         self.change(&json!({ "gone": id }));
+        task.cell
     }
 
     /// Somebody writes `text` in task `id`: the message's number, and what is
@@ -401,7 +621,7 @@ impl Tasks {
         if task.ended {
             return Err("its agent has ended".into());
         }
-        if task.made {
+        if task.made && !task.talks {
             return Err("it is no agent: nothing reads what is written to it".into());
         }
         if task.waiting.len() == MAX_WAITING {
@@ -577,6 +797,21 @@ impl Tasks {
         task.size += text.len();
         self.size += text.len();
         self.fit(id, now);
+    }
+
+    /// Whether the cell of task `id` is suspended.
+    pub fn is_suspended(&mut self, id: u32) -> bool {
+        self.find(id).is_some_and(|t| t.suspended)
+    }
+
+    /// `cell` was suspended, or runs again.
+    pub fn suspended(&mut self, cell: u32, is: bool, now: Instant) {
+        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended;
+        if let Some(task) = self.tasks.iter_mut().find(of) {
+            task.suspended = is;
+            let id = task.id;
+            self.tell(id, now);
+        }
     }
 
     /// The agent of task `id` is no more: what waited comes back. If it never
@@ -797,8 +1032,8 @@ mod tests {
     fn a_designer_has_three_tries() {
         let now = Instant::now();
         let mut tasks = Tasks::default();
-        let id = tasks.design("a cell", now).unwrap();
-        tasks.started(id, 7, true, now);
+        let id = tasks.design("a cell", None, now).unwrap();
+        tasks.started(id, 7, "p", true, now);
         tasks.hear(id, output(7, READY), now).unwrap();
         let propose = |tasks: &mut Tasks| {
             tasks.hear(id, output(7, "\x1epropose {\"a\": 1}\n"), now);
@@ -838,6 +1073,66 @@ mod tests {
         assert_eq!((tasks.proposed(id), shown(&tasks, id).len()), (None, 0));
     }
 
+    /// Spec `cell-creator`, "Rules once, then exceptions": what is outside
+    /// waits, eight at most and a day each, a no is remembered for a day, and
+    /// what is within goes on meanwhile.
+    #[test]
+    fn a_card_waits_and_a_no_is_remembered() {
+        let mut now = Instant::now();
+        let mut tasks = Tasks::default();
+        let design = |tasks: &mut Tasks, now| {
+            let id = tasks.design("a cell", Some("team"), now).unwrap();
+            tasks.started(id, 100 + id, "p", true, now);
+            tasks.hear(id, output(100 + id, READY), now).unwrap();
+            id
+        };
+        let sheet = json!({ "name": "a" });
+        let ask = |tasks: &mut Tasks, id, what: &str, now| {
+            let asks = ("c0de".to_string(), json!([{ "what": what }]));
+            tasks.ask(id, sheet.clone(), asks, now).unwrap()
+        };
+        let line = |tasks: &Tasks, id: u32, n: u64| -> Value {
+            let said: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
+            let lines = said["said"].as_array().unwrap();
+            lines.iter().find(|l| l["n"] == n).unwrap().clone()
+        };
+        let waiting = |tasks: &Tasks| tasks.cards.clone();
+
+        let id = design(&mut tasks, now);
+        assert!(ask(&mut tasks, id, "memory", now).contains("is asked"));
+        let card = waiting(&tasks)[0].clone();
+        assert_eq!(line(&tasks, id, card.n)["outside"][0]["what"], "memory");
+        // Taken by one answer, it is not there for another.
+        assert_eq!(tasks.take_card(id, card.n), Some(card.clone()));
+        assert_eq!(tasks.take_card(id, card.n), None);
+        tasks.answered(&card, Said::No, now);
+        assert_eq!(line(&tasks, id, card.n)["answer"], "no");
+        assert!(ask(&mut tasks, id, "memory", now).contains("said no to this today"));
+        // To that only, and in that group.
+        assert!(ask(&mut tasks, id, "network", now).contains("is asked"));
+        let card = waiting(&tasks)[0].clone();
+        let taken = tasks.take_card(id, card.n).unwrap();
+        tasks.answered(&taken, Said::Yes(9), now);
+        assert_eq!(line(&tasks, id, card.n)["answer"], 9);
+
+        for i in 0..MAX_CARDS {
+            assert!(ask(&mut tasks, id, &format!("w{i}"), now).contains("is asked"));
+        }
+        assert!(ask(&mut tasks, id, "ninth", now).contains("too many"));
+        let made = tasks.made(id, &sheet, 5, now).unwrap();
+        assert!(made.contains("is made"));
+        let other = design(&mut tasks, now);
+        tasks.delete(id);
+        assert!(waiting(&tasks).is_empty());
+
+        assert!(ask(&mut tasks, other, "late", now).contains("is asked"));
+        let late = waiting(&tasks)[0].clone();
+        now += DAY;
+        assert!(ask(&mut tasks, other, "memory", now).contains("is asked"));
+        assert_eq!(line(&tasks, other, late.n)["answer"], "late");
+        assert_eq!(tasks.take_card(other, late.n), None);
+    }
+
     /// The first message waits for the agent, those written in a turn for
     /// its end, and each is given once, in order.
     #[test]
@@ -845,7 +1140,7 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.new_task("first\nof two lines", now).unwrap();
         assert_eq!(tasks.say(id, "second", now).unwrap().1, Then::Wait);
-        tasks.started(id, 7, false, now);
+        tasks.started(id, 7, "p", false, now);
         assert_eq!(tasks.hear(id, output(7, "warming up\n"), now), None);
         let give = tasks.hear(id, output(7, READY), now).unwrap();
         assert_eq!((give.cell, &*give.text), (7, "first\nof two lines"));
@@ -987,7 +1282,7 @@ mod tests {
         tasks.ended(id, "no room", now);
         assert!(tasks.start(id, now));
         assert!(!tasks.start(id, now), "one is being started");
-        assert!(tasks.started(id, 7, false, now));
+        assert!(tasks.started(id, 7, "p", false, now));
         for (text, line) in [("first", READY), ("second", TURN), ("third", TURN)] {
             let give = tasks.hear(id, output(7, line), now).unwrap();
             assert_eq!((give.cell, &*give.text), (7, text));
@@ -1004,7 +1299,7 @@ mod tests {
         let give = given(tasks.say(id, "first", now).unwrap().1);
         let before = tasks.count();
         assert_eq!(tasks.cell(id), Some(7));
-        tasks.delete(id);
+        assert_eq!(tasks.delete(id), Some(7));
         assert_eq!(tasks.changes(before).unwrap(), "{\"gone\":1}");
         assert_eq!(tasks.size, 0);
         assert_eq!(tasks.conversation(id), None);
@@ -1014,9 +1309,22 @@ mod tests {
         tasks.ended(id, "killed", now);
         assert!(tasks.say(id, "more", now).is_err());
         assert_eq!(tasks.new_task("another", now).unwrap(), id + 1);
-        tasks.delete(id + 1);
-        assert!(!tasks.started(id + 1, 8, false, now), "its cell is to end");
-        tasks.delete(id);
+        assert_eq!(tasks.delete(id + 1), None);
+        assert!(
+            !tasks.started(id + 1, 8, "p", false, now),
+            "its cell is to end"
+        );
+        assert_eq!(tasks.delete(id), None);
+    }
+
+    /// The agent starts once somebody who deletes the task has seen none.
+    #[test]
+    fn an_agent_that_starts_while_its_task_is_deleted_is_told_of() {
+        let (mut tasks, now) = (Tasks::default(), Instant::now());
+        let id = tasks.new_task("first", now).unwrap();
+        assert_eq!(tasks.cell(id), None);
+        assert!(tasks.started(id, 7, "p", false, now));
+        assert_eq!(tasks.delete(id), Some(7));
     }
 
     /// As many tasks as there may be, deleted, leave room for as many more.
@@ -1248,7 +1556,7 @@ mod tests {
         let id = tasks.new_task("hello", now).unwrap();
         let (whole, seen) = tasks.whole(now);
         assert!(whole.contains("\"bare\":false"));
-        tasks.started(id, 7, true, now);
+        tasks.started(id, 7, "p", true, now);
         assert!(tasks.changes(seen).unwrap().contains("\"bare\":true"));
     }
 
@@ -1325,7 +1633,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "The checkout test fails about one time in five.\nFind out why.";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| _ = t.started(1, 7, false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
         r.prints(400, 1, 7, READY);
         r.prints(1500, 1, 7, WRITES);
         r.does(500, |t, now| {
@@ -1384,7 +1692,7 @@ mod tests {
         ];
         for (name, cell) in names.iter().zip(1..) {
             let id = tasks.new_task(name, now).unwrap();
-            tasks.started(id, cell, false, now);
+            tasks.started(id, cell, "p", false, now);
             tasks.hear(id, output(cell, READY), now);
             if id != 1 {
                 tasks.hear(id, output(cell, &format!("Done: {name}.\n{TURN}")), now);

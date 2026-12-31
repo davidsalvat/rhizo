@@ -3,7 +3,8 @@
 //! ask for no less: how fast the machine is does not matter.
 
 use super::*;
-use crate::cell::{drag_work_for, last_look, now_ns};
+use crate::cell::{DRAGGED, drag_work_for, last_look, now_ns};
+use core::sync::atomic::Ordering;
 use rhizo_cap::modules::{Approver, Budget, Policy};
 use rhizo_cap::{Actor, Egress, HOST, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
@@ -17,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_request_of_a_cell_that_ends_is_its_domains, 20),
     ktest_case!(an_add_is_paid_by_the_cell_that_asked, 20),
     ktest_case!(a_ready_cell_runs_while_requests_are_answered, 30),
+    ktest_case!(a_cell_woken_by_an_ending_one_runs_at_once, 30),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -135,7 +137,7 @@ fn a_child_is_paid_by_the_cell_that_asks_for_it() {
 
 /// A root whose CPU cap keeps the cells sharing by weight, where what a
 /// domain is charged can be read.
-fn keep_weights(host: &mut Host) -> u32 {
+pub(super) fn keep_weights(host: &mut Host) -> u32 {
     let id = spawn(host, "idle", &[]);
     let spec = Spec {
         cpu_max: 900,
@@ -318,6 +320,37 @@ fn an_add_is_paid_by_the_cell_that_asked() {
     assert!(asked >= MUCH && approved < MUCH, "{asked} ns, {approved}");
     assert_eq!(host.output(agent), Some(&b"add 0\n"[..]), "it was made");
     assert!(host.kill(agent) && host.kill(parent));
+}
+
+/// Spec `scheduling`, "A cell an ending cell woke": it runs on an idle CPU
+/// before the other's memory is free.
+fn a_cell_woken_by_an_ending_one_runs_at_once() {
+    if crate::smp::count() < 2 {
+        return; // no other CPU to run it
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    let ends = spawn(&mut host, "asker", &[b"farewell"]);
+    let told = spawn(&mut host, "asker", &[b"told", b"when"]);
+    let talk = Rights::SEND | Rights::RECEIVE;
+    host.grant_channel(ends, told, talk, b"peer")
+        .expect("a channel");
+    host.run(|h| h.asleep(ends) && h.waits(told));
+    // Less than a second: an idle CPU looks about it then, to report free
+    // memory.
+    drag_work_for(ends, MUCH / 2);
+    assert!(host.wake(ends));
+    host.run(|h| h.finished(ends).is_some() && h.finished(told).is_some());
+    drag_work_for(0, 0);
+    let said = ended(&host, told).1;
+    let at: Option<u64> = said
+        .strip_prefix("told ")
+        .and_then(|n| n.trim().parse().ok());
+    let freed = DRAGGED.load(Ordering::Relaxed);
+    assert!(
+        at.is_some_and(|at| at < freed),
+        "{said:?}, freed at {freed}"
+    );
 }
 
 /// Spec `scheduling`, "Cells on every CPU": a cell of another domain, ready

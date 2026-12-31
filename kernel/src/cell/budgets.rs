@@ -50,7 +50,8 @@ pub(super) fn follow(net: &mut Net, tree: &mut Tree) {
 #[cfg(feature = "ktest")]
 static DRAG: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Each work the kernel does at the cost of cell `id` takes `ns` longer.
+/// Each work the kernel does at the cost of cell `id`, and the freeing at its
+/// end, takes `ns` longer.
 #[cfg(feature = "ktest")]
 pub fn drag_work_for(id: u32, ns: u64) {
     DRAG[0].store(id.into(), Ordering::Relaxed);
@@ -58,14 +59,19 @@ pub fn drag_work_for(id: u32, ns: u64) {
 }
 
 #[cfg(feature = "ktest")]
-fn drag(id: u32) {
+pub(super) fn drag(id: u32) {
     if DRAG[0].load(Ordering::Relaxed) == u64::from(id) {
         let until = now_ns() + DRAG[1].load(Ordering::Relaxed);
         while now_ns() < until {
             core::hint::spin_loop();
         }
+        DRAGGED.store(until, Ordering::Relaxed);
     }
 }
+
+/// Until when the last work made longer lasted at least.
+#[cfg(feature = "ktest")]
+pub static DRAGGED: AtomicU64 = AtomicU64::new(0);
 
 impl Host {
     /// Moving bytes, or pages, for live cell `id` took this CPU `ns`: its CPU
@@ -89,6 +95,19 @@ impl Host {
                 s.sched.charge_work(cpu, id, ns, now);
             }
         });
+    }
+
+    /// `ns` of the host's work were for cell `id`, among others: its CPU time,
+    /// and of no one whose work it was done in.
+    pub(super) fn charge_part(&mut self, id: u32, ns: u64) {
+        #[cfg(feature = "ktest")]
+        let from = now_ns();
+        #[cfg(feature = "ktest")]
+        drag(id);
+        #[cfg(feature = "ktest")]
+        let ns = ns + now_ns() - from;
+        self.charge_at(id, ns, now_ns());
+        self.paid += ns;
     }
 
     /// Runs `op`, the host's work for `by`, who asked for it and pays with its

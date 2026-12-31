@@ -107,7 +107,9 @@ function runSnippets() {
         timeout: seconds * 1000,
         importModuleDynamically: (name) => import(name),
       });
-      if (result?.value !== undefined) printed.add(`${inspect(result.value)}\n`);
+      // Models often call an async function and forget to wait for it.
+      const value = await result?.value;
+      if (value !== undefined) printed.add(`${inspect(value)}\n`);
     } catch (e) {
       printed.add(
         e?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT"

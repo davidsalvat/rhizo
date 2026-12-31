@@ -9,7 +9,7 @@
 use super::cells::{ended, spawn};
 use super::handles::go;
 use super::*;
-use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files, now_ns};
+use crate::cell::{AccelBind, FAKE_MODEL, drag_work_for, hosted_model, no_files, now_ns};
 use alloc::format;
 use alloc::string::String;
 use rhizo_accel::greet::{Key, TEST_KEY};
@@ -20,6 +20,7 @@ use rhizo_snapshot::Session;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
+    ktest_case!(a_turn_is_paid_by_its_cell, 30),
     ktest_case!(no_handle_no_accelerator),
     ktest_case!(a_false_broker_gets_no_request),
     ktest_case!(a_silent_broker_ends_a_turn),
@@ -121,6 +122,28 @@ fn a_cell_chats_through_its_accelerator() {
     assert_eq!(lines[3], "second 122", "over its accel.sessions: EDQUOT");
     assert!(lines[4].starts_with("after "), "{a}");
     assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Turns count as the cell's CPU time": what the
+/// kernel does to send a turn and to take its answer, however long, is in
+/// the share of the cell whose turn it is.
+fn a_turn_is_paid_by_its_cell() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let still = spawn(&mut host, "idle", &[]);
+    let capped = super::answers::keep_weights(&mut host);
+    let id = waiting_cell(&mut host, terms);
+    let each = 200_000_000;
+    drag_work_for(id, each);
+    host.run(|h| h.output(id) == Some(b"ready\n"));
+    drag_work_for(0, 0);
+    let [paid, other] = [id, still].map(|id| host.charged_ns(id).expect("by weight"));
+    assert!(paid >= 2 * each && other < each, "{paid} and {other} ns");
+    for id in [id, still, capped] {
+        assert!(host.kill(id));
+    }
 }
 
 /// Spec `accelerators`, "A cell without a handle": opening

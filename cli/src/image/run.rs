@@ -37,17 +37,32 @@ pub fn start(
     run: &args::Run,
     request: Run,
 ) -> Result<(u32, Reply), String> {
+    start_with(client, image, run, request, ask::at_terminal, |_, _| Ok(()))
+}
+
+/// [`start`], with `ask` to put the question to, and `loaded` to see the
+/// image's template when it was loaded for this, before a cell is made of it.
+pub fn start_with(
+    client: &mut Client,
+    image: &Image,
+    run: &args::Run,
+    request: Run,
+    ask: impl FnOnce(&str) -> Result<Option<bool>, String>,
+    loaded: impl FnOnce(&mut Client, u32) -> Result<(), String>,
+) -> Result<(u32, Reply), String> {
     if client.protocol != VERSION {
         return Err(upgrade(client.protocol));
     }
     let at = |e: String| format!("{}: {e}", image.file.display());
-    let ask = ask::at_terminal;
     let allowed = Allowed::new(&client.dir, &client.info, image, run, &request, ask);
     let allowed = allowed.map_err(at)?;
     let Command { argv, env, files } = allowed.command.clone();
-    let name = image.file.file_name().unwrap_or_default();
+    let name = match request.image.is_empty() {
+        true => image.file.file_name().unwrap_or_default().to_string_lossy(),
+        false => String::from_utf8_lossy(&request.image),
+    };
     let request = Request::Run(Run {
-        image: name.to_string_lossy().into_owned().into_bytes(),
+        image: name.into_owned().into_bytes(),
         digest: Some(allowed.saved.digest.0),
         argv,
         envp: env,
@@ -61,7 +76,8 @@ pub fn start(
         let _held = audit::locked(&ask::images(&client.dir)?.0)?;
         reply = client.attempt(&request)?;
         if missing(&reply) {
-            allowed.load(client).map_err(at)?;
+            let template = allowed.load(client).map_err(at)?;
+            loaded(client, template)?;
             reply = client.attempt(&request)?;
         }
     }
@@ -174,8 +190,8 @@ impl Allowed {
         Ok(made.snapshot)
     }
 
-    /// Loads it, and says what that means.
-    fn load(mut self, client: &mut Client) -> Result<(), String> {
+    /// Loads it, and says what that means: its template.
+    fn load(mut self, client: &mut Client) -> Result<u32, String> {
         let bytes = self.file()?;
         let (takes, digest) = (size(bytes.len()), self.saved.digest.0);
         let reply = crate::sent(client, bytes, |size, host| Request::LoadImage {
@@ -190,7 +206,7 @@ impl Allowed {
             "the image stays loaded as {cell} ({takes}) and later runs start from it: `rhizo \
              kill {cell}` ends it"
         ));
-        Ok(())
+        Ok(cell)
     }
 }
 

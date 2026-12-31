@@ -196,3 +196,72 @@ proptest! {
         prop_assert_eq!(rules.outside(&asked).len(), past);
     }
 }
+
+/// "Yes, always" allows what was asked and nothing else, and no total grows.
+#[test]
+fn a_rule_is_widened_by_what_was_asked() {
+    let of = |more: &str| sheet(more);
+    let asked = of("memory = \"200M\"\nends = \"30h\"\n[[skill]]\nname = \"csv\"");
+    let before = rules("");
+    let after = before.widened(&asked).unwrap();
+    assert!(after.outside(&asked).is_empty());
+    assert_eq!(after.all, before.all);
+    assert_eq!(after.cells, before.cells);
+    assert_eq!(after.programs, before.programs);
+    let more = after.outside(&of("memory = \"201M\"\ncpu-time = \"11m\""));
+    assert_eq!(
+        more.iter().map(|o| o.what).collect::<Vec<_>>(),
+        ["memory", "CPU time"]
+    );
+    // It is read again as it was approved.
+    assert_eq!(Rules::parse(&after.text()).unwrap(), after);
+    for (asks, why) in [
+        ("memory = \"300M\"", "total of the group"),
+        ("network = \"tcp:1.2.3.4:443\"", "total of the group"),
+    ] {
+        let said = before.widened(&of(asks)).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+/// An agent on a model of the rules is not asked; on another, or one of
+/// another computer, it is.
+#[test]
+fn an_agent_has_a_model_of_the_rules() {
+    let agent = |name: &str, server: &str| {
+        let (name, server) = (quoted(name), quoted(server));
+        let source = format!("rhizo-cell = 1\n[model]\nname = {name}\nserver = {server}\n");
+        let sheet = Sheet::parse(&source).unwrap();
+        sheet
+            .resolve(Path::new("/"), &Dir("/nowhere".into()))
+            .unwrap()
+    };
+    let here = "http://127.0.0.1:11434";
+    let some = rules("models = [\"q:7b http://127.0.0.1:11434\"]");
+    let asked = |rules: &Rules, of: &Resolved| -> Vec<_> {
+        rules.outside(of).iter().map(|o| o.what).collect()
+    };
+    assert_eq!(asked(&some, &agent("q:7b", here)), [""; 0]);
+    assert_eq!(asked(&some, &agent("big", here)), ["model"]);
+    let wider = some.widened(&agent("big", here)).unwrap();
+    assert_eq!(asked(&wider, &agent("big", here)), [""; 0]);
+    let run = some.run();
+    assert!(run.place.egress.unwrap().model && run.llm.is_some());
+
+    // Its cell reaches no model, so none of its cells can.
+    let none = rules("");
+    assert!(!none.run().place.egress.unwrap().model);
+    let why = none.widened(&agent("q:7b", here)).unwrap_err();
+    assert!(why.contains("a total of the group"), "{why}");
+
+    let far = "http://10.1.2.3:80";
+    let listed = rules(&format!("models = [\"q:7b {far}\"]"));
+    assert_eq!(asked(&listed, &agent("q:7b", far)), ["model"]);
+    let why = listed.widened(&agent("q:7b", far)).unwrap_err();
+    assert!(why.contains("always asked"), "{why}");
+
+    for bad in ["q:7b", "q http://x:1", "q 7b http://127.0.0.1:1", ""] {
+        let source = format!("{RULES}models = [{}]", quoted(bad));
+        assert!(Rules::parse(&source).is_err(), "{bad}");
+    }
+}

@@ -117,6 +117,35 @@ So when `/run/rhizo/generation` changes, the server empties those stores before 
 
 ## D8. The language, the files and the limits (B)
 
-- `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression. `import` works through an option of `node:vm`.
+- `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression, which is waited for if it is a promise. `import` works through an option of `node:vm`.
 - `write_file` takes `append`. A call that does not fit one message is refused with the bound, and the text to write in parts with `append`.
 - `--tools-memory` (128 MiB) and `--tools-cpus` (1) are set on the tools' cell itself.
+
+## D9. Times on machines with KVM (B)
+
+QEMU `microvm`, 1 CPU, 1 GiB, `rhizo` built by `cargo build`, a fake model that answers at once. Medians of 6 machines with 5 VMs each (run 52916410469, commit c21f1f4). Snippets are without the model's time.
+
+| | Xeon 6975P-C | EPYC 9V74 | EPYC 9V45 | All |
+|---|---|---|---|---|
+| First chat, with the download (84 MiB) | 11.6 s | 20.8 s | 14.4 s | 11.3–22.7 s |
+| First chat of a VM, the image on disk | 8.5 s | 15.1 s | 9.0 s | 8.4–17.1 s |
+| Next chat, ready | 8.7 ms | 9.7 ms | 8.0 ms | 7.3–11.6 ms, one 533 ms |
+| Its first snippet | 22.9 ms | 21.0 ms | 21.0 ms | 18.9–24.7 ms |
+| A later snippet | 0.59 ms | 0.48 ms | 0.47 ms | 0.38–3.6 ms |
+| `/fork 1` | 3.0 ms | 3.3 ms | 3.3 ms | 2.6–3.9 ms |
+| `/suspend` | 9.5 ms | 5.2 ms | 5.4 ms | 3.4–11.8 ms |
+| Resume | 6.6 ms | 3.0 ms | 3.1 ms | 2.7–8.8 ms |
+
+The chat of 533 ms is one of 90, the second of the fifth VM of an EPYC 9V74. Its console was not kept and its cause is not known.
+
+**The first chat waited for the host.** `rhizo` checks an image's layers by SHA-256 and unpacks their gzip, and `cargo build` left both unoptimized. The time until the warm Bun is ready, the image on disk, with those crates optimized (medians of 3, all on one machine in turns; run 52918240850):
+
+| Optimized | Xeon 6975P-C | EPYC 9V74 |
+|---|---|---|
+| nothing | 8.4 s | 13.2 s |
+| gzip | 6.6 s | 10.6 s |
+| SHA-256 | 3.6 s | 4.3 s |
+| both | 1.7 s | 1.7 s |
+| every dependency | 1.7 s | 1.7 s |
+
+So `Cargo.toml` optimizes both in `dev`: SHA-256 took about 4.8 s of the 8.4 and gzip about 1.9. A clean `cargo build -p rhizo-cli` takes as long as before, 32 to 36 s against 33 to 39 s, the unoptimized one first each time. With every dependency optimized it takes 64 to 66 s for no more speed.

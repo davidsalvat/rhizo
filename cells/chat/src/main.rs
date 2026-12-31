@@ -1,9 +1,10 @@
-//! `chat URL MODEL [no-tools|bun|design THERE]`: the agent on its standard input
+//! `chat URL MODEL [no-tools|bun|design THERE|check THERE|write THERE]`: the agent on its standard input
 //! and output.
 //! It ends at the end of its input.
 
 #![forbid(unsafe_code)]
 
+use rhizo_chat::agent::Role;
 use rhizo_chat::tools::{BUN, TOOLS};
 use rhizo_chat::{agent, far::Far, model::Model, skills::Skills};
 use std::io::{self, Write};
@@ -17,11 +18,11 @@ fn main() -> ExitCode {
         [url, name] => (url, name, TOOLS, None),
         [url, name, none] if none == "no-tools" => (url, name, &[][..], None),
         [url, name, bun] if bun == "bun" => (url, name, BUN, Some(Far::default())),
-        [url, name, design, _] if design == "design" => (url, name, &[][..], None),
+        [url, name, role, _] if Role::of(role.as_bytes()).is_some() => (url, name, &[][..], None),
         _ => {
             let _ = writeln!(
                 io::stderr(),
-                "usage: chat URL MODEL [no-tools|bun|design THERE]"
+                "usage: chat URL MODEL [no-tools|bun|design THERE|check THERE|write THERE]"
             );
             return ExitCode::from(2);
         }
@@ -32,11 +33,14 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     // Whoever read the output is gone when it cannot be written.
-    if let [_, _, _, there] = &args[..] {
+    if let [_, _, role, there] = &args[..]
+        && let Some(role) = Role::of(role.as_bytes())
+    {
         let input = io::stdin().lock();
-        let _ = agent::design(
+        let _ = agent::give(
             model,
             name.as_bytes(),
+            role,
             there.as_bytes(),
             input,
             io::stdout(),
