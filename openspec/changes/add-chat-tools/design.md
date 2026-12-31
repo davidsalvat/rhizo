@@ -196,10 +196,11 @@ The exception is no `Exception`, so `except Exception` does not catch it, and th
 | `while True: pass`, the same in a `try` with `except Exception`, `time.sleep(30)` | yes |
 | `10 ** 10 ** 9`, a regular expression that backtracks without end | yes |
 | `except BaseException` around a loop, once | yes, at the second signal |
-| the same inside another loop | no |
+| the same inside another loop | only if a signal falls between two rounds |
+| one that turns the timer off | no |
 | `sum(itertools.repeat(1))`: one call into C that looks at no signal | no |
 
-The last two reach 20 s and lose variables and files. There is no middle step as with Bun: Python cannot end a thread. Rejected: snippets in a second process, ended by the first. That keeps files, but it costs each chat a second Python and the server a way to pass state, for a case that today loses the module's state too.
+Those that go on reach 20 s and lose variables and files. There is no middle step as with Bun: Python cannot end a thread. Rejected: snippets in a second process, ended by the first. That keeps files, but it costs each chat a second Python and the server a way to pass state, for a case that today loses the module's state too.
 
 ## D13. What a copy repeats, in Python (C)
 
