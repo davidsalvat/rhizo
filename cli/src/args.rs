@@ -150,6 +150,18 @@ Commands:
                              Lets --publish take an address other machines
                              reach (0.0.0.0:8080:80): nothing encrypts or
                              authenticates what they send
+  create <file> [<code> | --check]
+                             Make a cell from its sheet, a TOML file that
+                             says all it gets: name, program, args, memory,
+                             cpus, cpu-time, sockets, network, ends (when it
+                             is ended, by time running) and [[file]] tables
+                             (from, at). What it leaves out is closed or low:
+                             no network, 128M, one CPU, ten minutes of CPU
+                             time, one day. [[skill]] tables (name: csv, json,
+                             report or text; from: a folder of yours) go to
+                             /skills in the cell. It shows all that and asks;
+                             without a terminal it needs the code that
+                             --check, which makes nothing, prints
   run --image <file|name> [options] [-- args...]
                              Start a cell of a container image: one that
                              `image pull` fetched, by its name, or one saved
@@ -505,6 +517,8 @@ pub enum FileValue {
     Text(String),
     /// A file on the host.
     Host(PathBuf),
+    /// What one held when it was read (`rhizo create`).
+    Read(Vec<u8>),
 }
 
 /// What `chat` talks to.
@@ -584,6 +598,13 @@ pub enum Command {
     Serve(Up),
     /// Boxed: the largest options by far.
     Run(Box<Run>),
+    /// A cell from its sheet (change `add-cell-creator`).
+    Create {
+        file: PathBuf,
+        code: Option<String>,
+        /// Only show it (`--check`).
+        check: bool,
+    },
     Chat(Chat),
     Web(Web),
     Ps,
@@ -961,6 +982,19 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "up" => Command::Up(parse_up(args)?),
         "__serve" => Command::Serve(parse_up(args)?),
         "run" => Command::Run(Box::new(parse_run(args)?)),
+        "create" => {
+            let (file, code, check) = match args {
+                [file, flag] if flag == "--check" => (file, None, true),
+                [file] => (file, None, false),
+                [file, code] if !code.starts_with('-') => (file, Some(code.clone()), false),
+                _ => return Err("usage: rhizo create <file> [<code> | --check]".into()),
+            };
+            Command::Create {
+                file: file.into(),
+                code,
+                check,
+            }
+        }
         "chat" => Command::Chat(parse_chat(args)?),
         "web" => Command::Web(parse_web(args)?),
         "ps" | "list" => match args {

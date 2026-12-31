@@ -2,6 +2,7 @@
 
 use rhizo_chat::http::BODY;
 use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
+use rhizo_chat::skills::Skills;
 use rhizo_chat::tools::{TOOLS, Tool};
 use rhizo_chat::{agent, model::Model};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -61,9 +62,15 @@ fn talk(input: &str, scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
 /// An agent with `tools` talks with `input` to a server that takes one
 /// connection per script: what the agent printed and the requests of each
 /// connection.
-fn talk_raw(
+fn talk_raw(input: &str, tools: &[Tool], scripts: Vec<Script>) -> (String, Vec<Vec<Vec<u8>>>) {
+    talk_with(input, tools, Skills::default(), scripts)
+}
+
+/// As [`talk_raw`], with `skills`.
+fn talk_with(
     input: &str,
-    tools: &'static [Tool],
+    tools: &[Tool],
+    skills: Skills,
     scripts: Vec<Script>,
 ) -> (String, Vec<Vec<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
@@ -84,7 +91,7 @@ fn talk_raw(
     });
     let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
-    agent::run(model, b"m", tools, input.as_bytes(), &mut out).expect("written");
+    agent::run(model, b"m", tools, skills, input.as_bytes(), &mut out).expect("written");
     let out = String::from_utf8(out).expect("text");
     (out, server.join().expect("the server ends"))
 }
@@ -410,4 +417,80 @@ fn without_tools_the_model_is_told_of_none() {
         let system = String::from_utf8_lossy(system.expect("a system prompt")).into_owned();
         assert!(system.contains("no tools"), "{system}");
     }
+}
+
+/// What the model is told first, and the tools it is told of.
+fn told(request: &[u8]) -> (String, Vec<String>) {
+    let request = parse(request).expect("JSON");
+    let Some(Json::List(messages)) = request.get("messages") else {
+        panic!("{request:?}")
+    };
+    let system = messages[0].get("content").and_then(Json::text);
+    let Some(Json::List(tools)) = request.get("tools") else {
+        panic!("{request:?}")
+    };
+    let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+    let name = |t: &Json| t.get("function")?.get("name")?.text().map(text);
+    (
+        text(system.expect("a system prompt")),
+        tools.iter().filter_map(name).collect(),
+    )
+}
+
+/// The model is told what each skill is for, and gets the instructions when
+/// it asks for them, with other tools or without.
+#[test]
+fn a_skill_is_read_when_it_is_needed() {
+    let dir = std::env::temp_dir().join(format!("rhizo-skills-{}", std::process::id()));
+    let put = |name: &str, text: &str| {
+        std::fs::create_dir_all(dir.join(name)).expect("a folder");
+        std::fs::write(dir.join(name).join("SKILL.md"), text).expect("a file");
+    };
+    for name in ["csv", "json", "report", "text"] {
+        let ours = format!(
+            "{}/../../cli/skills/{name}/SKILL.md",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        put(name, &std::fs::read_to_string(ours).expect("one of ours"));
+    }
+    // None of these is a skill, though the first would come before them.
+    put("a", "no front matter");
+    put("b c", "---\nname: b c\ndescription: d\n---\n");
+    put(
+        "b",
+        &format!("---\ndescription: {}\n---\n", "x".repeat(801)),
+    );
+    for tools in [&[][..], TOOLS] {
+        let answers = vec![
+            call(r#""read_skill""#, r#""{\"name\": \"csv\"}""#),
+            call(r#""read_skill""#, r#""{\"name\": \"../csv\"}""#),
+            say(r#""done""#),
+        ];
+        let (out, seen) = talk_with("one\n", tools, Skills::of(&dir), vec![answers]);
+        let (system, offered) = told(&seen[0][0]);
+        assert_eq!(offered.len(), tools.len() + 1);
+        assert_eq!(offered.last().map(String::as_str), Some("read_skill"));
+        let names: Vec<&str> = (system.lines())
+            .filter_map(|l| l.strip_prefix("- ")?.split(':').next())
+            .collect();
+        assert_eq!(names, ["csv", "json", "report", "text"]);
+        assert!(!system.contains("no tools"), "{system}");
+        assert!(!system.contains("Compute with a program"), "{system}");
+        assert!(out.contains("Compute with a program"), "{out}");
+        assert!(!out.contains("description:"), "{out}");
+        assert!(
+            out.contains("error: no such skill; there are: csv, json, report, text"),
+            "{out}"
+        );
+        // Four skills are not what fills a small model's context.
+        let without = talk_raw("one\n", tools, vec![vec![say(r#""x""#)]]).1;
+        let more = seen[0][0].len() - without[0][0].len();
+        assert!(more <= 1000, "{more} bytes");
+    }
+    // As many as a cell may have.
+    put("again", "---\ndescription: d\n---\n");
+    let (_, seen) = talk_with("one\n", &[], Skills::of(&dir), vec![vec![say("\"x\"")]]);
+    let (system, _) = told(&seen[0][0]);
+    assert_eq!(system.matches("\n- ").count(), 4);
+    std::fs::remove_dir_all(&dir).expect("the folder goes");
 }
