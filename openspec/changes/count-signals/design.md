@@ -11,7 +11,7 @@ caps above it and its CPU-time limit.
   What its handler does is the target's own time.
 - **Notices that coalesce** are one work: the last sender pays it, whose number
   the handler sees too.
-- **A sender that ended** before the post, or a signal of the host's: nobody pays.
+- **A signal of the host's** is charged to nobody.
 - **Not in a snapshot.** A notice held for a suspended cell is posted by the
   resume, which its asker pays for; who sent it is not kept.
 
