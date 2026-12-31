@@ -5,6 +5,7 @@
 
 import page from "../index.html";
 import type { Card, Event, Said, Sheet, Task } from "../src/server.ts";
+import { BLANK } from "../src/store.ts";
 
 /** A line of a recording: an event, and how long after the one before. */
 type Step = { after: number; event: Event };
@@ -159,6 +160,19 @@ export class Pretend {
       this.turns.set(id, all);
     }
     if (asked.do === "start") return Response.json({});
+    if (asked.do === "design") {
+      id = Math.max(0, ...this.tasks.keys()) + 1;
+      this.stands(id, { name: asked.text.split("\n")[0]!, designer: true });
+      const purpose = "Prints the first hundred primes";
+      const sheet = { ...BLANK, name: "primes", purpose, image: "oven/bun:1.5.0-distroless" };
+      this.says(id, "you", asked.text);
+      this.says(id, "sheet", "primes", { sheet: { ...sheet, args: ["-e", "1"] }, why: null });
+      const wrong = "`memory` is a size such as 256M";
+      this.says(id, "sheet", "primes", { sheet: { ...sheet, memory: "lots" }, why: wrong });
+      const answer = this.says(id, "turn", "", { total_ns: 2e9, model_ns: 2e9, agent_ns: 2e9 });
+      this.stands(id, { answer });
+      return Response.json({ task: id });
+    }
     if (asked.do === "new") {
       id = Math.max(0, ...this.tasks.keys()) + 1;
       this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });

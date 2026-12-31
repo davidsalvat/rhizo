@@ -85,7 +85,7 @@ export type Thought = { thought: string[]; from?: number; to?: number };
 /** What an agent said and did after a message, in the order it came. */
 export type Answer = { n: number; parts: Part[]; end?: Said };
 
-export type Part = Thought | { text: string[] } | { steps: Step[] };
+export type Part = Thought | { text: string[] } | { steps: Step[] } | { proposed: Said };
 
 export type Block = { line: Said } | { answer: Answer };
 
@@ -120,6 +120,7 @@ export function blocks(lines: Said[]): Block[] {
       steps.push({ tool: line.text, args: [], result: [] });
     } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);
+    else if (line.kind === "sheet") parts.push({ proposed: line });
     else if (line.kind === "text") {
       if (last && "text" in last) last.text.push(line.text);
       else parts.push({ text: [line.text] });

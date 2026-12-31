@@ -37,7 +37,7 @@ type Change = { said: Said } | { more: More };
 /** The task that is not one yet: an empty box. */
 export const NEW = 0;
 
-const BLANK: Sheet = {
+export const BLANK: Sheet = {
   name: "",
   purpose: "",
   program: "",
@@ -257,6 +257,11 @@ export class Store {
     this.maker = { ...this.maker, ...change };
     if (change.shown) this.setList(false);
     this.changed();
+  }
+
+  /** Has an agent propose the cell for `text`, and goes to it. */
+  async design(text: string): Promise<void> {
+    this.go(await this.server.design(text));
   }
 
   /** Makes the cell whose card has `code`, and goes to it. */

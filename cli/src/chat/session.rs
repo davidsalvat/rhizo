@@ -161,6 +161,9 @@ pub enum Event {
         text: String,
         end: bool,
     },
+    /// Its agent proposes the cell of `sheet`, and waits for a line that says
+    /// what of it is wrong. Any cell can print this: it grants nothing.
+    Proposed { cell: u32, sheet: String },
     /// Its agent reads its input from now on.
     Ready { cell: u32 },
     /// The answer to the message given to it is whole, `total` after it.
@@ -184,6 +187,8 @@ enum Kind {
 
 /// How a line of thinking starts.
 const THINK: &str = "\x1ethink ";
+/// How a line with a proposal does.
+const PROPOSE: &str = "\x1epropose ";
 
 impl Kind {
     /// What the line that starts with `text` is, if that says it already. One
@@ -288,6 +293,9 @@ impl Heard {
                             text,
                             end,
                         }
+                    } else if let Some(sheet) = text.strip_prefix(PROPOSE) {
+                        let sheet = sheet.into();
+                        Event::Proposed { cell, sheet }
                     } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
@@ -436,6 +444,53 @@ impl<'a> Session<'a> {
                 }
             }
         };
+        let what = match agent {
+            Agent::Python => "CPython with `agent_chat.py`",
+            Agent::Static => "the static agent",
+            Agent::Bare => "the static agent without tools",
+            Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
+        };
+        let what = format!("{what}, model `{model}` at {url}");
+        let id = self.begin(run, warm, &what, say)?;
+        Ok((id, agent))
+    }
+
+    /// As [`start`](Self::start), an agent that only proposes cells, made of
+    /// what `there` is. It has no tools, no files and no child.
+    pub fn design(
+        &mut self,
+        llm: &str,
+        model: &str,
+        there: &str,
+        say: fn(&str),
+    ) -> Result<u32, Unstarted> {
+        let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
+        let url = format!("http://{endpoint}");
+        let placement = agent::agent_placement(self.client, &endpoint)?;
+        let argv = ["chat", &url, model, "design", there];
+        let run = Run {
+            image: b"chat".to_vec(),
+            argv: argv.iter().map(|w| w.as_bytes().to_vec()).collect(),
+            input: true,
+            placement: rhizo_control::Placement {
+                limits: BARE_LIMITS,
+                ..placement
+            },
+            ..Run::default()
+        };
+        let what = format!("the designer of cells, model `{model}` at {url}");
+        self.begin(run, None, &what, say)
+    }
+
+    /// Starts `run`, which is `what`, as a new branch, its tools a copy of the
+    /// template in `warm`, if any.
+    fn begin(
+        &mut self,
+        run: Run,
+        warm: Option<(u32, tools::Size)>,
+        what: &str,
+        say: fn(&str),
+    ) -> Result<u32, Unstarted> {
         let needs = run.placement.limits.memory;
         let reply = match self.client.call(&Request::Run(run)) {
             Ok(reply) => reply,
@@ -450,18 +505,12 @@ impl<'a> Session<'a> {
             })?;
         }
         say(&format!(
-            "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
-            match agent {
-                Agent::Python => "CPython with `agent_chat.py`",
-                Agent::Static => "the static agent",
-                Agent::Bare => "the static agent without tools",
-                Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
-            },
+            "chat cell {id}: {what} as the guest sees it; started in {}",
             reply.timing()
         ));
         self.branches.push(id);
         self.watch(id)?;
-        Ok((id, agent))
+        Ok(id)
     }
 
     /// Why an agent that has `needs` bytes set aside did not start, which the

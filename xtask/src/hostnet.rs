@@ -682,6 +682,7 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
     // A quote within a message is escaped.
     let tools = text.contains(r#"], "tools": ["#);
     let message = match last {
+        Some(last) if text.contains(r#""name": "propose""#) => design_answer(&text, last),
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
             let n = text.matches(r#"{"role": "user""#).count();
@@ -726,6 +727,28 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
     };
     format!(
         r#"{{"object": "chat.completion", "model": "rhizo-fake", "choices": [{{"index": 0, "message": {{"role": "assistant", {message}}}}}], "x_requests_on_connection": {served}}}"#
+    )
+}
+
+/// What the user says to a designer whose first sheet has a memory that is
+/// none, which it corrects once it is told, or never.
+pub const CORRECTED: &str = "A cell to correct";
+pub const NEVER_RIGHT: &str = "A cell that is never right";
+
+/// The designer of cells: it proposes a cell for each message of the user, and
+/// says a sentence once it is told to propose no more.
+fn design_answer(text: &str, last: &str) -> String {
+    if last.starts_with(r#"tool""#) && !last.contains("Propose it again") {
+        return r#""content": "It prints a line.""#.into();
+    }
+    let user = text.rfind(r#""role": "user""#).map_or("", |at| &text[at..]);
+    let again = last.starts_with(r#"tool""#);
+    let memory = match user.contains(NEVER_RIGHT) || user.contains(CORRECTED) && !again {
+        true => "lots",
+        false => "16M",
+    };
+    format!(
+        r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
     )
 }
 

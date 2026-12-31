@@ -266,6 +266,55 @@ pub(super) fn a_page_makes_a_cell(rhizo: &Path, state: &Path, llm: &str) -> Resu
     }
 }
 
+/// Spec `cell-creator`, "Agents propose and do not make": the designer's sheet
+/// fills in the form, one that is wrong is corrected or, after three tries,
+/// left to the form, and its cell reaches its model alone and makes nothing.
+pub(super) fn a_page_has_a_cell_designed(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let task = page.does(&json!({ "do": "design", "text": "A cell that greets" }))?["task"].clone();
+    for (text, memory) in [
+        ("", "16M"),
+        (hostnet::CORRECTED, "16M"),
+        (hostnet::NEVER_RIGHT, "lots"),
+    ] {
+        if !text.is_empty() {
+            page.does(&json!({ "do": "say", "task": task, "text": text }))?;
+        }
+        let said = page.said(1)?;
+        let sheets: Vec<_> = said.iter().filter(|s| s["kind"] == "sheet").collect();
+        let [line] = sheets[..] else {
+            return Err(format!("`{text}` gave no one sheet: {said:?}"));
+        };
+        let right = line["why"].is_null();
+        if line["sheet"]["memory"] != memory
+            || line["sheet"]["program"] != "hello"
+            || right != (memory == "16M")
+            || !said.iter().any(|s| s["text"] == "It prints a line.")
+        {
+            return Err(format!("`{text}` gave another sheet: {said:?}"));
+        }
+        let card = json!({ "do": "sheet", "sheet": line["sheet"] });
+        let (status, reply) = page.ask("POST", "/do", &card)?;
+        if (status == 200) != right {
+            return Err(format!("the form has something else of it: {reply}"));
+        }
+    }
+    let made = ok(&["audit", "tail"])?;
+    let mut made = made.lines().filter(|l| l.contains(" created "));
+    let its = made.next_back().unwrap_or_default();
+    if !its.contains("run chat, a root") || its.matches("Rule").count() != 2 {
+        return Err(format!("the last cell made is not the designer's: {its}"));
+    }
+    page.does(&json!({ "do": "delete", "task": task }))
+        .map(drop)
+}
+
 /// Spec `streamed-answers`, "A slow model": the page is told of the first words
 /// and of the thinking while the model's server still holds the last word.
 pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str) -> Result {
