@@ -881,8 +881,10 @@ fn owes_its_part(by_parts: bool) {
     // long as the host lets it be, and one shorter than a budget stops nobody.
     let from = now_ns() - DEBT_NS;
     host.charge_moved(idle[1], DEBT_NS);
+    let learnt = host.learnt_whole();
     assert!(host.kill(top));
     all_walks_end(&mut host);
+    assert_eq!(host.learnt_whole(), learnt, "told of the two alone");
     run_until(&mut host, "it pays", |_| ran() > before);
     let begun = now_ns() / PERIOD - from / PERIOD;
     let cpu_max = kept.map(|id| {
@@ -1695,6 +1697,7 @@ fn end_that_promotes(runs_on: bool) {
         .collect();
     run_until(&mut host, "it sleeps", |h| h.asleep(promoted));
     REFUSED_TABLES.store(u32::from(runs_on), Ordering::Relaxed);
+    let learnt = host.learnt_whole();
     assert!(host.kill(top));
     if runs_on {
         assert!(host.wake(promoted));
@@ -1717,6 +1720,7 @@ fn end_that_promotes(runs_on: bool) {
     assert!((1..=PART_CELLS).contains(&most), "{most} in a part");
     host.tree().check().expect("consistent");
     assert_eq!(host.tree().iter().count(), 1);
+    assert_eq!(host.learnt_whole(), learnt, "told of what it moved");
     assert!(host.tree().get(promoted).is_some_and(|n| n.is_root()));
     let records = host.take_finished();
     for id in cells.into_iter().chain([top, ends, under, inside, below]) {

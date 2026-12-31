@@ -9,5 +9,5 @@
 
 ## 2. Figures and documents
 
-- [ ] 2.1 The figures of D7 before and after on machines with KVM; verify they are in this design and the pull request
+- [x] 2.1 The figures of D7 before and after on machines with KVM; verify they are in this design and the pull request
 - [x] 2.2 `docs/demo.md` and `bench/README.md` name the new program; verify `cargo xtask check`

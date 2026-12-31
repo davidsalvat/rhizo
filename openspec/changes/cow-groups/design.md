@@ -78,7 +78,7 @@ No measured program writes 4 to 7 groups of one page.
   - With 64 KiB groups it writes 3, so `PROMOTE` 4 leaves one group and 6 leaves three.
   - With 32 KiB groups it writes 4, so 6 leaves two.
   - The design states the margin of the build chosen.
-  - Since no measured program writes 4 to 7 groups of a page, the constant only separates MicroPython from dense writers.
+  - No program measured then wrote 4 to 7 groups of a page, so the constant only separated MicroPython from dense writers. **This is no longer true:** a program compiled by Bun does, and its copies pay for it in memory (`add-bun-workload` D9).
 - **The counts shared with `smaller-diffs`.** Its clean faults use the same bits (`JOIN`, `count_clean`). As there, the count only says when to look: `promote` and `join` each check the table itself.
 
 ## D3. No state per page
