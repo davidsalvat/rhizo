@@ -582,6 +582,14 @@ fn tells() -> i32 {
     }
 }
 
+/// Mode `farewell`: once woken, sends a word on its channel `peer` and ends.
+fn farewell() -> i32 {
+    let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    check(write(peer, b"word") == 4, "send a word");
+    0
+}
+
 /// Mode `told`: prints `told` for each word that comes on its channel `peer`.
 fn told() -> i32 {
     let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
@@ -2091,6 +2099,7 @@ fn main() -> i32 {
         Some(b"each-wake") => each_wake(),
         Some(b"tells") => tells(),
         Some(b"told") => told(),
+        Some(b"farewell") => farewell(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
         Some(b"retry") => retry(),

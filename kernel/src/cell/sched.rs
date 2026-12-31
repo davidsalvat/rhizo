@@ -615,6 +615,11 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
                 // `charge-gangs`).
                 charge_if_shared(s, cpu, live.cell.id);
                 s.sched.uncount(live.cell.id);
+                // What it woke does not wait for its memory to be free
+                // (change `wake-before-freeing`).
+                if s.idle & !(1 << cpu) != 0 {
+                    pass_on_woken(s, cpu);
+                }
             });
             (Some(end(live, ending)), None)
         }
@@ -670,6 +675,21 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         }
     });
     wake_cpus(wake);
+}
+
+/// Wakes the cells the one that ends on `cpu` woke, and another CPU, if it
+/// idles, for what is runnable.
+#[cold]
+#[inline(never)]
+fn pass_on_woken(s: &mut Shared, cpu: usize) {
+    wake_woken(s, cpu, now_ns);
+    if s.sched.runnable() > 0 {
+        let others = s.idle & !(1 << cpu);
+        wake_cpus(match s.sched.sets() {
+            Some(_) => s.sched.wanting(others.into(), None) as u32,
+            None => others & others.wrapping_neg(),
+        });
+    }
 }
 
 /// Puts back `live`, refused its tables on `cpu`: as it was, or to the host
@@ -805,6 +825,8 @@ fn ready_now() -> Ready {
 /// it. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
 pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
+    #[cfg(feature = "ktest")]
+    super::budgets::drag(live.cell.id);
     let _p = cost::scope(Part::Teardown);
     let ended = {
         let mut live = *live;

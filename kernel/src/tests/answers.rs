@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_request_of_a_cell_that_ends_is_its_domains, 20),
     ktest_case!(an_add_is_paid_by_the_cell_that_asked, 20),
     ktest_case!(a_ready_cell_runs_while_requests_are_answered, 30),
+    ktest_case!(a_cell_woken_by_an_ending_one_runs_at_once, 30),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -318,6 +319,40 @@ fn an_add_is_paid_by_the_cell_that_asked() {
     assert!(asked >= MUCH && approved < MUCH, "{asked} ns, {approved}");
     assert_eq!(host.output(agent), Some(&b"add 0\n"[..]), "it was made");
     assert!(host.kill(agent) && host.kill(parent));
+}
+
+/// Spec `scheduling`, "Cells on every CPU": a cell that another woke before
+/// it ended runs on an idle CPU before the other's memory is free.
+fn a_cell_woken_by_an_ending_one_runs_at_once() {
+    if crate::smp::count() < 2 {
+        return; // no other CPU to run it
+    }
+    let mut host = Host::new();
+    // More than one, as another CPU may be looking at that moment.
+    for _ in 0..3 {
+        let ends = spawn(&mut host, "asker", &[b"farewell"]);
+        let told = spawn(&mut host, "asker", &[b"told"]);
+        let talk = Rights::SEND | Rights::RECEIVE;
+        host.grant_channel(ends, told, talk, b"peer")
+            .expect("a channel");
+        host.run(|h| h.asleep(ends) && h.waits(told));
+        // Less than a second: an idle CPU looks about it then, to report
+        // free memory.
+        drag_work_for(ends, MUCH / 5);
+        assert!(host.wake(ends));
+        let mut said = None;
+        host.run(|h| {
+            if h.finished(ends).is_some() {
+                // Its peer gone, it may have ended too.
+                let ended = h.finished(told).map(|f| f.output.clone());
+                said = ended.or_else(|| h.output(told).map(<[u8]>::to_vec));
+            }
+            said.is_some()
+        });
+        assert_eq!(said.as_deref(), Some(&b"told\n"[..]), "it ran meanwhile");
+        host.run(|h| h.finished(told).is_some());
+    }
+    drag_work_for(0, 0);
 }
 
 /// Spec `scheduling`, "Cells on every CPU": a cell of another domain, ready

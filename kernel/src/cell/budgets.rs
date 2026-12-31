@@ -50,7 +50,8 @@ pub(super) fn follow(net: &mut Net, tree: &mut Tree) {
 #[cfg(feature = "ktest")]
 static DRAG: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Each work the kernel does at the cost of cell `id` takes `ns` longer.
+/// Each work the kernel does at the cost of cell `id`, and the freeing at its
+/// end, takes `ns` longer.
 #[cfg(feature = "ktest")]
 pub fn drag_work_for(id: u32, ns: u64) {
     DRAG[0].store(id.into(), Ordering::Relaxed);
@@ -58,7 +59,7 @@ pub fn drag_work_for(id: u32, ns: u64) {
 }
 
 #[cfg(feature = "ktest")]
-fn drag(id: u32) {
+pub(super) fn drag(id: u32) {
     if DRAG[0].load(Ordering::Relaxed) == u64::from(id) {
         let until = now_ns() + DRAG[1].load(Ordering::Relaxed);
         while now_ns() < until {
