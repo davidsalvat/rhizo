@@ -512,9 +512,12 @@ fn what_ends_an_answer_in_pieces_is_said() {
             "(no answer)".into(),
         ),
     ] {
-        let keeps = said.contains("limit") || said.contains("no answer");
+        let empty = said.contains("no answer");
+        let keeps = said.contains("limit") || empty;
         let fine = say(r#""fine""#);
         let scripts = match keeps {
+            // An empty one is asked for once more.
+            true if empty => vec![vec![answer.clone(), answer, fine]],
             true => vec![vec![answer, fine]],
             false => vec![vec![answer], vec![fine]],
         };
@@ -1138,6 +1141,83 @@ fn an_answer_that_goes_round_is_stopped_and_asked_for_again() {
             assert!(again.contains("without end") && !again.contains("1.844"));
         }
     }
+}
+
+/// Spec `workloads`, "Answers that are none": the server's own word that it
+/// stopped one that repeats, whole or in pieces, and an empty one, are asked
+/// for once more, both together once in a message.
+#[test]
+fn an_answer_that_is_none_is_asked_for_again() {
+    let why = r#"{"error": {"message": "prediction aborted, token repeat limit reached"}}"#;
+    let whole = || {
+        let head = format!("HTTP/1.1 500 No\r\nContent-Length: {}\r\n\r\n", why.len());
+        [head.as_bytes(), why.as_bytes()].concat()
+    };
+    let pieces = || {
+        let begins = String::from_utf8(stream(&pieces("content", "Some words", 4), "stop"));
+        let begins = begins.expect("text");
+        let end = begins.find("\"delta\": {}").expect("its end");
+        let end = begins[..end].rfind("data:").expect("an event");
+        let begins = &begins[..begins[..end].trim_end().rfind("\r\n").expect("a chunk") + 2];
+        [begins, &event(why)].concat().into_bytes()
+    };
+    let empty = || stream(&[], "stop");
+    let fine = || say(r#""fine""#);
+    let asked = |scripts: Vec<Script>, told: &str| {
+        let (out, seen) = talk("one\n", scripts);
+        let again = String::from_utf8_lossy(seen.iter().flatten().last().expect("asked"));
+        assert!(again.contains(told), "{again}");
+        out
+    };
+    let stopped = "[agent] the answer repeated itself and was stopped\nfine";
+    let out = asked(vec![vec![whole(), fine()]], "without end");
+    assert!(out.ends_with(stopped), "{out}");
+    // Its connection is not used again.
+    let out = asked(vec![vec![pieces()], vec![fine()]], "without end");
+    assert!(out.ends_with(&format!("Some words\n{stopped}")), "{out}");
+    let out = asked(vec![vec![empty(), fine()]], "was empty");
+    assert!(out.ends_with("fine") && !out.contains("no answer"), "{out}");
+    let (out, _) = talk("one\ntwo\n", vec![vec![empty(), whole(), fine()]]);
+    assert!(
+        out.contains("model failed") && out.ends_with("fine"),
+        "{out}"
+    );
+}
+
+/// Spec `workloads`, "The agent's notes stay in the turn": after a tool's
+/// result a note is a part of it, and a turn taken back takes the note along.
+#[test]
+fn a_note_goes_with_the_last_result() {
+    let script = vec![look(0, 1), stream(&[], "stop"), say(r#""done""#)];
+    let (out, seen) = talk_raw(
+        "a\nb\n",
+        TOOLS,
+        vec![[script, vec![say(r#""more""#)]].concat()],
+    );
+    assert!(out.contains("done"), "{out}");
+    let roles = |r: &[u8]| {
+        let request = parse(r).expect("JSON");
+        let Some(Json::List(all)) = request.get("messages") else {
+            panic!("no messages")
+        };
+        let role = |m: &Json| m.get("role").and_then(Json::text).map(<[u8]>::to_vec);
+        let of: Vec<_> = all.iter().filter_map(role).collect();
+        let last = all
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(Json::text);
+        (
+            of.iter().filter(|r| *r == b"user").count(),
+            last.map(<[u8]>::to_vec),
+        )
+    };
+    let (users, last) = roles(&seen[0][2]);
+    let last = String::from_utf8(last.expect("text")).expect("text");
+    assert_eq!(users, 1);
+    assert!(
+        last.contains("\n\n[not from the user: your last message was empty"),
+        "{last}"
+    );
 }
 
 /// The second time it is the answer, without what repeats.

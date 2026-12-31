@@ -104,6 +104,16 @@ The owner's model (gpt-oss 20b, a changed one) wrote `000\,` without end in plac
 
 **Reasoning in the answer.** The same model wrote its reasoning as its answer after a call. Nothing in what comes from its server tells where the answer begins, so the agent does not guess. The instructions ask to keep it apart, and to say what was rounded, left out or taken for granted. Whether that helps is for 4.1.
 
-## D8. Order
+## D8. Answers that are none, and notes inside the turn
+
+What other agents do was read in their code on 31 December (OpenCode, Codex, Gemini CLI, Qwen Code, Cline, Roo Code, Goose, Aider). Taken from it:
+
+- **One more try, for one more reason each.** Ollama itself ends an answer in which one token comes more than 100 times in a row, with the error "token repeat limit reached". The agent took it for a server that failed and gave up the turn, before D7 could act. It now counts as going round. An empty answer, which was shown as "(no answer)", is asked for once more too. They share one try a message with D7, so a model that never answers costs one request more, not several.
+- **The agent's notes go at the end of the last tool's result**, not in a message of their own in the user's place: the call to try again, the round, the lack of room, the review and its question. For gpt-oss, Ollama's template gives back only the thinking after the last message of the user, so each note took from the model what it had thought in the turn. One author measured the same with vLLM: with a note as the user's, 27 of 30 contexts that failed told the calls instead of making them; at the end of the result, 12 of 30. After no result, as at the start of a turn, the note stays a message. A result can imitate a note, so a note grants nothing: it only asks the model to go on.
+- **What the server has read already** stays as it was up to the last result, which it reads again with the note.
+
+Not taken: a test of how alike sentences are, or another model as judge of loops. Qwen Code took all of that out, as it ended turns that were going well. No penalty for repeating, which harms digits and code. Whether the notes and the sampling values its maker gives for gpt-oss help here is for 4.1, one at a time.
+
+## D9. Order
 
 1. D1 and D2 can begin now. 2. D3. 3. D4 and D5 after Stop with Bun's tools. 4. The comparison, before which no figure of these is given.
