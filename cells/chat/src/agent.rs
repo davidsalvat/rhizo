@@ -18,10 +18,15 @@ use std::time::Instant;
 pub const STEPS: u32 = 30;
 /// Most of them that only ask again, as a call could not be read.
 const AGAINS: u32 = 6;
+/// Most bytes of thinking and text in one answer, some 30,000 tokens.
+const ANSWER: usize = 128 << 10;
 /// Most bytes read in search of calls in one text.
 const SEARCHED: usize = 16 << 20;
 /// Most bytes of a failure that are shown.
 const SHOWN: usize = 300;
+
+/// An answer's end is looked at after each so many bytes.
+const LOOK: usize = 1 << 10;
 
 /// What `\x1eready`, `\x1eturn`, [`THINK`] and [`LOST`] start with, by which
 /// `rhizo` knows them.
@@ -40,7 +45,7 @@ const BASE: &[u8] = include_bytes!("../words/base.txt");
 const BUN: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help. ";
 const PYTHON: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help. ";
 /// How to go about it, after either.
-const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly.";
+const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly. Keep your reasoning in your thinking: what you write is the answer, in the user's language. Say in it what you rounded, left out or took for granted.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
@@ -112,7 +117,15 @@ const NO_ROOM: &[u8] =
 /// wrote as no JSON, and what the model is told of it: asked again it mostly
 /// writes them well.
 const UNREADABLE: &[u8] = b"error parsing tool call";
-const AGAIN: &[u8] = b"Your last tool call could not be read: its arguments were not a JSON object. Nothing ran. Call the tool again with its arguments as JSON, or answer.";
+const AGAIN: &[u8] = b"[not from the user: your last tool call could not be read, as its arguments were not a JSON object. Nothing ran. Call the tool again with its arguments as JSON, or answer.]";
+
+/// What Ollama says of an answer that it stopped, as one word came again and
+/// again.
+const REPEATS: &[u8] = b"token repeat limit";
+/// What the model is told of an answer that went round, and of an empty one.
+const ROUND: &[u8] = b"[not from the user: your last answer was stopped, as it repeated the same text without end. Answer again, briefly, and give what is very long, such as a number of many digits, in a short form.]";
+const EMPTY: &[u8] =
+    b"[not from the user: your last message was empty. Go on with the task, or write your answer.]";
 
 /// What each line of a review starts with.
 const REVIEW: &[u8] = b"\x1ereview ";
@@ -194,14 +207,25 @@ pub fn give(
     agent.serve(input, out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    User,
+    /// Its message ends with [`RESULT`].
+    Tool,
+    /// The model, or the agent in the user's place.
+    Other,
+}
+
+/// How the message with a tool's result ends.
+const RESULT: &[u8] = b"\"}";
+
 /// The request with every message so far, written once: what follows the
 /// messages is added to send it and taken off again.
 #[derive(Debug)]
 struct Talk {
     request: Vec<u8>,
-    /// Where each message starts, its comma included, and whether it is
-    /// the user's.
-    starts: Vec<(usize, bool)>,
+    /// Where each message starts, its comma included, and whose it is.
+    starts: Vec<(usize, Who)>,
     /// Where the thinking of this turn is, which goes back to the model with
     /// the calls it led to until the turn ends.
     thoughts: Vec<Range<usize>>,
@@ -222,10 +246,14 @@ impl Talk {
     }
 
     /// Adds the message `write` writes.
-    fn add(&mut self, user: bool, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), Failure> {
-        self.starts.push((self.request.len(), user));
+    fn add(&mut self, who: Who, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), Failure> {
+        self.starts.push((self.request.len(), who));
         self.request.extend(b", ");
         write(&mut self.request);
+        self.fits()
+    }
+
+    fn fits(&self) -> Result<(), Failure> {
         match json::full(&self.request) {
             false => Ok(()),
             true => Err(Failure::bad(format!(
@@ -236,18 +264,34 @@ impl Talk {
     }
 
     /// Adds `text` in the user's place.
-    fn add_said(&mut self, user: bool, text: &[u8]) -> Result<(), Failure> {
-        self.add(user, |m| {
+    fn add_said(&mut self, who: Who, text: &[u8]) -> Result<(), Failure> {
+        self.add(who, |m| {
             m.extend(b"{\"role\": \"user\", \"content\": ");
             json::write_text(m, text);
             m.push(b'}');
         })
     }
 
+    /// Tells the model something of the agent's. After a tool's result it goes
+    /// at the end of that: a message in the user's place would begin another
+    /// turn, for which some models are given none of their thinking in this
+    /// one (design D8 of `guide-chat-agents`).
+    fn add_note(&mut self, text: &[u8]) -> Result<(), Failure> {
+        if !matches!(self.starts.last(), Some((_, Who::Tool))) {
+            return self.add_said(Who::Other, text);
+        }
+        self.request.truncate(self.request.len() - RESULT.len());
+        let mut more = Vec::new();
+        json::write_text(&mut more, &[b"\n\n", text].concat());
+        self.request.extend(&more[1..]);
+        self.request.push(b'}');
+        self.fits()
+    }
+
     /// Adds what the model answered, with its thinking if calls follow.
     fn add_answer(&mut self, message: &Message) -> Result<(), Failure> {
         let mut thought = 0..0;
-        let added = self.add(false, |m| {
+        let added = self.add(Who::Other, |m| {
             m.extend(b"{\"role\": \"assistant\", \"content\": ");
             match message.text.is_empty() && !message.calls.is_empty() {
                 true => m.extend(b"null"),
@@ -286,6 +330,11 @@ impl Talk {
         self.request.truncate(end[0]);
         self.starts.truncate(end[1]);
         self.thoughts.truncate(end[2]);
+        // A note may have been written over its end.
+        if let Some((_, Who::Tool)) = self.starts.last() {
+            self.request.truncate(end[0] - RESULT.len());
+            self.request.extend(RESULT);
+        }
     }
 
     /// Takes the thinking of the turn out of the request.
@@ -305,9 +354,9 @@ impl Talk {
 
     /// Drops the last message of the user and all after it.
     fn forget_turn(&mut self) {
-        while let Some((start, user)) = self.starts.pop() {
+        while let Some((start, who)) = self.starts.pop() {
             self.request.truncate(start);
-            if user {
+            if who == Who::User {
                 return;
             }
         }
@@ -374,18 +423,21 @@ impl Agent {
         input: &mut impl BufRead,
         out: &mut impl Write,
     ) -> io::Result<Result<(), Failure>> {
-        if let Err(why) = self.talk.add_said(true, text) {
+        if let Err(why) = self.talk.add_said(Who::User, text) {
             return Ok(Err(why));
         }
         let (mut repeats, mut pace) = (Repeats::default(), Pace::new(self.steps));
         let (mut left, mut agains) = (self.steps, AGAINS);
+        // One more try for an answer that was none.
+        let mut tries = 1;
         while left > 0 {
             left -= 1;
-            let message = match self.ask(left > 0, out)? {
+            let again = left > 0 && tries > 0;
+            let message = match self.ask(left > 0, again, out)? {
                 Ok(message) => message,
                 Err(Failure::Bad(why)) if left > 0 && has(&why, UNREADABLE) => {
                     // It is not the user who says it: a turn starts before.
-                    match self.talk.add_said(false, AGAIN) {
+                    match self.talk.add_note(AGAIN) {
                         Ok(()) if agains > 0 => agains -= 1,
                         Ok(()) => left = 1,
                         Err(why) => return Ok(Err(why)),
@@ -394,6 +446,14 @@ impl Agent {
                 }
                 Err(why) => return Ok(Err(why)),
             };
+            if again && (message.round || message.is_empty()) {
+                tries -= 1;
+                let why = if message.round { ROUND } else { EMPTY };
+                if let Err(why) = self.talk.add_note(why) {
+                    return Ok(Err(why));
+                }
+                continue;
+            }
             let before = self.talk.end();
             let mut added = self.talk.add_answer(&message);
             if message.calls.is_empty() {
@@ -409,7 +469,7 @@ impl Agent {
                 // There is no room for this round: an answer comes of what
                 // was there before.
                 self.talk.go_back(before);
-                if let Err(why) = self.talk.add_said(false, NO_ROOM) {
+                if let Err(why) = self.talk.add_note(NO_ROOM) {
                     return Ok(Err(why));
                 }
                 left = 1;
@@ -444,12 +504,12 @@ impl Agent {
     /// nothing or calls a tool is left out.
     fn review(&mut self, out: &mut impl Write) -> io::Result<Result<(), Failure>> {
         let before = self.talk.end();
-        let message = match self.talk.add_said(false, review::QUESTION) {
+        let message = match self.talk.add_note(review::QUESTION) {
             Ok(()) => self.hear(true, &mut Shown::new(&mut io::sink(), false))?,
             Err(why) => Err(why),
         };
         self.talk.go_back(before);
-        let Ok(message) = message else {
+        let Some(message) = message.ok().filter(|m| !m.round) else {
             return Ok(Ok(()));
         };
         let text = strip(&message.text);
@@ -462,26 +522,32 @@ impl Agent {
             out.write_all(REVIEW)?;
             show(out, &[line])?;
         }
-        Ok(self.talk.add_said(false, &review::said(text)))
+        Ok(self.talk.add_note(&review::said(text)))
     }
 
     /// The model's next message, shown as it comes. A call written into its
     /// text is made a real one, which its result answers; the text is then no
-    /// answer. It is told of the tools if it `may_call` them.
+    /// answer. It is told of the tools if it `may_call` them. One that is none
+    /// is not an answer yet if it is asked for `again`.
     fn ask(
         &mut self,
         may_call: bool,
+        again: bool,
         out: &mut impl Write,
     ) -> io::Result<Result<Message, Failure>> {
         let mut shown = Shown::new(out, !self.offered.is_empty());
         let mut message = match self.hear(may_call, &mut shown)? {
             Ok(message) => message,
+            Err(Failure::Bad(why)) if again && has(&why, REPEATS) => Message {
+                round: true,
+                ..Message::default()
+            },
             Err(why) => {
                 shown.end()?;
                 return Ok(Err(why));
             }
         };
-        if message.calls.is_empty() {
+        if message.calls.is_empty() && !message.round {
             match text_call(&message.text, &self.offered) {
                 Some(call) => {
                     message.calls.push(call);
@@ -489,6 +555,7 @@ impl Agent {
                     // It was the call, and is shown as one.
                     shown.held.clear();
                 }
+                None if message.is_empty() && again => {}
                 None if strip(&message.text).is_empty() => shown.text(b"(no answer)")?,
                 None => {}
             }
@@ -496,6 +563,15 @@ impl Agent {
         shown.end()?;
         if message.short {
             show(out, &[b"[agent] the answer reached the model's limit"])?;
+        }
+        if message.long {
+            show(out, &[b"[agent] the answer was too long and was stopped"])?;
+        }
+        if message.round {
+            show(
+                out,
+                &[b"[agent] the answer repeated itself and was stopped"],
+            )?;
         }
         Ok(Ok(message))
     }
@@ -545,6 +621,11 @@ impl Agent {
                     if let Err(why) = took {
                         self.model.disconnect();
                         return Ok(Err(why));
+                    }
+                    if message.round || message.long {
+                        // Its server stops too.
+                        self.model.disconnect();
+                        return Ok(Ok(message));
                     }
                     came.drain(..=read + end);
                     read = 0;
@@ -667,7 +748,7 @@ impl Agent {
 
     /// Adds the `result` of `call` to the conversation.
     fn answer_call(&mut self, call: &Json, result: &[u8]) -> Result<(), Failure> {
-        self.talk.add(false, |m| {
+        self.talk.add(Who::Tool, |m| {
             m.extend(b"{\"role\": \"tool\", \"tool_call_id\": ");
             match call.get("id") {
                 Some(id) => id.write(m),
@@ -676,6 +757,7 @@ impl Agent {
             m.extend(b", \"content\": ");
             json::write_text(m, result);
             m.push(b'}');
+            debug_assert!(m.ends_with(RESULT));
         })
     }
 }
@@ -690,11 +772,21 @@ struct Message {
     size: usize,
     /// It stopped at a limit of its server.
     short: bool,
+    /// It was stopped at [`ANSWER`].
+    long: bool,
+    /// It was stopped as its end repeats, which its text is without.
+    round: bool,
     /// The server said that it was all.
     done: bool,
 }
 
 impl Message {
+    /// Neither text nor a call, and no limit is why.
+    fn is_empty(&self) -> bool {
+        let none = self.calls.is_empty() && strip(&self.text).is_empty();
+        none && !self.short && !self.long && !self.round
+    }
+
     /// Takes `data` of an answer, in whose choice `name` has the message or
     /// what comes of it, and gives it to `shown`.
     fn take(
@@ -709,8 +801,18 @@ impl Message {
         };
         shown.thought(&thought)?;
         shown.text(&text)?;
-        self.thought.extend(thought);
-        self.text.extend(text);
+        for (all, piece) in [(&mut self.thought, thought), (&mut self.text, text)] {
+            let before = all.len() / LOOK;
+            all.extend(piece);
+            if all.len() / LOOK != before && self.calls.is_empty() && repeats::goes_round(all) {
+                self.round = true;
+                let whole = |b: &u8| b & 0xc0 != 0x80;
+                let to = all[..=all.len() - repeats::ROUND].iter().rposition(whole);
+                all.truncate(to.unwrap_or(0));
+            }
+        }
+        // One that came whole has no rest to stop.
+        self.long = name == "delta" && !self.round && self.thought.len() + self.text.len() > ANSWER;
         Ok(Ok(()))
     }
 

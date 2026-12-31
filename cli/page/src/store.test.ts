@@ -34,6 +34,11 @@ class ByHand extends Server {
   override task() {
     return new Promise<Said[]>((resolve) => void this.asked.push(resolve));
   }
+  said: PromiseWithResolvers<number>[] = [];
+  override say() {
+    this.said.push(Promise.withResolvers());
+    return this.said.at(-1)!.promise;
+  }
   override async *events() {
     for (;;) yield await this.next.promise;
   }
@@ -72,5 +77,37 @@ test("a conversation asked for while words come has each once", async () => {
   await expect.poll(texts).toEqual(["One two three four"]);
   await server.tell(more(18, " five"));
   expect(texts()).toEqual(["One two three four five"]);
+  store.end();
+});
+
+test("a message told of before the server answers is there once", async () => {
+  const server = new ByHand();
+  const store = new Store(server, { getItem: () => null, setItem: () => {} });
+  void store.run("");
+  const tasks = [
+    { id: 1, name: "", state: "idle", busy_ms: null, answer: 0, cut: false, bare: false },
+  ];
+  await server.tell({ tasks, fresh: false } as Event);
+  server.asked[0]!([]);
+  await Bun.sleep(1);
+  const shown = () => {
+    const { talk, mine } = store.open(1);
+    const own = mine.filter((m) => !m.told).map((m) => m.failed ?? m.text);
+    return [...talk.lines().map((l) => l.text), ...own];
+  };
+  const first = store.say(1, "hello");
+  expect(shown()).toEqual(["hello"]);
+  await server.tell({ said: { task: 1, n: 5, kind: "waiting", text: "hello" } });
+  expect(shown()).toEqual(["hello"]);
+  server.said[0]!.resolve(5);
+  await first;
+  expect(shown()).toEqual(["hello"]);
+
+  // One that somebody else wrote is not it: it is still said that it failed.
+  const second = store.say(1, "again");
+  await server.tell({ said: { task: 1, n: 6, kind: "waiting", text: "again" } });
+  server.said[1]!.reject(new Error());
+  await second;
+  expect(shown()).toEqual(["hello", "again", "it may not have arrived"]);
   store.end();
 });
