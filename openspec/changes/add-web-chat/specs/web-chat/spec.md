@@ -5,12 +5,17 @@
 one talks to the same agents. It SHALL show each message, each line the agent
 prints as it comes, each tool call with its arguments and result apart from
 the answer, and the times of each turn. A message sent during a turn SHALL
-wait for its end and be shown as waiting. The end of `rhizo web` SHALL leave
+wait for its end and be shown as waiting. It SHALL say when the agent it
+started has no tools. The end of `rhizo web` SHALL leave
 the cells as they are.
 
 #### Scenario: A message with a tool call
 - **WHEN** a message is sent from the page and the fake model answers with a tool call and then text
 - **THEN** the page shows the call, its result, the text and the turn's times
+
+#### Scenario: An agent without tools
+- **WHEN** a task is started with `--tools none`, or on a kernel without Python
+- **THEN** the task says that its agent has no tools
 
 #### Scenario: The same conversation logic
 - **WHEN** the recorded conversation is held with `rhizo chat` after this change
