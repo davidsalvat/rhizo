@@ -88,6 +88,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_a_copy_still_holds_are_not_set_aside),
     ktest_case!(files_copies_write_are_theirs),
     ktest_case!(files_of_a_suspended_copy_are_its_own),
+    ktest_case!(what_a_report_holds_is_not_taken),
     ktest_case!(the_cells_own_part_counts_once),
     ktest_case!(a_resume_without_room_for_its_files_is_refused),
     ktest_case!(a_template_without_room_for_its_files_is_refused),
@@ -3274,12 +3275,28 @@ fn files_of_a_suspended_copy_are_its_own() {
 /// The most frames fewer that `op` left free beside those promised to cells,
 /// at any time, than there were before it.
 fn least_left_by<R>(op: impl FnOnce() -> R) -> (u64, R) {
-    let left = memory::with_frames(|f| f.free_frames() as i64 - memory::RESERVE.promised() as i64);
+    let left = memory::with_frames(|f| memory::left(f));
     memory::LEAST_LEFT.store(i64::MAX, Ordering::Relaxed);
     let done = op();
     let least = memory::LEAST_LEFT.load(Ordering::Relaxed);
     let fewer = left.expect("frames").saturating_sub(least).max(0);
     (fewer as u64, done)
+}
+
+/// Free blocks the balloon device reads a report of come back: nobody took
+/// them.
+fn what_a_report_holds_is_not_taken() {
+    crate::balloon::paused(|| {
+        memory::with_frames(|f| {
+            let block = f.alloc_large().expect("a block");
+            f.free_contiguous(block, rhizo_mm::frames::BLOCK_FRAMES);
+        });
+        let mut out = 0;
+        let hold = || crate::balloon::hold_as_reported(1, || (), |n| out = n);
+        let (n, ()) = least_left_by(hold);
+        assert!(out > 0, "a block to report");
+        assert!(n <= 1, "{n} frames taken, {out} read"); // the list of them
+    });
 }
 
 /// Spec `cells`, "A cell's own part counts once": a cell with a limit writes a

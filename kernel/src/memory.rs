@@ -306,17 +306,21 @@ pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> Opti
         let frames = slot.as_mut()?;
         let done = f(frames);
         #[cfg(feature = "ktest")]
-        LEAST_LEFT.fetch_min(
-            frames.free_frames() as i64 - RESERVE.promised() as i64,
-            Ordering::Relaxed,
-        );
+        LEAST_LEFT.fetch_min(left(frames), Ordering::Relaxed);
         Some(done)
     })
 }
 
-/// The fewest frames that were free beside those promised to cells
-/// ([`Reserve::promised`]) as the frame allocator was used, for a test that
-/// sets it.
+/// The frames that are free beside those promised to cells
+/// ([`Reserve::promised`]), those in a report ([`OUT`]) among them: these
+/// come back.
+#[cfg(feature = "ktest")]
+pub fn left(f: &FrameAllocator<'_>) -> i64 {
+    (f.free_frames() as u64 + OUT.load(Ordering::Relaxed)) as i64 - RESERVE.promised() as i64
+}
+
+/// The fewest [`left`] as the frame allocator was used, for a test that sets
+/// it.
 #[cfg(feature = "ktest")]
 pub static LEAST_LEFT: AtomicI64 = AtomicI64::new(i64::MAX);
 
