@@ -137,6 +137,10 @@ an answer that is not whole SHALL be shown apart from the answer.
 - **WHEN** an answer reaches the model's limit
 - **THEN** a notice after what came of it says so
 
+#### Scenario: The model's server fails
+- **WHEN** the model's server answers a message with an error
+- **THEN** a notice says in words what the server said, has the raw answer folded, and offers to send the message again
+
 ### Requirement: A page for any screen
 All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
 a contrast of at least 4.5, in light and in dark.

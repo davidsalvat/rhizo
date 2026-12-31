@@ -29,6 +29,26 @@ function show(parts: Inline[]): ReactNode[] {
   });
 }
 
+const CODE =
+  "overflow-x-auto rounded-md bg-panel px-3 py-2 font-mono text-[13px]/[1.5] font-normal text-text";
+
+/** What a model thought: as it was written, but for its code. */
+export const Thoughts = memo(function Thoughts({ text }: { text: string }) {
+  return (
+    <div className="space-y-1 wrap-anywhere whitespace-pre-wrap">
+      {blocks(text).map((block, i) =>
+        block.kind === "code" ? (
+          <pre key={i} className={CODE}>
+            {block.text}
+          </pre>
+        ) : (
+          <p key={i}>{block.source}</p>
+        ),
+      )}
+    </div>
+  );
+});
+
 function Part({ block, deep }: { block: Block; deep: number }) {
   switch (block.kind) {
     case "text":
@@ -40,11 +60,7 @@ function Part({ block, deep }: { block: Block; deep: number }) {
         </h3>
       );
     case "code":
-      return (
-        <pre className="overflow-x-auto rounded-md bg-panel px-3 py-2 font-mono text-[13px]/[1.5]">
-          {block.text}
-        </pre>
-      );
+      return <pre className={CODE}>{block.text}</pre>;
     case "rule":
       return <hr className="border-line" />;
     case "quote":
