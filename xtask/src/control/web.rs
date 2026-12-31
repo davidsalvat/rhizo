@@ -168,9 +168,11 @@ impl Page {
 
     /// Deletes `task`: its cell and the copy of it have ended after that, so
     /// the next test has their room.
-    fn deletes(&self, task: &Value) -> Result {
-        self.does(&json!({ "do": "delete", "task": task }))
-            .map(drop)
+    fn deletes(&mut self, task: &Value) -> Result {
+        self.does(&json!({ "do": "delete", "task": task }))?;
+        // The end of its cell may be told before, and is of no other task.
+        while self.event()?["gone"] != *task {}
+        Ok(())
     }
 
     /// What is said in the agent's task until `turns` answers ended, as the
