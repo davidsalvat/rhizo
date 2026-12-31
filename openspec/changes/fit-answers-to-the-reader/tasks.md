@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. The agent
+
+- [x] 1.1 Outcome first in the instructions, and the sentence of each level with its message (D1, D2). Verify: the agent's tests: what the model reads at each level, that the talk before it is the same bytes, and that an unknown level is refused.
+- [x] 1.2 The line of a correction (D4). Verify: the agent's tests: a first line that comes in pieces, one in the middle of an answer that stays text, one that is too long, and one with control characters.
+
+## 2. The page
+
+- [ ] 2.1 The level in `say` and `new`, checked by the server, for guests too, and remembered (D2). Verify: host tests with each value and a wrong one; a browser test that two people have their own.
+- [ ] 2.2 The fold and its two actions (D1, D3, D5). Verify: browser tests that nothing folds while it is written, that agent's lines, cards and corrections are outside, that search finds folded text, and that an answer without the form is whole; with the keyboard and a screen reader's names; pictures in light, dark and on a phone.
+- [ ] 2.3 The correction over the answer, on the answer before it, and in the list (D4). Verify: browser tests, one with hostile text; pictures in light, dark, and without colour.
+- [ ] 2.4 The first paragraph in the list (D6). Verify: a browser test with a task that ends while another is open.
+
+## 3. The terminal
+
+- [ ] 3.1 `/level quick|normal|detailed` in `rhizo chat`, for what is typed after it, and the correction as a line of its own. Verify: the `control` step.
+
+## 4. Whether it helps
+
+- [ ] 4.1 The comparison of D7. The table goes in this design, and what does not help goes out. On the owner's machine.

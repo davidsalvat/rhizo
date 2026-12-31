@@ -12,7 +12,7 @@ use crate::unfinished::Unfinished;
 use crate::{agent, describe, volume};
 use rhizo_control::cell::{Allow, Modules, allow};
 use rhizo_control::{
-    Body, Budgets, Egress, Error, Limits, Message, OnDeadline, Request, Run, State,
+    Body, Budgets, Egress, Error, Limits, MAX_INPUT, Message, OnDeadline, Request, Run, State,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -188,14 +188,51 @@ pub enum Kind {
     Thought,
     /// What it said of its own work so far, when asked to doubt it.
     Review,
+    /// What was wrong in an earlier answer and what is right, a whole line.
+    Correction,
     /// It is for `rhizo`, whole.
     Mark,
+}
+
+/// How much the answer to a message is to say (change
+/// `fit-answers-to-the-reader`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Level {
+    Quick,
+    #[default]
+    Normal,
+    Detailed,
+}
+
+impl Level {
+    pub fn called(name: &str) -> Option<Self> {
+        match name {
+            "quick" => Some(Self::Quick),
+            "normal" => Some(Self::Normal),
+            "detailed" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+
+    /// The line that gives the static agent `text` at this level. Only this
+    /// says what level a message is.
+    pub fn line(self, text: &str) -> String {
+        let text = text.trim_start_matches('\x1e');
+        match self {
+            Self::Quick => format!("\x1equick {text}\n"),
+            Self::Normal => format!("{text}\n"),
+            Self::Detailed => format!("\x1edetailed {text}\n"),
+        }
+    }
 }
 
 /// How a line of thinking starts.
 const THINK: &str = "\x1ethink ";
 /// How a line of a review does.
 const REVIEW: &str = "\x1ereview ";
+/// How a correction does, and how it reads.
+const CORRECTION: &str = "\x1ecorrection ";
+const CORRECTS: &str = "Correction: ";
 /// How a line with a proposal does.
 const PROPOSE: &str = "\x1epropose ";
 
@@ -206,6 +243,7 @@ impl Kind {
         match text.chars().next() {
             _ if text.starts_with(THINK) => Some(Kind::Thought),
             _ if text.starts_with(REVIEW) => Some(Kind::Review),
+            _ if text.starts_with(CORRECTION) => Some(Kind::Correction),
             _ if text.len() > MAX_LINE => Some(Kind::Said),
             Some('\x1e') => whole.then_some(Kind::Mark),
             None | Some(' ') => whole.then_some(Kind::Said),
@@ -256,6 +294,7 @@ impl Partial {
                 match kind {
                     Kind::Thought => _ = self.text.drain(..THINK.len()),
                     Kind::Review => _ = self.text.drain(..REVIEW.len()),
+                    Kind::Correction => self.text.replace_range(..CORRECTION.len(), CORRECTS),
                     _ => {}
                 }
                 kind
@@ -741,12 +780,13 @@ impl<'a> Session<'a> {
     }
 
     /// Gives branch `cell` a message; [`Event::Turn`] ends its answer.
-    pub fn send(&mut self, cell: u32, text: &str) -> Result<(), String> {
+    pub fn send(&mut self, cell: u32, level: Level, text: &str) -> Result<(), String> {
+        let data = level.line(text).into_bytes();
+        if data.len() > MAX_INPUT {
+            return Err("the message is too long for its level".into());
+        }
         let asked = Instant::now();
-        self.client.call(&Request::Input {
-            cell,
-            data: format!("{text}\n").into_bytes(),
-        })?;
+        self.client.call(&Request::Input { cell, data })?;
         self.heard.ask(cell, asked);
         Ok(())
     }
@@ -901,6 +941,27 @@ mod tests {
         };
         let expected = [lost, line(1, " a \u{1e}tools lost 4")];
         assert_eq!(Vec::from(heard.events), expected);
+    }
+
+    /// Spec `fitted-answers`: a correction is told apart, in words, and one
+    /// line; a message says its level, whatever its text begins with.
+    #[test]
+    fn a_correction_and_a_level_are_lines_of_their_own() {
+        let mut heard = Heard::default();
+        for piece in ["\x1ecorr", "ection 4 ->", " 5\nIt is 5.\n"] {
+            heard.hear(output(1, piece), Instant::now()).unwrap();
+        }
+        let expected = [
+            (Kind::Correction, "Correction: 4 -> 5".into(), true),
+            (Kind::Said, "It is 5.".into(), true),
+        ];
+        assert_eq!(together(heard.events), expected);
+
+        let line = |level: &str| Level::called(level).unwrap().line("\x1equick a");
+        assert_eq!(line("quick"), "\x1equick quick a\n");
+        assert_eq!(line("normal"), "quick a\n");
+        assert_eq!(line("detailed"), "\x1edetailed quick a\n");
+        assert_eq!(Level::called("loud"), None);
     }
 
     /// A line without an end is not kept, and nothing in it ends a turn.

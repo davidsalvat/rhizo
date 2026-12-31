@@ -67,6 +67,28 @@ and thinking. The user SHALL read that it was stopped.
 - **WHEN** an answer is a table of 2,000 rows that differ only in their number
 - **THEN** it is shown whole
 
+### Requirement: Answers that are none
+The static chat agent SHALL ask the model once more, saying why, for an
+answer that is empty or that the model's server ended because it repeated. A
+message SHALL have one such try, an answer stopped for going round included.
+
+#### Scenario: The server stops it first
+- **WHEN** the model's server ends an answer with "token repeat limit reached"
+- **THEN** the model is asked once more, and the user gets that answer
+
+#### Scenario: Empty twice
+- **WHEN** a model answers nothing twice in a message
+- **THEN** the user reads that there is no answer
+
+### Requirement: The agent's notes stay in the turn
+What the static chat agent tells the model after a tool's result SHALL go at
+the end of that result, marked as not from the user, and not in a message in
+the user's place.
+
+#### Scenario: A review in the middle of a task
+- **WHEN** the way of a long task is reviewed after a tool's result
+- **THEN** the next request has as many messages of the user as before, and the review at the end of the last result
+
 ### Requirement: Reasoning is not the answer
 The instructions of the static chat agent with a tools' cell SHALL ask the
 model to keep its reasoning in its thinking, and to say in its answer what it
