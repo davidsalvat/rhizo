@@ -245,7 +245,11 @@ export class Pretend {
     const name = this.said.find((s) => s.n === n)!.text;
     const explains = { task: id, n, pinned: false, given: false };
     this.stands(copy, { name, explains, family: id, state: "working", busy_ms: 0 });
-    const waits = this.says(copy, "waiting", `Of what you answered, explain this, in the language you answered in: ${name}`);
+    const waits = this.says(
+      copy,
+      "waiting",
+      `Of what you answered, explain this, in the language you answered in: ${name}`,
+    );
     const ends = () => this.stands(copy, { state: "ended" });
     this.turns.set(copy, this.answer(copy, name, waits).then(ends));
     return Response.json({ task: copy });
