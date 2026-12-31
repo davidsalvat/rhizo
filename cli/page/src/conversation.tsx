@@ -577,8 +577,10 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       return (
         <p key={line.n} className="mb-6 text-sm text-muted compact:mb-3">
           Stopped. The conversation and its files are as they were before that message.
-          {!task.bare && " What snippets kept, variables and files of their own, is gone."} What it
-          did outside its cell stays done.
+          {!task.bare &&
+            !task.keeps &&
+            " What snippets kept, variables and files of their own, is gone."}{" "}
+          What it did outside its cell stays done.
         </p>
       );
     if (line.kind === "model")

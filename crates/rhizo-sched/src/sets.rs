@@ -5,6 +5,7 @@
 //! runs only on its class's CPUs, so it is queued only on their queues, and
 //! a CPU takes, steals and balances only within its class.
 
+use crate::fair::Room;
 use alloc::vec::Vec;
 
 /// Every CPU of a machine with `cpus` CPUs (at most 64).
@@ -73,6 +74,68 @@ impl Sets {
         })
     }
 
+    /// Room for `more` entries of domains with a set.
+    pub fn room(&mut self, room: &mut Room, more: usize) {
+        let n = self.keys.len() + more;
+        room.vec(&mut self.keys, n);
+    }
+
+    /// The entries `keys`, each named once, are of the domain with `set`
+    /// from now on, or of one without (`None`): those come to a set take of
+    /// the memory [`room`](Self::room) took. Those queued may be where they
+    /// may not run now ([`Scheduler::refit`]).
+    ///
+    /// [`Scheduler::refit`]: crate::Scheduler::refit
+    pub fn give(&mut self, keys: impl Iterator<Item = u32>, set: Option<u64>) {
+        let (known, mut left) = (self.keys.len(), None);
+        let mut more = false;
+        for key in keys {
+            match (self.keys[..known].binary_search_by_key(&key, |e| e.0), set) {
+                (Ok(i), Some(set)) => self.keys[i].1 = set,
+                (Ok(i), None) => {
+                    // The empty set: gone below.
+                    self.keys[i].1 = 0;
+                    more |= left.replace(i).is_some();
+                }
+                (Err(_), Some(set)) => self.keys.push((key, set)),
+                (Err(_), None) => {}
+            }
+        }
+        match (left, self.keys.len() - known) {
+            // One alone, as most often, looks at no other.
+            (Some(i), _) if !more => drop(self.keys.remove(i)),
+            (Some(_), _) => self.keys.retain(|e| e.1 != 0),
+            (None, 0) => {}
+            (None, 1) => {
+                let to = self.keys[..known].partition_point(|e| e.0 < self.keys[known].0);
+                self.keys[to..].rotate_right(1);
+            }
+            (None, _) => self.keys.sort_unstable(),
+        }
+    }
+
+    /// The domain with `set` is gone: its CPUs are shared again, and so are
+    /// entries still there. Whether another set is left.
+    pub fn free(&mut self, set: u64) -> bool {
+        self.keys.retain(|e| e.1 != set);
+        self.shared |= set;
+        for (cpu, peers) in self.peers.iter_mut().enumerate() {
+            if self.shared & 1 << cpu != 0 {
+                *peers = self.shared;
+            }
+        }
+        self.shared != all(self.peers.len())
+    }
+
+    /// Entry `old` is known by `new` from now on.
+    pub fn rekey(&mut self, old: u32, new: u32) {
+        if let Ok(i) = self.keys.binary_search_by_key(&old, |e| e.0) {
+            let (_, set) = self.keys.remove(i);
+            let to = self.keys.partition_point(|e| e.0 < new);
+            self.keys.insert(to, (new, set));
+        }
+    }
+
     /// The CPUs the entry known by `key` may run on.
     pub fn allowed(&self, key: u32) -> u64 {
         match self.keys.binary_search_by_key(&key, |e| e.0) {
@@ -95,6 +158,8 @@ impl Sets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeMap;
+    use proptest::prelude::*;
 
     #[test]
     fn exclusive_sets_never_take_the_boot_cpu_absent_cpus_or_each_others() {
@@ -122,6 +187,68 @@ mod tests {
         assert_eq!((s.allowed(3), s.allowed(9)), (0b1100, 0b1100));
         assert_eq!(s.allowed(4), 0b1_0000);
         assert_eq!(s.allowed(5), 0b10_0011, "no set: the shared CPUs");
+    }
+
+    proptest! {
+        /// Entries that come to domains, leave them and get another name one
+        /// after another, and domains that go: the sets are those made anew
+        /// of what is left.
+        #[test]
+        fn exclusive_sets_told_are_those_made_anew(
+            ops in proptest::collection::vec(
+                (0u8..8, proptest::collection::btree_set(0u32..24, 1..6), 0usize..4), 1..60),
+        ) {
+            const SETS: [u64; 3] = [0b0010, 0b0100, 0b1000];
+            const CPUS: usize = 5;
+            // An entry of each set stays, so that none goes unless told.
+            let stay = |i: usize| (100 + i as u32, SETS[i]);
+            let mut live = alloc::vec![0, 1, 2];
+            let mut want: BTreeMap<u32, u64> = (0..3).map(stay).collect();
+            let mut sets = Sets::new(CPUS, want.clone().into_iter().collect()).unwrap();
+            for (op, keys, to) in ops {
+                let keys: Vec<u32> = keys.into_iter().collect();
+                match op {
+                    0..6 => {
+                        let set = live.get(to).map(|&i: &usize| SETS[i]);
+                        let mut room = Room::default();
+                        sets.room(&mut room, keys.len());
+                        room.take = true;
+                        sets.room(&mut room, keys.len());
+                        let had = sets.keys.capacity();
+                        sets.give(keys.iter().copied(), set);
+                        prop_assert_eq!(sets.keys.capacity(), had, "memory taken before");
+                        for k in keys {
+                            match set {
+                                Some(set) => want.insert(k, set),
+                                None => want.remove(&k),
+                            };
+                        }
+                    }
+                    6 => {
+                        let (old, new) = (keys[0], 50 + keys[0]);
+                        if want.contains_key(&new) {
+                            continue;
+                        }
+                        sets.rekey(old, new);
+                        if let Some(set) = want.remove(&old) {
+                            want.insert(new, set);
+                        }
+                    }
+                    _ if to < live.len() => {
+                        let set = SETS[live.remove(to)];
+                        want.retain(|_, s| *s != set);
+                        prop_assert_eq!(sets.free(set), !live.is_empty());
+                    }
+                    _ => {}
+                }
+                let anew = Sets::new(CPUS, want.clone().into_iter().collect());
+                let Some(anew) = anew else {
+                    prop_assert_eq!(sets.shared(), all(CPUS));
+                    break;
+                };
+                prop_assert_eq!(&sets, &anew);
+            }
+        }
     }
 
     #[test]

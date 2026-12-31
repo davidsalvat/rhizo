@@ -435,7 +435,7 @@ fn the_model_of_a_task_changes_between_questions() {
     let id = work.board.with(|t| t.new_task("Hi", now)).unwrap();
     work.board.with(|t| {
         t.model(id, "a", now);
-        t.started(id, 7, "a secret", false, now)
+        t.started(id, 7, "a secret", crate::web::tasks::Tools::Afresh, now)
     });
     hear(id, 7, ready);
     assert!(work.change(id, "two").unwrap_err().contains("answering"));
@@ -533,7 +533,7 @@ fn a_model_is_unloaded() {
         let id = work.board.with(|t| t.new_task(name, now)).unwrap();
         work.board.with(|t| {
             t.model(id, "one", now);
-            t.started(id, 7, "p", false, now)
+            t.started(id, 7, "p", crate::web::tasks::Tools::Afresh, now)
         });
         hear(id, "\x1eready\n");
         id

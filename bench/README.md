@@ -107,6 +107,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.file_write_read_us/rhizo/<vmm>` | timing | The `filer` cell creating a file, writing 1 MiB in 64 KiB writes and reading it back, spawn to exit |
 | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
 | `cell.copy_rewrites_files_insns/rhizo/<vmm>-icount` | count | A copy of a cell, both with a memory limit, made, writing again the 4 MiB file it shares with its source, and ended (`count-inherited-memory` 3.1); no baseline yet, so not gated |
+| `cell.fork_live_insns/rhizo/<vmm>-icount` | count | A copy of a cell that runs on, holds 1 MiB and has no memory limit; the other forks here copy a template; no baseline yet, so not gated |
 | `cell.make_file_insns/rhizo/<vmm>-icount` | count | Making a file (`open` with `O_CREAT`) in the files of a cell that holds 3,000 in 60 directories, the mean of 16: what it takes may not grow with them |
 | `cell.thread_end_insns/rhizo/<vmm>-icount` | count | A thread made, run and ended in a copy of a template whose zero pages are marked, on glibc's default stack of 8 MiB, which it gives up as it ends (`MADV_DONTNEED`); the mean of 8 (change `mark-zero-pages`); no baseline yet, so not gated |
 | `cell.pipe_rtt_ns/rhizo/<vmm>` | timing | The `piper` cell writing one byte into a pipe and reading it back (two system calls), per round trip over 2000 |

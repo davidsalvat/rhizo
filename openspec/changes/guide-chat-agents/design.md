@@ -4,7 +4,7 @@ What is said of OpenCode was read in its git at commit `8610528310d1033fefdaa2a2
 
 ## D1. A copy that knows where it is from, not a submodule
 
-`cells/chat/words/opencode/` holds the files we use as they are there, its `LICENSE`, and `SOURCE`: the repository, the commit, and the path and SHA-256 of each file.
+`cells/chat/words/opencode/` holds the files we use as they are there, its `LICENSE`, and `SOURCE`: the repository, the commit, and the path and git object of each file, of those beside them that we do not use too.
 
 `cargo xtask opencode` reads the newest commit of its default branch, writes those files and `SOURCE`, and shows what changed. `--check` changes nothing and fails if there is something new, a new file beside the ones we use included. The weekly job runs it and opens an issue with the difference.
 
@@ -20,7 +20,7 @@ What it must not do is change by itself in what a user runs. These words tell an
 
 OpenCode writes for an agent that programs in a user's folder. Of `gpt.txt` and `system.txt` some parts are of tools and messages that we do not have, and a small model that reads of a tool calls it.
 
-`cells/chat/words/rules.toml` says for each file which sections are taken, by their headings, and which words are replaced:
+The command (`xtask/src/words.rs`) holds for each file which sections are taken, by their headings, and which words are replaced:
 
 | Section | In Rhizo |
 |---|---|
@@ -29,7 +29,8 @@ OpenCode writes for an agent that programs in a user's folder. Of `gpt.txt` and 
 | Communication, Final Answer | taken |
 | Intermediate Commentary | left out: what the agent prints between calls is no channel of ours |
 | Working in codebases, Delegation | left out |
-| Destructive actions, Autonomy | taken where they are not of git |
+| Autonomy | taken |
+| Destructive actions | left out: it is about a user's files and git, and a cell holds copies |
 
 After it come our own words: the tools of the cell, how to go about a task (`HOW`), and what the page shows, formulas between `$$` included.
 
@@ -39,7 +40,7 @@ The agent chooses as OpenCode does, by the name of the model: one that holds "gp
 
 **Bound**: 3 KiB each, our words included. Ollama gives a model 4,096 tokens by default on cards under 24 GiB, and these words are read with every message.
 
-**They stay if they help.** The comparison of `add-chat-tools` (varied tasks that a program checks, three times each, per model) runs with the words of before and with these. A section that makes it worse is taken out in `rules.toml`, with the figures here.
+**They stay if they help.** The comparison of `add-chat-tools` (varied tasks that a program checks, three times each, per model) runs with the words of before and with these. A section that makes it worse is taken out there, with the figures here.
 
 ## D3. Repeated calls
 
@@ -47,8 +48,9 @@ The agent keeps, for the message it works on, a digest of each call (tool and ar
 
 - **Second equal call with an equal result**: the result says so: "the same call gave the same result before".
 - **Third**: it does not run. Its result says that it was not run and why, and the review of D4 comes at once.
-- The same call with another result is no repetition: a file may have changed, or a snippet counts.
-- **Three errors in a row whose first line is equal** count as a repetition, whatever the calls were.
+- The same call with another result is no repetition: a file may have changed, or a snippet counts. Nor is it after a call that is new or gave something new: that may have changed what it reads. Calls that take turns with each other bring nothing new, and are found.
+- What tells calls apart is a digest of 64 bits. Two that share one by chance would cost the model one call.
+- **Three errors in a row whose first line is equal** (the last one of a Python traceback) count as a repetition, whatever the calls were.
 
 OpenCode asks the user at three equal calls. Here the review comes first, and nobody has to be there.
 
@@ -58,7 +60,7 @@ OpenCode asks the user at three equal calls. Here the review comes first, and no
 
 A round counts 1, and 2 if its call failed or was repeated. So a long task that goes well has room, and one that is stuck is reviewed early.
 
-**What.** One request, which is not part of the conversation: all that was said and done so far, and at its end the request for a review. It asks, in 120 words at most and without calling tools:
+**What.** One request, which is not part of the conversation and is not made when no call could follow it: all that was said and done so far, and at its end the request for a review. It asks, in 120 words at most and without calling tools:
 
 - what was asked, and whether the work still goes there;
 - what the attempts have in common;
@@ -81,7 +83,9 @@ A second form is measured with it: a request with its own instructions and only 
 
 30 comes only once an answer with Bun's tools can be stopped from the page: until then nobody could end a long one.
 
-What a conversation may hold does not grow. When a request would pass its bound, or the model's server says that it does not fit, the agent goes to its last request at once.
+Of the 30, 7 at most ask again as a call could not be read (`add-chat-tools`): the last of them is the message's last request.
+
+What a conversation may hold does not grow. When a round of calls would pass its bound, that round is left out and the agent goes to its last request at once, which says so. A model whose own window is full is not seen by this: Ollama cuts the start of the conversation without a word.
 
 ## D6. Risks
 
