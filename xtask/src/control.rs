@@ -2691,6 +2691,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             for other in children[1..].iter().chain([&parent]) {
                 ok(&["kill", other])?;
             }
+            chat::as_many_steps_as_told(rhizo, &state, &llm, &log, &ok)
+                .map_err(|e| fail(&e, "`--steps 8` gives 6 calls, a review and an answer"))?;
             let cells = web::a_page_talks_to_an_agent(rhizo, &state, &llm, &|| ok(&["ps"]))
                 .map_err(|e| fail(&e, "a conversation through `rhizo web`"))?;
             for cell in &cells {

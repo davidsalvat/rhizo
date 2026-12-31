@@ -445,13 +445,14 @@ impl<'a> Session<'a> {
     }
 
     /// Starts an agent in a cell of its own: the new branch, which is
-    /// [`Event::Ready`] later, the agent it is and its way to the model. `say` gets what is done
-    /// meanwhile.
+    /// [`Event::Ready`] later, the agent it is and its way to the model. It has
+    /// `steps` requests for a message, or its own number of them. `say` gets
+    /// what is done meanwhile.
     pub fn start(
         &mut self,
         llm: &str,
         model: &str,
-        agent: Agent,
+        (agent, steps): (Agent, Option<u32>),
         say: fn(&str),
     ) -> Result<(u32, Agent, Way), Unstarted> {
         let agent = match agent {
@@ -475,6 +476,19 @@ impl<'a> Session<'a> {
         let url = way.url.as_str();
         let placement = agent::agent_placement(self.client, &way.endpoint)?;
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let steps = steps.map(|n| n.to_string());
+        let chat = |tools: &[&str]| {
+            let steps = steps.iter().flat_map(|n| ["--steps", n]);
+            words(
+                &[
+                    &["chat"],
+                    &steps.collect::<Vec<_>>()[..],
+                    &[url, model],
+                    tools,
+                ]
+                .concat(),
+            )
+        };
         let run = match agent {
             Agent::Python => Run {
                 image: b"cpython".to_vec(),
@@ -486,7 +500,7 @@ impl<'a> Session<'a> {
             },
             Agent::Bare => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", url, model, "no-tools"]),
+                argv: chat(&["no-tools"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: BARE_LIMITS,
@@ -496,7 +510,7 @@ impl<'a> Session<'a> {
             },
             Agent::Bun { size, .. } => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", url, model, "bun"]),
+                argv: chat(&["bun"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: tools::agent_limits(size.memory, 1),
@@ -528,7 +542,7 @@ impl<'a> Session<'a> {
                 };
                 Run {
                     image: b"chat".to_vec(),
-                    argv: words(&["chat", url, model]),
+                    argv: chat(&[]),
                     input: true,
                     placement,
                     modules: Some(Box::new(policy)),

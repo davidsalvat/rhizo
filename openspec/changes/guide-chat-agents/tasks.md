@@ -11,7 +11,7 @@
 ## 3. Limits
 - [x] 3.1 The soft limit and the review. Verify: the agent's tests: with and without `calls_left`, a number out of bounds, failed rounds, two reviews at most, a review that fails or calls a tool; the bytes before the review's question are those of the request before.
 - [x] 3.2 30 requests, the last one at the bound of the conversation. After Stop with Bun's tools. Verify: the agent's tests.
-- [ ] 3.2b `--steps N` for `rhizo chat` and `rhizo web`. Verify: the tests of the arguments, and `control`.
+- [x] 3.2b `--steps N` for `rhizo chat` and `rhizo web`. Verify: the tests of the arguments, and `control`.
 - [ ] 3.2c The second form of the review, measured with the first in 4.1.
 - [x] 3.3 The review on the page and in the terminal. Verify: the page's tests, pictures in light and dark.
 
