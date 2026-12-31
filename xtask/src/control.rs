@@ -2048,6 +2048,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["audit", "tail"])
         })
         .map_err(|e| fail(&e, "a model for each task, and another in its place"))?;
+        web::a_page_stops_an_answer(rhizo, &state, &llm, &|| ok(&["ps"]))
+            .map_err(|e| fail(&e, "an answer that is stopped"))?;
         for cell in cells(ok(&["ps"])?) {
             if !before.contains(&cell) {
                 ok(&["kill", &cell])?;
@@ -2059,6 +2061,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a program written and checked by agents"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
+        web::a_page_has_a_program_written(rhizo, &state, &llm)
+            .map_err(|e| fail(&e, "a program written for a cell of the page"))?;
         web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
             .map_err(|e| fail(&e, "a group on the page"))?;
         web::a_page_makes_an_agent(rhizo, &state, &llm, &rhizo_run)
@@ -2973,8 +2977,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
     // and so do the answers to `run --image` (design D5 of `add-images`),
-    // the rules of groups, which start a group again (design D5 of
-    // `add-cell-creator`), the lockfiles `module request` took (design D5), and the
+    // the rules of groups, which start a group again, and the cells kept on the
+    // page (designs D5 and D11 of `add-cell-creator`), the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built. So does what the model gate gave to agents,
     // for those saved and loaded later (design D1 of `add-web-models`).
@@ -2986,6 +2990,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "gate.port",
         "groups",
         "images",
+        "kept",
         "proxy",
         "requests",
     ];
@@ -2993,8 +2998,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the groups' rules, the answers, the lockfiles taken, \
-             the proxy's cache and what the model gate keeps, not {left:?}"
+            "`rhizo down` leaves only the logs, the groups' rules, the answers, the cells kept, the \
+             lockfiles taken, the proxy's cache and what the model gate keeps, not {left:?}"
         ),
         &format!("{kept:?}"),
     )?;

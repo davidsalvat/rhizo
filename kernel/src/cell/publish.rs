@@ -183,7 +183,7 @@ impl Host {
     /// Frees the memory and the files of the dropped templates held that no
     /// cell shares any more: called whenever cells end.
     pub(super) fn release_held(&mut self) {
-        self.published.files.retain_mut(|f| f.are_shared());
+        self.release_held_files();
         if self.published.held.is_empty() {
             return;
         }
@@ -196,6 +196,11 @@ impl Host {
             }
             held
         });
+    }
+
+    /// [`release_held`](Self::release_held) of the files alone.
+    pub(super) fn release_held_files(&mut self) {
+        self.published.files.retain_mut(|f| f.are_shared());
     }
 
     /// Frees every held template's memory, whatever still shares it (the

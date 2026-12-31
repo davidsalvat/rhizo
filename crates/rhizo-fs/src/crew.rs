@@ -26,6 +26,9 @@ pub trait Files {
     /// Runs `piece` on the tables, to change them ([`Process::on`]).
     fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R;
 
+    /// [`on`](Self::on), with what is beside the tables.
+    fn whole<R>(&mut self, piece: impl FnOnce(&mut Fs) -> R) -> R;
+
     /// [`on`](Self::on), for a piece that moves bytes at the spot `of` gives.
     /// `Wait`, and it does not run, while a call of another thread, `tid`
     /// being this one, has its turn there: its process is to be woken when
@@ -37,6 +40,14 @@ pub trait Files {
         of: impl FnOnce(&Tables) -> Spot,
         piece: impl FnOnce(&mut Tables) -> (R, bool),
     ) -> Result<R>;
+
+    /// A call of this process begins.
+    fn begins(&mut self);
+
+    /// The call waits for descriptors: the process is to be woken by the next
+    /// change of a pipe, an event counter or an `epoll` instance, and at once
+    /// if another process made one since the call's first piece.
+    fn waits(&mut self);
 
     /// Whether a thread of this process may have a turn.
     fn in_turn(&self) -> bool;
@@ -94,6 +105,10 @@ impl Files for Fs {
         piece(self)
     }
 
+    fn whole<R>(&mut self, piece: impl FnOnce(&mut Fs) -> R) -> R {
+        piece(self)
+    }
+
     #[inline(always)]
     fn turn<R>(
         &mut self,
@@ -103,6 +118,12 @@ impl Files for Fs {
     ) -> Result<R> {
         Ok(piece(self).0)
     }
+
+    #[inline(always)]
+    fn begins(&mut self) {}
+
+    #[inline(always)]
+    fn waits(&mut self) {}
 
     #[inline(always)]
     fn in_turn(&self) -> bool {
@@ -177,6 +198,10 @@ impl<L: CrewLock> Files for Process<L> {
         Process::on(self, piece)
     }
 
+    fn whole<R>(&mut self, piece: impl FnOnce(&mut Fs) -> R) -> R {
+        self.hold(|crew| piece(&mut crew.fs))
+    }
+
     fn turn<R>(
         &mut self,
         tid: u32,
@@ -201,6 +226,23 @@ impl<L: CrewLock> Files for Process<L> {
         })?;
         self.mine.turns |= keeps;
         Ok(done)
+    }
+
+    fn begins(&mut self) {
+        self.mine.seen = None;
+    }
+
+    fn waits(&mut self) {
+        let Some(seen) = self.mine.seen else { return };
+        if !self.wait(seen) {
+            let me = self.mine.own.crew;
+            self.crew.with(|crew| {
+                if !crew.woken.contains(&me) {
+                    crew.woken.push(me);
+                }
+            });
+            self.mine.wakes = true;
+        }
     }
 
     fn in_turn(&self) -> bool {
@@ -335,6 +377,9 @@ struct Mine {
     wakes: bool,
     /// Whether a thread of it may have a turn.
     turns: bool,
+    /// [`Tables::changes`] as the call under way found it, and as its own
+    /// pieces left it since if nobody else changed anything.
+    seen: Option<u64>,
     /// What its pieces changed, added up from [`START`].
     sums: Sums,
     copied: u64,
@@ -357,6 +402,7 @@ impl Mine {
             runs: None,
             wakes: false,
             turns: false,
+            seen: None,
             sums: Sums {
                 charged: START,
                 kept: START,
@@ -446,8 +492,12 @@ impl Crew {
         ] {
             *sum = sum.wrapping_add(is).wrapping_sub(was);
         }
-        if t.changes != was.changes {
+        let changes = t.changes;
+        if changes != was.changes {
             self.woken.append(&mut self.waiting);
+        }
+        if mine.seen.is_none_or(|seen| seen == was.changes) {
+            mine.seen = Some(changes);
         }
         mine.wakes = !self.woken.is_empty();
     }

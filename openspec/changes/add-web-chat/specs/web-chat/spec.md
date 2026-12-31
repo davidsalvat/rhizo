@@ -89,6 +89,14 @@ and the page SHALL say so.
 - **WHEN** a turn ends by itself
 - **THEN** no cell that the page made for going back is left
 
+#### Scenario: No room to go back
+- **WHEN** a message is sent in a VM with no memory for a copy of the task's cell
+- **THEN** it is answered, and until then the page says that the answer cannot be stopped and why
+
+#### Scenario: A new task needs the room
+- **WHEN** a task is started while the memory it needs is that of a copy
+- **THEN** it starts, and the page says that the answer which had the copy cannot be stopped any more
+
 ### Requirement: What the user does shows at once
 A message SHALL be shown before the server has it, and marked with a way to
 send it again if it does not arrive. A draft SHALL stay with its task while
