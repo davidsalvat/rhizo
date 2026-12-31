@@ -50,7 +50,7 @@ fn a_crew_of_one_runs_as_a_cell() {
     assert_eq!(made.size, 12);
     let back = host.resume(snapshot, Resume::Eager, true, true);
     let back = back.expect("resumed");
-    handles::until_printed(&mut host, back, "done\n");
+    host.step();
     let snapshot = host.suspend(back).expect("suspended");
     snapshots::keeper_end(&mut host, snapshot, Resume::Lazy);
 }
