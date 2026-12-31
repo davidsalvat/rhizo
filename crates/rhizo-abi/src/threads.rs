@@ -7,17 +7,20 @@ use rhizo_cell::threads::{Thread, Wait};
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::paging::EntryFormat;
 
-const CLONE_VM: u64 = 0x100;
+pub(crate) const CLONE_VM: u64 = 0x100;
 const CLONE_FS: u64 = 0x200;
 const CLONE_FILES: u64 = 0x400;
 const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_SYSVSEM: u64 = 0x4_0000;
-const CLONE_SETTLS: u64 = 0x8_0000;
-const CLONE_PARENT_SETTID: u64 = 0x10_0000;
-const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
+pub(crate) const CLONE_SETTLS: u64 = 0x8_0000;
+pub(crate) const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+pub(crate) const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const CLONE_DETACHED: u64 = 0x40_0000;
-const CLONE_CHILD_SETTID: u64 = 0x100_0000;
+pub(crate) const CLONE_CHILD_SETTID: u64 = 0x100_0000;
+pub(crate) const CLONE_VFORK: u64 = 0x4000;
+/// Only `clone3` has it.
+pub(crate) const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 /// What makes a clone a thread.
 const THREAD: u64 = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
 /// Every flag a thread clone may carry.
@@ -31,7 +34,7 @@ const ALLOWED: u64 = THREAD
     | CLONE_DETACHED
     | CLONE_CHILD_SETTID;
 /// The first address above the lower half, where cells live.
-const LOWER_HALF_END: u64 = 0x0000_8000_0000_0000;
+pub(crate) const LOWER_HALF_END: u64 = 0x0000_8000_0000_0000;
 /// The exit signal in the low byte of `clone`'s flags.
 const CSIGNAL: u64 = 0xff;
 
@@ -39,6 +42,8 @@ const CSIGNAL: u64 = 0xff;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CloneArgs {
     pub flags: u64,
+    /// Of a process: threads have none.
+    pub exit_signal: u64,
     /// New stack pointer (0: the caller's).
     pub sp: u64,
     pub tls: u64,
@@ -56,8 +61,11 @@ pub(crate) fn clone<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F
     cx: &mut Context<'_, F, M, T, A, S>,
     args: CloneArgs,
 ) -> i64 {
+    if args.flags & CLONE_THREAD == 0 {
+        return crate::process::clone_process(cell, cx.services, args);
+    }
     if args.flags & THREAD != THREAD {
-        return -ENOSYS; // a new process: cells have none (design D5)
+        return -ENOSYS;
     }
     if args.flags & !ALLOWED != 0 {
         return -EINVAL;
@@ -120,6 +128,7 @@ pub(crate) fn clone_args(a: [u64; 6], x86_64: bool) -> CloneArgs {
     let (tls, child_tid) = if x86_64 { (a[4], a[3]) } else { (a[3], a[4]) };
     CloneArgs {
         flags: a[0] & !CSIGNAL,
+        exit_signal: a[0] & CSIGNAL,
         sp: a[1],
         tls,
         parent_tid: a[2],
@@ -152,6 +161,7 @@ pub(crate) fn clone3_args<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, 
     }
     Ok(CloneArgs {
         flags,
+        exit_signal: w(4),
         sp: if stack == 0 {
             0
         } else {
