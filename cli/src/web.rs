@@ -617,6 +617,10 @@ impl Work {
         begin: impl FnOnce(&Self, &mut Client) -> Result<(), String> + Send + 'static,
     ) {
         let work = Arc::clone(self);
+        let cpus = match &work.agent {
+            Some((_, args::Agent::Bun { size, .. })) => size.cpus,
+            _ => tools::SIZE.cpus,
+        };
         let hear = move || {
             let mut client = Client::connect(&work.dir)?;
             begin(&work, &mut client)?;
@@ -625,6 +629,11 @@ impl Work {
                 let ended = matches!(message, rhizo_control::Message::Ended { .. });
                 let give = (work.board).with(|t| t.hear(id, message, Instant::now()));
                 work.look(id);
+                if let Some((cell, channel)) = work.board.with(|t| t.take_lost(id))
+                    && let Err(why) = tools::replace(&mut client, cell, cpus, channel)
+                {
+                    work.board.with(|t| t.note(id, &why, Instant::now()));
+                }
                 if ended {
                     return Ok(());
                 }
