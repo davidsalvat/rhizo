@@ -1,5 +1,6 @@
 //! Calls that get the model no nearer (design D3 of `guide-chat-agents`): the
-//! same call with the same result again, and errors that stay the same.
+//! same call with the same result again, and errors that stay the same. And
+//! answers that go round (design D7).
 
 use crate::json::{self, Json};
 use std::hash::{DefaultHasher, Hasher};
@@ -12,6 +13,30 @@ pub const REFUSED: &[u8] = b"error: not run: this call gave the same result twic
 /// After the third error in a row that says the same.
 const SAME_ERROR: &[u8] =
     b"\n[three calls in a row failed in the same way: look for the cause, or for another way]";
+
+/// How much of an answer's end is one piece again and again, four times at
+/// least, when it goes round: some 1,000 tokens.
+pub const ROUND: usize = 4 << 10;
+
+/// Whether `text` ends so. What it costs is a few steps for each byte of
+/// [`ROUND`].
+pub fn goes_round(text: &[u8]) -> bool {
+    let Some(from) = text.len().checked_sub(ROUND) else {
+        return false;
+    };
+    let end = &text[from..];
+    // For each start of `end`, how much of it is there again at its own end.
+    let mut again = vec![0; ROUND];
+    let mut same = 0;
+    for at in 1..ROUND {
+        while same > 0 && end[at] != end[same] {
+            same = again[same - 1];
+        }
+        same += usize::from(end[at] == end[same]);
+        again[at] = same;
+    }
+    ROUND - same <= ROUND / 4
+}
 
 /// The calls of one message of the user.
 #[derive(Debug, Default)]
