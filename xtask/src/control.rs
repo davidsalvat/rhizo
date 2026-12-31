@@ -2943,6 +2943,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             let said = std::cell::RefCell::default();
             let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
             done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+            let said = std::cell::RefCell::default();
+            let done = chat::with_python(rhizo, &state, &llm, &said, &ok);
+            done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Python"))?;
             web::a_page_tries_ideas_with_bun(rhizo, &state, &llm)
                 .map_err(|e| fail(&e, "ideas with tools in Bun"))?;
             ok(&["down"])?;
