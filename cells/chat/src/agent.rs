@@ -13,9 +13,9 @@ use std::io::{self, BufRead, Write};
 use std::ops::Range;
 use std::time::Instant;
 
-/// Most model requests per message: each round of tools is one, and the last
-/// offers none.
-const STEPS: u32 = 30;
+/// Most model requests per message unless [`run`] is told another number: each
+/// round of tools is one, and the last offers none.
+pub const STEPS: u32 = 30;
 /// Most of them that only ask again, as a call could not be read.
 const AGAINS: u32 = 6;
 /// Most bytes read in search of calls in one text.
@@ -135,7 +135,7 @@ const LOST: &str = "\x1etools lost ";
 /// an error is one of `out`.
 pub fn run(
     model: Model,
-    name: &[u8],
+    (name, steps): (&[u8], u32),
     offered: &[Tool],
     far: Option<Far>,
     skills: Skills,
@@ -168,6 +168,7 @@ pub fn run(
         offered,
         tools: Tools::with(skills, far),
         talk: Talk::new(name, &system),
+        steps,
     };
     agent.serve(input, out)
 }
@@ -188,6 +189,7 @@ pub fn give(
         offered: vec![tool],
         tools: Tools::default(),
         talk: Talk::new(name, &[system, there].concat()),
+        steps: STEPS,
     };
     agent.serve(input, out)
 }
@@ -319,6 +321,8 @@ struct Agent {
     offered: Vec<Tool>,
     tools: Tools,
     talk: Talk,
+    /// Most model requests for a message.
+    steps: u32,
 }
 
 impl Agent {
@@ -373,8 +377,8 @@ impl Agent {
         if let Err(why) = self.talk.add_said(true, text) {
             return Ok(Err(why));
         }
-        let (mut repeats, mut pace) = (Repeats::default(), Pace::new(STEPS));
-        let (mut left, mut agains) = (STEPS, AGAINS);
+        let (mut repeats, mut pace) = (Repeats::default(), Pace::new(self.steps));
+        let (mut left, mut agains) = (self.steps, AGAINS);
         while left > 0 {
             left -= 1;
             let message = match self.ask(left > 0, out)? {
@@ -424,7 +428,7 @@ impl Agent {
                 }
             }
         }
-        writeln!(out, "[agent] stopped after {STEPS} model requests")?;
+        writeln!(out, "[agent] stopped after {} model requests", self.steps)?;
         Ok(Ok(()))
     }
 

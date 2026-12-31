@@ -1,5 +1,6 @@
 //! Conversations against a server that sends what each test scripts.
 
+use rhizo_chat::agent::STEPS;
 use rhizo_chat::far::Far;
 use rhizo_chat::http::BODY;
 use rhizo_chat::json::{Json, VALUES, WRITTEN, parse, write_text};
@@ -92,7 +93,7 @@ fn talk_into(
     scripts: Vec<Script>,
     out: impl Write,
 ) -> Vec<Vec<Vec<u8>>> {
-    talk_of(("m", false), input, tools, far, skills, scripts, out)
+    talk_of(("m", STEPS, false), input, tools, far, skills, scripts, out)
 }
 
 /// Whether the agent asks for a review of its way.
@@ -104,7 +105,7 @@ fn is_review(request: &[u8]) -> bool {
 /// in its script if `reviews`; else it gets none, and is not among what was
 /// seen.
 fn talk_of(
-    (name, reviews): (&str, bool),
+    (name, steps, reviews): (&str, u32, bool),
     input: &str,
     tools: &[Tool],
     far: Option<Far>,
@@ -136,7 +137,7 @@ fn talk_of(
     let model = Model::at(&url).expect("a model");
     agent::run(
         model,
-        name.as_bytes(),
+        (name.as_bytes(), steps),
         tools,
         far,
         skills,
@@ -292,7 +293,7 @@ fn words_are_shown_as_they_come() {
         let model = Model::at(&url).expect("a model");
         agent::run(
             model,
-            b"m",
+            (b"m", STEPS),
             TOOLS,
             None,
             Skills::default(),
@@ -783,6 +784,30 @@ fn a_model_that_only_calls_is_stopped() {
     assert!(out.ends_with("\n[agent] stopped after 30 model requests"));
 }
 
+/// Told another number, it makes no more requests than that, and the last offers
+/// no tools.
+#[test]
+fn it_makes_as_many_requests_as_it_is_told() {
+    let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    let mut out = Vec::new();
+    let skills = Skills::default();
+    let scripts = vec![vec![again.clone(), again.clone(), again, say(r#""done""#)]];
+    let seen = talk_of(
+        ("m", 4, false),
+        "go\n",
+        TOOLS,
+        None,
+        skills,
+        scripts,
+        &mut out,
+    );
+    let offers = |request: &Vec<u8>| String::from_utf8_lossy(request).contains("\"tools\": ");
+    let offers: Vec<bool> = seen[0].iter().map(offers).collect();
+    assert_eq!(offers, [true, true, true, false]);
+    let out = String::from_utf8(out).expect("text");
+    assert!(out.contains("\ndone\n"), "{out}");
+}
+
 /// What `rhizo`'s gate answers when Ollama cannot read a call of its model.
 fn unreadable() -> Vec<u8> {
     let body = r#"{"error":{"message":"the model server answered 500: error parsing tool call: invalid character 'T' looking for beginning of value"}}"#;
@@ -983,7 +1008,7 @@ fn reviewed_talk(script: Script) -> (String, Vec<Vec<Vec<u8>>>) {
     let mut out = Vec::new();
     let none = Skills::default();
     let seen = talk_of(
-        ("m", true),
+        ("m", STEPS, true),
         "task\n",
         TOOLS,
         None,
@@ -1080,7 +1105,7 @@ fn a_model_gets_the_instructions_for_its_name() {
         let far = Far::on(Box::new(|_| None), Duration::ZERO, Duration::ZERO);
         let script = vec![vec![say(r#""x""#)]];
         let seen = talk_of(
-            (name, false),
+            (name, STEPS, false),
             "one\n",
             BUN,
             Some(far),

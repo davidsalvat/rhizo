@@ -2416,7 +2416,7 @@ mod tests {
         let mut r = Recorder::new(tasks, now);
         let first = "How many primes are there below a million?";
         r.does(200, |t, now| _ = t.new_task(first, now));
-        r.does(0, |t, now| _ = t.started(1, 7, "p", false, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", Tools::Afresh, now));
         r.prints(400, 1, 7, READY);
         let sum = "let n = 0;\n      for (let i = 2; i < 100; i++) {\n        \
                    if (prime(i)) n++;\n      }\n      console.log(n);";

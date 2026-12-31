@@ -272,9 +272,14 @@ struct Chat<'a> {
 pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     let mut session = Session::new(client);
     match chat {
-        args::Chat::New { llm, model, agent } => {
+        args::Chat::New {
+            llm,
+            model,
+            agent,
+            steps,
+        } => {
             let t0 = Instant::now();
-            let started = session.start(llm, model, *agent, say);
+            let started = session.start(llm, model, (*agent, *steps), say);
             let (current, ..) = started.map_err(|e| e.words("End one with `rhizo kill N`"))?;
             let mut chat = Chat::new(session, current);
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
