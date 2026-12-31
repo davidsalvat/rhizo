@@ -17,6 +17,7 @@ mod chat;
 mod client;
 mod confine;
 mod floor;
+mod gate;
 mod hostcheck;
 mod image;
 mod keys;
@@ -31,6 +32,7 @@ mod review;
 mod scope;
 mod screen;
 mod serve;
+mod sheet;
 mod state;
 mod stats;
 mod tree;
@@ -118,6 +120,11 @@ fn main() -> ExitCode {
     {
         proxy::serve(given);
     }
+    if let [command, given @ ..] = &words[..]
+        && command == gate::COMMAND
+    {
+        gate::serve(given);
+    }
     if matches!(&words[..], [command] if command == image::reader::COMMAND) {
         image::reader::main();
     }
@@ -155,6 +162,12 @@ fn main() -> ExitCode {
                 agent::run(&mut Client::connect(&dir)?, &run)
             }
             Command::Run(run) => cmd_run(&dir, &run),
+            Command::Create { file, code, check } => {
+                match sheet::approved(&dir, &file, code.as_deref(), check)? {
+                    Some(run) => cmd_run(&dir, &run),
+                    None => Ok(()),
+                }
+            }
             Command::Chat(chat) => chat::run(&mut Client::connect(&dir)?, &chat),
             Command::Web(web) => web::run(&dir, web),
             Command::Ps => cmd_ps(&dir, false),
@@ -758,6 +771,7 @@ fn files(run: &args::Run) -> Result<Vec<Put>, String> {
     let read = |(path, value): &(String, FileValue)| {
         let data = match value {
             FileValue::Text(text) => text.clone().into_bytes(),
+            FileValue::Read(data) => data.clone(),
             FileValue::Host(host) => std::fs::read(host)
                 .map_err(|e| format!("--file {path}: cannot read {}: {e}", host.display()))?,
         };

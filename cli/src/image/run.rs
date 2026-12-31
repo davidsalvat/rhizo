@@ -18,6 +18,8 @@ use std::path::PathBuf;
 pub struct Image {
     /// Its file, or the name it was pulled by.
     pub file: PathBuf,
+    /// The digest it has to have, if it was approved by one.
+    pub digest: Option<String>,
     pub entrypoint: Option<String>,
     pub dns: Vec<Ipv4Addr>,
     /// Whether it runs without a question.
@@ -102,6 +104,13 @@ impl Allowed {
             ));
         }
         let saved = Saved::open(&pull::found(dir, &image.file)?, super::host().0)?;
+        if image
+            .digest
+            .as_ref()
+            .is_some_and(|d| *d != saved.digest.to_string())
+        {
+            return Err("it is not the image that was approved".into());
+        }
         let bytes = |words: &[String]| -> Vec<Vec<u8>> {
             words.iter().map(|w| w.as_bytes().to_vec()).collect()
         };

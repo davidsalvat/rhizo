@@ -22,7 +22,7 @@
 
 pub mod api;
 pub mod gguf;
-mod http;
+pub(crate) mod http;
 pub mod key;
 pub mod llama;
 

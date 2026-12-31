@@ -37,7 +37,7 @@ designer or by hand:
 rhizo-cell = 1
 name = "csv"
 purpose = "Analyse CSV files"      # words, shown as words; they decide nothing
-program = "python"                 # or image = "name@sha256:..."
+program = "python"                 # or image = "oven/bun:1.5.0-distroless"
 memory = "256M"
 cpus = 1
 cpu-time = "10m"
@@ -71,8 +71,11 @@ version = "1.0.0"
   and the approval does not hold. It is the rule of modules ("An approval is of
   the module shown").
 - **Files are copied in**, never shared: the cell cannot change the owner's.
-- **Bounds**: 16 KiB, 4 skills, 32 files. 1 MiB a file and 16 MiB in all, until
-  larger ones can be written in parts.
+- **Bounds**: 16 KiB, 4 skills, 32 files. The files go to the kernel in the
+  request that makes the cell, which has 1 MiB, so they hold 960 KiB together
+  until larger ones can be written in parts (2.2).
+- **A key comes with what does it.** `unused` is refused until 4.3 and `[model]`
+  until 2.1, so no sheet says something that nothing holds.
 
 `children` over 0 needs the `spawn` right, which no request of the host gives to
 a cell it starts. Until then a sheet that asks for children is refused, saying so.

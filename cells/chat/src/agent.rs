@@ -4,6 +4,7 @@
 use crate::http::Failure;
 use crate::json::{self, Json};
 use crate::model::Model;
+use crate::skills::{READ_SKILL, Skills};
 use crate::tools::{self, Tool, Tools, as_text};
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
@@ -24,20 +25,36 @@ const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
-/// Answers each line of `input` until its end, the model told of `offered`;
+/// With skills and no other tool.
+const SKILLED: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Answer from what you know and what was said, briefly.";
+
+/// Answers each line of `input` until its end, the model told of `offered`
+/// and of `skills`;
 /// an error is one of `out`.
 pub fn run(
     model: Model,
     name: &[u8],
-    offered: &'static [Tool],
+    offered: &[Tool],
+    skills: Skills,
     mut input: impl BufRead,
     mut out: impl Write,
 ) -> io::Result<()> {
+    let mut system = match (offered, skills.is_empty()) {
+        ([], true) => BARE,
+        ([], false) => SKILLED,
+        _ => SYSTEM,
+    }
+    .to_vec();
+    skills.tell(&mut system);
+    let mut offered = offered.to_vec();
+    if !skills.is_empty() {
+        offered.push(READ_SKILL);
+    }
     let mut agent = Agent {
         model,
         offered,
-        tools: Tools::default(),
-        talk: Talk::new(name, if offered.is_empty() { BARE } else { SYSTEM }),
+        tools: Tools::with(skills),
+        talk: Talk::new(name, &system),
     };
     out.write_all(b"\x1eready\n")?;
     let mut line = Vec::new();
@@ -115,7 +132,7 @@ impl Talk {
 struct Agent {
     model: Model,
     /// The tools the model is told of, if any.
-    offered: &'static [Tool],
+    offered: Vec<Tool>,
     tools: Tools,
     talk: Talk,
 }
@@ -177,7 +194,7 @@ impl Agent {
         request.push(b']');
         if !self.offered.is_empty() {
             request.extend(b", \"tools\": ");
-            tools::tell(request, self.offered);
+            tools::tell(request, &self.offered);
         }
         request.push(b'}');
         let answer = self.model.ask(request);
@@ -216,7 +233,7 @@ impl Agent {
             Json::Text(t) => t,
             _ => Vec::new(),
         };
-        Ok(match text_call(&content, self.offered) {
+        Ok(match text_call(&content, &self.offered) {
             Some(call) => (Json::Null, Some(Json::List(vec![call]))),
             None => (Json::Text(content), None),
         })

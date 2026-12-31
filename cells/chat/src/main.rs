@@ -3,9 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use rhizo_chat::{agent, model::Model, tools::TOOLS};
+use rhizo_chat::{agent, model::Model, skills::Skills, tools::TOOLS};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         model,
         name.as_bytes(),
         tools,
+        Skills::of(Path::new("/skills")),
         io::stdin().lock(),
         io::stdout(),
     );
