@@ -67,7 +67,7 @@ export function Played({
     setUntil(goes ? there : undefined);
   };
   const button =
-    "min-w-8 cursor-pointer rounded px-2 py-1 text-muted hover:bg-hover hover:text-text disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent";
+    "min-w-8 cursor-pointer rounded px-2 py-1 text-muted hover:bg-hover hover:text-text disabled:cursor-default disabled:invisible";
   return (
     <div ref={box}>
       {children(shown, still.current ? 1 : part)}
