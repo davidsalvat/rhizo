@@ -498,7 +498,13 @@ fn end_times() {
         let _ = writeln!(console, "\nWORK {text}: ends {ends} freed {freed}");
     };
     for round in 0..3 {
-        for (weigh, n) in [(false, 40u32), (false, 160), (true, 40), (true, 160)] {
+        for (weigh, n) in [
+            (false, 40u32),
+            (false, 160),
+            (true, 40),
+            (true, 160),
+            (false, 480),
+        ] {
             let mut host = Host::new();
             let capped = if weigh {
                 Some(keep_weights(&mut host))
@@ -507,13 +513,13 @@ fn end_times() {
             };
             let top = spawn(&mut host, "exit3", &[]);
             let room = Quota {
-                memory: 80 * MIB,
+                memory: 120 * MIB,
                 cpu_ns: u64::MAX,
                 ..ROOT
             };
             let small = Spec {
                 limits: Limits {
-                    memory: 80 * MIB / u64::from(n + 4),
+                    memory: 120 * MIB / u64::from(n + 4),
                     cpu_ns: u64::MAX,
                     sockets: 0,
                     cells: 0,
@@ -549,10 +555,17 @@ fn end_times() {
             ("pages", 65536),
             ("keeps", 16384),
             ("keeps", 65536),
+            ("small", 16000),
+            ("small", 64000),
         ] {
             let mut host = Host::new();
             let arg = alloc::format!("{how}:{kib}");
-            let id = spawn(&mut host, "asks", &[arg.as_bytes()]);
+            let args: Vec<&[u8]> = if how == "small" {
+                (0..kib / 1000).map(|_| &b"pages:1000"[..]).collect()
+            } else {
+                alloc::vec![arg.as_bytes()]
+            };
+            let id = spawn(&mut host, "asks", &args);
             let room = Quota {
                 memory: 80 * MIB,
                 cpu_ns: u64::MAX,
