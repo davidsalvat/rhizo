@@ -1,0 +1,59 @@
+name: boots
+on:
+  push:
+    branches: [probe-boots]
+permissions:
+  contents: read
+jobs:
+  boots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    env:
+      RHIZO_NODE_OFF: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "false"
+      - shell: bash {0}
+        run: |
+          echo "RESULT cpu$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+          for t in a b; do
+            case $t in a) c=639cc88~1 ;; b) c=639cc88 ;; esac
+            git worktree add --quiet --detach "../$t" "$c"
+            mkdir "../$t/target"; cp -R target/tools "../$t/target/" 2>/dev/null || true
+            python3 - "../$t/kernel/src/cell/bench.rs" <<'P'
+          import sys
+          f = sys.argv[1]
+          s = open(f).read()
+          a = "    use core::fmt::Write;\n    let (spawn_ns, run_ns, tables) = hello_runs();"
+          assert s.count(a) == 1
+          s = s.replace(a, """    use core::fmt::Write;
+              if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+                  let done = accel_figures();
+                  let _ = writeln!(rhizo_hal::ConsoleWriter(console), "WORK {done:?}");
+                  panic!("done");
+              }
+              let (spawn_ns, run_ns, tables) = hello_runs();""")
+          open(f, "w").write(s)
+          P
+          done
+          end=$((SECONDS + 3000))
+          for i in $(seq 200); do
+            [ $SECONDS -lt $end ] || break
+            case $((i % 2)) in 1) order="a b" ;; *) order="b a" ;; esac
+            for vmm in firecracker cloud-hypervisor qemu-microvm qemu-q35; do for t in $order; do
+              (cd "../$t" && cargo xtask --arch x86_64 bench --env ci --cells-only --vmm $vmm) > log.txt 2>&1
+              grep -a '^error' -A9 log.txt | head -40
+              r=$(grep -a '^ *WORK' log.txt | head -1 | tr -d '\r')
+              echo "RESULT $vmm $i $t $r"
+              [ -n "$r" ] || tail -8 log.txt | cut -c1-200
+            done; done
+          done
