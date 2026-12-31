@@ -4,7 +4,7 @@
 //! It asks and gives nothing: a sheet that lacks what one of its skills needs
 //! is refused, naming both. The digest of all its files is its version.
 
-use super::{Sheet, Value, is_label, value};
+use super::{Sheet, Value, is_label, reaches, value};
 use crate::{module, tree};
 use rhizo_control::Egress;
 use std::path::Path;
@@ -132,16 +132,7 @@ impl Skill {
     /// Refuses a sheet that does not give what it needs.
     pub fn fits(&self, sheet: &Sheet) -> Result<(), String> {
         let n = &self.needs;
-        let network = n
-            .network
-            .as_ref()
-            .is_none_or(|asked| match (asked, &sheet.network) {
-                (Egress::None, _) | (_, Egress::Full) => true,
-                (Egress::Rules(asked), Egress::Rules(given)) => {
-                    asked.iter().all(|r| given.contains(r))
-                }
-                _ => false,
-            });
+        let network = (n.network.as_ref()).is_none_or(|asked| reaches(&sheet.network, asked));
         let lacks = [
             (
                 n.program.as_ref().is_none_or(|p| *p == sheet.program),

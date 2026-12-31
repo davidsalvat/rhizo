@@ -15,13 +15,14 @@ use crate::state::Dir;
 use crate::{args, screen};
 use door::{Door, Visit};
 use http::{Head, Reply, body};
+use rhizo_control::{Error, Request};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tasks::{Give, Tasks};
+use tasks::{Give, Tasks, Then};
 use xtask::vmm::Vmm;
 
 /// How long a request may take to come, and each part of its reply to go.
@@ -352,8 +353,8 @@ impl Work {
             Asked::Task(query) => {
                 let id = query.strip_prefix("id=").and_then(|id| id.parse().ok());
                 let tasks = lock(&self.board.tasks);
-                return match id.filter(|&id| tasks.has(id)) {
-                    Some(id) => json_reply(200, tasks.conversation(id)),
+                return match id.and_then(|id| tasks.conversation(id)) {
+                    Some(said) => json_reply(200, said),
                     None => Reply::status(404),
                 };
             }
@@ -361,12 +362,13 @@ impl Work {
             Asked::Do(command) => {
                 let text = command["text"].as_str().unwrap_or_default();
                 let task = command["task"].as_u64().and_then(|id| id.try_into().ok());
+                let task = task.filter(|&id| lock(&self.board.tasks).has(id));
                 match (command["do"].as_str(), task) {
                     (Some("new"), _) => self.new_task(text),
-                    (Some("say"), Some(id)) if lock(&self.board.tasks).has(id) => {
-                        self.say(id, text)
-                    }
-                    (Some("say"), _) => return Reply::status(404),
+                    (Some("say"), Some(id)) => self.say(id, text),
+                    (Some("start"), Some(id)) => self.start_again(id),
+                    (Some("delete"), Some(id)) => self.delete(id),
+                    (Some("say" | "start" | "delete"), None) => return Reply::status(404),
                     _ => return Reply::status(400),
                 }
             }
@@ -378,26 +380,63 @@ impl Work {
     }
 
     fn new_task(self: &Arc<Self>, text: &str) -> Result<Value, String> {
-        let Some((llm, model, agent)) = self.agent.clone() else {
+        if self.agent.is_none() {
             return Err("started with no model: `rhizo web --llm URL --model NAME`".into());
-        };
+        }
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
-        self.listen(id, move |work, client| {
-            let one = lock(&work.starting);
-            let (cell, agent) = Session::new(client).start(&llm, &model, agent, screen::say)?;
-            drop(one);
-            let bare = agent == args::Agent::Bare;
-            work.board
-                .with(|t| t.started(id, cell, bare, Instant::now()));
-            Ok(())
-        });
+        self.start(id);
         Ok(json!({ "task": id }))
     }
 
-    fn say(&self, id: u32, text: &str) -> Result<Value, String> {
-        let (n, give) = self.board.with(|t| t.say(id, text, Instant::now()))?;
-        if let Some(give) = give {
-            self.give(give);
+    /// Starts an agent for task `id`, which waits for one.
+    fn start(self: &Arc<Self>, id: u32) {
+        let Some((llm, model, agent)) = self.agent.clone() else {
+            return;
+        };
+        self.listen(id, move |work, client| {
+            let one = lock(&work.starting);
+            let mut session = Session::new(client);
+            let started = session.start(&llm, &model, agent, screen::say);
+            drop(one);
+            let (cell, agent) = started.map_err(|e| e.words(tasks::DELETE))?;
+            let bare = agent == args::Agent::Bare;
+            let there = (work.board).with(|t| t.started(id, cell, bare, Instant::now()));
+            match there {
+                true => Ok(()),
+                // It was deleted meanwhile.
+                false => session.end(cell).map(|_| ()),
+            }
+        });
+    }
+
+    fn start_again(self: &Arc<Self>, id: u32) -> Result<Value, String> {
+        if self.board.with(|t| t.start(id, Instant::now())) {
+            self.start(id);
+        }
+        Ok(json!({}))
+    }
+
+    /// Ends the agent of task `id`, and forgets it.
+    fn delete(&self, id: u32) -> Result<Value, String> {
+        if let Some(cell) = self.board.with(|t| t.cell(id)) {
+            let ended = Client::connect(&self.dir).and_then(|mut c| c.call(&Request::Kill(cell)));
+            // Somebody may have ended it from a terminal.
+            if let Err(why) = ended
+                && !why.starts_with(Error::NoCell.as_str())
+            {
+                return Err(why);
+            }
+        }
+        self.board.with(|t| t.delete(id));
+        Ok(json!({}))
+    }
+
+    fn say(self: &Arc<Self>, id: u32, text: &str) -> Result<Value, String> {
+        let (n, then) = self.board.with(|t| t.say(id, text, Instant::now()))?;
+        match then {
+            Then::Wait => {}
+            Then::Give(give) => self.give(give),
+            Then::Start => self.start(id),
         }
         Ok(json!({ "n": n }))
     }
@@ -408,7 +447,7 @@ impl Work {
     fn give(&self, give: Give) {
         let mut next = Some(give);
         while let Some(give) = next {
-            let input = rhizo_control::Request::Input {
+            let input = Request::Input {
                 cell: give.cell,
                 // The agent reads a message up to its first newline.
                 data: format!("{}\n", give.text.replace('\n', "\r")).into_bytes(),

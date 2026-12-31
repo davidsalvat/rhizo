@@ -36,6 +36,27 @@ SHALL be refused.
 - **WHEN** `rhizo kill` ends the cell of one task, and `rhizo suspend` suspends that of another, which then gets a message
 - **THEN** the page shows the first as ended, and the second answers
 
+### Requirement: A task waits for room
+When no agent starts for a task, the page SHALL say so and why, SHALL NOT call
+it ended, and SHALL keep its messages, in order, for the agent that starts once
+its user tries again. When the VM lacks the memory, the page and `rhizo chat`
+SHALL say how much one agent takes, how much is free, and both ways out: to end
+one, or a larger VM, with its command and that it ends the conversations there
+are.
+
+#### Scenario: A full VM
+- **WHEN** a task is started in a VM with no room for one more agent, another is deleted, and its user tries again
+- **THEN** the page says that the VM is full, and then the message sent at first is answered in the same task
+
+### Requirement: A deleted task is gone
+Deleting a task, after a question, SHALL end its agent and forget what was said
+in it, in every page. Its memory and its place among the tasks SHALL be free for
+another, and its number SHALL be given to none.
+
+#### Scenario: As many again
+- **WHEN** as many tasks as there may be are started and deleted
+- **THEN** as many more can be started
+
 ### Requirement: Several ideas at once
 The page SHALL offer to try 2 to 6 ideas at once in copies of a task, to go on
 with one of them, and to bring back one set aside. A copy SHALL show the
@@ -239,19 +260,28 @@ wherever one was reading; an answer that arrives SHALL NOT move what one reads.
 ### Requirement: What a cell says is text
 What a cell, a model or a person writes, file names and contents included,
 SHALL be shown as text: no tag in it SHALL become an element, and it SHALL
-run nothing and cause no request. Control characters and those that reorder text SHALL be
-written out. The page SHALL load nothing from elsewhere, be shown inside no
-other page, and have a content policy that refuses inline script and markup
-made from strings. It SHALL hold the last 256 KiB of a task at most, and say
-so when there was more.
-
-#### Scenario: A cell that prints without end
-- **WHEN** a cell prints as fast as it can and a message is written to it
-- **THEN** the page takes and sends the message, and says that what was said first is not kept
+run nothing and cause no request. Control characters and those that reorder
+text SHALL be written out.
 
 #### Scenario: A hostile cell
 - **WHEN** a cell prints tags, scripts, event handlers and links, and names its files so, with the page open in a real browser
 - **THEN** the page shows those characters, has no element more than for plain text, and no request goes anywhere but to the server
+
+### Requirement: The page is closed to others
+The page SHALL load nothing from elsewhere, be shown inside no other page, and
+have a content policy that refuses inline script and markup made from strings.
+
+#### Scenario: Framed
+- **WHEN** a page of another site puts this one in a frame
+- **THEN** the browser shows nothing of it there
+
+### Requirement: The page holds the end of a long task
+The page SHALL hold the last 256 KiB of a task at most, and say so when there
+was more.
+
+#### Scenario: A cell that prints without end
+- **WHEN** a cell prints as fast as it can and a message is written to it
+- **THEN** the page takes and sends the message, and says that what was said first is not kept
 
 ### Requirement: Bounded server
 `rhizo web` SHALL bound the size and the time of a request, the connections,
