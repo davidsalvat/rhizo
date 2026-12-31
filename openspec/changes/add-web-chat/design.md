@@ -95,8 +95,16 @@ the page says too. `rhizo chat` makes no copies.
 With no room for the copy the message goes all the same, and the page says
 that this answer can only be deleted. A task that starts goes before a way to stop
 another: when it finds the VM full, the copies are ended and it is tried once
-more. One that is woken needs none of this: a suspended cell keeps its limit. An agent whose tools run in a cell of their own is not copied
-yet (task 2.5 of `add-chat-tools`).
+more. One that is woken needs none of this: a suspended cell keeps its limit. An agent
+whose tools run in a cell of their own (`--tools bun`) is copied with that cell
+(D4 of `add-chat-tools`), so there the variables and files of its snippets come
+back too, and are in each idea. That sets aside 160 MiB while it answers, and
+128 more for a moment, and takes 3 ms with KVM (D9 there). Fetching Bun is
+asked for at the terminal of `rhizo web`, as `rhizo chat` does, before the page
+is served: the page never asks for it. A new task
+takes the place of such a copy as of any other. The VM of 1024 MiB that `rhizo`
+names for Bun has room for a task and its copy, not for two ideas: the page
+says that a larger one has.
 
 A copy is forgotten once it ended, so `rhizo ps` lists none, but the audit log
 has its start and its end; the summary of a group counts none. The copy of an
