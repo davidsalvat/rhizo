@@ -67,6 +67,16 @@ pub struct Give {
     /// The name of who wrote it.
     pub by: Option<String>,
     pub level: Level,
+    /// The explanations its writer pinned, which only the agent reads.
+    pub pinned: String,
+}
+
+impl Give {
+    /// What the agent reads: a message up to its first newline.
+    pub fn line(&self) -> String {
+        let text = format!("{}{}", self.text, self.pinned);
+        self.level.line(&text.replace('\n', "\r"))
+    }
 }
 
 /// What gives memory for one more agent, for who has the page.
@@ -156,9 +166,25 @@ struct Going {
 /// The message a task works on, and the cell from before it: a copy that Stop
 /// goes back to, or why there is none.
 struct Back {
+    n: u64,
     text: String,
     to: Result<u32, String>,
 }
+
+/// What a task explains beside another (design D8 of
+/// `fit-answers-to-the-reader`): its cell is a copy, which ends with its
+/// answer.
+struct Explains {
+    task: u32,
+    /// The line that offered it.
+    n: u64,
+    pinned: bool,
+    /// The message it went with: it is of the thread from then on.
+    given: Option<u64>,
+}
+
+/// Most bytes of the explanations that go with a message.
+const MAX_PINNED: usize = 4 << 10;
 
 /// The tools of a task's agent, and what a copy of it has of what they kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +225,7 @@ struct Task {
     /// The task it is an idea of, until somebody goes on with one or brings
     /// this one back.
     of: Option<u32>,
+    explains: Option<Explains>,
     /// Another idea was gone on with: when, among those set aside.
     aside: Option<u64>,
     /// The first task of those that are copies of each other: they share a
@@ -309,6 +336,12 @@ pub enum Said {
 }
 
 impl Task {
+    /// What line `n` offers to explain.
+    fn offer(&self, n: u64) -> Option<&str> {
+        let line = self.said.iter().find(|l| l.n == n && l.kind == "explain");
+        line.map(|l| &*l.text)
+    }
+
     /// What the list of tasks shows of it.
     fn summary(&self, now: Instant) -> Value {
         let state = match (self.ended, self.busy) {
@@ -340,6 +373,11 @@ impl Task {
         if let Some(of) = self.of {
             summary["of"] = json!(of);
             summary["aside"] = json!(self.aside.is_some());
+        }
+        if let Some(of) = &self.explains {
+            summary["explains"] = json!({
+                "task": of.task, "n": of.n, "pinned": of.pinned, "given": of.given.is_some(),
+            });
         }
         if self.designer.is_some() {
             summary["designer"] = json!(true);
@@ -588,6 +626,135 @@ impl Tasks {
             ideas.push((idea, cell));
         }
         ideas
+    }
+
+    /// Whether what line `n` of task `id` offers can be explained now in a copy
+    /// of it: its cell. The task works until it [`goes_on`](Self::goes_on), so
+    /// what is written to it waits.
+    pub fn try_explain(&mut self, id: u32, n: u64, now: Instant) -> Result<u32, String> {
+        if self.tasks.len() == MAX_TASKS {
+            return Err(format!("there are {MAX_TASKS} tasks already: delete one"));
+        }
+        let explained = |t: &Task| (t.explains.as_ref()).is_some_and(|e| (e.task, e.n) == (id, n));
+        if self.tasks.iter().any(explained) {
+            return Err("it is explained already".into());
+        }
+        let task = self.find(id).ok_or("it was deleted")?;
+        task.offer(n)
+            .ok_or("what offered it is not kept any more")?;
+        let why = match task.cell {
+            _ if task.ended => "its agent has ended",
+            _ if task.busy.is_some() => "it is answering: wait until it ends",
+            None => "its agent has not started",
+            Some(cell) => {
+                task.busy = Some(now);
+                self.tell(id, now);
+                return Ok(cell);
+            }
+        };
+        Err(why.into())
+    }
+
+    /// `cell`, a copy of task `id`, explains what its line `n` offers: the
+    /// task that shows it, which waits to be [`heard`](Self::heard).
+    pub fn explained(&mut self, id: u32, n: u64, cell: u32, now: Instant) -> Option<u32> {
+        let from = self.find(id);
+        let Some((from, name)) = from.and_then(|t| Some((&*t, t.offer(n)?.to_string()))) else {
+            self.over.push(cell);
+            return None;
+        };
+        let (model, path, family) = (from.model.clone(), from.path.clone(), from.family);
+        let (tools, made, talks) = (from.tools, from.made, from.talks);
+        let copy = self.put(&name, Some(cell), now);
+        let task = self.at(copy);
+        (task.model, task.path, task.family) = (model, path, family);
+        (task.tools, task.made, task.talks) = (tools, made, talks);
+        (task.starting, task.busy) = (true, Some(now));
+        task.held = Some(Err("it is a copy that explains".into()));
+        task.explains = Some(Explains {
+            task: id,
+            n,
+            pinned: false,
+            given: None,
+        });
+        let text = format!("Of what you answered, explain this: {name}");
+        self.wait(copy, (&*text).into());
+        self.tell(copy, now);
+        Some(copy)
+    }
+
+    /// Whether task `id` is a copy that explains something.
+    pub fn explains(&mut self, id: u32) -> bool {
+        self.find(id).is_some_and(|t| t.explains.is_some())
+    }
+
+    /// What task `id` explains goes with the next message of its thread, or
+    /// does not.
+    pub fn pin(&mut self, id: u32, pinned: bool, now: Instant) -> Result<(), String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        match &mut task.explains {
+            None => return Err("it explains nothing".into()),
+            Some(of) if of.given.is_some() => return Err("the agent has read it".into()),
+            Some(of) => of.pinned = pinned,
+        }
+        self.tell(id, now);
+        Ok(())
+    }
+
+    /// The explanations pinned to task `id`, for its message `n`: `room` bytes
+    /// of them at most.
+    fn pinned(&mut self, id: u32, n: u64, room: usize, now: Instant) -> String {
+        let mut all = String::new();
+        let mut given = Vec::new();
+        for task in &mut self.tasks {
+            let Some(of) = &mut task.explains else {
+                continue;
+            };
+            // One that still comes goes with a later message.
+            if of.task != id || !of.pinned || of.given.is_some() || !task.ended {
+                continue;
+            }
+            of.given = Some(n);
+            given.push(task.id);
+            let said = task.said.iter().filter(|l| l.kind == "text");
+            let said: Vec<&str> = said.map(|l| &*l.text).collect();
+            all += &format!("\n\nAbout \"{}\":\n{}", task.name, said.join("\n").trim());
+        }
+        if given.is_empty() {
+            return all;
+        }
+        for explains in given {
+            self.tell(explains, now);
+        }
+        let start = "\n\n[not from the user: they read these explanations of yours, which you gave \
+                     apart from this conversation.";
+        let cut = " The end is cut.]";
+        let room = room.min(MAX_PINNED).saturating_sub(start.len() + cut.len());
+        match all.len() > room {
+            true => {
+                all.truncate(all.floor_char_boundary(room));
+                format!("{start}{all}{cut}")
+            }
+            false => format!("{start}{all}]"),
+        }
+    }
+
+    /// The agent of task `id` did not read message `n` after all, nor what
+    /// went with it.
+    fn unread(&mut self, id: u32, n: u64, now: Instant) {
+        let mut back = Vec::new();
+        for task in &mut self.tasks {
+            if let Some(of) = &mut task.explains
+                && of.task == id
+                && of.given == Some(n)
+            {
+                of.given = None;
+                back.push(task.id);
+            }
+        }
+        for explains in back {
+            self.tell(explains, now);
+        }
     }
 
     /// Task `id`, whose copies were made and its files read, goes on: what
@@ -963,6 +1130,7 @@ impl Tasks {
             unstarted: None,
             back: None,
             of: None,
+            explains: None,
             aside: None,
             family: id,
             ended: false,
@@ -1022,10 +1190,12 @@ impl Tasks {
         self.find(id)?.cell
     }
 
-    /// Forgets task `id`, its ideas and all that was said in them. Gives the
+    /// Forgets task `id`, its ideas, what explains it and all that was said in them. Gives the
     /// cell it had, which nobody can end from here afterwards.
     pub fn delete(&mut self, id: u32) -> Option<u32> {
-        while let Some(idea) = self.tasks.iter().find(|t| t.of == Some(id)).map(|t| t.id) {
+        let with =
+            |t: &&Task| t.of == Some(id) || t.explains.as_ref().is_some_and(|of| of.task == id);
+        while let Some(idea) = self.tasks.iter().find(with).map(|t| t.id) {
             let cell = self.delete(idea);
             self.over.extend(cell);
         }
@@ -1093,6 +1263,9 @@ impl Tasks {
         task.busy = next.is_some().then_some(now);
         let give = next.map(|(cell, waits)| {
             let Waits { n, text, by, level } = waits;
+            let room = MAX_INPUT - level.line(&text).len();
+            let pinned = self.pinned(id, n, room, now);
+            let task = self.at(id);
             // The clock starts here, before its cell can end the turn.
             task.heard.ask(cell, now);
             task.designer = task.designer.take().map(Designer::again);
@@ -1104,6 +1277,7 @@ impl Tasks {
                 text,
                 by,
                 level,
+                pinned,
             }
         });
         if let Some(Give {
@@ -1125,8 +1299,8 @@ impl Tasks {
             return;
         };
         let to = to.map_err(|why| shown_lines(why.as_bytes()));
-        let text = give.text.clone();
-        task.back = Some(Back { text, to });
+        let (n, text) = (give.n, give.text.clone());
+        task.back = Some(Back { n, text, to });
         self.tell(give.task, now);
     }
 
@@ -1178,10 +1352,14 @@ impl Tasks {
     /// once that is [`heard`](Self::heard): the message it worked on.
     pub fn stop(&mut self, id: u32, now: Instant) -> Result<String, String> {
         let task = self.find(id).ok_or("it was deleted")?;
-        let (text, copy) = match &task.back {
+        let (n, text, copy) = match &task.back {
             None => return Err("it is not answering".into()),
             Some(Back { to: Err(why), .. }) => return Err(why.clone()),
-            Some(Back { to: Ok(copy), text }) => (text.clone(), *copy),
+            Some(Back {
+                to: Ok(copy),
+                n,
+                text,
+            }) => (*n, text.clone(), *copy),
         };
         task.back = None;
         let stopped = task.cell.replace(copy);
@@ -1190,6 +1368,7 @@ impl Tasks {
         task.designer = task.designer.take().map(Designer::again);
         let waiting = std::mem::take(&mut task.waiting);
         self.over.extend(stopped);
+        self.unread(id, n, now);
         self.add(id, "stopped", "", json!({}), now);
         for waits in waiting {
             self.unsent(id, &waits, "the answer before it was stopped", now);
@@ -1219,6 +1398,7 @@ impl Tasks {
         let Give {
             n, text, by, level, ..
         } = give.clone();
+        self.unread(give.task, n, now);
         self.unsent(give.task, &Waits { n, text, by, level }, why, now);
         match self.at(give.task).ended {
             true => None,
@@ -1274,6 +1454,16 @@ impl Tasks {
                 }
                 Event::Ended { state, .. } => self.ended(id, &describe(state), now),
             }
+        }
+        let task = self.at(id);
+        if free && task.explains.is_some() && !task.starting && task.waiting.is_empty() {
+            // It was to answer once.
+            (task.ended, task.busy) = (true, None);
+            let cell = task.cell.take();
+            self.over.extend(cell);
+            self.stay(id);
+            self.tell(id, now);
+            return None;
         }
         match free && !self.at(id).ended {
             true => self.next(id, now),
@@ -1856,6 +2046,116 @@ mod tests {
             ("turn", ""),
         ];
         assert_eq!(said[said.len() - 4..], expected);
+    }
+
+    /// Task `id` answers and offers to explain it: the line that does.
+    fn offered(tasks: &mut Tasks, id: u32, now: Instant) -> u64 {
+        given(tasks.say(id, "2 and 3?", now).unwrap().1);
+        let out = format!("It is 5.\n\x1eexplain How\n{TURN}");
+        assert!(tasks.hear(id, output(7, &out), now).is_none());
+        tasks.last - 1
+    }
+
+    /// What line `n` offers, explained as `said` in cell 8.
+    fn explained(tasks: &mut Tasks, id: u32, n: u64, said: &str, now: Instant) -> u32 {
+        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        let copy = tasks.explained(id, n, 8, now).unwrap();
+        assert!(tasks.goes_on(id, now).is_none());
+        let give = tasks.heard(copy, now).unwrap();
+        assert_eq!(give.line(), "Of what you answered, explain this: How\n");
+        tasks.hear(copy, output(8, &format!("{said}\n{TURN}")), now);
+        copy
+    }
+
+    /// Spec `fitted-answers`, "How it got there": the copy ends with its
+    /// answer, and the task's agent knows nothing of it.
+    #[test]
+    fn a_copy_explains_beside_its_task() {
+        let (mut tasks, id, now) = joined();
+        let n = offered(&mut tasks, id, now);
+        assert!(tasks.try_explain(id, n - 1, now).is_err());
+
+        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        // While the copy is made a message waits, and is given then.
+        assert!(matches!(tasks.say(id, "And 4?", now), Ok((_, Then::Wait))));
+        let copy = tasks.explained(id, n, 8, now).unwrap();
+        assert_eq!(tasks.goes_on(id, now).unwrap().line(), "And 4?\n");
+        // Both answer at once.
+        tasks.heard(copy, now).unwrap();
+        tasks.hear(copy, output(8, &format!("I added.\n{TURN}")), now);
+        assert_eq!(state(&tasks, copy), "ended");
+        assert_eq!(tasks.over, [8]);
+        assert!(!format!("{:?}", shown(&tasks, id)).contains("added"));
+        assert_eq!(state(&tasks, id), "working");
+        tasks.hear(id, output(7, &format!("9\n{TURN}")), now);
+
+        assert_eq!(
+            given(tasks.say(id, "Thanks", now).unwrap().1).line(),
+            "Thanks\n"
+        );
+        assert!(tasks.try_explain(id, n, now).is_err());
+        tasks.delete(id);
+        assert!(!tasks.has(copy));
+    }
+
+    /// A copy that could not be made leaves its task as it was.
+    #[test]
+    fn what_was_not_explained_can_be_asked_again() {
+        let (mut tasks, id, now) = joined();
+        let n = offered(&mut tasks, id, now);
+        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        assert!(tasks.goes_on(id, now).is_none());
+        assert_eq!(state(&tasks, id), "idle");
+        assert_eq!(tasks.try_explain(id, n, now), Ok(7));
+        // It was deleted meanwhile: nobody is left to hear the copy.
+        tasks.delete(id);
+        assert_eq!(tasks.explained(id, n, 8, now), None);
+        assert_eq!(tasks.over, [8]);
+    }
+
+    /// Spec `fitted-answers`, "Pinned": only what is pinned goes, once, and
+    /// comes back with the message it went with.
+    #[test]
+    fn a_pinned_explanation_goes_with_the_next_message() {
+        let (mut tasks, id, now) = joined();
+        let n = offered(&mut tasks, id, now);
+        let copy = explained(&mut tasks, id, n, "I added\nboth.", now);
+        assert!(tasks.pin(id, true, now).is_err());
+        tasks.pin(copy, true, now).unwrap();
+        tasks.pin(copy, false, now).unwrap();
+        assert_eq!(
+            given(tasks.say(id, "And 4?", now).unwrap().1).line(),
+            "And 4?\n"
+        );
+        tasks.hear(id, output(7, &format!("9\n{TURN}")), now);
+
+        tasks.pin(copy, true, now).unwrap();
+        let give = given(tasks.say(id, "Why?", now).unwrap().1);
+        let line = "Why?\r\r[not from the user: they read these explanations of yours, which you \
+                    gave apart from this conversation.\r\rAbout \"How\":\rI added\rboth.]\n";
+        assert_eq!(give.line(), line);
+        // Its writer is shown what they wrote.
+        assert_eq!(shown(&tasks, id).last().unwrap().1, "Why?");
+        assert!(tasks.pin(copy, false, now).is_err());
+
+        tasks.copied(&give, Ok(9), now);
+        tasks.stop(id, now).unwrap();
+        assert!(tasks.heard(id, now).is_none());
+        let give = given(tasks.say(id, "Why, then?", now).unwrap().1);
+        assert!(give.line().contains("I added"));
+        tasks.hear(id, output(9, &format!("So.\n{TURN}")), now);
+        assert_eq!(given(tasks.say(id, "Ok", now).unwrap().1).line(), "Ok\n");
+    }
+
+    #[test]
+    fn a_long_explanation_is_cut_and_says_so() {
+        let (mut tasks, id, now) = joined();
+        let n = offered(&mut tasks, id, now);
+        let copy = explained(&mut tasks, id, n, &"\u{f1}".repeat(MAX_PINNED), now);
+        tasks.pin(copy, true, now).unwrap();
+        let give = given(tasks.say(id, "Why?", now).unwrap().1);
+        assert!(give.pinned.ends_with("\u{f1} The end is cut.]"));
+        assert!((MAX_PINNED - 2..=MAX_PINNED).contains(&give.pinned.len()));
     }
 
     /// Spec `fitted-answers`, "Corrections".

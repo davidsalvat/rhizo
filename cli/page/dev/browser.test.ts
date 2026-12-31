@@ -1939,3 +1939,63 @@ test("a suggested reply is written with a button on a phone", async () => {
   const [body, view] = await page.evaluate(() => [document.body.scrollWidth, innerWidth]);
   expect(body).toBe(view);
 });
+
+test("an answer is explained beside the conversation, and goes in it when pinned", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const tasks = await page.getByRole("navigation").getByRole("button").count();
+  answers(pretend, 900, [
+    ["you", "Is it done?"],
+    ["text", "It is."],
+    ["explain", "How <b>it</b> got there"],
+    ["explain", "What is left"],
+  ]);
+  const options = log(page).getByRole("group", { name: "Explain", exact: true });
+  await options.getByRole("button", { name: "How <b>it</b> got there" }).click();
+  // Beside it: no task of the list, and what was asked is no message here.
+  const block = log(page).locator("details", { hasText: "How <b>it</b> got there" });
+  await block.getByText("This is a pretend answer").waitFor();
+  expect(await page.getByRole("navigation").getByRole("button").count()).toBe(tasks);
+  expect(await log(page).getByText("Of what you answered").count()).toBe(0);
+  expect(await options.getByRole("button").allInnerTexts()).toEqual(["What is left"]);
+  await block.getByText("The agent does not know of this.").waitFor();
+  await block.locator("summary").first().click();
+  await block.getByText("This is a pretend answer").waitFor({ state: "hidden" });
+  await block.locator("summary").first().click();
+
+  await block.getByRole("button", { name: "Pin" }).click();
+  await block.getByText("It goes with your next message.").waitFor();
+  await send(page, "Go on");
+  await block.getByText("The agent has read this.").waitFor();
+  expect(await block.getByRole("button", { name: "Pin" }).count()).toBe(0);
+
+  // The options of an answer before the last show when they are reached.
+  await log(page).getByText("This is a pretend answer").last().waitFor();
+  const clip = () => options.evaluate((e) => getComputedStyle(e).clipPath);
+  await expect.poll(clip).toBe("inset(50%)");
+  await expect.poll(() => options.getByRole("button").isEnabled()).toBe(true);
+  await options.getByRole("button").focus();
+  expect(await clip()).toBe("none");
+  await page.keyboard.press("Enter");
+  const second = log(page).locator("details", { hasText: "What is left" });
+  await second.getByRole("button", { name: "Remove" }).click();
+  await options.getByRole("button", { name: "What is left" }).waitFor();
+});
+
+test("without room for a copy the page says so, and asks in the conversation if told", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  answers(pretend, 900, [
+    ["you", "Is it done?"],
+    ["text", "It is."],
+    ["explain", "How it got there"],
+  ]);
+  pretend.full = true;
+  await log(page).getByRole("button", { name: "How it got there" }).click();
+  await log(page).getByText("Not explained: the VM has no memory.").waitFor();
+  expect(await log(page).getByText("Explain this:").count()).toBe(0);
+  await log(page).getByRole("button", { name: "Ask it in the conversation" }).click();
+  await log(page).getByText("Explain this: How it got there").waitFor();
+});

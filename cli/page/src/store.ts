@@ -317,7 +317,8 @@ export class Store {
       },
       () => {
         if (open.meanwhile === meanwhile) open.asked = "no";
-        setTimeout(() => this.current === id && void this.ask(id), RETRY);
+        const shown = () => [id, this.task(id)?.explains?.task].includes(this.current);
+        setTimeout(() => shown() && void this.ask(id), RETRY);
       },
     );
   }
@@ -419,11 +420,16 @@ export class Store {
     return this.tasks.filter((t) => t.of === id && t.aside === aside);
   }
 
+  /** What was explained of task `id`. */
+  explained(id: number): Task[] {
+    return this.tasks.filter((t) => t.explains?.task === id);
+  }
+
   /** The tasks as the list has them: copies of one stay in its place, ideas
-   * being tried under theirs, and none that was set aside. */
+   * being tried under theirs, and none that was set aside or explains. */
   rows(): Task[] {
     return this.tasks
-      .filter((t) => !t.of)
+      .filter((t) => !t.of && !t.explains)
       .toSorted((a, b) => (a.family ?? a.id) - (b.family ?? b.id) || a.id - b.id)
       .flatMap((t) => [t, ...this.ideas(t.id, false)]);
   }
@@ -560,6 +566,23 @@ export class Store {
     } catch (e) {
       return why(e);
     }
+  }
+
+  /** Explains what line `n` of task `id` offers: why not, if so. */
+  async explain(id: number, n: number): Promise<string | undefined> {
+    return this.server.explain(id, n).then(
+      () => undefined,
+      (e) => why(e),
+    );
+  }
+
+  /** Has what task `id` explains go with the next message, or not: why not,
+   * if so. */
+  async pin(id: number, on: boolean): Promise<string | undefined> {
+    return this.server.pin(id, on).then(
+      () => undefined,
+      (e) => why(e),
+    );
   }
 
   /** Goes on with idea `id`: why not, if so. */

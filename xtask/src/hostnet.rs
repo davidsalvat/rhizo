@@ -715,7 +715,7 @@ fn chat_answer(body: &[u8], served: u32) -> String {
         _ if content.contains("as a senior colleague") => format!(r#""content": "{REVIEWED}""#),
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if asked(WRONG) && asked("[not from the user: they are in a hurry") => {
-            r#""content": "[correction] 4 -> 5\nIt is 5.""#.to_string()
+            r#""content": "[correction] 4 -> 5\nIt is 5.\n[explain] How it was found""#.to_string()
         }
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();

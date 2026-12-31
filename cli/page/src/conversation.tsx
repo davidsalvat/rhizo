@@ -76,7 +76,7 @@ function You({
 function Fold() {
   return (
     <svg
-      className="size-3.5 transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none"
+      className="size-3.5 transition-transform duration-150 in-[details[open]>summary]:rotate-90 motion-reduce:transition-none"
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
@@ -198,7 +198,7 @@ function Working({ of, busy, end }: { of: Work; busy?: () => number; end?: Said 
   ].filter(Boolean);
   return (
     <details
-      className="group text-sm text-muted"
+      className="text-sm text-muted"
       onToggle={(e) => {
         const { open, firstElementChild: line } = e.currentTarget;
         flushSync(() => setOpen(open));
@@ -264,7 +264,7 @@ function Noticed({ of, again }: { of: Notice; again?: () => void }) {
           )}
         </p>
         {raw && (
-          <details className="group text-muted">
+          <details className="text-muted">
             <Folded>What it said</Folded>
             <pre className={PRE}>{raw}</pre>
           </details>
@@ -280,7 +280,7 @@ function Writes({ of }: { of: Written }) {
   const pre =
     "my-1 max-h-80 overflow-auto rounded bg-panel px-3 py-2 font-mono text-[13px]/[1.5] text-text";
   return (
-    <details className="group text-sm text-muted">
+    <details className="text-sm text-muted">
       <Folded>
         Its program: {of.program ? "every check passed" : of.written.at(-1)?.split("\n")[0]}
       </Folded>
@@ -450,7 +450,7 @@ function Times({ end }: { end: Said }) {
 /** How long an answer took. */
 function Worked({ end }: { end: Said }) {
   return (
-    <details className="group text-sm text-muted">
+    <details className="text-sm text-muted">
       <Folded>Worked {time(end.total_ns ?? 0)}</Folded>
       <Times end={end} />
     </details>
@@ -502,7 +502,7 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
   const text = of.text.join("\n").trim();
   if (of.stopped)
     return (
-      <details className="group text-sm text-muted">
+      <details className="text-sm text-muted">
         <Folded>An answer that was stopped · {amount(text)}</Folded>
         <pre className={`${PRE} mt-1 max-h-80 overflow-y-auto`}>{text}</pre>
       </details>
@@ -513,7 +513,7 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
   return (
     <>
       <Formatted text={first} />
-      <details data-rest className="group text-sm text-muted">
+      <details data-rest className="text-sm text-muted">
         <Folded>{written ? "The rest is being written" : more(rest)}</Folded>
         <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
           <Formatted text={rest} going={written} />
@@ -565,18 +565,19 @@ function Corrected({ n }: { n: number }) {
   );
 }
 
+const QUIET = "cursor-pointer rounded px-1.5 py-0.5 text-muted hover:bg-hover hover:text-text";
+
 /** Asks for the last answer again, with less or with more. */
 function Fit({ say, long }: { say: (text: string, level: Level) => void; long: boolean }) {
-  const all = "cursor-pointer rounded px-1.5 py-0.5 text-muted hover:bg-hover hover:text-text";
   return (
     <div className="-ml-1.5 flex gap-1 text-sm">
       {long && (
-        <button className={all} onClick={() => say("The same in two sentences", "quick")}>
+        <button className={QUIET} onClick={() => say("The same in two sentences", "quick")}>
           Shorter
         </button>
       )}
       <button
-        className={all}
+        className={QUIET}
         onClick={(e) => {
           // What is there already is asked of nobody.
           const answer = e.currentTarget.closest("[data-answer]");
@@ -592,6 +593,134 @@ function Fit({ say, long }: { say: (text: string, level: Level) => void; long: b
   );
 }
 
+/** What of an answer can be explained, and what was. The options of one that
+ * is not the `latest` show when they are pointed at or reached. */
+function Explains({
+  of,
+  latest,
+  task,
+  store,
+}: {
+  of: Said[];
+  latest: boolean;
+  task: Task;
+  store: Store;
+}) {
+  const [failed, setFailed] = useState<{ what: string; why: string }>();
+  const [asked, setAsked] = useState<number[]>([]);
+  const made = store.explained(task.id).filter((t) => of.some((o) => o.n === t.explains!.n));
+  const left = of.filter((o) => !made.some((t) => t.explains!.n === o.n));
+  const ready = task.state === "idle" || task.state === "suspended";
+  const hides =
+    "[clip-path:inset(50%)] group-hover/turn:[clip-path:none] focus-within:[clip-path:none] [@media(hover:none)]:[clip-path:none]";
+  return (
+    <>
+      {left.length > 0 && task.state !== "ended" && (
+        <div
+          role="group"
+          aria-label="Explain"
+          className={`-ml-1.5 flex flex-wrap items-center gap-x-1 text-sm ${latest ? "" : hides}`}
+        >
+          <span className="px-1.5 text-muted">Explain:</span>
+          {left.map((o) => (
+            <button
+              key={o.n}
+              className={`${QUIET} text-left wrap-anywhere underline decoration-line underline-offset-4 disabled:cursor-default disabled:no-underline`}
+              disabled={!ready}
+              onClick={async () => {
+                setFailed(undefined);
+                setAsked([...asked, o.n]);
+                const why = await store.explain(task.id, o.n);
+                if (why) setFailed({ what: o.text, why });
+              }}
+            >
+              {o.text}
+            </button>
+          ))}
+        </div>
+      )}
+      {failed && (
+        <p role="status" className="text-sm wrap-anywhere">
+          Not explained: {failed.why}.{" "}
+          <button
+            className="cursor-pointer underline underline-offset-4"
+            onClick={() => {
+              setFailed(undefined);
+              void store.say(task.id, `Explain this: ${failed.what}`);
+            }}
+          >
+            Ask it in the conversation
+          </button>
+        </p>
+      )}
+      {made.map((t) => (
+        <Explained key={t.id} task={t} asked={asked.includes(t.explains!.n)} store={store} />
+      ))}
+    </>
+  );
+}
+
+/** What a copy of the agent explained, beside the conversation: open if it was
+ * `asked` here, however soon it came. */
+function Explained({ task, asked, store }: { task: Task; asked: boolean; store: Store }) {
+  const { pinned, given } = task.explains!;
+  const working = task.state === "working";
+  const [begun] = useState(asked || pinned);
+  const [failed, setFailed] = useState<string>();
+  useEffect(() => void store.ask(task.id));
+  const all = blocks(store.open(task.id).talk.lines());
+  const end = all.findLast((b) => "line" in b && b.line.kind === "end");
+  return (
+    <details open={begun} className={`border-l-2 pl-3 ${pinned ? "border-accent" : "border-line"}`}>
+      <Folded>{task.name}</Folded>
+      <div className="mt-2 *:mb-2">
+        {all.map(
+          (b) =>
+            "answer" in b && (
+              <Agent
+                key={b.answer.n}
+                answer={b.answer}
+                busy={working && !b.answer.end ? () => store.busy(task.id) : undefined}
+                store={store}
+              />
+            ),
+        )}
+        {working && !all.some((b) => "answer" in b) && (
+          <Live step="Thinking" busy={() => store.busy(task.id)} />
+        )}
+        {end && "line" in end && (
+          <p className="text-sm wrap-anywhere text-muted">Its copy ended: {end.line.text}.</p>
+        )}
+        <p className="-ml-1.5 flex flex-wrap items-center gap-1 text-sm text-muted">
+          {given ? (
+            <span className="px-1.5">The agent has read this.</span>
+          ) : (
+            <>
+              <button
+                className={QUIET}
+                aria-pressed={pinned}
+                onClick={async () => setFailed(await store.pin(task.id, !pinned))}
+              >
+                Pin
+              </button>
+              <button
+                className={QUIET}
+                onClick={async () => setFailed(await store.delete(task.id))}
+              >
+                Remove
+              </button>
+              <span>
+                {pinned ? "It goes with your next message." : "The agent does not know of this."}
+              </span>
+            </>
+          )}
+        </p>
+        {failed && <p className="text-sm text-danger">Not done: {failed}.</p>}
+      </div>
+    </details>
+  );
+}
+
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
 function Agent({
@@ -600,6 +729,7 @@ function Agent({
   again,
   say,
   store,
+  children,
 }: {
   answer: Answer;
   busy?: () => number;
@@ -607,6 +737,7 @@ function Agent({
   /** Writes to the agent, if this is the last it said. */
   say?: (text: string, level: Level) => void;
   store: Store;
+  children?: ReactNode;
 }) {
   const { parts, end } = answer;
   const last = parts.at(-1);
@@ -616,7 +747,7 @@ function Agent({
   const said = parts.findLast((p) => "text" in p);
   return (
     <Turn who="Agent">
-      <div data-answer className="space-y-2 compact:space-y-1">
+      <div data-answer className="group/turn space-y-2 compact:space-y-1">
         {parts.map((part, i) => {
           // They are only added to.
           if ("work" in part)
@@ -649,6 +780,7 @@ function Agent({
         {turn && say && said && !said.stopped && (
           <Fit say={say} long={said.text.join("\n").length > REST} />
         )}
+        {children}
       </div>
     </Turn>
   );
@@ -722,7 +854,16 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           store={store}
           say={block === latest && asks ? say : undefined}
           busy={working && block === open ? busy : undefined}
-        />
+        >
+          {block.answer.explains && block.answer.end && (
+            <Explains
+              of={block.answer.explains}
+              latest={block === latest}
+              task={task}
+              store={store}
+            />
+          )}
+        </Agent>
       );
     }
     const { line } = block;
