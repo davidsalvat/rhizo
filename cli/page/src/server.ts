@@ -140,6 +140,26 @@ export type RulesCard = Pick<Card, "name" | "code" | "rows">;
  * most it may have. */
 export type Group = RulesCard & { cells: number | null; most: number };
 
+/** Something in a task's cell. All its text is a stranger's. */
+export type File = {
+  path: string;
+  /** What the server knows it by. */
+  at: string;
+  kind: "file" | "directory" | "link" | "other" | "mount";
+  size: number | null;
+  /** What became of it since the task began, if something did. */
+  change: "added" | "changed" | "removed" | null;
+};
+
+/** `why` it is not known what changed, if so; `more` files are there. */
+export type Files = { files: File[]; more: boolean; why?: string };
+
+/** What is in a file, or why it is not shown. */
+type Content = { text?: string; why?: string };
+
+/** What is in a file now, and what was when the task began. */
+export type Both = { is: Content; was: Content | null };
+
 /** Something said in a task. Numbers go up in the order things were said. */
 export type Said = {
   task: number;
@@ -373,6 +393,16 @@ export class Server {
   async task(id: number): Promise<Said[]> {
     const reply = await this.ask(`/task?id=${id}`);
     return ((await reply.json()) as { said: Said[] }).said;
+  }
+
+  /** The files of a task. */
+  async files(task: number): Promise<Files> {
+    return (await (await this.ask(`/files?id=${task}`)).json()) as Files;
+  }
+
+  /** What is in the file of a task that its list has as `at`. */
+  async file(task: number, at: string): Promise<Both> {
+    return (await (await this.ask(`/files?id=${task}&at=${at}`)).json()) as Both;
   }
 
   /** What happens, until the connection or `signal` ends it. */

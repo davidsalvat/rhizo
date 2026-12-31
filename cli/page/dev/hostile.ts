@@ -63,6 +63,35 @@ const shown = await log.innerText();
 for (const text of JSON.parse(process.argv[3]!) as string[])
   if (!shown.includes(text)) wrong.push(`not shown: ${text}`);
 
+// Its files, whose names and lines are as bad.
+const files = page.getByRole("region", { name: "Files" });
+const open = async (task: string) => {
+  await page.getByRole("navigation").getByRole("button", { name: task }).click();
+  await page.getByRole("button", { name: "Files" }).click();
+  await files.getByText("Changed since it began").waitFor();
+  const entries = await files.locator("summary").all();
+  for (const entry of entries) await entry.click();
+  await files.getByText("Before", { exact: true }).waitFor();
+  await page.waitForFunction(
+    (count) => document.querySelectorAll("details .bg-panel").length === count,
+    entries.length,
+  );
+};
+await open("Cell 1");
+const plainFiles = await elements();
+await open("Cell 2");
+const hostileFiles = await elements();
+if (JSON.stringify(plainFiles) !== JSON.stringify(hostileFiles))
+  wrong.push(
+    `other elements in files: ${hostileFiles.filter((e) => !plainFiles.includes(e)).join("; ")}`,
+  );
+if (await files.locator("a, img, iframe, script, style, [href], [src]").count())
+  wrong.push("an element in files that loads or leads somewhere");
+const inFiles = await files.innerText();
+for (const text of JSON.parse(process.argv[4]!) as string[])
+  if (!inFiles.includes(text)) wrong.push(`not shown in files: ${text}`);
+await page.getByRole("button", { name: "Files" }).click();
+
 // A cell that prints as fast as it can, from this message on.
 const box = page.getByRole("textbox", { name: "Message" });
 await box.fill("print without end");

@@ -3,12 +3,14 @@
 //! It is told what the kernel says and what is asked, and says which message
 //! to give to which cell: it speaks to nobody itself.
 
+use super::files::Held;
 use crate::chat::session::{Event, Heard, Kind, MAX_LINE};
 use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Most tasks, those that ended included.
@@ -23,6 +25,8 @@ const MAX_TASK: usize = 1 << 20;
 const MAX_SAID: usize = 64 << 20;
 /// Most of the last changes kept for browsers that are behind.
 const MAX_CHANGES: usize = 4 << 20;
+/// Most bytes of the files that all tasks began with.
+const MAX_HELD: usize = 64 << 20;
 /// What a line kept takes besides its text.
 const LINE: usize = 64;
 /// The kind of a line of what a model thought before its answer.
@@ -199,7 +203,14 @@ struct Task {
     /// The number of the end of the last answer.
     answer: u64,
     waiting: VecDeque<(u64, String)>,
+    /// The files it began with, or why they are not known; nothing until
+    /// they are read, once its agent is ready.
+    held: Option<Known>,
 }
+
+/// The files of a task when it began, which its ideas share, or why they are
+/// not known.
+type Known = Result<Arc<Held>, String>;
 
 /// What the designer proposed since the last message.
 #[derive(Debug, Default)]
@@ -471,18 +482,19 @@ impl Tasks {
     }
 
     /// The copies of task `id` that try `texts`, in `cells`: their tasks, which
-    /// wait to be [`heard`](Self::heard). What was written to the task
-    /// meanwhile is to be given.
+    /// wait to be [`heard`](Self::heard). The task itself works until it
+    /// [`goes_on`](Self::goes_on), so that its files stay as the copies got
+    /// them until they are read.
     pub fn tried(
         &mut self,
         id: u32,
         texts: &[&str],
         cells: Vec<u32>,
         now: Instant,
-    ) -> (Vec<(u32, u32)>, Option<Give>) {
+    ) -> Vec<(u32, u32)> {
         let Some(from) = self.find(id) else {
             self.over.extend(cells);
-            return (Vec::new(), None);
+            return Vec::new();
         };
         let (model, path) = (from.model.clone(), from.path.clone());
         let (tools, made, talks) = (from.tools, from.made, from.talks);
@@ -498,17 +510,73 @@ impl Tasks {
             (task.family, task.cut, task.size) = (family, cut, size);
             (task.said, task.thoughts) = (said.clone(), thoughts.clone());
             (task.of, task.starting, task.busy) = (Some(id), true, Some(now));
+            task.held = Some(Err("its files at the start are still being read".into()));
             self.size += size;
             self.fit(idea, now);
             self.wait(idea, text);
             self.tell(idea, now);
             ideas.push((idea, cell));
         }
-        let give = match self.at(id).ended {
+        ideas
+    }
+
+    /// Task `id`, whose copies were made and its files read, goes on: what
+    /// was written to it meanwhile is to be given.
+    pub fn goes_on(&mut self, id: u32, now: Instant) -> Option<Give> {
+        match self.find(id)?.ended {
             true => None,
             false => self.next(id, now),
-        };
-        (ideas, give)
+        }
+    }
+
+    /// The cell of task `id`, if its agent is ready for the first time and its
+    /// files are to be read before it gets a message.
+    pub fn begun(&mut self, id: u32) -> Option<u32> {
+        let task = self.find(id)?;
+        let ready = !task.starting && !task.ended && task.held.is_none();
+        task.cell.filter(|_| ready)
+    }
+
+    /// Tasks `ids` began with the files `held`.
+    pub fn holds(&mut self, ids: &[u32], held: Result<Held, String>) {
+        let mut all: Vec<&Arc<Held>> = Vec::new();
+        for known in self
+            .tasks
+            .iter()
+            .filter_map(|t| t.held.as_ref()?.as_ref().ok())
+        {
+            // Ideas are beside each other, and share theirs.
+            if !all.iter().any(|other| Arc::ptr_eq(other, known)) {
+                all.push(known);
+            }
+        }
+        let size: usize = all.iter().map(|held| held.size()).sum();
+        let held = held
+            .map(Arc::new)
+            .and_then(|held| match size + held.size() {
+                size if size > MAX_HELD => Err("the page keeps the files of too many tasks".into()),
+                _ => Ok(held),
+            });
+        for &id in ids {
+            if let Some(task) = self.find(id) {
+                task.held = Some(held.clone());
+            }
+        }
+    }
+
+    /// The cell of task `id`, whose files can be read, and those it began
+    /// with.
+    pub fn files(&mut self, id: u32) -> Result<(u32, Known), String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        match task.cell {
+            _ if task.ended => Err("its cell has ended".into()),
+            _ if task.suspended => Err("its cell is suspended: have it go on first".into()),
+            None => Err("its agent has not started".into()),
+            Some(cell) => {
+                let held = task.held.clone();
+                Ok((cell, held.unwrap_or(Err("its agent is not ready".into()))))
+            }
+        }
     }
 
     /// Goes on with idea `id` in the place of the task it is of. That one and
@@ -773,7 +841,9 @@ impl Tasks {
 
     /// A task on the agent in `cell`, which is there already.
     pub fn join(&mut self, cell: u32, now: Instant) -> Result<u32, String> {
-        self.open(&format!("Cell {cell}"), Some(cell), now)
+        let id = self.open(&format!("Cell {cell}"), Some(cell), now)?;
+        self.at(id).held = Some(Err("it began before this page".into()));
+        Ok(id)
     }
 
     /// A task on a cell being made from the sheet `name`: an agent if it
@@ -781,6 +851,7 @@ impl Tasks {
     pub fn make(&mut self, name: &str, talks: bool, now: Instant) -> Result<u32, String> {
         let id = self.open(name, None, now)?;
         (self.at(id).made, self.at(id).talks) = (true, talks);
+        self.at(id).held = Some(Err("it was made from a sheet".into()));
         self.tell(id, now);
         Ok(id)
     }
@@ -838,6 +909,7 @@ impl Tasks {
             cut: false,
             answer: 0,
             waiting: VecDeque::new(),
+            held: None,
         });
         self.tell(id, now);
         id
@@ -1776,8 +1848,6 @@ mod tests {
         assert_eq!(said, wanted);
     }
 
-    /// Without a copy the message is given, and why it cannot be stopped is
-    /// said; whatever becomes of a turn, its copy is to be ended.
     /// Two ideas of an idle task on cell 7, in cells 8 and 9.
     fn tried() -> (Tasks, u32, [u32; 2], Instant) {
         let (mut tasks, id, now) = joined();
@@ -1788,8 +1858,11 @@ mod tests {
         assert_eq!(cell, Ok(7));
         // What is written while the kernel copies it is not in the copies.
         assert_eq!(tasks.say(id, "Later", now).unwrap().1, Then::Wait);
-        let (ideas, give) = tasks.tried(id, &["Red", "Blue"], vec![8, 9], now);
-        assert_eq!(give.unwrap().text, "Later");
+        let ideas = tasks.tried(id, &["Red", "Blue"], vec![8, 9], now);
+        // Nor before its files are read.
+        assert_eq!(tasks.say(id, "Last", now).unwrap().1, Then::Wait);
+        assert_eq!(tasks.goes_on(id, now).unwrap().text, "Later");
+        assert_eq!(tasks.hear(id, output(7, TURN), now).unwrap().text, "Last");
         tasks.hear(id, output(7, TURN), now);
         let [(red, 8), (blue, 9)] = ideas[..] else {
             panic!("{ideas:?}")
@@ -1826,14 +1899,51 @@ mod tests {
         tasks.try_ideas(id, &["a", "b"], now).unwrap();
         let why = tasks.try_ideas(id, &["a", "b"], now).unwrap_err();
         assert!(why.contains("answering"), "{why}");
-        assert_eq!(tasks.tried(id, &["a", "b"], vec![], now), (vec![], None));
+        assert_eq!(tasks.tried(id, &["a", "b"], vec![], now), []);
+        assert_eq!(tasks.goes_on(id, now), None);
         assert_eq!(state(&tasks, id), "idle");
         // It was deleted while they were made.
         tasks.try_ideas(id, &["a", "b"], now).unwrap();
         tasks.delete(id);
-        let none = tasks.tried(id, &["a", "b"], vec![8, 9], now);
-        assert_eq!(none, (vec![], None));
+        assert_eq!(tasks.tried(id, &["a", "b"], vec![8, 9], now), []);
+        assert_eq!(tasks.goes_on(id, now), None);
         assert_eq!(tasks.over, [8, 9]);
+    }
+
+    /// Spec `web-chat`, "The files of a task": what a task began with is read
+    /// once, when its agent is ready, or when the task it is an idea of was
+    /// copied; and where that is not known it is said.
+    #[test]
+    fn what_a_task_began_with_is_kept() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        let why = |tasks: &mut Tasks, id| tasks.files(id).unwrap().1.unwrap_err();
+        assert!(why(&mut tasks, id).contains("before this page"));
+        assert!(why(&mut tasks, red).contains("still being read"));
+        let held = |size| Held::of("/a", vec![0; size]);
+        tasks.holds(&[red, blue], Ok(held(1)));
+        for (idea, cell) in [(red, 8), (blue, 9)] {
+            let (its, known) = tasks.files(idea).unwrap();
+            assert_eq!((its, known.unwrap().size()), (cell, 1));
+        }
+        assert!(tasks.files(id).unwrap().1.is_err());
+
+        let new = tasks.new_task("x", now).unwrap();
+        assert!(tasks.files(new).unwrap_err().contains("not started"));
+        tasks.started(new, 20, "p", Tools::None, now);
+        assert_eq!(tasks.begun(new), None, "it is not ready");
+        assert!(tasks.hear(new, output(20, READY), now).is_some());
+        assert_eq!(tasks.begun(new), Some(20));
+        // Those of all tasks are bounded, what ideas share counted once.
+        tasks.holds(&[new], Ok(held(MAX_HELD)));
+        assert!(why(&mut tasks, new).contains("too many tasks"));
+        assert_eq!(tasks.begun(new), None, "they are read once");
+        tasks.holds(&[new], Ok(held(MAX_HELD - 1)));
+        assert!(tasks.files(new).unwrap().1.is_ok());
+
+        tasks.suspended(9, true, now);
+        assert!(tasks.files(blue).unwrap_err().contains("suspended"));
+        tasks.delete(red);
+        assert!(tasks.files(red).is_err());
     }
 
     #[test]
@@ -1868,7 +1978,8 @@ mod tests {
         for _ in 0..9 {
             tasks.try_ideas(last, &["a", "b"], now).unwrap();
             let cells = vec![cell + 1, cell + 2];
-            let (ideas, _) = tasks.tried(last, &["a", "b"], cells, now);
+            let ideas = tasks.tried(last, &["a", "b"], cells, now);
+            tasks.goes_on(last, now);
             for &(idea, cell) in &ideas {
                 tasks.heard(idea, now).unwrap();
                 tasks.hear(idea, output(cell, TURN), now);
@@ -1907,6 +2018,8 @@ mod tests {
         assert_eq!(tasks.users("n").unwrap().len(), 3);
     }
 
+    /// Without a copy the message is given, and why it cannot be stopped is
+    /// said; whatever becomes of a turn, its copy is to be ended.
     #[test]
     fn a_copy_is_for_one_turn() {
         let (mut tasks, id, now) = joined();
