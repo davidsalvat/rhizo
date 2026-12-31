@@ -419,12 +419,18 @@ impl Tasks {
         ))
     }
 
-    /// How the program of task `id` goes: a line of `kind`.
-    pub fn writes(&mut self, id: u32, kind: &'static str, text: &str, now: Instant) {
-        if self.find(id).is_some() {
-            self.at(id).going = None;
-            self.add(id, kind, text, json!({}), now);
-        }
+    /// How the program of task `id` goes: a line of `kind`. An error once there
+    /// is no such task, for who writes to stop.
+    pub fn writes(
+        &mut self,
+        id: u32,
+        kind: &'static str,
+        text: &str,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.find(id).ok_or("its task was deleted")?.going = None;
+        self.add(id, kind, text, json!({}), now);
+        Ok(())
     }
 
     /// The program of task `id` is written, or none will be. Whether there is
@@ -1133,7 +1139,9 @@ mod tests {
         assert!(tasks.wrote(id, now));
         assert!(propose(&mut tasks).is_some_and(|(_, sheet)| !sheet.is_empty()));
         tasks.writing(id, now);
+        assert_eq!(tasks.writes(id, "writing", "ok", now), Ok(()));
         tasks.delete(id);
+        assert!(tasks.writes(id, "writing", "ok", now).is_err());
         assert!(!tasks.wrote(id, now));
 
         let (mut tasks, id, now) = joined();

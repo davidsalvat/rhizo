@@ -258,6 +258,9 @@ fn with_program(sheet: &Value, from: &str, at: &str) -> Value {
 
 /// The sheet of which agents write the program at `at`, or why they do not.
 fn to_write(dir: &Dir, sheet: &Value, group: Option<&str>, at: &str) -> Result<Sheet, String> {
+    if !at.starts_with('/') {
+        return Err("`write` has to be a whole path in the cell, as /main.py".into());
+    }
     let asked = json!({ "sheet": sheet, "group": group });
     let it = read(dir, &asked)?;
     if let Some(outside) = it.outside.first() {
@@ -493,12 +496,12 @@ impl Work {
                 .map(|(rules, cell)| (&rules.name[..], *cell)),
             say: &|line| tell("writing", line),
         };
-        tell("writing", "an agent writes its checks");
+        tell("writing", "an agent writes its checks")?;
         let checks = job.checks()?;
-        tell("checks", &checks);
-        tell("writing", "another writes the program");
+        tell("checks", &checks)?;
+        tell("writing", "another writes the program")?;
         let program = job.program(&checks)?;
-        tell("program", &program);
+        tell("program", &program)?;
         let kept = write::keep_ours(&self.dir, &program)?;
         Ok(kept.display().to_string())
     }

@@ -5,7 +5,7 @@
 //! a file holds, nor its name on this computer. The page has them for the
 //! cells that its designer proposes.
 
-use super::check::{Checks, tell};
+use super::check::{Checks, Say, failed};
 use super::{Sheet, is_label, quoted, source};
 use crate::chat::session::{Event, Role, Session, Unstarted};
 use crate::client::Client;
@@ -169,8 +169,7 @@ pub struct Job<'a> {
     pub of: (&'a str, &'a str),
     /// The group it is for, and its cell: the program is tried within it.
     pub group: Option<(&'a str, u32)>,
-    /// Hears how it goes, in lines.
-    pub say: &'a dyn Fn(&str),
+    pub say: &'a Say<'a>,
 }
 
 impl Job<'_> {
@@ -201,7 +200,7 @@ impl Job<'_> {
         self.on(&checks, "")?;
         let known = known(self.sheet, self.place);
         let there = format!("{known}\nOne of its checks: {}", checks.first().example());
-        let (mut tries, mut passed, mut failed) = (0, 0, 0);
+        let (mut tries, mut passed, mut wrong) = (0, 0, 0);
         let mut client = Client::connect(self.dir)?;
         let mut session = Session::new(&mut client);
         let text = given(&mut session, self.of, (Role::Write, &there), |given| {
@@ -214,11 +213,11 @@ impl Job<'_> {
                 Err(why) => return Ok(Err(why)),
             };
             tries += 1;
-            (self.say)(&format!("try {tries}:"));
-            let done = checks.run(self.dir, &on, self.group.map(|(_, cell)| cell))?;
-            let wrong = tell(&done, self.say);
-            (passed, failed) = (passed + done.len() - wrong, failed + wrong);
-            if wrong == 0 {
+            (self.say)(&format!("try {tries}:"))?;
+            let done = checks.run(self.dir, &on, self.group.map(|(_, cell)| cell), self.say)?;
+            let now = failed(&done);
+            (passed, wrong) = (passed + done.len() - now, wrong + now);
+            if now == 0 {
                 return Ok(Ok(text.to_string()));
             }
             let why = done.iter().filter_map(|(_, why)| why.clone());
@@ -226,7 +225,7 @@ impl Job<'_> {
         });
         let mut record = json!({
             "kind": "program-written", "sheet": self.sheet.name, "model": self.of.1,
-            "tries": tries, "passed": passed, "failed": failed,
+            "tries": tries, "passed": passed, "failed": wrong,
             "checks": module::sha256(its.as_bytes()),
             "program": text.as_ref().ok().map(|t| module::sha256(t.as_bytes())),
         });
@@ -279,7 +278,10 @@ pub fn write(dir: &Dir, sheet: &Path, checks_at: &Path, of: (&str, &str)) -> Res
         folder,
         of,
         group: None,
-        say: &|line| println!("{line}"),
+        say: &|line| {
+            println!("{line}");
+            Ok(())
+        },
     };
     if !checks_at.exists() {
         keep(checks_at, job.checks()?.as_bytes())?;

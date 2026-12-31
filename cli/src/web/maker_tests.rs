@@ -194,7 +194,10 @@ fn a_program_is_written_for_a_cell_that_runs_it() {
         (json!({"args": ["-c", "1"]}), "`args` has to have /main.py"),
         (json!({"memory": "1G"}), "at most 512M"),
         (json!({"cpus": 4}), "2 cpus"),
-        (json!({"write": "main.py", "args": ["main.py"]}), "main.py"),
+        (
+            json!({"write": "main.py", "args": ["main.py"]}),
+            "`write` has to",
+        ),
     ] {
         let why = sheet(change.clone()).unwrap_err();
         assert!(why.contains(wrong), "{change}: {why}");
