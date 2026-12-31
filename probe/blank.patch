@@ -1,0 +1,248 @@
+diff --git a/crates/rhizo-abi/src/maps.rs b/crates/rhizo-abi/src/maps.rs
+index 9667ddc..eec12a5 100644
+--- a/crates/rhizo-abi/src/maps.rs
++++ b/crates/rhizo-abi/src/maps.rs
+@@ -85,11 +85,16 @@ pub(super) fn wx_after(
+     let Some(wx) = wx else {
+         return if add { Err(TooManyRanges) } else { Ok(None) };
+     };
+-    if !add && wx.ranges().is_empty() && (!unmap || wx.wiped().is_empty()) {
++    if !add
++        && wx.ranges().is_empty()
++        && wx.blank().is_empty()
++        && (!unmap || wx.wiped().is_empty())
++    {
+         return Ok(None);
+     }
+     let mut after = wx.clone();
+     after.remove(addr, end)?;
++    after.remove_blank(addr, end)?;
+     if unmap {
+         after.keep(addr, end)?;
+     }
+@@ -231,8 +236,15 @@ pub(super) fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Kern
+         }
+         set_wx(cx.pager, ranges);
+     }
++    // Asked again at each turn of a cut call: the same answer.
++    let blank = anonymous
++        && prot & 6 == 2
++        && cx
++            .pager
++            .wx()
++            .is_some_and(|m| m.add_blank(addr, end).is_ok());
+     // What was mapped there goes, as on Linux.
+-    let mapped = if prot != 0 && !wx {
++    let mapped = if prot != 0 && !wx && !blank {
+         map_parts(cell, cx, addr..end, fixed, page_flags(prot), file, before)
+     } else if fixed {
+         // Reserved (spec `linux-abi`), or a write-or-execute range.
+@@ -681,6 +693,13 @@ pub(super) fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S:
+         };
+     }
+     set_wx(cx.pager, ranges);
++    let blank = prot & 6 == 2
++        && addr >= MMAP_BASE
++        && end <= cell.mmap_next
++        && cx
++            .pager
++            .wx()
++            .is_some_and(|m| m.add_blank(addr, end).is_ok());
+     if before.is_none() && part_end(addr, end) < end {
+         // Part of a 2 MiB page at either end: split before any part changes.
+         if cut_ends(cx, addr, end - addr).is_err() {
+@@ -690,7 +709,7 @@ pub(super) fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S:
+     let mut at = part_start(addr, before.unwrap_or(0));
+     while at < end {
+         let to = part_end(at, end);
+-        if let Err(e) = protect_part(cell.mmap_next, cx, at, to, page_flags(prot)) {
++        if let Err(e) = protect_part(cell.mmap_next, cx, at, to, page_flags(prot), blank) {
+             return Turn::Done(e);
+         }
+         at = to;
+@@ -718,12 +737,16 @@ pub(super) fn protect_part<
+     addr: u64,
+     end: u64,
+     flags: PageFlags,
++    blank: bool,
+ ) -> Result<(), i64> {
+     // Where the page at `at` ends, `None` for a hole.
+     let page_end = |cx: &mut Context<'_, F, M, T, A, S>, at: u64| {
+         if let Some(t) = cx.pt.translate(cx.mem, at) {
+             return Ok(Some((at | (t.size.bytes() - 1)) + 1));
+         }
++        if blank && !cx.pager.is_pending(at) {
++            return Ok(None);
++        }
+         match cx.pager.page_in(&cx.pt, cx.mem, at, false) {
+             Paged::Done => Ok(Some(at + FRAME_SIZE)),
+             Paged::Nothing => Ok(None),
+@@ -747,9 +770,30 @@ pub(super) fn protect_part<
+         while at < limit && page_end(cx, at) == Ok(None) {
+             at += FRAME_SIZE;
+         }
++        if blank {
++            continue;
++        }
+         space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, hole, at - hole, flags)
+             .map_err(|_| -ENOMEM)?;
+     }
++    let mut at = addr;
++    while blank && at < end {
++        let from = at;
++        while at < end
++            && let Some(t) = cx.pt.translate(cx.mem, at)
++        {
++            at = (at | (t.size.bytes() - 1)) + 1;
++        }
++        let to = at.min(end);
++        if to > from {
++            space::protect(&cx.pt, cx.mem, cx.tlb, cx.frames, from, to - from, flags)
++                .map_err(|_| -ENOMEM)?;
++        }
++        at = to + FRAME_SIZE;
++    }
++    if blank {
++        return Ok(());
++    }
+     match space::protect(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr, flags) {
+         Ok(()) => Ok(()),
+         Err(_) => Err(-ENOMEM),
+diff --git a/crates/rhizo-cell/src/space.rs b/crates/rhizo-cell/src/space.rs
+index cb818d5..2783ab8 100644
+--- a/crates/rhizo-cell/src/space.rs
++++ b/crates/rhizo-cell/src/space.rs
+@@ -215,6 +215,7 @@ pub struct WxRanges(Option<Box<Marks>>);
+ struct Marks {
+     wx: Vec<(u64, u64)>,
+     wipe: Vec<(u64, u64)>,
++    blank: Vec<(u64, u64)>,
+ }
+ 
+ /// More ranges than [`MAX_WX_RANGES`] would be needed.
+@@ -252,7 +253,11 @@ impl WxRanges {
+     }
+ 
+     fn of(wx: Vec<(u64, u64)>, wipe: Vec<(u64, u64)>) -> Self {
+-        Self((!wx.is_empty() || !wipe.is_empty()).then(|| Box::new(Marks { wx, wipe })))
++        Self((!wx.is_empty() || !wipe.is_empty()).then(|| Box::new(Marks {
++                wx,
++                wipe,
++                blank: Vec::new(),
++            })))
+     }
+ 
+     /// Whether there are neither write-or-execute nor wipe ranges.
+@@ -265,6 +270,19 @@ impl WxRanges {
+         self.0.as_deref().map_or(&[], |m| m.wx.as_slice())
+     }
+ 
++    /// The blank ranges: writable memory not backed yet.
++    pub fn blank(&self) -> &[(u64, u64)] {
++        self.0.as_deref().map_or(&[], |m| m.blank.as_slice())
++    }
++
++    pub fn add_blank(&mut self, start: u64, end: u64) -> Result<(), TooManyRanges> {
++        self.change(start, end, true, |m| &mut m.blank)
++    }
++
++    pub fn remove_blank(&mut self, start: u64, end: u64) -> Result<(), TooManyRanges> {
++        self.change(start, end, false, |m| &mut m.blank)
++    }
++
+     /// The wipe ranges, in address order.
+     pub fn wiped(&self) -> &[(u64, u64)] {
+         self.0.as_deref().map_or(&[], |m| m.wipe.as_slice())
+@@ -325,7 +343,7 @@ impl WxRanges {
+         } else {
+             remove_from(list(marks), start, end)
+         };
+-        if marks.wx.is_empty() && marks.wipe.is_empty() {
++        if marks.wx.is_empty() && marks.wipe.is_empty() && marks.blank.is_empty() {
+             self.0 = None;
+         }
+         result
+@@ -424,6 +442,9 @@ pub fn back_wx<F: EntryFormat>(
+     wx: &WxRanges,
+     addr: u64,
+ ) -> bool {
++    if let Some(&(start, end)) = wx.blank().iter().find(|r| (r.0..r.1).contains(&addr)) {
++        return back_blank(pt, mem, tlb, frames, (start, end), addr);
++    }
+     wx.contains(addr)
+         && pt.translate(mem, addr).is_none()
+         && map_anonymous(
+@@ -438,6 +459,51 @@ pub fn back_wx<F: EntryFormat>(
+         .is_ok()
+ }
+ 
++/// Pages backed by one touch of blank memory.
++const GRAIN: u64 = match option_env!("RHIZO_GRAIN") {
++    Some(g) => match g.as_bytes()[0] {
++        b'1' => 1,
++        b'8' => 8,
++        _ => 512,
++    },
++    None => 1,
++};
++
++fn back_blank<F: EntryFormat>(
++    pt: &PageTable<F>,
++    mem: &mut impl PhysicalMemory,
++    tlb: &mut impl Tlb,
++    frames: &mut impl Frames,
++    (start, end): (u64, u64),
++    addr: u64,
++) -> bool {
++    const RW: PageFlags = PageFlags::USER
++        .union(PageFlags::WRITABLE)
++        .union(PageFlags::NO_EXECUTE);
++    if pt.translate(mem, addr).is_some() {
++        return false;
++    }
++    let bytes = GRAIN * FRAME_SIZE;
++    let group = addr & !(bytes - 1);
++    let page = addr & !(FRAME_SIZE - 1);
++    if GRAIN == 512 {
++        if group >= start
++            && group + bytes <= end
++            && pt.hole_end(mem, group).is_some_and(|e| e >= group + bytes)
++            && map_anonymous(pt, mem, tlb, frames, group, bytes, RW).is_ok()
++        {
++            return true;
++        }
++    } else {
++        for at in (group.max(start)..(group + bytes).min(end)).step_by(FRAME_SIZE as usize) {
++            if at != page && pt.translate(mem, at).is_none() {
++                let _ = map_anonymous(pt, mem, tlb, frames, at, FRAME_SIZE, RW);
++            }
++        }
++    }
++    map_anonymous(pt, mem, tlb, frames, page, FRAME_SIZE, RW).is_ok()
++}
++
+ /// Unmaps every page in `addr..addr + len` (holes are skipped, a whole empty
+ /// table entry at a time) and returns its frames. A 2 MiB page partly in the
+ /// range is split first ([`cut_ends`]). Fails, unmapping nothing, without
+diff --git a/kernel/src/cell/fault.rs b/kernel/src/cell/fault.rs
+index 58d18d3..318b231 100644
+--- a/kernel/src/cell/fault.rs
++++ b/kernel/src/cell/fault.rs
+@@ -418,7 +418,7 @@ pub(super) fn back_wx(
+     let _p = cost::scope(Part::Fault);
+     let (mem, frames) = (&mut DirectMap, &mut cell_frames(&live.frames));
+     let wx = &live.demand.wx;
+-    wx.contains(addr)
++    (wx.contains(addr) || wx.blank().iter().any(|r| (r.0..r.1).contains(&addr)))
+         && live.demand.owed(addr).is_none()
+         && may_take_page(&live.frames)
+         && sharing(live.shares, || {
+@@ -484,7 +484,7 @@ pub(super) fn last_try(
+     let got = if let Some(addr) = fault.missing_page() {
+         // Elsewhere it has no page to get.
+         let stack = rhizo_cell::STACK_TOP - rhizo_cell::STACK_LIMIT..rhizo_cell::STACK_TOP;
+-        (live.demand.owed(addr).is_some() || live.demand.wx.contains(addr) || stack.contains(&addr))
++        (live.demand.owed(addr).is_some() || live.demand.wx.contains(addr) || !live.demand.wx.blank().is_empty() || stack.contains(&addr))
+             && (live
+                 .demand
+                 .lazy

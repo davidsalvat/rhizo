@@ -1,0 +1,38 @@
+name: pairs-blank
+on:
+  push:
+    branches: [probe-pairs]
+    paths: [probe/blank]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          cp -R probe/tools "$RUNNER_TEMP/tools"; cp probe/blank.patch "$RUNNER_TEMP/"; read -r c e _ < probe/blank
+          git config user.name probe; git config user.email probe@localhost
+          git checkout --quiet "$c"; git merge-base --is-ancestor "$e" HEAD || git merge --quiet --no-edit "$e"
+          git log --oneline -3
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+      - run: |
+          sudo chmod 666 /dev/kvm; grep -m1 "model name" /proc/cpuinfo > host.txt
+          bash "$RUNNER_TEMP/tools/blank.sh" 2>&1 | tee times.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blank-${{ matrix.n }}
+          path: |
+            host.txt
+            times.txt
+          retention-days: 14
