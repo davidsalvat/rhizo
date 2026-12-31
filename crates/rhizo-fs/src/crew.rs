@@ -26,6 +26,25 @@ pub trait Files {
     /// Runs `piece` on the tables, to change them ([`Process::on`]).
     fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R;
 
+    /// [`on`](Self::on), for a piece that moves bytes at the spot `of` gives.
+    /// `Wait`, and it does not run, while a call of another thread, `tid`
+    /// being this one, has its turn there: its process is to be woken when
+    /// that ends. The call keeps the spot as its turn if the piece says so,
+    /// beside its answer; `NoMemory` without room to note it.
+    fn turn<R>(
+        &mut self,
+        tid: u32,
+        of: impl FnOnce(&Tables) -> Spot,
+        piece: impl FnOnce(&mut Tables) -> (R, bool),
+    ) -> Result<R>;
+
+    /// Whether a thread of this process may have a turn.
+    fn in_turn(&self) -> bool;
+
+    /// Ends the turns of this process's threads whose calls do not go on,
+    /// and says whether there was one.
+    fn end_turns(&mut self, goes_on: impl Fn(u32) -> bool) -> bool;
+
     /// Sets `blocks` aside for the next piece, which adds or copies as many:
     /// none is allocated or freed while the files are held for others too.
     fn spare(&mut self, blocks: usize);
@@ -73,6 +92,26 @@ impl Files for Fs {
     #[inline(always)]
     fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
         piece(self)
+    }
+
+    #[inline(always)]
+    fn turn<R>(
+        &mut self,
+        _: u32,
+        _: impl FnOnce(&Tables) -> Spot,
+        piece: impl FnOnce(&mut Tables) -> (R, bool),
+    ) -> Result<R> {
+        Ok(piece(self).0)
+    }
+
+    #[inline(always)]
+    fn in_turn(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn end_turns(&mut self, _: impl Fn(u32) -> bool) -> bool {
+        false
     }
 
     #[inline(always)]
@@ -136,6 +175,51 @@ impl<L: CrewLock> Files for Process<L> {
 
     fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
         Process::on(self, piece)
+    }
+
+    fn turn<R>(
+        &mut self,
+        tid: u32,
+        of: impl FnOnce(&Tables) -> Spot,
+        piece: impl FnOnce(&mut Tables) -> (R, bool),
+    ) -> Result<R> {
+        let me = (self.mine.own.crew, tid);
+        let (done, keeps) = self.hold(|crew| {
+            let spot = of(crew.tables());
+            if crew.turns.iter().any(|t| t.0 != me && t.1.meets(&spot)) {
+                if !crew.waiting.contains(&me.0) {
+                    crew.waiting.push(me.0);
+                }
+                return Err(Error::Wait);
+            }
+            crew.turns.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            let (done, keeps) = piece(crew.tables());
+            if keeps && !crew.turns.contains(&(me, spot)) {
+                crew.turns.push((me, spot));
+            }
+            Ok((done, keeps))
+        })?;
+        self.mine.turns |= keeps;
+        Ok(done)
+    }
+
+    fn in_turn(&self) -> bool {
+        self.mine.turns
+    }
+
+    fn end_turns(&mut self, goes_on: impl Fn(u32) -> bool) -> bool {
+        let me = self.mine.own.crew;
+        let (ended, left) = self.hold(|crew| {
+            let had = crew.turns.len();
+            crew.turns.retain(|&((p, tid), _)| p != me || goes_on(tid));
+            let ended = crew.turns.len() != had;
+            if ended {
+                crew.woken.append(&mut crew.waiting);
+            }
+            (ended, crew.turns.iter().any(|t| t.0.0 == me))
+        });
+        self.mine.turns = left;
+        ended
     }
 
     fn spare(&mut self, blocks: usize) {
@@ -202,6 +286,30 @@ pub struct Crew {
     /// an `epoll` instance, and those to wake. Both have places for all.
     waiting: Vec<u32>,
     woken: Vec<u32>,
+    /// The calls of several pieces under way, each by its process and thread,
+    /// and where no other call may move bytes before it ends.
+    turns: Vec<((u32, u32), Spot)>,
+}
+
+/// Where a call moves bytes, for the [turns](Files::turn) of a crew: at the
+/// offset of a description, in a file that it changes, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot {
+    offset: Option<u32>,
+    file: Option<u64>,
+}
+
+impl Spot {
+    /// Of a call that no other waits for.
+    pub const NONE: Self = Self {
+        offset: None,
+        file: None,
+    };
+
+    fn meets(&self, other: &Self) -> bool {
+        self.offset.is_some() && self.offset == other.offset
+            || self.file.is_some() && self.file == other.file
+    }
 }
 
 /// One process's hold on the files of its crew. It is no [`Fs`], and gives
@@ -225,6 +333,8 @@ struct Mine {
     runs: Option<u32>,
     /// Whether a change it made is to wake others.
     wakes: bool,
+    /// Whether a thread of it may have a turn.
+    turns: bool,
     /// What its pieces changed, added up from [`START`].
     sums: Sums,
     copied: u64,
@@ -246,6 +356,7 @@ impl Mine {
             works: None,
             runs: None,
             wakes: false,
+            turns: false,
             sums: Sums {
                 charged: START,
                 kept: START,
@@ -343,6 +454,22 @@ impl Crew {
 }
 
 impl Tables {
+    /// The spot of a call on `fd`: with `offset`, at its description's; with
+    /// `changes`, in its file.
+    pub fn spot(&self, fd: Fd, offset: bool, changes: bool) -> Spot {
+        let file = || Some(self.fstat(fd).ok()??.ino);
+        Spot {
+            offset: offset.then(|| self.description(fd).ok()).flatten(),
+            file: changes.then(file).flatten(),
+        }
+    }
+
+    /// The spot of a call that changes the file at `path`.
+    pub fn spot_at(&self, dirfd: Option<Fd>, path: &[u8]) -> Spot {
+        let file = self.stat(dirfd, path).ok().map(|s| s.ino);
+        Spot { offset: None, file }
+    }
+
     /// Where the process works is where its description `works` is.
     fn works_at(&mut self, works: u32) {
         let views = self.views();
@@ -388,6 +515,7 @@ impl<L: CrewLock> Process<L> {
             members: 1,
             waiting: Vec::new(),
             woken: Vec::new(),
+            turns: Vec::new(),
         };
         let mut own = core::mem::replace(&mut crew.tables().own, Own::NOBODY);
         own.crew = 1;
@@ -403,16 +531,20 @@ impl<L: CrewLock> Process<L> {
     /// process: it returns what is to be done. It gets the tables and not
     /// their [`Fs`], of which it could keep a copy that shares them.
     pub fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
+        self.hold(|crew| piece(crew.tables()))
+    }
+
+    fn hold<R>(&mut self, piece: impl FnOnce(&mut Crew) -> R) -> R {
         let Self { crew, mine } = self;
-        let (done, account) = crew.with(|crew| {
+        let done = crew.with(|crew| {
             let was = crew.enter(mine);
-            let done = piece(crew.tables());
+            let done = piece(crew);
             crew.leave(mine, &was);
-            (done, crew.fs.tables.account)
+            done
         });
         if let Some(aside) = &mut mine.own.aside {
-            let (kept, copied) = aside.let_go(account);
-            mine.sums.kept += kept;
+            let (kept, copied) = aside.let_go();
+            mine.sums.kept += kept * BLOCK as u64;
             mine.copied += copied;
         }
         done
@@ -483,6 +615,7 @@ impl<L: CrewLock> Process<L> {
     /// `NoMemory`, and nothing closed, without [room](Tables::grant) for
     /// what that copies.
     pub fn close_all(&mut self) -> Result<()> {
+        self.end_turns(|_| false);
         self.on(|fs| {
             fs.close_range(0, Fd::MAX)?;
             fs.leave_view_cwd();

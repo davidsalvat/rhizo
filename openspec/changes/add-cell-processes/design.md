@@ -465,9 +465,9 @@ makes none, and its bytes go back. So do those of names that both counted. One c
 counted once.
 
 **No file block is allocated or freed under the lock.** A piece that may add or copy
-a block finds one set aside by its process before the lock was taken. The blocks, the
-records of files and the descriptors of volumes that it lets go of are put aside too,
-and freed after it. Only without memory for a place in that list are they freed under
+a block finds one set aside by its process before the lock was taken. The blocks and
+the records of files that it lets go of, of a volume too, are put aside and freed after
+it. Only without memory for a place in that list are they freed under
 the lock. A cell that is no crew sets nothing aside.
 
 **What a process lets go of is its own to release**: the sockets and the entries of
@@ -476,7 +476,8 @@ ends, whatever other processes do meanwhile.
 
 **A check in one piece and what it decides in another.** `write` and `ftruncate` count
 a block, or its copy, before they change the file. In a crew the change looks again,
-and if it needs more than was counted it changes nothing and the call starts over. A
+and if it needs more than was counted it changes nothing and the call starts over. Once
+its slice is over the call gives up the CPU instead, and is made again from there. A
 name made for a socket that then refuses it is removed only if it is still that
 socket's. The rest are harmless:
 
@@ -516,12 +517,19 @@ truncation), and the process and thread. It is empty but for calls under way:
 - A call done in one hold looks whether the list is empty, and adds nothing to it.
 - One that moved something and is not done enters its turn before it lets go of the
   lock, both parts at once. One that moved nothing yet, as its first page was
-  missing, enters none: it looks up the end of the file again.
-- A call that meets another's turn moves nothing and waits, as for a pipe. The end of
-  a turn wakes those that wait. Who has a turn never waits for one, so no two wait
+  missing, enters none: it looks up the end of the file again. A `readv` or `writev`
+  of several buffers enters its turn before the first, and so does `getdents64`,
+  until its entries are in the process's memory.
+- A call that meets another's turn moves nothing and waits as for the disk, so no
+  signal ends it with `EINTR`: on Linux none ends a call on a file. Its process is
+  noted among those to wake in the same hold, so no end of a turn is missed. That
+  end wakes them, and one that is woken makes its calls that wait for a disk again. Who has a turn never waits for one, so no two wait
   for each other: it waits for a page, a disk or the CPU.
-- The turn goes with the call: done, failed, or its process killed (`leave` drops all
-  of a process). A signal waits for the end of the call, as it does today
+- The turn goes with the call: done, failed, or its process killed (`close_all` drops
+  all of a process). It has one exactly while its thread's record says that it moved
+  bytes and is to be made again (`Thread::done`), which is looked at after each call,
+  signal and answer of a disk. `lseek`, `ftruncate` and an `open` with `O_TRUNC` wait
+  for turns and take none. A signal waits for the end of the call, as it does today
   (`bound-long-calls`). A snapshot has no list: the count of bytes moved is in the
   thread's record, and a crew is loaded with the turns those records say.
 - What a holder waits for never waits for it. A page that has to be brought in comes
@@ -533,6 +541,9 @@ truncation), and the process and thread. It is empty but for calls under way:
   one pipe may mix past `PIPE_BUF`, as on Linux.
 - A copy of a running crew makes the turns again from its threads' records, as a load
   does.
+- A write holds the lock for a block at a time, as what it adds is counted before
+  each, and a read for 64 KiB. The cache of a volume on disk is the volume's: a
+  block of it is allocated with the volume's lock held, as today, one in a piece.
 - A `readv` or `writev` is one call and one turn. `pread` takes none, and reads do
   not wait for writes at another description, as on Linux's usual file systems.
 

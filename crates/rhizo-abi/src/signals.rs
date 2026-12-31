@@ -1967,7 +1967,7 @@ mod tests {
         for answered in [true, false] {
             w.cell.threads.current_mut().wait = Wait::Volume;
             if answered {
-                assert!(w.abi.disk_answered(&mut w.cell, &w.fs));
+                assert!(w.abi.disk_answered(&mut w.cell, &mut w.fs));
             }
             notify(&mut w, SIGUSR1);
             assert_eq!(w.deliver(), Delivered::Handler);

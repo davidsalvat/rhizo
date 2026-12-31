@@ -132,6 +132,25 @@ fn wake_on_fs_change(cell: &mut Cell, changed: bool) {
     }
 }
 
+/// Whether the call of `thread` moved bytes and is to be made again.
+fn goes_on(thread: &Thread) -> bool {
+    thread.done != 0 && thread.done & Thread::CUT == 0 && thread.wait != Wait::Closed
+}
+
+/// Ends the turns of `cell`'s calls that are over, in a crew: the threads
+/// that may wait for one make their calls again.
+#[inline(always)]
+fn end_turns(cell: &mut Cell, files: &mut impl rhizo_fs::Files) {
+    if files.in_turn() && files.end_turns(|tid| cell.threads.get(tid).is_some_and(goes_on)) {
+        let me = cell.threads.current().tid;
+        for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
+            if let Wait::Volume = t.wait {
+                t.wait = Wait::Answered;
+            }
+        }
+    }
+}
+
 /// Everything a call needs to reach the cell's memory and the kernel.
 pub struct Context<'a, F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>> {
     pub pt: PageTable<F>,
@@ -243,7 +262,9 @@ impl Abi {
         A: Frames,
         S: Kernel<F, M, A>,
     {
-        signals::deliver(cell, cx, self.arch)
+        let delivered = signals::deliver(cell, cx, self.arch);
+        end_turns(cell, cx.fs);
+        delivered
     }
 
     /// Whether [`notice`](Self::notice) of `n` would wake a thread of
@@ -323,15 +344,35 @@ impl Abi {
         A: Frames,
         S: Kernel<F, M, A>,
     {
-        signals::fault(cell, cx, self.arch, sig, info, esr)
+        let delivered = signals::fault(cell, cx, self.arch, sig, info, esr);
+        end_turns(cell, cx.fs);
+        delivered
     }
 
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
+    #[inline(always)]
+    pub fn handle<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) -> Outcome
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        T: Tlb,
+        A: Frames,
+        S: Kernel<F, M, A>,
+    {
+        let outcome = self.call(cell, cx);
+        end_turns(cell, cx.fs);
+        outcome
+    }
+
     // Called from one place, on every system call: too large to be inlined
     // there unasked, which costs a call 17 instructions.
     #[inline(always)]
-    pub fn handle<F, M, T, A, S>(
+    fn call<F, M, T, A, S>(
         &mut self,
         cell: &mut Cell,
         cx: &mut Context<'_, F, M, T, A, S>,
@@ -682,7 +723,7 @@ impl Abi {
                 (cx.fs.on(|t| t.fchdir(a[0] as u32))).map_or_else(files::err, |()| 0)
             }
             Some(Sys::Utimensat) => files::utimensat(cx, a),
-            Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
+            Some(Sys::Ftruncate) => files::ftruncate(cx, cell.id, a[0], a[1]),
             Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
             Some(Sys::CloseRange) => {
@@ -997,7 +1038,7 @@ impl Abi {
     /// (design D6 of `add-volumes`). Returns whether a thread can run now
     /// that could not. To be called before anything else is mounted in
     /// place of a view revoked.
-    pub fn disk_answered(&self, cell: &mut Cell, fs: &rhizo_fs::Fs) -> bool {
+    pub fn disk_answered(&self, cell: &mut Cell, fs: &mut impl rhizo_fs::Files) -> bool {
         let mut woken = false;
         for t in cell.threads.iter_mut() {
             match t.wait {
@@ -1006,7 +1047,7 @@ impl Abi {
                     result,
                     mount,
                     number,
-                } => match fs.is_durable(mount, number) {
+                } => match fs.look(|t| t.is_durable(mount, number)) {
                     Ok(false) => continue,
                     Ok(true) if t.done != 0 => t.wait = Wait::Answered,
                     Ok(true) => {
@@ -1025,7 +1066,31 @@ impl Abi {
             }
             woken = true;
         }
+        end_turns(cell, fs);
         woken
+    }
+
+    /// The calls of `cell` that moved bytes of a file, are to be made again
+    /// and have their turn there: in a copy of a crew, whose files note none.
+    pub fn take_turns<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+        &self,
+        cell: &Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) {
+        for t in cell.threads.iter().filter(|t| goes_on(t)) {
+            let (nr, a) = self.arch.call_in(&t.regs);
+            let (offset, changes) = match self.arch.decode(nr) {
+                Some(Sys::Read | Sys::Readv) => (true, false),
+                Some(Sys::Write | Sys::Writev) => (true, true),
+                Some(Sys::Pwrite) => (false, true),
+                _ => continue,
+            };
+            let fd = a[0] as u32;
+            if let Ok(rhizo_fs::Kind::File) = cx.fs.look(|t| t.kind(fd)) {
+                let spot = |t: &rhizo_fs::Tables| t.spot(fd, offset, changes);
+                let _ = cx.fs.turn(t.tid, spot, |_| ((), true));
+            }
+        }
     }
 
     /// Runs `call`, a socket call that may make a socket or bind an
@@ -1131,6 +1196,17 @@ fn each_buffer<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, 
     let mut total = skip as i64;
     let before = skip;
     let mut look = skip + files::SMALL_LOOK;
+    // One call, and one turn.
+    if count > 1
+        && cx.fs.alone().is_none()
+        && let Ok(rhizo_fs::Kind::File) = cx.fs.look(|t| t.kind(fd as u32))
+    {
+        let spot = |t: &rhizo_fs::Tables| t.spot(fd as u32, true, !read);
+        if let Err(e) = cx.fs.turn(thread.tid, spot, |_| ((), true)) {
+            thread.done = skip as u32;
+            return files::err(e);
+        }
+    }
     for i in 0..count {
         if total as u64 >= look {
             if let Some(result) = files::stops(cx, cell, fd, total as u64 - before) {
