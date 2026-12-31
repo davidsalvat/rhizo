@@ -183,6 +183,11 @@ const REPORT_WORK_BLOCKS: usize = 8;
 /// The benchmarks of one CPU, each printed as a `rhizo-…` line.
 fn benchmarks(console: &mut impl Console) {
     use core::fmt::Write;
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+        let done = rounds(console);
+        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "WORK done {done:?}");
+        panic!("the rounds are done");
+    }
     let (spawn_ns, run_ns, tables) = hello_runs();
     let tagged = switch_ns(Host::new(), false);
     let untagged = switch_ns(Host::new_untagged(), false);

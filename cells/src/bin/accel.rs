@@ -424,6 +424,18 @@ fn robust(samples: &mut [u64]) -> u64 {
         .unwrap_or(0)
 }
 
+fn rounds(label: &[u8]) {
+    let mut out = [0u32; 1024];
+    for _ in 0..150 {
+        let fd = open(label);
+        check(fd >= 0, "open a session");
+        for i in 0..300 {
+            check(turn(fd as usize, 1, &[i], &mut out) == Ok(1), "one token");
+        }
+        syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+    }
+}
+
 fn bench(label: &[u8]) {
     let held = open(label);
     check(held >= 0, "open a session");
@@ -616,6 +628,7 @@ fn main() -> i32 {
         Some(b"parts") => context(label, 9, Wait::Line, Before::Again),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
+        Some(b"rounds") => rounds(label),
         Some(b"whole") => whole(label),
         Some(b"flood") => flood(label),
         Some(b"stuck") => stuck(label),

@@ -71,6 +71,61 @@ pub(super) fn accel_figures() -> Result<(u64, u64), alloc::string::String> {
     }
 }
 
+pub(super) fn rounds(console: &mut impl Console) -> Result<(), alloc::string::String> {
+    crate::wire::options()
+        .accel
+        .ok_or("no accelerator broker on this VMM")?;
+    let mut host = Host::new();
+    host.wire_address(10_000_000_000)
+        .ok_or("the network card got no address")?;
+    let budget = AccelBudget {
+        mem: 1 << 20,
+        kv_host: 0,
+        time: 0,
+        sessions: 2,
+    };
+    host.register_accel(1, &[FAKE_MODEL], budget)
+        .map_err(|e| alloc::format!("register the fake: {e:?}"))?;
+    let id = host
+        .spawn(
+            test_image("accel"),
+            &[b"accel", b"rounds", b"m"],
+            true,
+            false,
+        )
+        .expect("spawn");
+    let terms = AccelTerms { models: 1, budget };
+    if let Err(e) = host.grant_accel(id, 1, Rights::INFER, terms, b"m") {
+        host.kill(id);
+        host.run(|_| false);
+        return Err(alloc::format!("a handle: {e:?}"));
+    }
+    // A broker that never answers must not stop the benchmarks.
+    let end = now_ns().saturating_add(100_000_000_000);
+    host.run_until(end, |h| h.finished(id).is_some());
+    use crate::cell::accel::round::*;
+    use core::fmt::Write;
+    let mut to = rhizo_hal::ConsoleWriter(console);
+    for (m, _) in SUM.iter().enumerate() {
+        let get = |a: &[core::sync::atomic::AtomicU32]| -> Vec<u32> {
+            a.iter().map(|n| n.load(Ordering::Relaxed)).collect()
+        };
+        let took = get(&TOOK[m]);
+        let n = u64::from(took.iter().sum::<u32>()).max(1);
+        let _ = writeln!(
+            to,
+            "WORK round {m}: n {n} mean {} looks {}\nWORK took {m}: {took:?}\nWORK seen {m}: {:?}\nWORK after {m}: {:?}",
+            SUM[m].load(Ordering::Relaxed) / n,
+            LOOP[m].load(Ordering::Relaxed) * 1000 / n,
+            get(&SEEN[m]),
+            get(&AFTER[m])
+        );
+    }
+    let ended = host.finished(id).map(|f| f.ending);
+    let _ = writeln!(to, "WORK end {ended:?}");
+    Ok(())
+}
+
 /// Copies `api_cache_writes` forks its source into.
 const API_FORKS: usize = 10;
 

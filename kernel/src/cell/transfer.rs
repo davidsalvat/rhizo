@@ -27,7 +27,7 @@ impl Host {
         self.reshare_late();
         super::handles::input_late(now);
         let _p = cost::scope(Part::Net);
-        let from = super::accel::any_session().then(now_ns);
+        let from = (super::accel::round::on() && super::accel::any_session()).then(now_ns);
         let (delay, addr) = with_net(|net| {
             // What the kernel's own calls looked at since the last poll:
             // no cell waits for it, and a transfer that waits for bytes
@@ -37,6 +37,7 @@ impl Host {
         });
         // As often as the wire needs, but not more than once per period,
         // and at least every millisecond for frames nobody waits for yet.
+        super::accel::round::look(NET.with(|net| net.frames()));
         self.wire_due = now + delay.unwrap_or(u64::MAX).clamp(WIRE_PERIOD_NS, 1_000_000);
         self.wire_delay = delay;
         self.wire_addr = addr;

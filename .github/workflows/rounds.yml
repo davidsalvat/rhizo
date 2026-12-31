@@ -1,0 +1,31 @@
+name: rounds
+on:
+  push:
+    branches: [probe-rounds]
+permissions:
+  contents: read
+jobs:
+  rounds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    env:
+      RHIZO_NODE_OFF: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "false"
+      - shell: bash {0}
+        run: |
+          for i in 1 2; do for vmm in firecracker cloud-hypervisor qemu-microvm qemu-q35; do
+            cargo xtask --arch x86_64 bench --env ci --cells-only --vmm $vmm > log.txt 2>&1
+            grep -a '^error' -A9 log.txt | head -60
+            grep -a '^ *WORK' log.txt | tr -d '\r' | sed "s/^ */RESULT $vmm $i /"
+            grep -aq '^ *WORK done' log.txt || tail -15 log.txt | cut -c1-200
+          done; done
+          echo "RESULT cpu$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"

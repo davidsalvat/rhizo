@@ -626,7 +626,7 @@ impl Link {
             if !s.waits() && !(s.refill && s.eager) {
                 continue;
             }
-            let from = now_ns();
+            let from = round::lap();
             match s.broker {
                 None => {
                     s.opening = true;
@@ -699,29 +699,30 @@ impl Link {
                     }
                 }
             }
-            self.carried.push(Carried {
+            self.carried.extend(round::on().then(|| Carried {
                 cell: s.cell,
-                ns: now_ns() - from,
+                ns: round::lap() - from,
                 bytes: 0,
-            });
+            }));
         }
         for (sent, domain, end, r) in sends {
-            let (from, before) = (now_ns(), self.out.len());
+            let (from, before) = (round::lap(), self.out.len());
+            round::sent();
             let id = self.send(domain, end, &r);
             let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
                 continue;
             };
             let bytes = (self.out.len() - before) as u64;
-            self.queued.push(Carried {
+            self.queued.extend(round::on().then(|| Carried {
                 cell: s.cell,
                 ns: 0,
                 bytes,
-            });
-            self.carried.push(Carried {
+            }));
+            self.carried.extend(round::on().then(|| Carried {
                 cell: s.cell,
-                ns: now_ns() - from,
+                ns: round::lap() - from,
                 bytes: 0,
-            });
+            }));
             match sent {
                 Sent::Turn => {}
                 Sent::Append => s.append = Some(id),
@@ -806,15 +807,15 @@ impl Link {
         self.replied = true;
         let each = ends.len().max(1) as u64;
         ends.into_iter().all(|end| {
-            let from = now_ns();
+            let from = round::lap();
             let sent = self.answer(net, id, end, reply);
             // Copies of a session may share a request.
             if let Some(s) = self.sessions.iter().find(|s| s.end == end) {
-                self.carried.push(Carried {
+                self.carried.extend(round::on().then(|| Carried {
                     cell: s.cell,
-                    ns: now_ns() - from + read.0 / each,
+                    ns: round::lap() - from + read.0 / each,
                     bytes: read.1 / each,
-                });
+                }));
             }
             sent
         })
@@ -842,6 +843,7 @@ impl Link {
                 s.keep(tokens);
                 s.said.extend_from_slice(tokens);
                 if done {
+                    round::back();
                     let said = Answer::Tokens(core::mem::take(&mut s.said));
                     let _ = net.answer_turn(end, &said.encode());
                     (s.busy, s.before) = (false, None);
@@ -1013,13 +1015,13 @@ impl Link {
             return true;
         }
         loop {
-            let from = now_ns();
+            let from = round::lap();
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
                     self.inbound.drain(..used);
                     // More than it was asked for is garbage too.
                     let right = match self.proved {
-                        true => self.reply(net, header, &reply, (now_ns() - from, used as u64)),
+                        true => self.reply(net, header, &reply, (round::lap() - from, used as u64)),
                         false => self.challenged(&reply),
                     };
                     if !right {
@@ -1727,6 +1729,10 @@ impl Host {
         let card = CardPoll { ns, empty, frames };
         let tree = self.tree.get();
         let charged: Vec<_> = charges(card, &carried, |id| tree.get(id).is_some()).collect();
+        if round::MODE.load(Ordering::Relaxed) == 1 {
+            core::hint::black_box(charged);
+            return;
+        }
         for (cell, ns) in charged {
             self.charge_part(cell, ns);
         }
@@ -2423,5 +2429,79 @@ impl Host {
             grants.revoke(tree, Actor::Host, g, &mut |x, _| net.grant_gone(x))
         });
         Err(refused)
+    }
+}
+
+/// Rounds of a turn, counted by mode.
+pub(super) mod round {
+    use super::now_ns;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    pub static MODE: AtomicU32 = AtomicU32::new(2);
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static TURNS: AtomicU64 = AtomicU64::new(0);
+    /// By mode: rounds of 4 us each, the looks of each, and those since the
+    /// first frame that came.
+    pub static TOOK: [[AtomicU32; 64]; 3] = [const { [const { AtomicU32::new(0) }; 64] }; 3];
+    pub static SEEN: [[AtomicU32; 16]; 3] = [const { [const { AtomicU32::new(0) }; 16] }; 3];
+    pub static AFTER: [[AtomicU32; 16]; 3] = [const { [const { AtomicU32::new(0) }; 16] }; 3];
+    pub static SUM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    pub static LOOP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    const ORDER: [[u32; 3]; 6] = [
+        [0, 1, 2],
+        [2, 1, 0],
+        [1, 2, 0],
+        [0, 2, 1],
+        [2, 0, 1],
+        [1, 0, 2],
+    ];
+
+    pub fn on() -> bool {
+        MODE.load(Relaxed) != 0
+    }
+
+    pub fn lap() -> u64 {
+        if on() { now_ns() } else { 0 }
+    }
+
+    pub fn look(frames: [u32; 2]) {
+        let n = LOOKS.fetch_add(1, Relaxed) + 1;
+        if frames[0] > 0 && SENT.load(Relaxed) < n {
+            let _ = FIRST.compare_exchange(0, n, Relaxed, Relaxed);
+        }
+    }
+
+    /// A turn left: the next look gives the card its frame.
+    pub fn sent() {
+        SENT.store(LOOKS.load(Relaxed) + 1, Relaxed);
+        FIRST.store(0, Relaxed);
+    }
+
+    /// Its answer goes to the cell.
+    pub fn back() {
+        let now = now_ns();
+        let took = now - LAST.swap(now, Relaxed);
+        let n = LOOKS.load(Relaxed);
+        let turn = TURNS.fetch_add(1, Relaxed);
+        let mode = MODE.load(Relaxed) as usize;
+        if turn % 50 >= 2 {
+            TOOK[mode][(took / 4000).min(63) as usize].fetch_add(1, Relaxed);
+            SUM[mode].fetch_add(took.min(256_000), Relaxed);
+            let seen = n - SENT.load(Relaxed).min(n);
+            SEEN[mode][seen.min(15) as usize].fetch_add(1, Relaxed);
+            LOOP[mode].fetch_add(seen, Relaxed);
+            let first = FIRST.load(Relaxed);
+            let after = if first == 0 { 15 } else { n - first };
+            AFTER[mode][after.min(15) as usize].fetch_add(1, Relaxed);
+        }
+        let block = (turn + 1) / 50;
+        MODE.store(
+            ORDER[(block / 3 % 6) as usize][(block % 3) as usize],
+            Relaxed,
+        );
     }
 }
