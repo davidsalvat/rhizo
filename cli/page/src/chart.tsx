@@ -1,5 +1,6 @@
 import { memo, type PointerEvent, useLayoutEffect, useRef, useState } from "react";
 import { axis, type Chart, chart, short, shown } from "./chart.ts";
+import { tieOf } from "./tied.ts";
 
 /** Of each series by its place, never by its value: `page.css` has them. */
 const COLOURS = [
@@ -212,7 +213,7 @@ function Plot({ of, width }: { of: Chart; width: number }) {
           const ys = series.y.map((v) => (v === null ? undefined : along(v)));
           if (bars)
             return (
-              <g key={s} className={fill}>
+              <g key={s} data-tied={tieOf(series.name)} className={fill}>
                 {ys.map(
                   (y, i) =>
                     y !== undefined && (
@@ -226,7 +227,7 @@ function Plot({ of, width }: { of: Chart; width: number }) {
             );
           const alone = (i: number) => ys[i - 1] === undefined && ys[i + 1] === undefined;
           return (
-            <g key={s}>
+            <g key={s} data-tied={tieOf(series.name)}>
               {of.type === "line" && (
                 <path
                   className={`fill-none stroke-2 ${stroke}`}
@@ -396,7 +397,7 @@ function Whole({ of }: { of: Chart }) {
       {!asTable && of.series.length > 1 && (
         <ul className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-[13px]">
           {of.series.map((s, i) => (
-            <li key={i} className="flex items-baseline gap-1.5">
+            <li key={i} data-tied={tieOf(s.name)} className="flex items-baseline gap-1.5">
               <span className={`size-2 shrink-0 rounded-full ${COLOURS[i]![0]}`} />
               {s.name || `Series ${i + 1}`}
             </li>

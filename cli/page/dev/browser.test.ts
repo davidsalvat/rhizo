@@ -580,6 +580,47 @@ test("nothing moves by itself for who asked for less motion", async () => {
   expect(await figure.locator("circle").count()).toBe(0);
 });
 
+test("a word and the part of the drawing that it names point at each other", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text =
+    "The agent asks the Local model.\n\n```mermaid\nflowchart LR\nA[Agent] --> B[Local model] --> C[Python]\n```";
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  const word = (name: string) => log(page).getByRole("button", { name, exact: true });
+  const part = (name: string) => figure.locator(`[data-tied="${name}"]`);
+  const on = () =>
+    log(page)
+      .locator("[data-on]")
+      .evaluateAll((all) => all.map((e) => e.textContent));
+  const seen = (name: string) => part(name).evaluate((e) => Number(getComputedStyle(e).opacity));
+  await part("python").waitFor();
+  await word("Local model").hover();
+  expect(await on()).toEqual(["Local model", "Local model"]);
+  await expect.poll(() => seen("agent")).toBeLessThan(0.5);
+  expect(await seen("local model")).toBe(1);
+  // The other way, and where no word names it.
+  await part("agent").hover();
+  expect(await on()).toEqual(["agent", "Agent"]);
+  await part("python").hover();
+  expect(await on()).toEqual([]);
+  await expect.poll(() => seen("agent")).toBe(1);
+  // A press keeps it until the next, and so do the keys.
+  await part("agent").click();
+  await page.mouse.move(0, 0);
+  expect(await on()).toEqual(["agent", "Agent"]);
+  await part("agent").click();
+  await page.mouse.move(0, 0);
+  expect(await on()).toEqual([]);
+  await word("agent").focus();
+  await page.keyboard.press("Enter");
+  expect(await on()).toEqual(["agent", "Agent"]);
+  await page.keyboard.press("Escape");
+  expect(await on()).toEqual([]);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;

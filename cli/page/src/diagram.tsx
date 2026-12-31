@@ -16,6 +16,7 @@ import {
 
 import { along, eased, followed, holdAt, pointAt, type Stage } from "./play.ts";
 import { Played } from "./player.tsx";
+import { tieOf } from "./tied.ts";
 
 /** No text is smaller than this part of its size; what is wider is moved. */
 const LEAST = 0.8;
@@ -392,7 +393,7 @@ function Boxes({ of }: { of: Drawn }) {
         <Titled key={i} of={g} />
       ))}
       {of.nodes.map((at) => (
-        <Fragment key={at.node.id}>
+        <g key={at.node.id} data-tied={tieOf(at.node.text)}>
           <Shape at={at} weight={weight(at)} />
           <Name
             long={at.long}
@@ -407,7 +408,7 @@ function Boxes({ of }: { of: Drawn }) {
               }[weight(at) ?? ""]
             }
           />
-        </Fragment>
+        </g>
       ))}
     </>
   );
@@ -513,7 +514,7 @@ function Rows({ of }: { of: Lines }) {
         );
       })}
       {of.who.map((who, i) => (
-        <Fragment key={i}>
+        <g key={i} data-tied={tieOf(who.lines.join(" "))}>
           <rect x={who.x} y={who.y} width={who.w} height={who.h} rx="3" className="fill-text" />
           <Name
             box={who}
@@ -522,7 +523,7 @@ function Rows({ of }: { of: Lines }) {
             icon={who.icon}
             className="fill-bg font-semibold"
           />
-        </Fragment>
+        </g>
       ))}
     </>
   );
