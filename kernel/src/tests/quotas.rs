@@ -3552,7 +3552,7 @@ fn a_suspended_copy_counts_its_file_data_once() {
     for (writes, after) in [(false, false), (true, false), (false, true)] {
         let step = alloc::format!("written before: {writes}, after: {after}");
         let mut host = Host::new();
-        let mut id = copy_with_data(&mut host, LimitedAs::Copy, 4 * DATA << 20);
+        let mut id = copy_with_data(&mut host, LimitedAs::Copy, (4 * DATA) << 20);
         let count = |h: &mut Host, id| h.charged_heap(id).expect("live");
         if writes {
             assert!(host.write_file(id, b"/go", b""));

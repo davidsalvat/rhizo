@@ -198,9 +198,11 @@ fn limited(live: &Live) -> bool {
 
 /// What the files of `live` count against its memory: without a limit, also
 /// what they gave back that others hold, which freed nothing (as a call of
-/// the cell counts it, design D3 of `finite-default-limits`).
+/// the cell counts it, design D3 of `finite-default-limits`). Its tables are
+/// its own: a copy's say what its source counts.
 fn holds(live: &Live) -> u64 {
-    live.fs.charged() + rhizo_abi::queues_hold(&live.fs) + kept(live)
+    debug_assert!(!live.fs.is_shared());
+    rhizo_abi::files_hold(&live.fs) + kept(live)
 }
 
 fn kept(live: &Live) -> u64 {
