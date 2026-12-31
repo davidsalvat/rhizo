@@ -1,10 +1,12 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
-import { DRAWN, Formatted, Thoughts } from "./formatted.tsx";
+import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
 import { blocks as marked, outcome, REST } from "./marks.ts";
 import type { Level, Said, Task, Widening } from "./server.ts";
+import { slidesOf } from "./slides.ts";
+import { Slided } from "./slides.tsx";
 import type { Store } from "./store.ts";
 import {
   type Answer,
@@ -20,6 +22,7 @@ import {
   type Work,
   type Written,
 } from "./talk.ts";
+import { DRAWN } from "./tied.ts";
 
 /** What a task is doing: a ring while it works, a dot when it has news. */
 export function Mark({ is }: { is: "working" | "news" | "" }) {
@@ -488,12 +491,13 @@ function amount(text: string): string {
 function more(rest: string): string {
   const all = marked(rest);
   const drawn = all.filter((b) => b.kind === "code" && DRAWN.includes(b.of));
-  if (!drawn.length) return `${amount(rest)} more`;
   const words = all.filter((b) => !drawn.includes(b)).map((b) => b.source);
+  const slides = slidesOf(rest, false);
+  const much =
+    slides && !slides.before ? `${slides.slides.length} slides` : amount(words.join("\n"));
+  if (!drawn.length) return `${much} more`;
   const drawing = drawn.length > 1 ? `${drawn.length} drawings` : "a drawing";
-  return words.length
-    ? `${amount(words.join("\n"))} more, with ${drawing}`
-    : `More, with ${drawing}`;
+  return words.length ? `${much} more, with ${drawing}` : `More, with ${drawing}`;
 }
 
 /** What it said. A `quick` reader has all but the first paragraph folded, from
@@ -508,7 +512,7 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
       </details>
     );
   const parts = quick ? outcome(text, written) : undefined;
-  if (!parts) return <Formatted text={text} going={written} />;
+  if (!parts) return <Slided text={text} going={written} />;
   const [first, rest] = parts;
   return (
     <>
@@ -516,7 +520,7 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
       <details data-rest className="group text-sm text-muted">
         <Folded>{written ? "The rest is being written" : more(rest)}</Folded>
         <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
-          <Formatted text={rest} going={written} />
+          <Slided text={rest} going={written} />
         </div>
       </details>
     </>

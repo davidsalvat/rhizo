@@ -529,6 +529,140 @@ test("a diagram is drawn, and turns where it has no room", async () => {
   expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
+test("what moves plays once by itself, and then a step at a time", async () => {
+  await using at = await open("conversation", { viewport: { width: 800, height: 800 } });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const items = [
+    { text: "First", rows: { Queue: ["Ann", "Bob"], Desk: [] } },
+    { text: "Ann goes", rows: { Queue: ["Bob"], Desk: ["Ann"] }, on: "Ann" },
+  ];
+  const block = JSON.stringify({ type: "play", title: "Who is next", items });
+  const text = `\n\`\`\`figure\n${block}\n\`\`\``;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  const button = (name: string) => figure.getByRole("button", { name, exact: true });
+  await button("Pause").waitFor();
+  await button("Play again").waitFor();
+  const ann = figure.getByText("Ann", { exact: true });
+  const top = async () => (await ann.boundingBox())!.y;
+  const [bob] = [await figure.getByText("Bob", { exact: true }).boundingBox()];
+  expect(await top()).toBeGreaterThan(bob!.y);
+  await button("Step back").click();
+  expect(await top()).toBe(bob!.y);
+  expect(await button("Step back").count()).toBe(0);
+  await button("Step on").click();
+  await expect.poll(top).toBeGreaterThan(bob!.y + 60);
+  expect(await button("Step on").count()).toBe(0);
+  // Who does not see it has it as a list.
+  expect(await figure.getByRole("listitem").allTextContents()).toEqual([
+    "First Queue: Ann, Bob. Desk: ",
+    "Ann goes Queue: Bob. Desk: Ann",
+  ]);
+});
+
+test("nothing moves by itself for who asked for less motion", async () => {
+  await using at = await open("conversation", { reducedMotion: "reduce" });
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = "\n```mermaid\nflowchart LR\nA[One] --> B[Two] --> C[Three]\n```";
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  await figure.waitFor();
+  await page.waitForTimeout(300);
+  expect(await figure.locator("circle").count()).toBe(0);
+  expect(await figure.locator(".stroke-accent").count()).toBe(0);
+  await figure.getByRole("button", { name: "Step on" }).click();
+  // It is there at once.
+  expect(await figure.locator(".stroke-accent rect").count()).toBe(1);
+  expect(await figure.locator("circle").count()).toBe(0);
+});
+
+test("a word and the part of the drawing that it names point at each other", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text =
+    "The agent asks the Local model.\n\n```mermaid\nflowchart LR\nA[Agent] --> B[Local model] --> C[Python]\n```";
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const figure = log(page).getByRole("figure");
+  const word = (name: string) => log(page).getByRole("button", { name, exact: true });
+  const part = (name: string) => figure.locator(`[data-tied="${name}"]`);
+  const on = () =>
+    log(page)
+      .locator("[data-on]")
+      .evaluateAll((all) => all.map((e) => e.textContent));
+  const seen = (name: string) => part(name).evaluate((e) => Number(getComputedStyle(e).opacity));
+  await part("python").waitFor();
+  await word("Local model").hover();
+  expect(await on()).toEqual(["Local model", "Local model"]);
+  await expect.poll(() => seen("agent")).toBeLessThan(0.5);
+  expect(await seen("local model")).toBe(1);
+  // The other way, and where no word names it.
+  await part("agent").hover();
+  expect(await on()).toEqual(["agent", "Agent"]);
+  await part("python").hover();
+  expect(await on()).toEqual([]);
+  await expect.poll(() => seen("agent")).toBe(1);
+  // A press keeps it until the next, and so do the keys.
+  await part("agent").click();
+  await page.mouse.move(0, 0);
+  expect(await on()).toEqual(["agent", "Agent"]);
+  await part("agent").click();
+  await page.mouse.move(0, 0);
+  expect(await on()).toEqual([]);
+  await word("agent").focus();
+  await page.keyboard.press("Enter");
+  expect(await on()).toEqual(["agent", "Agent"]);
+  await page.keyboard.press("Escape");
+  expect(await on()).toEqual([]);
+});
+
+test("an answer in slides is read as its reader wants", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const flow = (a: string, b: string) => `\`\`\`mermaid\nflowchart LR\n${a} --> ${b}\n\`\`\`\n`;
+  let text = `It stays here.\n\n[slide] Comes in\n${flow("Letter", "Agent")}The Agent reads it.\n[slide] Dec`;
+  pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const grow = (add: string) => {
+    pretend.tell({ more: { task: 1, n: 1001, at: text.length, text: add } });
+    text += add;
+  };
+  const tab = (name: string) => log(page).getByRole("tab", { name });
+  const panel = log(page).getByRole("tabpanel");
+  await expect.poll(() => panel.getByRole("img").count()).toBe(1);
+  // More of it comes: the names are there, and the reader stays.
+  grow(`ides\n${flow("Agent", "Python")}It asks Python.\n[slide] Answers\nDone.`);
+  await tab("3 Answers").waitFor();
+  expect(await panel.textContent()).toContain("reads it.");
+  // Any of them is a press away, by keys too, and what was not seen is drawn.
+  await tab("2 Decides").click();
+  await expect.poll(() => panel.getByRole("img").count()).toBe(1);
+  expect(await panel.textContent()).toContain("It asks Python.");
+  await page.keyboard.press("End");
+  expect(await tab("3 Answers").getAttribute("aria-selected")).toBe("true");
+  expect(await panel.textContent()).toBe("Done.");
+  await log(page).getByRole("button", { name: "‹ Decides" }).click();
+  expect(await tab("2 Decides").getAttribute("aria-selected")).toBe("true");
+  // All of them, their text alone, and what was chosen is for the next too.
+  const way = (name: string) => log(page).getByRole("button", { name, exact: true });
+  await way("All").click();
+  await expect.poll(() => log(page).getByRole("figure").getByRole("img").count()).toBe(2);
+  await way("Text").click();
+  expect(await log(page).getByRole("figure").count()).toBe(0);
+  for (const said of ["The Agent reads it.", "It asks Python.", "Done."])
+    expect(await log(page).getByText(said).count()).toBe(1);
+  const other = "[slide] One more\na\n[slide] And another\nb";
+  pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: `x\n${other}` } });
+  await log(page).getByRole("heading", { name: "And another" }).waitFor();
+  expect(await log(page).getByRole("tab").count()).toBe(0);
+});
+
 test("who reads above stays there while an answer comes", async () => {
   await using at = await open("conversation", { viewport: { width: 1000, height: 300 } });
   const { page, pretend } = at;
@@ -1642,6 +1776,42 @@ test("a reader in a hurry has the outcome, and the rest folded", async () => {
   await page.reload();
   await page.getByRole("button", { name: "New task" }).waitFor();
   expect(await level.inputValue()).toBe("quick");
+});
+
+test("a reader in a hurry has slides folded whole", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await page.getByLabel("Length of answers").selectOption("quick");
+  let text = "It is done.\n[slide] Comes in\n";
+  pretend.tell({ task: { ...pretend.task(1), state: "working", busy_ms: 0 } });
+  pretend.tell({ said: { task: 1, n: 900, kind: "you", text: "Is it done?" } });
+  pretend.tell({ said: { task: 1, n: 901, kind: "text", text } });
+  const grow = (add: string) => {
+    pretend.tell({ more: { task: 1, n: 901, at: text.length, text: add } });
+    text += add;
+  };
+  const fold = log(page).locator("details[data-rest] > summary");
+  const tab = (name: string) => log(page).getByRole("tab", { name });
+  await log(page).getByText("The rest is being written").waitFor();
+  expect(await tab("1 Comes in").isVisible()).toBe(false);
+  // It opens while it is written, and stays so.
+  await fold.click();
+  await tab("1 Comes in").waitFor();
+  const flow = "```mermaid\nflowchart LR\nLetter --> Agent\n```\n";
+  grow(`${"The agent reads it. ".repeat(12)}\n[slide] Decides\n${flow}It asks Python.`);
+  await tab("2 Decides").waitFor();
+  pretend.tell({ said: { task: 1, n: 902, kind: "turn", text: "" } });
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null, answer: 902 } });
+  await fold.getByText("2 slides more, with a drawing").waitFor();
+  await tab("1 Comes in").focus();
+  await page.keyboard.press("ArrowRight");
+  await log(page).getByText("It asks Python.").waitFor();
+  await expect.poll(() => log(page).getByRole("tabpanel").getByRole("img").count()).toBe(1);
+
+  await fold.click();
+  expect(await tab("2 Decides").isVisible()).toBe(false);
+  expect(await log(page).getByText("It is done.").isVisible()).toBe(true);
 });
 
 test("an answer that repeated itself is folded, and the one after it is not", async () => {
