@@ -766,7 +766,7 @@ fn a_hostile_cell_only_shows_text() {
         }
         Asked::Task(query) => {
             let id = query.strip_prefix("id=").unwrap().parse().unwrap();
-            json_reply(200, lock(&of.tasks).conversation(id))
+            json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
         Asked::Files(_) => Reply::status(404),
     };

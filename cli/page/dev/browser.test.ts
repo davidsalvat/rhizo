@@ -199,6 +199,60 @@ test("a message that does not arrive says so and can be sent again", async () =>
   await row(page, "The checkout test").waitFor();
 });
 
+test("a message waits for an agent that did not start", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, /Look for a race.*, not started/).click();
+  await log(page).getByText("the VM has no memory for one more agent").waitFor();
+  await log(page).getByText("rhizo down", { exact: true }).waitFor();
+  const again = log(page).getByRole("button", { name: "Try again" });
+  pretend.down = true;
+  await again.click();
+  await log(page).getByText("Not tried: it may not have arrived.").waitFor();
+  pretend.down = false;
+  pretend.full = true;
+  await again.click();
+  await send(page, "And the tests");
+  await log(page).getByText("And the tests").waitFor();
+  expect(await log(page).getByText("This is a pretend answer").count()).toBe(0);
+  pretend.full = false;
+  await again.click();
+  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
+  expect(await log(page).innerText()).toMatch(/Look for a race[^]*answer[^]*And the tests/);
+  expect(await again.count()).toBe(0);
+});
+
+test("a task is deleted once one says so, and in every page", async () => {
+  await using at = await open("conversation");
+  const { page, pretend, context, url } = at;
+  const other = await context.newPage();
+  await other.goto(`${url}`);
+  for (const one of [page, other]) await row(one, "The checkout test").click();
+  const button = page.getByRole("button", { name: "Delete task" });
+  await button.click();
+  await page.keyboard.press("Enter");
+  // The first is to keep it, and one is where one was.
+  await expect.poll(() => button.evaluate((b) => b === document.activeElement)).toBe(true);
+  await button.click();
+  await page.keyboard.press("Escape");
+  await button.click();
+  pretend.down = true;
+  const sure = page.getByRole("button", { name: "Delete", exact: true });
+  await sure.click();
+  await page.getByText("Not deleted: it may not have arrived.").waitFor();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  pretend.down = false;
+  await button.click();
+  await sure.click();
+  for (const one of [page, other]) {
+    await one.getByText("What should we do?").waitFor();
+    expect(await row(one, "The checkout test").count()).toBe(0);
+  }
+  await expect.poll(() => box(page).evaluate((b) => b === document.activeElement)).toBe(true);
+  await send(page, "Another");
+  await log(page).getByText("This is a pretend answer").waitFor();
+});
+
 test("a task says when its agent has no tools", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;

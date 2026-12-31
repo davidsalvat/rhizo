@@ -1,4 +1,4 @@
-import { type KeyboardEvent as Press, useEffect, useSyncExternalStore } from "react";
+import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Logo } from "./logo.tsx";
@@ -37,6 +37,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         <span className="sr-only">
           {said}
           {task.state === "ended" && ", ended"}
+          {task.state === "unstarted" && ", not started"}
         </span>
       </button>
     </li>
@@ -145,6 +146,77 @@ function Side({ store }: { store: Store }) {
   );
 }
 
+/** The name of a task, and the way to delete it, which asks first. */
+function Head({ store, task }: { store: Store; task: Task }) {
+  // Who keeps it is where they were, by keyboard too.
+  const [asks, setAsks] = useState<"no" | "yes" | "kept">("no");
+  const [failed, setFailed] = useState<string>();
+  const forget = async () => {
+    const why = await store.delete(task.id);
+    if (why === undefined) return focusBox();
+    setFailed(why);
+    setAsks("kept");
+  };
+  return (
+    <header className="px-6 py-3 max-md:px-4 compact:px-4 compact:py-2">
+      <div className="flex items-center gap-3">
+        <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold compact:text-[15px]">
+          {task.name}
+        </h1>
+        {task.id > NEW && asks !== "yes" && (
+          <button
+            className="button flex shrink-0 items-center gap-1.5 text-muted hover:text-text"
+            autoFocus={asks === "kept"}
+            onClick={() => {
+              setFailed(undefined);
+              setAsks("yes");
+            }}
+          >
+            <svg
+              className="size-3.5"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9" />
+            </svg>
+            Delete task
+          </button>
+        )}
+      </div>
+      {asks === "yes" && (
+        <div
+          className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm"
+          role="group"
+          aria-label="Delete task"
+          onKeyDown={(e) => e.key === "Escape" && setAsks("kept")}
+        >
+          <p className="min-w-52 flex-1">
+            Delete this task? Its agent ends, and what was said in it is lost.
+          </p>
+          <span className="flex gap-2">
+            <button className="button" autoFocus onClick={() => setAsks("kept")}>
+              Keep it
+            </button>
+            <button className="button text-danger" onClick={() => void forget()}>
+              Delete
+            </button>
+          </span>
+        </div>
+      )}
+      {failed && (
+        <p className="mt-1 text-sm text-danger" role="alert">
+          Not deleted: {failed}.
+        </p>
+      )}
+    </header>
+  );
+}
+
 function begin(store: Store) {
   store.go(NEW);
   focusBox();
@@ -239,9 +311,7 @@ export function App({ store }: { store: Store }) {
               <Maker store={store} />
             ) : task ? (
               <>
-                <h1 className="truncate px-6 py-3 text-[17px] max-md:px-4 font-semibold compact:px-4 compact:py-2 compact:text-[15px]">
-                  {task.name}
-                </h1>
+                <Head key={`head ${task.id}`} store={store} task={task} />
                 {task.bare && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.

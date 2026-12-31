@@ -177,6 +177,8 @@ export class Store {
       this.tasks = event.tasks;
       this.fresh = event.fresh;
       for (const task of event.tasks) this.since.set(task.id, now - (task.busy_ms ?? 0));
+      const there = new Set(event.tasks.map((t) => t.id));
+      for (const id of this.opens.keys()) if (id > NEW && !there.has(id)) this.gone(id);
       // Something may have been said in between.
       for (const open of this.opens.values()) open.asked = "no";
       if (this.current === NEW && !this.fresh) this.current = event.tasks[0]?.id ?? NEW;
@@ -186,11 +188,23 @@ export class Store {
       this.since.set(task.id, now - (task.busy_ms ?? 0));
       const others = this.tasks.filter((t) => t.id !== task.id);
       this.tasks = [...others, task].toSorted((a, b) => a.id - b.id);
+    } else if ("gone" in event) {
+      this.gone(event.gone);
     } else {
       this.hear(event.said);
     }
     this.look();
     this.heard();
+  }
+
+  /** Task `id` was deleted, here or in another page. */
+  private gone(id: number) {
+    this.tasks = this.tasks.filter((t) => t.id !== id);
+    this.opens.delete(id);
+    this.since.delete(id);
+    if (this.current !== id) return;
+    this.current = this.fresh ? NEW : (this.tasks[0]?.id ?? NEW);
+    void this.ask(this.current);
   }
 
   private hear(line: Said) {
@@ -292,6 +306,26 @@ export class Store {
     void this.say(this.current, text);
   }
 
+  /** Tries again to start the agent of task `id`: why it cannot be asked,
+   * if so. */
+  async startAgain(id: number): Promise<string | undefined> {
+    return this.server.startAgain(id).then(
+      () => undefined,
+      (e) => why(e),
+    );
+  }
+
+  /** Deletes task `id`: why it is still there, if it is. */
+  async delete(id: number): Promise<string | undefined> {
+    try {
+      await this.server.delete(id);
+    } catch (e) {
+      return why(e);
+    }
+    this.gone(id);
+    this.changed();
+  }
+
   /** Begins a task with `text`, and shows it while the server starts it. */
   private async begin(text: string, again?: Mine) {
     const box = this.open(NEW);
@@ -364,7 +398,7 @@ export class Store {
   }
 }
 
-/** Why what was sent is not there. */
+/** Why what was asked was not done. */
 function why(e: unknown): string {
   return e instanceof Refused ? e.message : "it may not have arrived";
 }

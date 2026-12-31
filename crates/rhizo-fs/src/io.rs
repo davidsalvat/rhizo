@@ -672,7 +672,7 @@ impl Tables {
         self.poll_target(desc.expect("listed while open").target, socket, nested)
     }
 
-    fn epoll_of(&self, fd: Fd) -> Result<u32> {
+    pub(crate) fn epoll_of(&self, fd: Fd) -> Result<u32> {
         match self.desc(fd)?.target {
             Target::Epoll(i) => Ok(i),
             _ => Err(Error::Invalid),

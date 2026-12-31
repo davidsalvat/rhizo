@@ -97,8 +97,11 @@ impl Work {
         let id = self.board.with(|t| t.make(&name, Instant::now()))?;
         self.listen(id, move |work, client| {
             let cell = crate::cmd_run(&work.dir, &run)?;
-            work.board.with(|t| t.is_made(id, cell, Instant::now()));
-            client.send(&Request::Output(cell)).map(drop)
+            match (work.board).with(|t| t.is_made(id, cell, Instant::now())) {
+                true => client.send(&Request::Output(cell)).map(drop),
+                // Its task was deleted meanwhile.
+                false => client.call(&Request::Kill(cell)).map(drop),
+            }
         });
         Ok(json!({ "task": id }))
     }
