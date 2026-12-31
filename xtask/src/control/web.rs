@@ -3,7 +3,7 @@
 
 use super::chat::CHAT_STEP;
 use super::expected;
-use crate::Result;
+use crate::{Result, hostnet};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -226,6 +226,43 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         }
     }
     Ok(())
+}
+
+/// Spec `streamed-answers`, "A slow model": the page is told of the first words
+/// and of the thinking while the model's server still holds the last word.
+pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let new = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?;
+    let mut told = String::new();
+    while !told.contains("One two") {
+        let event = page.event().map_err(|e| format!("{e} after {told}"))?;
+        if event["said"]["kind"] == "turn" {
+            return Err(format!("the answer ended first: {told}"));
+        }
+        for part in [&event["said"], &event["more"]] {
+            told += part["text"].as_str().unwrap_or_default();
+        }
+    }
+    hostnet::go_on();
+    page.said(1)?;
+    let (_, reply) = page.ask("GET", &format!("/task?id={}", new["task"]), &Value::Null)?;
+    let said = body(&reply)?["said"].take();
+    let lines = said.as_array().into_iter().flatten();
+    let lines: Vec<_> = lines
+        .map(|s| [&s["kind"], &s["text"]].map(|v| v.as_str().unwrap_or_default()))
+        .collect();
+    let wanted = [
+        ["you", hostnet::SLOWLY],
+        ["thought", "I think"],
+        ["thought", "of it."],
+        ["text", hostnet::SLOW_ANSWER],
+        ["turn", ""],
+    ];
+    match lines == wanted && !told.contains("three") {
+        true => Ok(()),
+        false => Err(format!("told {told}, then {lines:?}")),
+    }
 }
 
 /// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
