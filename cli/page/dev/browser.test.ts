@@ -56,9 +56,8 @@ test("a conversation shows what was said and done", async () => {
   await log(page).getByText("Ten of ten pass.").waitFor();
   const step = log(page).getByText("wrote 61 bytes");
   expect(await step.isVisible()).toBe(false);
-  await log(page).getByText("1 step").click();
+  await log(page).getByText("Worked 3.5 s · 1 step").click();
   await step.waitFor();
-  await log(page).getByText("Worked 3.5 s").click();
   await log(page).getByText("model 2 ms · rhizo 3.5 s").waitFor();
   await log(page).getByText("Not sent: not running: the cell is suspended.").waitFor();
   await log(page).getByRole("button", { name: "Send again" }).click();
@@ -187,7 +186,7 @@ test("thinking opens while it comes, and stays open", async () => {
   more(1, 8, " asks **how** <b>long</b>.");
   await log(page).getByText("The user asks **how** <b>long</b>.").waitFor();
   says(2, "text", "It takes **ten", 12_300);
-  await log(page).getByText("Thought for 12.3 s").waitFor();
+  await log(page).getByText("Thought for 12.3 s").first().waitFor();
   await log(page).getByText("It takes **ten").waitFor();
   more(2, 14, " minutes**.");
   await log(page).getByText("ten minutes", { exact: true }).waitFor();
@@ -197,12 +196,59 @@ test("thinking opens while it comes, and stays open", async () => {
   says(4, "thought", "Done.", 13_000);
   says(5, "text", "[agent] the model failed: the answer was cut", 14_000);
   says(6, "turn", "");
-  await log(page).getByText("the answer was cut").waitFor();
-  const order = ["Thought for 12.3 s", "It takes", "1 step", "Thought for 1.0 s", "was cut"];
+  await log(page).getByText("The model failed: the answer was cut.").waitFor();
+  const order = ["Thought for 12.3 s", "It takes", "1 step", "The model failed"];
   const text = await log(page).innerText();
   const found = order.map((t) => text.lastIndexOf(t));
   expect(found).toEqual(found.toSorted((a, b) => a - b));
   expect(found).not.toContain(-1);
+});
+
+test("eight rounds of an agent are one line", async () => {
+  await using at = await open("eight-rounds");
+  const { page, pretend } = at;
+  await row(page, "How many primes").click();
+  await log(page).getByText("78,498").waitFor();
+  const line = log(page).getByText("8 steps · 1 failed");
+  expect(await log(page).locator("summary").count()).toBe(2);
+  expect(await line.innerText()).toMatch(/^Worked .+ s · 8 steps · 1 failed$/);
+  expect(await log(page).getByText("A sieve will do.").count()).toBe(0);
+  await line.click();
+  // It is drawn once the browser said that the line opened.
+  await log(page).getByRole("listitem").first().waitFor();
+  // What it thought and did, in its order, and which one failed.
+  const text = await log(page).getByRole("listitem").allInnerTexts();
+  expect(text.length).toBe(16);
+  expect(text[0]).toMatch(/^Thought for .+\n*A sieve will do\.\nFirst what is there\.$/);
+  expect(text[1]).toMatch(/^Looked in a directory\n+\/\n+Result\n+notes\.txt$/);
+  expect(text.filter((t) => t.includes("failed")).length).toBe(1);
+  expect(text[5]).toMatch(/^JavaScript · failed\n[^]*Error\n+error: ReferenceError/);
+  await line.click();
+  // The agent's own word on it is no part of the answer.
+  const notice = log(page).getByRole("note");
+  expect(await notice.innerText()).toContain("The answer reached the model's limit.");
+  expect(await log(page).innerText()).not.toContain("[agent]");
+
+  // While it works, the line says what it does now.
+  pretend.slow = 60_000;
+  await send(page, "And now?");
+  await log(page).getByText("And now?").waitFor();
+  const says = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n: 1000 + n, kind, text } });
+  says(1, "tool", "run_js");
+  says(2, "args", "1 + 1");
+  await log(page)
+    .getByText(/^Running JavaScript \d+ s · 1 step$/)
+    .waitFor();
+  says(3, "result", "2");
+  await log(page)
+    .getByText(/^Thinking \d+ s · 1 step$/)
+    .waitFor();
+  says(4, "tool", "add");
+  await log(page)
+    .getByText(/^Using add \d+ s · 2 steps$/)
+    .waitFor();
+  expect(await log(page).locator("summary").count()).toBe(3);
 });
 
 test("who reads above stays there while an answer comes", async () => {
