@@ -36,6 +36,36 @@
   }
 }
 
+/* Words tied to the part of a drawing that they name: what one points at
+   stands out, and the rest of its drawing steps back. */
+[data-word] {
+  cursor: pointer;
+  text-decoration: underline dotted var(--color-edge);
+  text-underline-offset: 3px;
+}
+[data-word][data-on] {
+  border-radius: 2px;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-accent);
+  color: var(--color-on-accent);
+  text-decoration: none;
+}
+[data-drawing] :is([data-tied], [data-way]) {
+  transition: opacity 0.12s ease-out;
+}
+[data-drawing]:has([data-on])
+  :is([data-tied], [data-way]):not([data-on], [data-on] *, :has([data-on])) {
+  opacity: 0.4;
+}
+[data-box][data-on] > :is(rect, path, circle, ellipse) {
+  stroke: var(--color-accent);
+  stroke-width: 2.5;
+}
+[data-drawing] li[data-on] {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
 @utility button {
   cursor: pointer;
   border-radius: 6px;
