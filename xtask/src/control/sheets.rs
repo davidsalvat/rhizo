@@ -104,6 +104,54 @@ pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: R
     ok(&["kill", &id]).map(drop)
 }
 
+/// Spec `cell-creator`, "Checks are compared, not judged".
+pub(super) fn tested(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: Run) -> Result {
+    let (sheet, checks) = (files.join("tested.toml"), files.join("checks.toml"));
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let must = |good: bool, what: &str, out: &str| match good {
+        true => Ok(()),
+        false => Err(format!("{what}: {out}")),
+    };
+    // Its file is not there: a test does not read it.
+    write(
+        &sheet,
+        "rhizo-cell = 1\nprogram = \"spill\"\nargs = [\"2\"]\nmemory = \"8M\"\n\
+         network = \"full\"\n[[file]]\nfrom = \"/no/such/file\"\nat = \"/spill\"\n",
+    )?;
+    let words = [
+        "test",
+        &sheet.display().to_string(),
+        &checks.display().to_string(),
+    ];
+    let data = "[[data]]\nat = \"/spill\"\nholds = \"it works \"\n";
+    let good = "rhizo-checks = 1\n[[check]]\nname = \"twice\"\nprints = \"it works it works \"\n";
+    let cells = || ok(&["ps"]).map(|out| out.lines().count());
+    let before = cells()?;
+    write(&checks, good)?;
+    let (passed, out) = run(&words)?;
+    must(!passed && out.contains("/spill may hold"), "no data", &out)?;
+    must(cells()? == before, "a cell was made", "")?;
+    write(&checks, &format!("{good}{data}"))?;
+    let out = ok(&words)?;
+    must(out.contains("1 of 1 checks passed"), "a good one", &out)?;
+    // What it says of itself is no result, and the others run all the same.
+    let bad = "[[check]]\nname = \"says so\"\nargs = [\"1\"]\nprints = \"3\"\n\
+               [[check]]\nname = \"no end\"\nargs = [\"1\", \"hold\"]\nwithin = \"1s\"\n";
+    write(&checks, &format!("{good}{bad}{data}"))?;
+    let (passed, out) = run(&words)?;
+    for says in [
+        "ok twice",
+        "FAILED says so: it printed something else",
+        "FAILED no end: it did not end within 1 s",
+        "2 of 3 checks failed",
+    ] {
+        must(!passed && out.contains(says), says, &out)?;
+    }
+    Ok(())
+}
+
 /// Spec `cell-creator`, "The kernel holds a group's totals" and "Rules once,
 /// then exceptions".
 pub(super) fn groups(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: Run) -> Result {

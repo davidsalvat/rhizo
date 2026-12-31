@@ -256,6 +256,13 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
 - **`rhizo` runs them**, in a cell with low limits and made-up data, and compares.
   A model's opinion is never a result.
 - A failure goes back to the builder, three times at most, then to the owner.
+- **As built (5.1): `rhizo test SHEET CHECKS`.** The checks are a file of their own, so
+  the sheet that is approved is the one that was tested, and whoever writes them
+  needs no more than the sheet. Each check runs in a new cell with the sheet's
+  program, skills and limits, no network, and a time of its own that the kernel
+  holds. The sheet's files are not read: each needs made-up data in its place, or
+  nothing runs. The exit code is compared, and all that is printed if the check says
+  it. A file that the program writes is compared later (5.1b).
 - Files go one way: builder, test cell, new cell. Nothing from a cell that has seen
   the owner's data goes to a builder or a tester.
 
@@ -277,7 +284,7 @@ cells send and holds keys; making cells must not be in the same process.
 
 **The summary** of a group since its start: cells made and ended, the answers to
 its cards, and the memory and CPU time of the cells there now; tokens come once the
-model gate counts them, and checks passed and failed with 5.1. From the audit log and `stats`,
+model gate counts them, and checks passed and failed with 5.2. From the audit log and `stats`,
 not from what an agent says. What cells that ended used is in neither, so the
 summary says that its figures are of those there.
 

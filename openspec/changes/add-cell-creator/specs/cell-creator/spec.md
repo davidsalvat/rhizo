@@ -102,6 +102,14 @@ A new cell that is tested SHALL pass only by checks that `rhizo` runs, with made
 data, comparing the exit code and the text or file with what was written before.
 The agents that build and test SHALL NOT get the owner's data.
 
+#### Scenario: A file of the owner
+- **WHEN** a sheet has a file of the owner and the checks have no made-up data for its place
+- **THEN** nothing runs, and it is said which file lacks it
+
+#### Scenario: A check without end
+- **WHEN** a program does not end within the time of its check
+- **THEN** the kernel ends its cell, and the check has failed
+
 #### Scenario: An opinion
 - **WHEN** a tester says that a cell works and a check gives another text
 - **THEN** the cell has failed

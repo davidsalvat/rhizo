@@ -167,6 +167,12 @@ Commands:
                              without a terminal it needs the code that
                              --check, which makes nothing, prints. In a
                              group, what its rules allow is not asked
+  test <sheet> <checks>      Run a sheet's program as a TOML file of checks
+                             says, each in a cell of its own without network,
+                             and compare: [[check]] tables (name, args, input,
+                             exit, prints: all of it, within: 30s) and [[data]]
+                             tables (at, holds), made up, in the place of the
+                             sheet's files, which are not read
   group start <file> [<code> | --check]
                              Start a group from its rules, a TOML file with
                              what its cells may have in all (memory, cpus,
@@ -635,6 +641,11 @@ pub enum Command {
         /// Only show it (`--check`).
         check: bool,
     },
+    /// A sheet's program on made-up data, compared with what `checks` say.
+    Test {
+        sheet: PathBuf,
+        checks: PathBuf,
+    },
     /// A group from its rules.
     GroupStart {
         file: PathBuf,
@@ -1043,6 +1054,13 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 check,
             }
         }
+        "test" => match args {
+            [sheet, checks] => Command::Test {
+                sheet: sheet.into(),
+                checks: checks.into(),
+            },
+            _ => return Err("usage: rhizo test <sheet> <checks>".into()),
+        },
         "group" => {
             let usage = "usage: rhizo group start <file> [<code> | --check], or stop <name>";
             match args {
