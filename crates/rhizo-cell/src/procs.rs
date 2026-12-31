@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-const SIGCHLD: u8 = 17;
+pub const SIGCHLD: u8 = 17;
 
 /// How a process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
