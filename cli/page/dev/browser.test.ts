@@ -199,6 +199,19 @@ test("a message that does not arrive says so and can be sent again", async () =>
   await row(page, "The checkout test").waitFor();
 });
 
+test("a task says when its agent has no tools", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const says = page.getByText("Its agent has no tools: it can only talk.");
+  expect(await says.count()).toBe(0);
+  const task = { state: "idle", busy_ms: null, answer: 0, cut: false, bare: true } as const;
+  pretend.tell({ task: { ...task, id: 90, name: "Only talk" } });
+  await row(page, "Only talk").click();
+  await says.waitFor();
+});
+
 test("a draft stays with its task", async () => {
   await using at = await open("twenty-tasks");
   const { page, pretend } = at;
@@ -213,6 +226,7 @@ test("a draft stays with its task", async () => {
       busy_ms: null,
       answer: 1000,
       cut: false,
+      bare: false,
     },
   });
   await row(page, /slow query.*, new answer/).click();

@@ -228,6 +228,11 @@ export function App({ store }: { store: Store }) {
                 <h1 className="truncate px-6 py-3 text-[17px] max-md:px-4 font-semibold compact:px-3 compact:py-1.5 compact:text-[13px]">
                   {task.name}
                 </h1>
+                {task.bare && (
+                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-3 compact:pb-1 compact:text-xs">
+                    Its agent has no tools: it can only talk.
+                  </p>
+                )}
                 <Conversation key={task.id} store={store} task={task} />
               </>
             ) : (
