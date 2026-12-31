@@ -740,13 +740,22 @@ fn a_hostile_cell_only_shows_text() {
         let id = board.with(|t| t.join(cell, now)).unwrap();
         assert_eq!(id, cell);
         board.with(|t| t.say(id, "hello", now)).unwrap();
+        // What it thinks, and in pieces that part a mark from its text.
+        for line in lines {
+            let (start, rest) = line.split_at(3);
+            hear(id, &format!("\u{1e}think {start}"));
+            hear(id, &format!("{rest}\n"));
+        }
+        hear(id, "\u{1e}think the last thought\n");
         for line in lines {
             hear(id, &format!("  [tool] {line}\n    {line}:\n      {line}\n"));
             hear(id, &format!("  [tool] ->\n      {line}\n{line}\n"));
         }
         for (hostile, harmless, _) in &marked {
             let text = if id == 2 { hostile } else { *harmless };
-            hear(id, &format!("\n{text}\n\n"));
+            let (start, rest) = text.split_at(text.char_indices().nth(2).unwrap().0);
+            hear(id, &format!("\n{start}"));
+            hear(id, &format!("{rest}\n\n"));
         }
         hear(id, "the last line\n\u{1e}turn model_ns=1 agent_ns=1\n");
     }

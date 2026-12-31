@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { recording } from "../dev/serve.ts";
 import type { Said } from "./server.ts";
-import { blocks, MOST, Talk, time } from "./talk.ts";
+import { blocks, MOST, type Part, Talk, time } from "./talk.ts";
 
 const events = (await recording("conversation")).map(({ event }) => event);
 const whole = new Talk();
@@ -14,12 +14,18 @@ const said = events.flatMap((e) =>
   "said" in e && e.said.task === 1 ? [whole.lines().find((l) => l.n === e.said.n) ?? e.said] : [],
 );
 
+function part(p: Part): string {
+  if ("steps" in p)
+    return p.steps.map((s) => `${s.tool}(${s.args.length}) ${s.result.join()}`).join();
+  return "text" in p ? `${p.text.length}` : `thought ${p.thought.length}`;
+}
+
 /** What the page shows of `lines`, shortened. */
 function shown(lines: Said[]): string[] {
   return blocks(lines).map((b) =>
     "line" in b
       ? `${b.line.kind}: ${b.line.text.split("\n")[0]}`
-      : `answer: ${b.answer.steps.map((s) => `${s.tool}(${s.args.length}) ${s.result.join()}`).join()} | ${b.answer.text.length}`,
+      : `answer: ${b.answer.parts.map(part).join(" | ")}`,
   );
 }
 
@@ -28,7 +34,7 @@ test("a conversation is the same in whatever order its lines come", () => {
     "you: The checkout test fails about one time in five.",
     "answer: write_file(7) wrote 61 bytes | 2",
     "you: And run the test ten times.",
-    "answer:  | 1",
+    "answer: 1",
     "unsent: Write it down for the team.",
   ];
   for (const lines of [said, said.toReversed(), [...said, ...said]]) {
@@ -86,6 +92,39 @@ test("a cell that prints without end fills no page", () => {
   expect(kept.at(-1)!.n).toBe(10_000);
   expect(kept[0]!.n).toBe(10_001 - kept.length);
   expect(talk.cut).toBe(true);
+});
+
+test("an answer is in the order it came", () => {
+  const line = (n: number, kind: Said["kind"], at_ms?: number): Said => ({
+    task: 1,
+    n,
+    kind,
+    text: "a",
+    at_ms,
+  });
+  const lines = [
+    line(1, "thought", 100),
+    line(2, "thought"),
+    line(3, "text", 400),
+    line(4, "tool"),
+    line(5, "result"),
+    line(6, "tool"),
+    line(7, "thought", 500),
+    line(8, "turn", 900),
+  ];
+  const [only] = blocks(lines);
+  expect(only).toMatchObject({
+    answer: {
+      parts: [
+        { thought: ["a", "a"], from: 100, to: 400 },
+        { text: ["a"] },
+        { steps: [{ result: ["a"] }, { result: [] }] },
+        { thought: ["a"], from: 500, to: 900 },
+      ],
+      end: { n: 8 },
+    },
+  });
+  expect(shown(lines)).toEqual(["answer: thought 2 | 1 | a(0) a,a(0)  | thought 1"]);
 });
 
 test("times are for people", () => {
