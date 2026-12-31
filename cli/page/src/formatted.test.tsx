@@ -117,8 +117,9 @@ function cost(unit: string, first: string, last: string, size: number): number {
   return user + system;
 }
 
-// Four times the text takes some four times as long. Anything that looked for
-// a mark again from each other one would take sixteen, in every round.
+// Sixteen times the text takes some sixteen times as long, or up to forty when
+// memory is collected in the long one alone. Anything that looked for a mark
+// again from each other one would take 256, in every round.
 test.each(units)("no text of the most the page keeps takes long: %j", (unit) => {
   for (const [first, last] of [
     ["", "a"],
@@ -127,10 +128,10 @@ test.each(units)("no text of the most the page keeps takes long: %j", (unit) => 
   ] as const) {
     const size = MOST - 16;
     let least = Infinity;
-    for (let round = 0; round < 5 && least > 8; round++) {
-      const part = cost(unit, first, last, size / 4);
+    for (let round = 0; round < 5 && least > 64; round++) {
+      const part = cost(unit, first, last, size / 16);
       least = Math.min(least, cost(unit, first, last, size) / part);
     }
-    expect(least).toBeLessThan(8);
+    expect(least).toBeLessThan(64);
   }
 });

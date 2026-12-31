@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-type Digest = [u8; 32];
+pub type Digest = [u8; 32];
 
 /// Most sessions at once: one more ends the one that has had no request open
 /// for longest.
@@ -36,6 +36,8 @@ struct Session {
     host: String,
     cookie: Digest,
     token: Digest,
+    /// It began with a link, on this computer.
+    here: bool,
     /// Its requests open, and when there last was one.
     open: usize,
     last: Instant,
@@ -50,7 +52,10 @@ impl Session {
 /// A request of a session, which does not end while there is one.
 pub struct Visit<'a> {
     door: &'a Door,
-    cookie: Digest,
+    /// The digest of its session's cookie, which tells sessions apart.
+    pub cookie: Digest,
+    /// Whether its session began on this computer: only those administer.
+    pub here: bool,
 }
 
 impl Drop for Visit<'_> {
@@ -82,8 +87,15 @@ impl Door {
 
     /// A new session, by the name `host`, for who has the link's `secret`,
     /// which is used up; `None` for another secret, an error if there is no
-    /// place.
-    pub fn enter(&self, host: &str, secret: &str, now: Instant) -> Result<Option<Keys>, ()> {
+    /// place. Whether it is `here`, on this computer, is written down now: no
+    /// request says it later.
+    pub fn enter(
+        &self,
+        host: &str,
+        secret: &str,
+        here: bool,
+        now: Instant,
+    ) -> Result<Option<Keys>, ()> {
         let mut link = lock(&self.link);
         if *link != Some(digest(secret)) {
             return Ok(None);
@@ -104,6 +116,7 @@ impl Door {
             host: host.into(),
             cookie: digest(&keys.cookie),
             token: digest(&keys.token),
+            here,
             open: 0,
             last: now,
         });
@@ -125,7 +138,7 @@ impl Door {
     ) -> Option<Visit<'_>> {
         let token = digest(token);
         let mut sessions = lock(&self.sessions);
-        let cookie = cookies
+        let (cookie, here) = cookies
             .split(';')
             .filter_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
             .map(digest)
@@ -134,8 +147,12 @@ impl Door {
                     |s: &&mut Session| s.host == host && (s.cookie, s.token) == (cookie, token);
                 let session = sessions.iter_mut().find(of).filter(|s| s.lasts(now))?;
                 session.open += 1;
-                Some(cookie)
+                Some((cookie, session.here))
             })?;
-        Some(Visit { door: self, cookie })
+        Some(Visit {
+            door: self,
+            cookie,
+            here,
+        })
     }
 }

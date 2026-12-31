@@ -70,7 +70,7 @@ fn a_sheet_gives_what_it_says() {
 #[test]
 fn a_line_that_is_not_known_or_past_a_bound_is_refused() {
     assert_eq!(why("volume = \"x\""), "line 4: `volume` is not known");
-    assert_eq!(why("[model]"), "line 4: `[model]` is not known");
+    assert_eq!(why("[models]"), "line 4: `[models]` is not known");
     assert!(why("children = 1").contains("cannot have children yet"));
     assert!(Sheet::parse(&format!("{LEAST}children = 0")).is_ok());
     assert_eq!(
@@ -86,6 +86,7 @@ fn a_line_that_is_not_known_or_past_a_bound_is_refused() {
         "cpus = 0",
         "cpu-time = \"0s\"",
         "ends = \"never\"",
+        "unused = \"0s\"",
         "sockets = 4294967295",
         "network = \"model\"",
         "network = \"example.com\"",
@@ -277,6 +278,63 @@ fn a_sheet_names_an_image_by_what_it_is() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+const AGENT: &str = "rhizo-cell = 1\n[model]\nname = \"q:7b\"\nserver = ";
+
+/// Spec `cell-creator`, "An agent from a sheet": it reaches its model and
+/// nothing else, and what gives it more is refused.
+#[test]
+fn a_sheet_with_a_model_is_an_agent() {
+    let read = |tail: &str| Sheet::parse(&format!("{AGENT}{tail}"));
+    let here = "\"http://127.0.0.1:11434\"\n";
+    let agent = || read(here).unwrap().resolve(Path::new("/"), &nowhere());
+    let agent = agent().unwrap();
+    assert_eq!(
+        (&agent.sheet.name[..], agent.sheet.memory),
+        ("chat", 32 << 20)
+    );
+    let again = Sheet::parse(&agent.text()).unwrap();
+    assert_eq!(again, agent.sheet);
+    let card = agent.card();
+    assert!(
+        card.contains("q:7b") && card.contains("on this computer"),
+        "{card}"
+    );
+    assert!(!card.contains("ANOTHER"), "{card}");
+    let run = agent.run();
+    assert!(run.input && run.args.is_empty());
+    let egress = run.place.egress.unwrap();
+    assert!(egress.model && !egress.full && egress.rules.is_empty());
+    assert_eq!(run.llm.as_deref(), Some("gate"));
+
+    let there = read("\"http://10.1.2.3:80\"").unwrap();
+    let there = there.resolve(Path::new("/"), &nowhere()).unwrap();
+    assert!(there.card().contains("ANOTHER"));
+
+    for tail in [
+        "\"\"",
+        "\"https://127.0.0.1:1\"",
+        "\"http://127.0.0.1:1/x\"",
+        "\"http://somewhere:80\"",
+        "\"http://127.0.0.1\"",
+        "\"http://127.0.0.1:1\"\ntokens = 5",
+        "\"http://127.0.0.1:1\"\n[model]",
+        "\"http://127.0.0.1:1\"\n[[file]]\nfrom = \"/a\"\nat = \"/b\"",
+    ] {
+        assert!(read(tail).is_err(), "{tail}");
+    }
+    for line in [
+        "network = \"full\"",
+        "program = \"python\"",
+        "image = \"/x.tar\"",
+        "args = [\"a\"]",
+    ] {
+        let all = format!("{line}\n{AGENT}{here}");
+        assert!(Sheet::parse(&all).is_err(), "{line}");
+    }
+    let spaced = format!("{AGENT}{here}").replace("q:7b", "q 7b");
+    assert!(Sheet::parse(&spaced).is_err());
+}
+
 /// Its skills go into the cell whole, the approval is of what they hold, and
 /// one that asks for more than the sheet gives is refused.
 #[test]
@@ -359,6 +417,7 @@ proptest! {
             name: "n".into(),
             purpose: words,
             program: "p".into(),
+            model: None,
             image: None,
             args,
             memory,
@@ -367,6 +426,7 @@ proptest! {
             sockets,
             network: if full { Egress::Full } else { Egress::None },
             ends: ms * 1_000_000,
+            unused: u64::from(full) * ms * 1_000_000,
             files: Vec::new(),
             skills: Vec::new(),
         };

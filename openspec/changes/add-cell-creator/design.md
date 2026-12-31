@@ -43,12 +43,12 @@ cpus = 1
 cpu-time = "10m"
 children = 0
 network = "none"                   # or a list of PROTO:CIDR:PORTS
-unused = { after = "30m", do = "suspend" }
+unused = "1h"
 ends = "24h"
 
 [model]
 name = "qwen2.5:7b"
-tokens = 200000
+server = "http://127.0.0.1:11434"
 
 [[file]]
 from = "/home/me/sales.csv"
@@ -62,7 +62,7 @@ version = "1.0.0"
 - **A key that is not known is refused**, never ignored: what a person did not see
   must not be there.
 - **What is left out is closed or low**: 128 MiB, 1 CPU, 10 minutes of CPU, no
-  children, no network, no files, no model, unused after 30 minutes, ends after
+  children, no network, no files, no model, suspended after an hour without work, ends after
   24 hours. The figures are guesses, to try.
 - **Resolved before it is shown.** `rhizo` turns names into digests (image,
   skills, each file's content), adds what is left out, and writes the result in
@@ -74,8 +74,13 @@ version = "1.0.0"
 - **Bounds**: 16 KiB, 4 skills, 32 files. The files go to the kernel in the
   request that makes the cell, which has 1 MiB, so they hold 960 KiB together
   until larger ones can be written in parts (2.2).
-- **A key comes with what does it.** `unused` is refused until 4.3 and `[model]`
-  until 2.1, so no sheet says something that nothing holds.
+- **A key comes with what does it**, so no sheet says something that nothing holds.
+  A limit of tokens (`tokens`) is refused until the model gate counts them.
+- **As built (2.3): `[model]` makes the cell an agent to talk to**, the static one of
+  `rhizo chat --tools none`, with 32 MiB if `memory` is left out. It reaches its
+  model through the gate and nothing else. It has no tools yet, so `program`,
+  `image`, `args`, `network` and `[[file]]` are refused beside it, as they would do
+  nothing. The example above shows every key, not a sheet that is taken.
 
 `children` over 0 needs the `spawn` right, which no request of the host gives to
 a cell it starts. Until then a sheet that asks for children is refused, saying so.
@@ -146,7 +151,10 @@ skills = ["csv", "report"]
 What is left out is a sheet's own default for each, and 512 MiB, 1 CPU, 24 hours
 of CPU, 4 cells, no network, program, image or skill for all. The names of images and
 skills become digests before the owner sees the rules, so another version of one is
-outside them. A line for the model comes with `[model]` (2.1).
+outside them. A model is listed with its server, as
+`models = ["qwen2.5:7b http://127.0.0.1:11434"]`. One whose server is not on this
+computer is always asked, since what is said to it leaves. A group that starts with
+no model gets none later: what its cells reach is a total, as its network.
 
 A resolved sheet is **within** the rules when each of its lines is. Then the cell
 is made, with a record in the audit log. If not, there is a card with only the
@@ -221,8 +229,7 @@ one falls back to when the model does not manage.
 
 The agent of `rhizo chat` with one tool, `propose(sheet)`. No other tool, no files,
 no network but its model. It gets the list of programs and images by name, and
-later of models and skills: both are for a cell with a model (`[model]`), which a
-sheet does not have yet. It never gives a digest: `rhizo` resolves names.
+later of models and skills, for the agents that a sheet can have (`[model]`). It never gives a digest: `rhizo` resolves names.
 
 The tool is a line that its cell prints, `\x1epropose` and the sheet in JSON, and
 the line that `rhizo` writes back. `rhizo` looks up a name of its only in the lists
@@ -249,6 +256,24 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
 - **`rhizo` runs them**, in a cell with low limits and made-up data, and compares.
   A model's opinion is never a result.
 - A failure goes back to the builder, three times at most, then to the owner.
+- **As built (5.1): `rhizo test SHEET CHECKS`.** The checks are a file of their own, so
+  the sheet that is approved is the one that was tested, and whoever writes them
+  needs no more than the sheet. Each check runs in a new cell with the sheet's
+  program, skills and limits, no network, and a time of its own that the kernel
+  holds. The sheet's files are not read: each needs made-up data in its place, or
+  nothing runs. The exit code is compared, and all that is printed if the check says
+  it. A file that the program writes is compared later (5.1b).
+- **As built (5.2a): `rhizo write SHEET CHECKS`.** The sheet is whole and does not
+  change: the program is the one of its files that is not beside it yet. If there are
+  no checks, an agent writes them from the sheet's words, and they are kept in a file
+  before the other agent starts. That one is told the first check, since nobody guesses
+  an exact text, and of the others only what failed. What it gives is run by `rhizo`,
+  as `rhizo test` does, three times at most, and kept only if every check passes; no
+  file is written over. Each agent is a cell with one tool and its model alone, which
+  the kernel ends within an hour. A text in a check without its last end of line gets
+  one: it is what a program prints, and small models leave it out.
+- The program's own file is read by a test, not made up: the checks name it in `uses`.
+  An agent cannot say it: `rhizo` writes that line.
 - Files go one way: builder, test cell, new cell. Nothing from a cell that has seen
   the owner's data goes to a builder or a tester.
 
@@ -268,9 +293,17 @@ the memory it holds.
 nothing new is made. **Considered: the gate**, which is always there. It reads what
 cells send and holds keys; making cells must not be in the same process.
 
-**The summary** of a group: cells made and ended, CPU time, most memory, tokens,
-checks passed and failed, cards and their answers. From the audit log and `stats`,
-not from what an agent says.
+**The summary** of a group since its start: cells made and ended, the answers to
+its cards, and the memory and CPU time of the cells there now; tokens come once the
+model gate counts them, and checks passed and failed with 5.2. From the audit log and `stats`,
+not from what an agent says. What cells that ended used is in neither, so the
+summary says that its figures are of those there.
+
+**As built (4.3).** `rhizo` notes the times of each cell it makes from a sheet in a
+file that goes with its VM, which `rhizo web` reads, so cells of `rhizo create` are kept too.
+Times are counted from when `rhizo web` first sees a cell; it looks every eighth of
+the shortest `unused`, between 1 and 30 seconds. A cell suspended by hand is ended
+after the same time as one suspended here.
 
 ## D11. Keeping one that works
 

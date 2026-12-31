@@ -5,20 +5,26 @@
 //! [`Sheet::resolve`] reads the files it names, and [`Resolved::text`] writes
 //! all of it in one fixed form: itself a sheet, with each file's size and hash.
 //! Its digest is what is approved, and the cell is made from what was read
-//! (design D2). A program or an image, files and skills for now; a model comes
-//! with the task that gives it.
+//! (design D2). It is a program, an image, or with a model an agent to talk to.
 
 use crate::approvals::{bytes, count, row, seen, time, wrapped};
 use crate::args::{FileValue, Run};
+use crate::client::Client;
 use crate::state::Dir;
-use crate::{audit, image, module, tree};
+use crate::{audit, gate, image, module, tree};
 use rhizo_control::{Egress, OnDeadline, Proto, Rule};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
+use std::net::SocketAddrV4;
 use std::path::Path;
+use std::time::Duration;
 
+pub mod check;
 pub mod group;
 pub mod skill;
+pub mod summary;
+pub mod unused;
+pub mod write;
 
 use skill::Skill;
 
@@ -32,6 +38,8 @@ const CONTENTS_MAX: usize = 960 << 10;
 /// Most arguments, and most bytes of a text.
 const ARGS_MAX: usize = 64;
 const TEXT_MAX: usize = 1024;
+/// The program of a cell with a model.
+const AGENT: &str = "chat";
 
 /// A sheet as written, what it left out filled in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +50,7 @@ pub struct Sheet {
     /// Empty with an image.
     pub program: String,
     pub image: Option<Image>,
+    pub model: Option<Model>,
     pub args: Vec<String>,
     pub memory: u64,
     /// In thousandths of a CPU.
@@ -51,6 +60,8 @@ pub struct Sheet {
     pub network: Egress,
     /// Time it may be live before it is ended.
     pub ends: u64,
+    /// Time without work before it is suspended, 0 for never.
+    pub unused: u64,
     pub files: Vec<File>,
     pub skills: Vec<Asked>,
 }
@@ -61,6 +72,42 @@ pub struct Image {
     pub name: String,
     /// The digest a sheet in the fixed form gives, or the one found.
     pub pinned: Option<String>,
+}
+
+/// The model of an agent, which it reaches through the gate and no other way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Model {
+    pub name: String,
+    /// `http://IP:PORT`, as this computer has it.
+    pub server: String,
+}
+
+impl Model {
+    /// As rules have it: `NAME SERVER`.
+    fn listed(&self) -> String {
+        format!("{} {}", self.name, self.server)
+    }
+
+    /// One of a list of rules.
+    fn of(listed: &str) -> Option<Self> {
+        let (name, server) = listed.split_once(' ')?;
+        let (name, server) = (name.into(), server.into());
+        Some(Self { name, server }).filter(|m| m.at().is_some())
+    }
+
+    /// Where its server is; `None` if it is not all there, or not written
+    /// the one way.
+    fn at(&self) -> Option<SocketAddrV4> {
+        let word = |c: char| c.is_ascii_graphic();
+        let named = !self.name.is_empty() && self.name.chars().all(word);
+        let at: SocketAddrV4 = self.server.strip_prefix("http://")?.parse().ok()?;
+        (named && self.server == format!("http://{at}")).then_some(at)
+    }
+
+    /// Whether what is said to it stays on this computer.
+    fn is_here(&self) -> bool {
+        self.at().is_some_and(|at| at.ip().is_loopback())
+    }
 }
 
 /// A skill a sheet names: one that `rhizo` brings, or one in a folder.
@@ -82,7 +129,7 @@ pub struct File {
 }
 
 /// A sheet with its files read.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Resolved {
     pub sheet: Sheet,
     /// Of each of its files, in order.
@@ -230,6 +277,7 @@ impl Sheet {
             purpose: String::new(),
             program: String::new(),
             image: None,
+            model: None,
             args: Vec::new(),
             memory: 128 << 20,
             cpus: 1000,
@@ -237,6 +285,7 @@ impl Sheet {
             sockets: 16,
             network: Egress::None,
             ends: 24 * 3_600_000_000_000,
+            unused: 3_600_000_000_000,
             files: Vec::new(),
             skills: Vec::new(),
         }
@@ -248,7 +297,7 @@ impl Sheet {
         }
         let mut sheet = Self::closed();
         let mut seen: Vec<String> = Vec::new();
-        // `file.` or `skill.` in one of those, empty before any.
+        // `file.`, `skill.` or `model.` in one of those, empty before any.
         let mut table = "";
         for (n, line) in source.lines().enumerate() {
             let at = |why: String| format!("line {}: {why}", n + 1);
@@ -272,6 +321,12 @@ impl Sheet {
                 }
                 sheet.skills.push(Asked::default());
                 "skill."
+            } else if header("[model]") {
+                if sheet.model.is_some() {
+                    return Err(at("`[model]` twice".into()));
+                }
+                sheet.model = Some(Model::default());
+                "model."
             } else {
                 ""
             };
@@ -298,6 +353,15 @@ impl Sheet {
         }
         if !seen.iter().any(|k| k == "rhizo-cell") {
             return Err("`rhizo-cell = 1` is missing: is it a sheet?".into());
+        }
+        if sheet.model.is_some() {
+            if sheet.program.is_empty() && sheet.image.is_none() {
+                sheet.program = AGENT.into();
+            }
+            // An agent needs less than a program that nobody knows.
+            if !seen.iter().any(|k| k == "memory") {
+                sheet.memory = 32 << 20;
+            }
         }
         if sheet.name.is_empty() {
             sheet.name = match &sheet.image {
@@ -363,6 +427,8 @@ impl Sheet {
             }
             "cpu-time" => self.cpu_ns = long(value)?,
             "ends" => self.ends = long(value)?,
+            "unused" if value == Value::Text("never".into()) => self.unused = 0,
+            "unused" => self.unused = long(value)?,
             // The host cannot give a cell the right to make others yet.
             "children" if value == Value::Bare("0".into()) => {}
             "children" => return Err("a cell made from a sheet cannot have children yet".into()),
@@ -387,6 +453,14 @@ impl Sheet {
                     "from" => file.from = value,
                     "at" => file.at = value,
                     _ => file.pinned = Some(value),
+                }
+            }
+            "model.name" | "model.server" => {
+                let value = text(value)?;
+                let model = self.model.as_mut().expect("in a model");
+                match name {
+                    "name" => model.name = value,
+                    _ => model.server = value,
                 }
             }
             "skill.name" | "skill.from" | "skill.sha256" => {
@@ -416,6 +490,29 @@ impl Sheet {
                 return Err("`image` is a file, or the name it was pulled by".into());
             }
             _ => {}
+        }
+        if let Some(model) = &self.model {
+            if self.program != AGENT || self.image.is_some() || !self.args.is_empty() {
+                return Err(
+                    "a cell with a model is an agent to talk to: leave out `program`, \
+                            `image` and `args`"
+                        .into(),
+                );
+            }
+            if self.network != Egress::None || !self.files.is_empty() {
+                return Err(
+                    "an agent has no tools yet, so network and files are of no use to it: \
+                            leave them out"
+                        .into(),
+                );
+            }
+            if model.at().is_none() {
+                return Err(
+                    "`[model]` needs `name`, without spaces, and `server`, such as \
+                            \"http://127.0.0.1:11434\""
+                        .into(),
+                );
+            }
         }
         if !is_label(&self.name) {
             return Err("`name` is 1 to 64 letters, digits, `.`, `_` or `-`".into());
@@ -561,7 +658,8 @@ impl Resolved {
         };
         let mut out = format!(
             "rhizo-cell = 1\nname = {}\npurpose = {}\n{of}args = [{}]\nmemory = {}\n\
-             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n",
+             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n\
+             unused = {}\n",
             quoted(&s.name),
             quoted(&s.purpose),
             args.join(", "),
@@ -572,7 +670,15 @@ impl Resolved {
             s.sockets,
             quoted(&tree::show_egress(&s.network)),
             ms(s.ends),
+            match s.unused {
+                0 => "\"never\"".into(),
+                ns => ms(ns),
+            },
         );
+        if let Some(model) = &s.model {
+            let (name, server) = (quoted(&model.name), quoted(&model.server));
+            out += &format!("\n[model]\nname = {name}\nserver = {server}\n");
+        }
         for f in &s.files {
             out += &format!(
                 "\n[[file]]\nfrom = {}\nat = {}\nsha256 = {}\n",
@@ -623,7 +729,16 @@ impl Resolved {
         let s = &self.sheet;
         let mut rows = vec![("code", self.code())];
         let mut field = |name, text: String| rows.push((name, text));
+        if let Some(model) = &s.model {
+            field("model", seen(model.name.as_bytes()));
+            let at = match model.is_here() {
+                true => "on this computer",
+                false => "on ANOTHER: what is said to it leaves this computer",
+            };
+            field("  its server", format!("{}\n{at}", model.server));
+        }
         match &s.image {
+            None if s.model.is_some() => field("program", "an agent to talk to".into()),
             None => field("program", s.program.clone()),
             Some(image) => {
                 field("image", seen(image.name.as_bytes()));
@@ -638,8 +753,19 @@ impl Resolved {
         field("CPUs", format!("{}", f64::from(s.cpus) / 1000.0));
         field("CPU time", time(s.cpu_ns));
         field("sockets", count(s.sockets));
-        field("network", tree::show_egress(&s.network).replace(',', "\n"));
+        let network = match &s.model {
+            Some(_) => "its model, and nothing else".into(),
+            None => tree::show_egress(&s.network).replace(',', "\n"),
+        };
+        field("network", network);
         field("ends after", time(s.ends));
+        field(
+            "suspended",
+            match s.unused {
+                0 => "never".into(),
+                ns => format!("after {} without work", time(ns)),
+            },
+        );
         if s.files.is_empty() {
             field("files", "none of yours".into());
         }
@@ -693,11 +819,14 @@ impl Resolved {
                 .map(|(at, held)| (at, FileValue::Read(held)))
                 .collect(),
             detach: true,
+            input: s.model.is_some(),
+            // Its model is behind the gate.
+            llm: s.model.as_ref().map(|_| "gate".into()),
             place: tree::Place {
                 label: Some(s.name),
                 egress: Some(tree::EgressArg {
                     full,
-                    model: false,
+                    model: s.model.is_some(),
                     rules,
                 }),
                 memory: Some(s.memory),
@@ -745,8 +874,8 @@ impl Proposal {
         self.group.is_none() || !self.outside.is_empty()
     }
 
-    /// The `run` of its cell, approved: that is in the audit log first.
-    pub fn approve(self, dir: &Dir) -> Result<Run, String> {
+    /// Its cell, approved: that is in the audit log first.
+    pub fn approve(self, dir: &Dir) -> Result<Approved, String> {
         let by = match self.is_asked() {
             true => "the owner",
             false => "the group's rules",
@@ -755,17 +884,63 @@ impl Proposal {
         let mut record = json!({
             "kind": "sheet-approved", "code": sheet.code(), "by": by, "sheet": sheet.text(),
         });
+        let of = Duration::from_nanos;
+        let times = unused::Times {
+            unused: Some(sheet.sheet.unused).filter(|&ns| ns > 0).map(of),
+            ends: of(sheet.sheet.ends),
+        };
+        let model = sheet.sheet.model.clone();
         let mut run = sheet.run();
         if let Some((rules, cell)) = self.group {
             record["group"] = json!(rules.name);
             run.place.parent = Some(cell);
         }
         audit::append_host(&audit::dir(&dir.0), &record)?;
-        Ok(run)
+        Ok(Approved { run, times, model })
     }
 }
 
-/// `rhizo create FILE [CODE]`: the `run` of its cell, once the owner has seen
+/// A cell that may be made.
+#[derive(Debug)]
+pub struct Approved {
+    run: Run,
+    times: unused::Times,
+    model: Option<Model>,
+}
+
+impl Approved {
+    /// Whether it is an agent to talk to.
+    pub fn talks(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// Makes it, once: its number, and an agent's path at the model gate with
+    /// the name of its model.
+    pub fn make(&self, dir: &Dir) -> Result<(u32, Option<(String, String)>), String> {
+        let mut run = self.run.clone();
+        let mut way = None;
+        if let Some(model) = &self.model {
+            let client = Client::connect(dir)?;
+            let gate = gate::open(&client, &model.server, &model.name)?;
+            run.args = vec![gate.url, model.name.clone(), "no-tools".into()];
+            way = Some((gate.path, model.name.clone()));
+        }
+        let cell = crate::cmd_run(dir, &run)?;
+        unused::note(dir, cell, self.times)?;
+        Ok((cell, way))
+    }
+}
+
+/// The text of `file`, or enough of it to see that it is too long.
+fn source(file: &Path) -> Result<String, String> {
+    let mut source = String::new();
+    (std::fs::File::open(file))
+        .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(source)
+}
+
+/// `rhizo create FILE [CODE]`: its cell, once the owner has seen
 /// the sheet and said yes, or given the code of what they saw; `None` with
 /// `check`, which only shows it. Of a sheet for a `group`, only what is
 /// outside its rules is asked.
@@ -775,12 +950,9 @@ pub fn approved(
     group: Option<&str>,
     given: Option<&str>,
     check: bool,
-) -> Result<Option<Run>, String> {
+) -> Result<Option<Approved>, String> {
     let at = |e: String| format!("{}: {e}", file.display());
-    let mut source = String::new();
-    (std::fs::File::open(file))
-        .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
-        .map_err(|e| at(e.to_string()))?;
+    let source = source(file)?;
     let folder = file.parent().unwrap_or(Path::new(""));
     let it = Proposal::read(dir, &source, folder, group).map_err(at)?;
     let outside = group::said(&it.outside);

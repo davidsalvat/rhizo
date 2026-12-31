@@ -5,9 +5,9 @@
 
 use super::{Work, tasks};
 use crate::client::Client;
-use crate::sheet::{Proposal, group, group::Rules, quoted, skill::Skill};
+use crate::sheet::{Proposal, group, group::Rules, quoted, skill::Skill, summary};
 use crate::state::Dir;
-use crate::{image, shown_lines};
+use crate::{audit, image, shown_lines};
 use rhizo_control::{Error, Request, Run};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -19,6 +19,7 @@ const CHANGED: &str = "something in it changed since this card: look at it again
 /// The keys of a sheet that the form has, each with one text.
 const FIELDS: &[&str] = &[
     "name", "purpose", "program", "image", "memory", "cpus", "cpu-time", "network", "ends",
+    "unused",
 ];
 
 /// The sheet that the form's `fields` say, in the sheet's own form.
@@ -38,6 +39,14 @@ fn written(fields: &Value) -> String {
         .map(|a| quoted(a.as_str().unwrap_or_default()))
         .collect();
     out += &format!("args = [{}]\n", args.join(", "));
+    if fields["model"].is_object() {
+        let (name, server) = (
+            text(&fields["model"]["name"]),
+            text(&fields["model"]["server"]),
+        );
+        let (name, server) = (quoted(&name), quoted(&server));
+        out += &format!("[model]\nname = {name}\nserver = {server}\n");
+    }
     for file in list(&fields["files"]) {
         let (from, at) = (quoted(&text(&file["from"])), quoted(&text(&file["at"])));
         out += &format!("[[file]]\nfrom = {from}\nat = {at}\n");
@@ -75,7 +84,7 @@ const RULES: &[&str] = &[
     "each-memory",
     "each-cpus",
 ];
-const LISTS: &[&str] = &["programs", "images", "skills"];
+const LISTS: &[&str] = &["programs", "images", "skills", "models"];
 
 /// The rules in `asked`: those kept of a group it names, or those of the form.
 fn rules(dir: &Dir, asked: &Value) -> Result<Rules, String> {
@@ -128,6 +137,12 @@ pub fn groups(dir: &Dir) -> Result<Value, String> {
         })
     });
     Ok(json!({ "groups": groups.collect::<Vec<_>>() }))
+}
+
+/// What the group that `asked` names did since it started.
+pub fn summary(dir: &Dir, asked: &Value) -> Result<Value, String> {
+    let name = asked["group"].as_str().unwrap_or_default();
+    Ok(json!({ "rows": summary::rows(&mut Client::connect(dir)?, name)? }))
 }
 
 /// Ends the group that `asked` names, with all its cells.
@@ -221,14 +236,15 @@ pub fn proposal(dir: &Dir, python: bool, written: &str) -> (Value, Option<String
     (sheet, why)
 }
 
-/// What the form offers.
-pub fn choices(dir: &Dir) -> Value {
+/// What the form offers, `models` among it.
+fn choices(dir: &Dir, models: &[Value]) -> Value {
     let skills = Skill::all()
         .map(|s| json!({ "name": s.name, "description": s.description, "asks": s.asks() }));
     json!({
         "images": image::pulled(dir),
         "skills": skills.collect::<Vec<_>>(),
         "groups": group::names(dir),
+        "models": models,
     })
 }
 
@@ -262,6 +278,19 @@ pub fn card(dir: &Dir, asked: &Value) -> Result<Value, String> {
 }
 
 impl Work {
+    pub(super) fn choices(&self) -> Value {
+        let agent = self.agent.as_ref();
+        // A sheet has no way to say a path of its server's.
+        let agent = agent.filter(|(models, _)| models.server.path("").is_empty());
+        let models = agent.map(|(models, _)| {
+            // One way to write a server, which rules compare.
+            let server = format!("http://{}", models.server.address());
+            let one = |name| json!({ "name": name, "server": server });
+            models.names().into_iter().map(one).collect::<Vec<_>>()
+        });
+        choices(&self.dir, &models.unwrap_or_default())
+    }
+
     /// A task for what `text` says: its agent asks and proposes, and makes
     /// nothing.
     pub(super) fn design(self: &Arc<Self>, asked: &Value) -> Result<Value, String> {
@@ -336,6 +365,11 @@ impl Work {
         };
         match done {
             Ok(Some(said)) => {
+                let record = json!({
+                    "kind": "card-answered", "group": card.group, "code": card.code,
+                    "answer": asked["answer"],
+                });
+                let _ = audit::append_host(&audit::dir(&self.dir.0), &record);
                 (self.board).with(|t| t.answered(&card, said, Instant::now()));
                 Ok(match said {
                     tasks::Said::Yes(task) => json!({ "task": task }),
@@ -400,11 +434,20 @@ impl Work {
     /// Makes the cell of `it`, which was approved: its task.
     fn made(self: &Arc<Self>, it: Proposal) -> Result<u32, String> {
         let name = it.sheet.sheet.name.clone();
-        let run = it.approve(&self.dir)?;
-        let id = self.board.with(|t| t.make(&name, Instant::now()))?;
+        let approved = it.approve(&self.dir)?;
+        let id = self
+            .board
+            .with(|t| t.make(&name, approved.talks(), Instant::now()))?;
         self.listen(id, move |work, client| {
-            let cell = crate::cmd_run(&work.dir, &run)?;
-            match (work.board).with(|t| t.is_made(id, cell, Instant::now())) {
+            let (cell, way) = approved.make(&work.dir)?;
+            let there = (work.board).with(|t| match way {
+                Some((path, model)) => {
+                    t.model(id, &model, Instant::now());
+                    t.started(id, cell, &path, true, Instant::now())
+                }
+                None => t.is_made(id, cell, Instant::now()),
+            });
+            match there {
                 true => client.send(&Request::Output(cell)).map(drop),
                 // Its task was deleted meanwhile.
                 false => client.call(&Request::Kill(cell)).map(drop),

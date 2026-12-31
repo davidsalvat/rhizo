@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright";
 import type { Said } from "../src/server.ts";
-import { Pretend, recording } from "./serve.ts";
+import { model, Pretend, recording } from "./serve.ts";
 
 let browser: Browser;
 beforeAll(async () => {
@@ -603,6 +603,33 @@ test("a cell is made from its form once its card was seen", async () => {
   expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
 });
 
+test("an agent with a model is made, and talked to", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Program/).fill("python");
+  await page.getByLabel(/^An agent to talk to/).selectOption("qwen3:8b");
+  // What an agent has no use for is not there, nor sent.
+  for (const gone of [/^Program/, /^Or image/, /^Arguments/, /^Network/])
+    expect(await page.getByLabel(gone).count()).toBe(0);
+  expect(await page.getByLabel("Memory").getAttribute("placeholder")).toBe("32M");
+  await page.getByLabel("csv").check();
+  const card = page.getByRole("region", { name: "Card" });
+  await card.getByText("qwen3:8b").waitFor();
+  await card.getByText("an agent to talk to").waitFor();
+  await page.getByRole("button", { name: "Make it" }).click();
+  await send(page, "Hello");
+  await log(page).getByText("This is a pretend answer").waitFor();
+  // And back to a program.
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^An agent to talk to/).selectOption("");
+  expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
+  await page.getByRole("button", { name: "Groups" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("talkers");
+  await page.getByLabel("qwen3:8b http://127.0.0.1:11434").check();
+  await card.getByText("qwen3:8b http://127.0.0.1:11434").waitFor();
+});
+
 test("an agent fills in the form, and its owner goes on from there", async () => {
   await using at = await open("conversation");
   const { page } = at;
@@ -627,6 +654,19 @@ test("an agent fills in the form, and its owner goes on from there", async () =>
   await log(page).getByText("This is what a pretend cell prints.").waitFor();
 });
 
+test("a cell that is suspended says so, and goes on when asked", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page
+    .getByRole("button", { name: /checkout/ })
+    .first()
+    .click();
+  pretend.suspend(1);
+  await page.getByText("Its cell is suspended").waitFor();
+  await page.getByRole("button", { name: "Have it go on" }).click();
+  await page.getByText("Its cell is suspended").waitFor({ state: "detached" });
+});
+
 test("a group is seen before it starts, and is asked for before it stops", async () => {
   await using at = await open("conversation");
   const { page } = at;
@@ -635,6 +675,8 @@ test("a group is seen before it starts, and is asked for before it stops", async
   const start = page.getByRole("button", { name: "Start it" });
   const card = page.getByRole("region", { name: "Card" });
   await all.getByText("Stopped").waitFor();
+  await all.getByRole("button", { name: "What it did" }).first().click();
+  await all.getByText("1 once, 0 always, 1 no").waitFor();
   expect(await start.isDisabled()).toBe(true);
   await page.getByLabel("Name", { exact: true }).fill("numbers");
   await page.getByLabel("Memory, all together").fill("lots");
@@ -708,4 +750,205 @@ test("the form fits a phone", async () => {
   await page.getByText("128 MiB").waitFor();
   const wide = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(wide).toBeLessThanOrEqual(375);
+});
+
+const chooser = (page: Page) => page.getByRole("button", { name: /^Model: / });
+const models = (page: Page) => page.getByRole("group", { name: "Models" });
+
+test("the list says what is known of each model", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const soon = new Date(Date.now() + 6e4).toISOString();
+  const loaded = { size: 14e9, card: 7e9, context: 4096, until: soon };
+  pretend.models = {
+    kind: "ollama",
+    given: "gpt-oss",
+    cut: true,
+    models: [
+      model("gpt-oss:latest", { loaded }),
+      model("small", { size: 0.4e9, tools: false }),
+      model("middle", { fits: "beside" }),
+      model("large", { fits: "larger" }),
+      model("odd", { fits: "unknown", size: null, tools: null, quantization: "" }),
+      model("whole", { loaded: { size: 5e9, card: 5e9, context: 65536, until: "" } }),
+      model("slow", { loaded: { size: 5e9, card: 0, context: null, until: "2318-01-01" } }),
+      model("cloud", { hosted: true }),
+      model("<b>\\u{1b}[2J</b>"),
+    ],
+  };
+  await expect.poll(() => chooser(page).innerText()).toContain("gpt-oss");
+  await chooser(page).click();
+  const said = async (name: string) => {
+    const rows = await models(page).getByRole("button").allInnerTexts();
+    return rows.map((text) => text.split("\n")).find((lines) => lines[0]!.startsWith(name))!;
+  };
+  // What was asked for before the list opened may be the one before.
+  await models(page).getByRole("button", { name: "cloud" }).waitFor();
+  expect(await said("gpt-oss:latest")).toEqual([
+    "gpt-oss:latest",
+    "chosen",
+    "13.8 GB · 20.9B · MXFP4",
+    expect.stringMatching(/^loaded: 14.0 GB, 50 % on the graphics card, until .+$/),
+    "4,096 tokens of context",
+  ]);
+  expect((await said("small")).slice(1)).toEqual([
+    "400 MB · 20.9B · MXFP4",
+    "should fit",
+    "does not call tools, which most agents need",
+  ]);
+  expect((await said("middle"))[2]).toBe(
+    "will not fit beside gpt-oss:latest and whole: they would take turns, each waiting for the other",
+  );
+  expect((await said("large"))[2]).toBe(
+    "larger than the card: part would run on the processor, slowly",
+  );
+  expect((await said("odd")).slice(1)).toEqual(["20.9B", "whether it fits is not known"]);
+  expect((await said("whole")).slice(2)).toEqual([
+    "loaded: 5.0 GB, all on the graphics card",
+    "65,536 tokens of context",
+  ]);
+  expect((await said("slow"))[2]).toBe("loaded: 5.0 GB, on the processor");
+  expect((await said("cloud")).slice(1)).toEqual([
+    "does not run on this computer: it cannot be chosen yet",
+  ]);
+  expect(await models(page).getByRole("button", { name: "cloud" }).isDisabled()).toBe(true);
+  expect((await said("<b>"))[0]).toBe("<b>\\u{1b}[2J</b>");
+  const all = await models(page).innerText();
+  for (const text of [
+    "The server has more: these are the first 9.",
+    "an estimate, and it can be chosen all the same",
+    "To give a model more context in Ollama",
+  ])
+    expect(all).toContain(text);
+});
+
+test("another server tells names, or nothing", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const none = {
+    size: null,
+    parameters: "",
+    quantization: "",
+    tools: null,
+    fits: "unknown",
+  } as const;
+  pretend.models = { kind: "names", given: "one", cut: false, models: [model("two", none)] };
+  await chooser(page).click();
+  await models(page).getByText("does not say what is loaded nor its size").waitFor();
+  const rows = models(page).getByRole("button");
+  expect(await rows.allInnerTexts()).toEqual(["one\nchosen\nthe server does not list it", "two"]);
+  await page.keyboard.press("Escape");
+  pretend.models = { kind: "none", given: "one", cut: false, models: [] };
+  await chooser(page).click();
+  await models(page).getByText("The model server does not answer.").waitFor();
+  expect(await rows.count()).toBe(0);
+});
+
+test("a new task has the model chosen for it", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await chooser(page).click();
+  // By keyboard: it begins at the one there is.
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  expect(await models(page).count()).toBe(0);
+  expect(await chooser(page).innerText()).toContain("qwen3:8b");
+  await send(page, "Look at the docs");
+  await log(page).getByText("This is a pretend answer").waitFor();
+  const head = page.locator("main header");
+  await head.getByText("qwen3:8b").waitFor();
+
+  // It is remembered, until the server has it no more.
+  await page.reload();
+  await expect.poll(() => chooser(page).innerText()).toContain("qwen3:8b");
+  pretend.models!.models.pop();
+  await send(page, "And the tests");
+  await page.getByText("Not sent: the model server does not have that model now.").waitFor();
+  await chooser(page).click();
+  await expect.poll(() => chooser(page).innerText()).toContain("gpt-oss:20b");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Send again" }).click();
+  await log(page).getByText("This is a pretend answer").waitFor();
+  await head.getByText("gpt-oss:20b").waitFor();
+});
+
+test("a task says that its model was loaded with little context", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await chooser(page).waitFor();
+  const loaded = { size: 14e9, card: 14e9, context: 4096, until: "" };
+  pretend.models!.models = [model("gpt-oss:20b", { loaded })];
+  await send(page, "Look at the docs");
+  await page.getByText("has 4,096 tokens of context: short for an agent").click();
+  await page.getByText("It may lose what was said first.").waitFor();
+});
+
+test("who may not choose sees no list, and starts tasks", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  pretend.models = undefined;
+  await page.reload();
+  await send(page, "Look at the docs");
+  await log(page).getByText("This is a pretend answer").waitFor();
+  expect(await chooser(page).count()).toBe(0);
+});
+
+test("another model goes on with a conversation", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const loaded = { size: 5e9, card: 5e9, context: 2048, until: "" };
+  pretend.models!.models.push(model("short", { loaded }));
+  await send(page, `Look at the docs\n${"word ".repeat(2000)}`);
+  await log(page).getByText("This is a pretend answer").waitFor();
+  await chooser(page).click();
+  const long = models(page).getByText("this conversation may be longer than that");
+  await long.waitFor();
+  expect(await long.count()).toBe(1);
+  await models(page).getByText("It reads the whole conversation again").waitFor();
+  await models(page).getByRole("button", { name: "qwen3:8b" }).click();
+  await log(page).getByText("From here on, qwen3:8b answers.").waitFor();
+  expect(await chooser(page).innerText()).toContain("qwen3:8b");
+  // A new task has its own.
+  await page.getByRole("button", { name: "New task" }).click();
+  expect(await chooser(page).innerText()).toContain("gpt-oss:20b");
+
+  // Not while it answers.
+  await row(page, "Look at the docs").click();
+  pretend.slow = 3000;
+  await send(page, "And the tests");
+  await log(page).getByText("Thinking").waitFor();
+  await chooser(page).click();
+  await models(page).getByRole("button", { name: "gpt-oss:20b" }).click();
+  await page.getByText("Not changed: it is answering: wait until it ends.").waitFor();
+  expect(await chooser(page).innerText()).toContain("qwen3:8b");
+});
+
+test("a loaded model is unloaded, after a second word if a task uses it", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const loaded = { size: 5e9, card: 5e9, context: 32768, until: "" };
+  pretend.models!.models = [model("gpt-oss:20b", { loaded }), model("qwen3:8b", { loaded })];
+  pretend.slow = 1500;
+  await send(page, "Look at the docs");
+  await log(page).getByText("Thinking").waitFor();
+  await chooser(page).click();
+  const unload = (name: string) => models(page).getByRole("button", { name: `Unload ${name}` });
+  await unload("gpt-oss:20b").click();
+  await models(page).getByText("Not unloaded: it is answering in “Look at the docs”").waitFor();
+  // Nobody uses this one.
+  await unload("qwen3:8b").click();
+  await unload("qwen3:8b").waitFor({ state: "detached" });
+  await log(page).getByText("Worked").waitFor();
+
+  await unload("gpt-oss:20b").click();
+  await models(page)
+    .getByRole("listitem")
+    .filter({ hasText: /^Look at the docs$/ })
+    .waitFor();
+  await models(page).getByRole("button", { name: "Keep it" }).click();
+  expect(pretend.models!.models[0]!.loaded).not.toBeNull();
+  await unload("gpt-oss:20b").click();
+  await models(page).getByRole("button", { name: "Unload all the same" }).click();
+  await models(page).getByText("loaded:").waitFor({ state: "detached" });
+  expect(pretend.models!.models[0]!.loaded).toBeNull();
 });

@@ -3,7 +3,8 @@ import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Groups } from "./groups.tsx";
 import { Logo } from "./logo.tsx";
-import { Maker } from "./maker.tsx";
+import { Maker, reason } from "./maker.tsx";
+import { Change, Little } from "./models.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -38,6 +39,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         <span className="sr-only">
           {said}
           {task.state === "ended" && ", ended"}
+          {task.state === "suspended" && ", suspended"}
           {task.state === "unstarted" && ", not started"}
         </span>
       </button>
@@ -198,6 +200,7 @@ function Head({ store, task }: { store: Store; task: Task }) {
           </button>
         )}
       </div>
+      {task.model && <Change store={store} task={task} model={task.model} />}
       {asks === "yes" && (
         <div
           className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm"
@@ -224,6 +227,30 @@ function Head({ store, task }: { store: Store; task: Task }) {
         </p>
       )}
     </header>
+  );
+}
+
+/** That its cell is suspended, and the way to have it go on. */
+function Suspended({ store, task }: { store: Store; task: Task }) {
+  const [failed, setFailed] = useState("");
+  return (
+    <div className="px-6 pb-2 text-sm max-md:px-4 compact:px-4 compact:pb-1">
+      <p>
+        Its cell is suspended, as one that does nothing for a while is. It keeps all it had, and is
+        ended if nobody has it go on.
+      </p>
+      <button
+        className="button mt-1.5"
+        onClick={() => void store.server.wake(task.id).catch((e: unknown) => setFailed(reason(e)))}
+      >
+        Have it go on
+      </button>
+      {failed && (
+        <p className="mt-1 text-danger" role="alert">
+          {failed}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -331,6 +358,7 @@ export function App({ store }: { store: Store }) {
                       : "It proposes a cell for what you say. It makes none: you do, once you have seen what the cell gets."}
                   </p>
                 )}
+                <Little store={store} task={task} />
                 {task.bare && !task.designer && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.
@@ -341,6 +369,7 @@ export function App({ store }: { store: Store }) {
                     What this cell prints. Nothing is written to it.
                   </p>
                 )}
+                {task.state === "suspended" && <Suspended store={store} task={task} />}
                 <Conversation key={task.id} store={store} task={task} />
               </>
             ) : (

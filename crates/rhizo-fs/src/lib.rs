@@ -51,7 +51,7 @@ pub use codec::Base;
 pub use codec::DecodeError;
 pub use copies::{Copies, Fs};
 pub use counted::Uncounted;
-pub use crew::{Crew, CrewLock, Files, Process};
+pub use crew::{Crew, CrewLock, Files, Process, Spot};
 pub use dev::Device;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use leaving::{Leaving, Next, Templates};
@@ -554,11 +554,11 @@ impl File {
             match self.blocks.pop().flatten() {
                 Some(b) if b.account() == account => {
                     sum.blocks += 1;
-                    kept += u64::from(Aside::block(aside, b));
+                    kept += u64::from(Aside::block(aside, b, true));
                 }
                 Some(b) => {
                     sum.apart += 1;
-                    Aside::block(aside, b);
+                    Aside::block(aside, b, false);
                 }
                 None => sum.holes += 1,
             }

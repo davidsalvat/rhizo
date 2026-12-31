@@ -168,9 +168,22 @@ fn main() -> ExitCode {
                 code,
                 check,
             } => match sheet::approved(&dir, &file, group.as_deref(), code.as_deref(), check)? {
-                Some(run) => cmd_run(&dir, &run).map(drop),
+                Some(cell) => {
+                    let (id, way) = cell.make(&dir)?;
+                    if way.is_some() {
+                        println!("talk to it: `rhizo chat {id}`");
+                    }
+                    Ok(())
+                }
                 None => Ok(()),
             },
+            Command::Test { sheet, checks } => sheet::check::test(&dir, &sheet, &checks),
+            Command::Write {
+                sheet,
+                checks,
+                llm,
+                model,
+            } => sheet::write::write(&dir, &sheet, &checks, (&llm, &model)),
             Command::GroupStart { file, code, check } => {
                 sheet::group::start(&dir, &file, code.as_deref(), check)
             }
@@ -802,6 +815,7 @@ fn template(run: &args::Run) -> Result<Run, String> {
             .collect(),
         envp: run.env.iter().map(|e| e.clone().into_bytes()).collect(),
         files: files(run)?,
+        input: run.input,
         modules: match &run.modules {
             None => None,
             Some(path) => {

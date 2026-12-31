@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
@@ -399,6 +399,7 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     if !made(&line) {
         return Err(format!("asked again after an always: {line}"));
     }
+    summary_is(&mut page, "paged", "3", "0 once, 1 always, 1 no")?;
     page.does(&json!({ "do": "delete", "task": task }))?;
 
     drop(page);
@@ -417,6 +418,118 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     match run(&["group", "stop", "paged"])? {
         (true, _) => Ok(()),
         (false, out) => Err(format!("the group does not stop: {out}")),
+    }
+}
+
+/// An agent made from a sheet with a model and a skill, within a group whose
+/// rules have that model: it answers with it, reaches the model gate and
+/// nothing else, and gets another model as any task does.
+pub(super) fn a_page_makes_an_agent(rhizo: &Path, state: &Path, llm: &str, run: Run) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let choices = page.does(&json!({ "do": "choices" }))?;
+    let model = choices["models"][0].clone();
+    if model["name"] != "fake" || choices["models"][1]["name"] != "other" {
+        return Err(format!("not the models there are: {choices}"));
+    }
+    let listed = format!("fake {}", model["server"].as_str().unwrap_or_default());
+    let mut rules = json!({ "do": "rules", "rules": {
+        "name": "talkers", "memory": "64M", "skills": ["csv"], "models": [listed],
+    } });
+    rules["code"] = page.does(&rules)?["code"].clone();
+    rules["do"] = "start-group".into();
+    page.does(&rules)?;
+
+    let mut sheet = json!({ "do": "sheet", "group": "talkers", "sheet": {
+        "name": "talker", "model": model, "skills": ["csv"],
+    } });
+    let card = page.does(&sheet)?;
+    let mut rows = card["rows"].as_array().into_iter().flatten();
+    if !rows.any(|r| r[0] == "network" && r[1] == "its model, and nothing else") {
+        return Err(format!("not the card of an agent: {card}"));
+    }
+    (sheet["do"], sheet["code"]) = ("make".into(), card["code"].clone());
+    let task = page.does(&sheet)?["task"].clone();
+    let which = json!({ "do": "say", "task": task, "text": hostnet::WHICH });
+    let answers = |page: &mut Page, expected: &str| -> Result {
+        page.does(&which)?;
+        match printed(&page.said(1)?) {
+            got if got.contains(expected) => Ok(()),
+            got => Err(format!("`{expected}` is not in: {got}")),
+        }
+    };
+    answers(&mut page, "fake: message 1.")?;
+    let (_, tree) = run(&["ps", "--tree"])?;
+    let row = tree.lines().find(|l| l.contains("talker "));
+    if !row.is_some_and(|r| r.matches("tcp:").count() == 1 && !r.contains("full")) {
+        return Err(format!("it reaches more than its model: {tree}"));
+    }
+    let change = json!({ "do": "model", "task": task, "model": "other" });
+    let (status, why) = page.ask("POST", "/administer", &change)?;
+    if status != 200 {
+        return Err(format!("not changed: {status} {why}"));
+    }
+    answers(&mut page, "other: message 2.")?;
+    drop(page);
+    match run(&["group", "stop", "talkers"])? {
+        (true, _) => Ok(()),
+        (false, out) => Err(format!("the group does not stop: {out}")),
+    }
+}
+
+/// Once its `cells` ended, as each prints a line, the summary of `group` says
+/// that they were made and how its cards were answered.
+fn summary_is(page: &mut Page, group: &str, cells: &str, answers: &str) -> Result {
+    let started = Instant::now();
+    loop {
+        let summary = page.does(&json!({ "do": "summary", "group": group }))?;
+        let is = |name: &str, text: &str| {
+            let mut rows = summary["rows"].as_array().into_iter().flatten();
+            rows.any(|r| r[0] == name && r[1] == text)
+        };
+        if !is("cells made", cells) || !is("you answered", answers) {
+            return Err(format!("not what the group did: {summary}"));
+        }
+        if is("cells ended", cells) {
+            return Ok(());
+        }
+        if started.elapsed() > CHAT_STEP {
+            return Err(format!("its cells do not end: {summary}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Spec `cell-creator`, "Cells nobody uses end": one that does nothing is
+/// suspended, says so on the page and goes on when asked; one that computes
+/// is not, and ends at its deadline.
+pub(super) fn a_page_suspends_what_nobody_uses(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let make = |page: &mut Page, program: &str, ends: &str| {
+        let mut asked = json!({ "do": "sheet", "sheet":
+            { "program": program, "memory": "16M", "unused": "2s", "ends": ends } });
+        asked["code"] = page.does(&asked)?["code"].clone();
+        asked["do"] = "make".into();
+        page.does(&asked).map(|made| made["task"].clone())
+    };
+    let until = |page: &mut Page, task: &Value, states: &[&str]| loop {
+        let event = page.event()?;
+        let state = event["task"]["state"].as_str().unwrap_or_default();
+        if event["task"]["id"] == *task && states.contains(&state) {
+            return Ok::<_, String>(state.to_string());
+        }
+    };
+    let idle = make(&mut page, "idle", "1h")?;
+    until(&mut page, &idle, &["suspended"])?;
+    page.does(&json!({ "do": "wake", "task": idle }))?;
+    until(&mut page, &idle, &["idle"])?;
+    until(&mut page, &idle, &["suspended"])?;
+    page.does(&json!({ "do": "delete", "task": idle }))?;
+    let busy = make(&mut page, "spin", "8s")?;
+    match &*until(&mut page, &busy, &["suspended", "ended"])? {
+        "ended" => Ok(()),
+        _ => Err("a cell that computes was taken for unused".into()),
     }
 }
 
@@ -454,6 +567,75 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
     match lines == wanted && !told.contains("three") {
         true => Ok(()),
         false => Err(format!("told {told}, then {lines:?}")),
+    }
+}
+
+/// Spec `web-models`, "Two tasks at once", "While it answers" and "Changed
+/// within a conversation": a task answers with its model while another waits
+/// for its own; that one's cannot be changed meanwhile, and is changed after
+/// it, in the same cell and with the whole conversation. `tail` reads the
+/// audit log.
+pub(super) fn two_models_at_once(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ps: &dyn Fn() -> Result<String>,
+    tail: &dyn Fn() -> Result<String>,
+) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let administer = |page: &Page, command: Value| page.ask("POST", "/administer", &command);
+    let which = hostnet::WHICH;
+
+    let (_, list) = administer(&page, json!({ "do": "models" }))?;
+    let names: Vec<_> = body(&list)?["models"]
+        .as_array()
+        .map(|all| all.iter().map(|m| m["name"].clone()).collect())
+        .unwrap_or_default();
+    if names != ["fake", "other"] {
+        return Err(format!("not the models there are: {list}"));
+    }
+
+    let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
+    let new = json!({ "do": "new", "text": which, "model": "other" });
+    administer(&page, new)?;
+    let got = printed(&page.said(1)?);
+    let change = json!({ "do": "model", "task": slow, "model": "other" });
+    let (early, why) = administer(&page, change.clone())?;
+    // Whatever went wrong, the server is not left waiting.
+    hostnet::go_on();
+    if !got.contains("other: message 1.") {
+        return Err(format!(
+            "the second task did not answer with its model: {got}"
+        ));
+    }
+    if early != 409 || !why.contains("it is answering") {
+        return Err(format!("changed while it answered: {early} {why}"));
+    }
+    page.said(1)?;
+
+    let cells = |ps: String| -> Vec<String> {
+        let ids = ps.lines().filter_map(|l| l.split(' ').next());
+        ids.map(String::from).collect()
+    };
+    let before = cells(ps()?);
+    let (status, why) = administer(&page, change)?;
+    if status != 200 {
+        return Err(format!("not changed: {status} {why}"));
+    }
+    page.does(&json!({ "do": "say", "task": slow, "text": which }))?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("other: message 2.") {
+        return Err(format!("the new model did not get all of it: {got}"));
+    }
+    let after = cells(ps()?);
+    if after != before {
+        return Err(format!("other cells: {before:?}, then {after:?}"));
+    }
+    let records = tail()?;
+    match records.contains("task-model") && records.contains("\"before\":\"fake\"") {
+        true => Ok(()),
+        false => Err(format!("no record of the change: {records}")),
     }
 }
 

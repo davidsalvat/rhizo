@@ -13,6 +13,7 @@
 //! `fix-chat-tools`).
 
 pub mod session;
+pub mod tools;
 
 use crate::client::{Client, duration};
 use crate::{args, describe, screen};
@@ -269,7 +270,7 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
         args::Chat::New { llm, model, agent } => {
             let t0 = Instant::now();
             let started = session.start(llm, model, *agent, say);
-            let (current, _) = started.map_err(|e| e.words("End one with `rhizo kill N`"))?;
+            let (current, ..) = started.map_err(|e| e.words("End one with `rhizo kill N`"))?;
             let mut chat = Chat::new(session, current);
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
                 return Err(format!(
@@ -383,17 +384,20 @@ impl<'a> Chat<'a> {
                 Ok(Line::Fork(k)) => self.fork(k),
                 Ok(Line::Branches) => self.list(),
                 Ok(Line::Switch(id)) => self.switch(id),
-                Ok(Line::Suspend) => {
-                    let (bytes, reply) = self.session.suspend(self.current)?;
-                    say(&format!(
-                        "suspended cell {} ({} KiB snapshot) in {}; `rhizo chat {}` resumes it",
-                        self.current,
-                        bytes / 1024,
-                        reply.timing(),
-                        self.current
-                    ));
-                    return Ok(());
-                }
+                Ok(Line::Suspend) => match self.session.suspend(self.current) {
+                    Ok((bytes, reply)) => {
+                        say(&format!(
+                            "suspended cell {} ({} KiB snapshot) in {}; `rhizo chat {}` resumes it",
+                            self.current,
+                            bytes / 1024,
+                            reply.timing(),
+                            self.current
+                        ));
+                        return Ok(());
+                    }
+                    // The chat goes on.
+                    Err(e) => Err(e),
+                },
                 Ok(Line::Exit) => {
                     let reply = self.session.end(self.current)?;
                     say(&format!(
