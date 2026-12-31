@@ -8,7 +8,7 @@ import type { Store } from "./store.ts";
 /** How long the form rests before its card is asked for, in milliseconds. */
 export const REST = 300;
 
-const NONE: Choices = { images: [], skills: [], groups: [], models: [] };
+const NONE: Choices = { images: [], skills: [], groups: [], models: [], kept: [] };
 
 /** What is left out, as the server has it. */
 const LIMITS = [
@@ -151,6 +151,49 @@ export function Beyonds({ of }: { of: Beyond[] }) {
   );
 }
 
+/** The cells kept. One of them fills the form in. */
+function Kept({
+  of,
+  open,
+  forget,
+}: {
+  of: Sheet[];
+  open: (sheet: Sheet) => void;
+  forget: (name: string) => Promise<void>;
+}) {
+  const [going, setGoing] = useState("");
+  if (!of.length) return null;
+  return (
+    <section className="mb-6" aria-label="Kept cells">
+      <h2 className="text-sm font-medium">Kept</h2>
+      <ul>
+        {of.map((sheet) => (
+          <li key={sheet.name} className="flex items-center gap-3 border-b border-line py-1.5">
+            <span className="min-w-0 flex-1 truncate text-sm">
+              <strong className="font-medium">{sheet.name}</strong>
+              {sheet.purpose && `: ${sheet.purpose}`}
+            </span>
+            <button className="button" onClick={() => open(sheet)} aria-label={`Use ${sheet.name}`}>
+              Use
+            </button>
+            <button
+              className="button"
+              aria-label={`${going === sheet.name ? "Yes, forget" : "Forget"} ${sheet.name}`}
+              onClick={() => {
+                if (going !== sheet.name) return setGoing(sheet.name);
+                setGoing("");
+                void forget(sheet.name);
+              }}
+            >
+              {going === sheet.name ? "Yes, forget" : "Forget"}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** The card, and what of it is outside the group's rules. */
 function Shown({ card }: { card: Card }) {
   return (
@@ -170,8 +213,10 @@ export function Maker({ store }: { store: Store }) {
   const { sheet, group } = store.maker;
   const key = JSON.stringify([clean(sheet), group]);
 
+  const look = () => store.server.choices().then(setChoices, () => {});
   useEffect(() => {
-    store.server.choices().then(setChoices, () => {});
+    void look();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [store]);
 
   const failed = (e: unknown) => {
@@ -222,6 +267,19 @@ export function Maker({ store }: { store: Store }) {
     }
   };
 
+  const keep = async () => {
+    if (!card || busy) return;
+    setBusy(true);
+    try {
+      await store.server.keep(clean(sheet), group, card.code);
+      await look();
+    } catch (e) {
+      failed(e);
+    }
+    setBusy(false);
+  };
+  const isKept = choices.kept.some((k) => k.name === card?.name);
+
   return (
     <div className="mx-auto w-full max-w-5xl flex-1 overflow-y-auto p-6 max-md:p-4 compact:p-4">
       <h1 className="text-2xl compact:text-xl">New cell</h1>
@@ -230,6 +288,11 @@ export function Maker({ store }: { store: Store }) {
         gets before it is made, unless it is within the rules of a group.
       </p>
       {store.fresh && <Asker store={store} groups={choices.groups} />}
+      <Kept
+        of={choices.kept}
+        open={(sheet) => store.setMaker({ sheet })}
+        forget={(name) => store.server.forget(name).then(look, failed)}
+      />
       <form
         className="grid gap-x-8 gap-y-6 md:grid-cols-2"
         aria-label="New cell"
@@ -397,6 +460,22 @@ export function Maker({ store }: { store: Store }) {
             >
               {busy ? "Making it" : "Make it"}
             </button>
+            {card && (
+              <>
+                <button
+                  type="button"
+                  className="button ml-3"
+                  disabled={busy || isKept}
+                  onClick={() => void keep()}
+                >
+                  {isKept ? "Kept" : "Keep it"}
+                </button>
+                <p className="mt-2 text-[13px] text-muted">
+                  Keeping it saves this form and any program that agents wrote for it, to make it
+                  again. Not what the cell did, nor what is in your files: only where they are.
+                </p>
+              </>
+            )}
           </div>
         </div>
       </form>

@@ -186,16 +186,40 @@ impl Checks {
         &self.all[0]
     }
 
-    /// Runs `on` as each check says: the names of those that passed, and of
-    /// the others with why not.
-    pub(super) fn run(&self, dir: &Dir, on: &Resolved) -> Result<Vec<Done<'_>>, String> {
-        let one = |c| Ok((Check::name(c), c.differs(&c.run(dir, on.clone())?)));
-        self.all.iter().map(one).collect()
+    /// Runs `on` as each check says, below cell `parent` if there is one: the
+    /// names of those that passed, and of the others with why not. `say`
+    /// hears of each as it ends.
+    pub(super) fn run(
+        &self,
+        dir: &Dir,
+        on: &Resolved,
+        parent: Option<u32>,
+        say: &Say,
+    ) -> Result<Vec<Done<'_>>, String> {
+        let one = |c: &Check| {
+            let why = c.differs(&c.run(dir, on.clone(), parent)?);
+            say(&match &why {
+                None => format!("ok {}", c.name),
+                Some(why) => format!("FAILED {}: {}", c.name, why.trim_end()),
+            })?;
+            Ok::<_, String>(why)
+        };
+        (self.all.iter())
+            .map(|c| Ok((&c.name[..], one(c)?)))
+            .collect()
     }
 }
 
 /// The name of a check, and what was not as it says.
 pub(super) type Done<'a> = (&'a str, Option<String>);
+
+/// How many failed.
+pub(super) fn failed(done: &[Done]) -> usize {
+    done.iter().filter(|(_, why)| why.is_some()).count()
+}
+
+/// Hears how a work goes, in lines, and ends it with an error.
+pub type Say<'a> = dyn Fn(&str) -> Result<(), String> + 'a;
 
 /// What the program's file at `path` holds.
 fn held(path: &Path) -> Result<Vec<u8>, String> {
@@ -226,10 +250,6 @@ struct End {
 }
 
 impl Check {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     /// As an example for who writes the program.
     pub(super) fn example(&self) -> String {
         let prints = self.prints.as_deref().unwrap_or_default();
@@ -274,8 +294,9 @@ impl Check {
     }
 
     /// Runs `sheet` as this check says, in a cell of its own.
-    fn run(&self, dir: &Dir, sheet: Resolved) -> Result<End, String> {
+    fn run(&self, dir: &Dir, sheet: Resolved, parent: Option<u32>) -> Result<End, String> {
         let mut run = sheet.run();
+        run.place.parent = parent;
         if let Some(args) = &self.args {
             run.args.clone_from(args);
         }
@@ -316,17 +337,6 @@ impl Check {
     }
 }
 
-/// Prints how each check went; how many failed.
-pub(super) fn tell(done: &[Done]) -> usize {
-    for (name, why) in done {
-        match why {
-            None => println!("ok {name}"),
-            Some(why) => print!("FAILED {name}: {why}"),
-        }
-    }
-    done.iter().filter(|(_, why)| why.is_some()).count()
-}
-
 /// `rhizo test SHEET CHECKS`: an error unless every check passes.
 pub fn test(dir: &Dir, sheet: &Path, checks: &Path) -> Result<(), String> {
     let source = super::source(checks)?;
@@ -335,7 +345,11 @@ pub fn test(dir: &Dir, sheet: &Path, checks: &Path) -> Result<(), String> {
     let read = || Sheet::parse(&super::source(sheet)?).map_err(|e| at(sheet, e));
     let folder = sheet.parent().unwrap_or(Path::new(""));
     let on = (its.on(read()?, (folder, dir), None)).map_err(|e| at(sheet, e))?;
-    let failed = tell(&its.run(dir, &on)?);
+    let say = |line: &str| {
+        println!("{line}");
+        Ok(())
+    };
+    let failed = failed(&its.run(dir, &on, None, &say)?);
     let of = its.all.len();
     let record = json!({
         "kind": "sheet-tested", "sheet": on.sheet.name, "failed": failed, "of": of,

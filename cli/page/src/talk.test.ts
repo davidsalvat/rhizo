@@ -17,6 +17,7 @@ const said = events.flatMap((e) =>
 function part(p: Part): string {
   if ("steps" in p)
     return p.steps.map((s) => `${s.tool}(${s.args.length}) ${s.result.join()}`).join();
+  if ("written" in p) return `written ${p.written.length}`;
   if ("proposed" in p) return `proposed ${p.proposed.text}`;
   return "text" in p ? `${p.text.length}` : `thought ${p.thought.length}`;
 }
@@ -126,6 +127,13 @@ test("an answer is in the order it came", () => {
     },
   });
   expect(shown(lines)).toEqual(["answer: thought 2 | 1 | a(0) a,a(0)  | thought 1"]);
+});
+
+test("what is stopped ends its answer, and the next is another", () => {
+  const kinds = ["you", "text", "stopped", "you", "text", "turn"] as const;
+  const lines = kinds.map((kind, n) => ({ task: 1, n, kind, text: `${n}` }));
+  const all = blocks(lines).map((b) => ("line" in b ? b.line.n : [b.answer.n, b.answer.end?.n]));
+  expect(all).toEqual([0, [1, 2], 2, 3, [4, 5]]);
 });
 
 test("times are for people", () => {
