@@ -191,11 +191,12 @@ impl Fs {
             true => (t.apart, t.gaps),
             false => (t.apart + t.used, t.gaps + t.holes),
         };
-        // Its volumes are asked only by the look at each block.
-        if blocks + holes == 0 && t.views.is_none() {
-            return None;
+        // What its volumes have not counted, only the look at each block says.
+        let volumes = t.owned_volumes(Tables::held_blocks);
+        match blocks + holes + volumes {
+            0 => None,
+            _ => Some(t.held_blocks() + volumes),
         }
-        Some(t.held_blocks() + t.owned_volumes(Tables::held_blocks))
     }
 
     /// What the cell has not counted of `most` blocks, for its files once

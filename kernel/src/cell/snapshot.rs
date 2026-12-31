@@ -32,6 +32,19 @@ impl Host {
         }
     }
 
+    /// Counts what the suspend of cell `id` noted of its files, once what it
+    /// held for that is let go of: past the limit too, as it is there.
+    #[cold]
+    #[inline(never)]
+    fn count_note(&mut self, id: u32) {
+        if let Some(at) = self.suspended.iter().rposition(|s| s.id == id) {
+            let (was, heap) = (self.suspended[at].frames, self.suspended[at].heap);
+            self.recount(at, heap + self.suspended[at].note());
+            let s = &mut self.suspended[at];
+            s.first.0 += s.frames - was;
+        }
+    }
+
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
@@ -197,14 +210,12 @@ impl Host {
         let queues = live.frames.queues();
         let heap =
             (live.frames.heap()).saturating_sub(parked + live.fs.own_bytes() + live.fs.lent());
-        // Its note is counted below, once what is held for it is let go of.
-        let noted = heap + uncounted.as_ref().map_or(0, |u| u.bytes());
-        let note = noted.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
+        let noted = uncounted.is_some();
         // At most this many tables; of its pages, only a family tells.
         let most = 1 + 3 * snapshot.pages() as u64;
         let first = match mapped.is_some() {
-            true => (used + note, most.min(used)),
-            false => (noted.div_ceil(FRAME_SIZE), most),
+            true => (used, most.min(used)),
+            false => (heap.div_ceil(FRAME_SIZE), most),
         };
         self.suspended.push(Suspended {
             id,
@@ -238,10 +249,8 @@ impl Host {
         drop(files);
         self.end(live, Ending::Suspended);
         drop(aside);
-        if noted > heap
-            && let Some(at) = self.suspended.iter().position(|s| s.id == id)
-        {
-            self.recount(at, noted); // past its limit too: it is there
+        if noted {
+            self.count_note(id);
         }
         Some(snapshot)
     }

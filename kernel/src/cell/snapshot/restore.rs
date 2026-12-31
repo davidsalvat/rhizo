@@ -166,9 +166,9 @@ impl Host {
         let left = limited.then(|| self.aside(origin) * FRAME_SIZE);
         // The note of its files counts against its limit until it is read
         // below: what the limit has less for it is no reason to refuse.
-        let note = match self.suspended.last() {
-            Some(s) if limited => s.note().next_multiple_of(FRAME_SIZE),
-            _ => 0,
+        let note = match limited {
+            true => (self.suspended.last()).map_or(0, |s| s.note().next_multiple_of(FRAME_SIZE)),
+            false => 0,
         };
         // All that is decoded below, asked for before any of it is (design D1
         // of `resume-files-once`); what is not taken goes back as this
@@ -274,8 +274,7 @@ impl Host {
                 "another's record"
             );
             if let Some(s) = held {
-                heap = s.heap.saturating_sub(s.note());
-                (queues, uncounted) = (s.queues, s.uncounted);
+                (heap, queues, uncounted) = (s.heap, s.queues, s.uncounted);
             }
         }
         // Restored once and dropped: the frames it alone holds come back
@@ -289,6 +288,7 @@ impl Host {
             true => {
                 if let Some(uncounted) = uncounted {
                     fs.set_uncounted_data(&uncounted);
+                    heap = heap.saturating_sub(uncounted.bytes()); // freed here
                 }
             }
             false if self.tree.get().get(origin).is_some() => fs.count_what_it_writes(),
