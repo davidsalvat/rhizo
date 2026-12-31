@@ -124,6 +124,18 @@ pub fn print_said(
     (made, capture.bytes.capacity(), capture.bytes.len())
 }
 
+/// What the Unix epoch's clock shows at the kernel's zero of time, in
+/// nanoseconds.
+static EPOCH_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the time the VMM's command line gave (`time=`), if it gave one, as
+/// that of now.
+pub fn set_time(ms: Option<u64>) {
+    let booted = timer::cycles_to_ns(Counter.cycles()).unwrap_or(0);
+    let now = ms.map_or(booted, |ms| ms * 1_000_000);
+    EPOCH_NS.store(now.saturating_sub(booted), Ordering::Relaxed);
+}
+
 /// Console output of a cell: echoed to the console and/or copied into
 /// `capture`.
 pub(super) struct KernelServices<'a> {
@@ -175,8 +187,7 @@ impl Services for KernelServices<'_> {
     }
 
     fn realtime_ns(&mut self) -> u64 {
-        // No real-time clock yet: the epoch is the boot.
-        self.monotonic_ns()
+        EPOCH_NS.load(Ordering::Relaxed) + self.monotonic_ns()
     }
 
     fn can_store(&mut self, bytes: u64, holds: u64) -> bool {

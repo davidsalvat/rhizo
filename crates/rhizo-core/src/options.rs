@@ -20,6 +20,8 @@
 //!   kernel runs instead of its cell figures (spec `benchmarks`), with
 //!   `cells=N` (target cells, 1 to 65535), `secs=N` (seconds of load, 1 to
 //!   65535) and `llm=ADDR:PORT` (the host's model server, fake or real)
+//! - `time=MS`: the milliseconds since the Unix epoch when the VM starts
+//!   (change `tell-the-time`); without it the epoch is the boot
 //! - `shard=I/N`: an in-kernel test build runs only the tests whose position
 //!   is `I` modulo `N` (`0 <= I < N`), so several VMs share the tests
 
@@ -103,6 +105,8 @@ pub struct BootOptions {
     pub llm: Option<([u8; 4], u16)>,
     /// An accelerator broker (`accel=ADDR:PORT`).
     pub accel: Option<([u8; 4], u16)>,
+    /// Milliseconds since the Unix epoch when the VM started (`time=MS`).
+    pub time: Option<u64>,
     /// The share of the in-kernel tests to run (`shard=I/N`): `(I, N)`.
     pub shard: Option<(u16, u16)>,
     /// Clear the CPU's buffers although it does not show that it can
@@ -128,6 +132,7 @@ impl Default for BootOptions {
             python: false,
             llm: None,
             accel: None,
+            time: None,
             shard: None,
             clear_buffers: false,
             leave_free: false,
@@ -256,6 +261,9 @@ impl BootOptions {
                         options.mib = Some(n);
                     } else if word == b"agent=python" {
                         options.python = true;
+                    } else if let Some(v) = word.strip_prefix(b"time=") {
+                        // In nanoseconds with years to come it fits 64 bits.
+                        options.time = number(v).filter(|&ms| ms < u64::MAX / 2_000_000);
                     } else if let Some(v) = word.strip_prefix(b"shard=") {
                         options.shard = shard(v).or(options.shard);
                     }
@@ -337,6 +345,16 @@ mod tests {
 
     #[test]
     fn cpu_limit() {
+        let time = |line: &[u8]| BootOptions::parse(line).time;
+        assert_eq!(time(b"time=1798693200123 smp=4"), Some(1_798_693_200_123));
+        for bad in [
+            &b"time="[..],
+            b"time=now",
+            b"time=-1",
+            b"time=18446744073709551615",
+        ] {
+            assert_eq!(time(bad), None);
+        }
         assert_eq!(BootOptions::parse(b"smp=4").smp, Some(4));
         assert!(BootOptions::parse(b"smp=4 clear-buffers").clear_buffers);
         assert!(!BootOptions::parse(b"smp=4 clear-buffers=0").clear_buffers);
