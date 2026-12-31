@@ -341,7 +341,7 @@ fn request_times() {
                 crate::cell::WAY.store(way, Relaxed);
                 assert!(host.wake(id));
                 host.run(|h| h.asleep(id) && h.has_output(id));
-                let out = host.output(id).expect("live").to_vec();
+                let out = host.take_output(id).expect("live").bytes;
                 let mut console = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
                 let text = core::str::from_utf8(&out).unwrap_or("?").trim_end();
                 let _ = writeln!(
