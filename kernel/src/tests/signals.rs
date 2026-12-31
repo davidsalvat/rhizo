@@ -3,7 +3,7 @@
 //! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
-use crate::cell::{Posted, now_ns};
+use crate::cell::{Posted, drag_work_for, now_ns};
 use rhizo_cap::{Actor, Egress, Error as CapError, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::signals::Signals;
@@ -51,6 +51,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_handle_descriptor_is_forked),
     ktest_case!(a_handle_descriptor_is_suspended),
     ktest_case!(a_loaded_handle_descriptor_reaches_no_cell),
+    ktest_case!(a_signal_is_paid_by_its_sender, 30),
     ktest_case!(signals_stay_in_the_domain),
     ktest_case!(signal_right_grants_only_signals),
     ktest_case!(siginfo_hides_the_sender),
@@ -949,6 +950,42 @@ pub(super) fn target_root(host: &mut Host) -> u32 {
         host.step();
     }
     target
+}
+
+/// Spec `cell-hierarchy`, "Signals count as the sender's CPU time": the time
+/// it takes to post a signal, and the end it brings, are the sender's, not
+/// the target's; nobody's if the host sent it.
+fn a_signal_is_paid_by_its_sender() {
+    const TOOK: u64 = 200_000_000;
+    let mut host = Host::new();
+    let capped = super::answers::keep_weights(&mut host);
+    let used = |h: &mut Host, id: u32| h.count_cpu(id).map_or(0, |c| c.ns);
+    // One handles it, the other ends by it.
+    let targets = [ready(&mut host, &[b"sink"]), spawn(&mut host, "idle", &[])];
+    for (to, ends) in targets.into_iter().zip([false, true]) {
+        let from = spawn(&mut host, "peers", &[b"send", b"2"]);
+        root(&mut host, from, 40, 3);
+        host.place(to, from, child(8, 0), 0).expect("number 2");
+        let _ = [from, to].map(|id| used(&mut host, id)); // counted from here on
+        drag_work_for(from, TOOK);
+        let by = now_ns() + 60_000_000_000;
+        host.run_until(by, |h| {
+            used(h, from) >= TOOK && h.finished(to).is_some() == ends
+        });
+        assert!(used(&mut host, from) >= TOOK, "the sender's");
+        assert_eq!(host.finished(to).is_some(), ends);
+        if !ends {
+            assert!(used(&mut host, to) < TOOK, "not the target's");
+            // The host's is nobody's.
+            drag_work_for(to, TOOK);
+            let before = [from, to].map(|id| used(&mut host, id));
+            assert_eq!(host.signal(to, 15), Posted::Live);
+            assert_eq!(before, [from, to].map(|id| used(&mut host, id)));
+        }
+        drag_work_for(0, 0);
+        assert!(host.kill(from));
+    }
+    assert!(host.kill(capped));
 }
 
 /// A root holding only the signal right on another domain's root sends it
