@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         c: [c036d5d]
-        v: [base, blank]
+        v: [base, p0, p2, p4, p8]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,10 +32,10 @@ jobs:
             mkdir -p "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1"
             cp "$(grep -E '^/.*' out.txt | tail -1)" "$RUNNER_TEMP/k/k-${{ matrix.c }}-${{ matrix.v }}-$1/cell"
           }
-          export RHIZO_GRAIN=8
+          v=${{ matrix.v }}; export RHIZO_GRAIN=8 RHIZO_LEAST=small RHIZO_PROMOTE=${v#p}; [ $v != base ] || RHIZO_PROMOTE=0
           [ ${{ matrix.v }} = base ] || git apply "$RUNNER_TEMP/blank.patch"
           git diff --stat
-          for s in $(seq 1 3); do
+          for s in $(seq 1 2); do
             sed "s|^fn main() {|&\n    println!(\"cargo:rustc-link-arg-bins=--shuffle-sections=.text.*=$s\");|" "$RUNNER_TEMP/build.rs" > kernel/build.rs
             build r$s
           done

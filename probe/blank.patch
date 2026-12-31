@@ -111,7 +111,7 @@ index 9667ddc..912ab0e 100644
          Ok(()) => Ok(()),
          Err(_) => Err(-ENOMEM),
 diff --git a/crates/rhizo-cell/src/space.rs b/crates/rhizo-cell/src/space.rs
-index cb818d5..f6572a1 100644
+index cb818d5..f058b21 100644
 --- a/crates/rhizo-cell/src/space.rs
 +++ b/crates/rhizo-cell/src/space.rs
 @@ -215,6 +215,7 @@ pub struct WxRanges(Option<Box<Marks>>);
@@ -174,7 +174,7 @@ index cb818d5..f6572a1 100644
      wx.contains(addr)
          && pt.translate(mem, addr).is_none()
          && map_anonymous(
-@@ -438,6 +459,60 @@ pub fn back_wx<F: EntryFormat>(
+@@ -438,6 +459,131 @@ pub fn back_wx<F: EntryFormat>(
          .is_ok()
  }
  
@@ -183,8 +183,76 @@ index cb818d5..f6572a1 100644
 +    match option_env!("RHIZO_LEAST") {
 +        Some("mmap") => protect || len >= 2 << 20,
 +        Some("both") => len >= 2 << 20,
++        Some("small") => len > 32 << 10,
 +        _ => true,
 +    }
++}
++
++/// The touch of a block of 2 MiB that backs the whole block; 0: none.
++const PROMOTE: usize = match option_env!("RHIZO_PROMOTE") {
++    Some(g) => (g.as_bytes()[0] - b'0') as usize,
++    None => 0,
++};
++
++/// Backs the 2 MiB block of `addr` with one page once enough of it was touched.
++fn promote<F: EntryFormat>(
++    pt: &PageTable<F>,
++    mem: &mut impl PhysicalMemory,
++    tlb: &mut impl Tlb,
++    frames: &mut impl Frames,
++    (start, end): (u64, u64),
++    addr: u64,
++    flags: PageFlags,
++) -> bool {
++    let block = addr & !(LARGE_PAGE_SIZE - 1);
++    if block < start || block + LARGE_PAGE_SIZE > end {
++        return false;
++    }
++    let mut there = [(0u64, 0u64); 64];
++    let mut n = 0;
++    let mut at = block;
++    while at < block + LARGE_PAGE_SIZE {
++        match pt.translate(mem, at) {
++            Some(t) => {
++                if n == there.len()
++                    || t.size != PageSize::Small
++                    || !t.flags.is_writable()
++                    || frames.is_shared(t.phys, t.size)
++                {
++                    return false;
++                }
++                there[n] = (at - block, t.phys);
++                n += 1;
++                at += FRAME_SIZE;
++            }
++            None => at = pt.hole_end(mem, at).unwrap_or(at + FRAME_SIZE),
++        }
++    }
++    if n < (PROMOTE - 1) * GRAIN as usize {
++        return false;
++    }
++    let Some(large) = frames.alloc_large() else {
++        return false;
++    };
++    let mut next = 0;
++    for page in 0..LARGE_PAGE_SIZE / FRAME_SIZE {
++        let to = large + page * FRAME_SIZE;
++        if next < n && there[next].0 == page * FRAME_SIZE {
++            mem.copy(there[next].1, to, FRAME_SIZE);
++            next += 1;
++        } else {
++            mem.zero_frame(to);
++        }
++    }
++    if unmap(pt, mem, tlb, frames, block, LARGE_PAGE_SIZE).is_err() {
++        frames.free(large, PageSize::Large);
++        return false;
++    }
++    pt.free_empty_tables(mem, tlb, block..block + LARGE_PAGE_SIZE, &mut |t| {
++        frames.free(t, PageSize::Small);
++    });
++    pt.map(mem, &mut || frames.alloc(), block, large, PageSize::Large, flags)
++        .is_ok()
 +}
 +
 +/// Pages backed by one touch of blank memory.
@@ -210,6 +278,9 @@ index cb818d5..f6572a1 100644
 +        .union(PageFlags::NO_EXECUTE);
 +    if pt.translate(mem, addr).is_some() {
 +        return false;
++    }
++    if PROMOTE > 0 && promote(pt, mem, tlb, frames, (start, end), addr, RW) {
++        return true;
 +    }
 +    let bytes = GRAIN * FRAME_SIZE;
 +    let group = addr & !(bytes - 1);
