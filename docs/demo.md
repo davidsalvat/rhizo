@@ -22,7 +22,7 @@ and Rhizo:
 $ rhizo up
 rhizo is up: qemu-microvm (x86_64), 256 MiB, 1 CPU, kernel answering 90 ms after launch; control round trip 1577 us; state in /home/me/.rhizo
 $ rhizo run python-agent --llm http://127.0.0.1:11434 --model qwen2.5:1.5b
-[rhizo] cell 1: CPython with `agent_loop.py`, model `qwen2.5:1.5b` at http://10.0.2.2:11434 as the guest sees it; started in 22.8 ms (round trip 36.0 ms)
+[rhizo] cell 1: CPython with `agent_loop.py`, model `qwen2.5:1.5b` at http://127.0.0.1:11434; started in 22.8 ms (round trip 36.0 ms)
 [agent] user: Explore the sums and keep notes.
 [turn 1] model (8.5 ms): I think the sums look fine.
 [turn 1] no tool call: asked again (python 5.7 ms)
@@ -135,7 +135,7 @@ before it answers, the chat says `[thinking]`, and `rhizo web` shows a line
 $ rhizo up
 $ rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:1.5b
 [rhizo] loaded module python 3.13 (unsigned) as template 1, for the agent's snippets
-[rhizo] chat cell 2: the static agent, model `qwen2.5:1.5b` at http://10.0.2.2:11434 as the guest sees it; started in 3481 us (round trip 10.4 ms)
+[rhizo] chat cell 2: the static agent, model `qwen2.5:1.5b` at http://127.0.0.1:11434; started in 3481 us (round trip 10.4 ms)
 [rhizo] ready 586.2 ms after the request; type a message, /help for commands; Ctrl-C leaves the cell running (`rhizo kill 2` ends it)
 [1]> How many primes are there below 10000?
   [tool] run_python
@@ -253,12 +253,23 @@ rhizo stats                           # memory, and what each cell uses
 
 Every command prints the kernel's time and the round trip.
 
+An agent saved to a file and loaded after `rhizo down` and `rhizo up` has its
+model again on the same computer, once you let it: a file holds no permission.
+
+```console
+$ rhizo load agent.snap --egress model --llm gate
+```
+
 ## Which VMM, and where the guest finds the model
 
 `rhizo up --vmm` picks the virtual machine (default: QEMU `microvm` on
 x86_64, QEMU `virt` on AArch64); `--memory`, `--cpus` and `--accel` set the
-rest. Give `--llm` as the host sees the model; `rhizo` rewrites a loopback
-address to the host's address as the guest sees it:
+rest. Give `--llm` as the host sees the model. An agent that `rhizo chat`,
+`rhizo web` or `run python-agent` starts reaches it through the model gate, a
+process of the host that `rhizo up` holds, so `127.0.0.1` is enough on every
+VMM. A cell of your own (`run --egress model --llm URL`) reaches the model
+itself, and there `rhizo` rewrites a loopback address to the host's address as
+the guest sees it:
 
 | VMM | Guest network | The host, seen from the guest | The model must listen on |
 |---|---|---|---|
@@ -266,7 +277,7 @@ address to the host's address as the guest sees it:
 | `firecracker` | tap device `rhizotap0` | `172.16.0.1` | `172.16.0.1` or `0.0.0.0` |
 | `cloud-hypervisor` | tap device `rhizotap1` | `172.16.1.1` | `172.16.1.1` or `0.0.0.0` |
 
-For Firecracker and Cloud Hypervisor, make the model listen beyond the
+For such a cell on Firecracker or Cloud Hypervisor, make the model listen beyond the
 loopback: `OLLAMA_HOST=0.0.0.0 ollama serve`, or `llama-server --host
 0.0.0.0`. Both need KVM, and the tap devices need password-less `sudo`
 (`rhizo up` creates them). Another IPv4 address in `--llm` is passed as it

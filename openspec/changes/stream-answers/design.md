@@ -160,7 +160,7 @@ beside other work, so times are longer than on a user's machine.
 A model that writes 50 words a second leaves 20 ms between two. So the cell adds
 nothing that is seen, and nothing needs to be gathered on the way.
 
-From the model's server to the reader, the agent included and the gate not yet,
+From the model's server to the reader, the agent included and the gate not,
 on the same machine (task 1.3): 1000 words, each seen by itself.
 
 | How late a word is | Middle | 99th in a hundred | Longest |
@@ -169,6 +169,18 @@ on the same machine (task 1.3): 1000 words, each seen by itself.
 | Words 20 ms apart, events of `rhizo web` | 0.9 ms | 2.5 ms | 4.8 ms |
 | Words 5 ms apart, `rhizo chat` | 0.5 ms | 1.4 ms | 3.8 ms |
 | Words 5 ms apart, events of `rhizo web` | 0.6 ms | 1.0 ms | 4.5 ms |
+
+Through the gate, beside the direct way in the same VM on another day, slower in
+both (middle, 99th, longest):
+
+| | Direct | Through the gate |
+|---|---|---|
+| Words 20 ms apart, `rhizo chat` | 1.1, 1.5, 2.8 ms | 1.4, 1.8, 2.3 ms |
+| Words 20 ms apart, events of `rhizo web` | 1.3, 1.7, 4.0 ms | 1.6, 2.0, 2.3 ms |
+| Words 5 ms apart, `rhizo chat` | 0.7, 1.0, 1.2 ms | 0.9, 1.3, 1.6 ms |
+| Words 5 ms apart, events of `rhizo web` | 0.8, 1.2, 3.0 ms | 1.0, 1.4, 2.6 ms |
+
+So the gate adds some 0.3 ms to each word.
 
 ## Considered
 
