@@ -354,6 +354,7 @@ fn work(name: &str) -> (Dir, Arc<Work>) {
             crate::args::Agent::Bare,
         )),
         starting: Mutex::default(),
+        confirm: Default::default(),
         python: std::sync::OnceLock::new(),
     };
     (dir, Arc::new(work))
@@ -462,5 +463,103 @@ fn the_model_of_a_task_changes_between_questions() {
     for told in [&tasks, &records, &said] {
         assert!(!told.contains("a secret"), "{told}");
     }
+    let _ = std::fs::remove_dir_all(&dir.0);
+}
+
+/// Spec `web-models`, "Not used", "Without the number", "Something changed
+/// meanwhile" and "A record of each action".
+#[test]
+fn a_model_is_unloaded() {
+    let (dir, mut work) = work("unloaded");
+    // One that says that it unloads what it is asked to, once.
+    let there = Arc::new(Mutex::new(vec!["one:latest", "two"]));
+    let left = Arc::clone(&there);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut from = BufReader::new(stream.try_clone().unwrap());
+            let head = Head::read(&mut from).unwrap().unwrap();
+            let length = head.header("content-length").unwrap().parse().unwrap();
+            let mut body = vec![0; length];
+            from.read_exact(&mut body).unwrap();
+            let mut left = lock(&left);
+            let list = |names: &[&str]| {
+                let one = |n: &&str| json!({ "name": n, "size": GIB, "size_vram": GIB });
+                json!({ "models": names.iter().map(one).collect::<Vec<_>>() })
+            };
+            let answer = match head.request().unwrap() {
+                ("GET", "/api/tags", _) => list(&["one:latest", "two", "three"]),
+                ("GET", "/api/ps", _) => list(&left),
+                ("POST", "/api/generate", _) => {
+                    let asked: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(asked["keep_alive"], 0);
+                    assert!(asked["prompt"].is_null());
+                    let before = left.len();
+                    left.retain(|n| asked["model"] != *n);
+                    let why = ["stop", "unload"][usize::from(left.len() < before)];
+                    json!({ "done": true, "done_reason": why })
+                }
+                other => panic!("{other:?}"),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{answer}");
+        }
+    });
+    Arc::get_mut(&mut work).unwrap().agent.as_mut().unwrap().0 =
+        models(Server::new(url).unwrap(), "/nowhere");
+    let now = Instant::now();
+    let session = [1; 32];
+    let unload = |name: &str, number: Option<&str>| work.unload(name, number, session);
+    let hear = |id, data: &str| {
+        let data = data.as_bytes().to_vec();
+        let message = rhizo_control::Message::Output { cell: 7, data };
+        work.board.with(|t| t.hear(id, message, now));
+    };
+
+    assert!(
+        unload("three", None)
+            .unwrap_err()
+            .contains("not have it loaded")
+    );
+    let new = |name: &str| {
+        let id = work.board.with(|t| t.new_task(name, now)).unwrap();
+        work.board.with(|t| {
+            t.model(id, "one", now);
+            t.started(id, 7, "p", false, now)
+        });
+        hear(id, "\x1eready\n");
+        id
+    };
+    let first = new("First");
+    let why = unload("one:latest", None).unwrap_err();
+    assert!(why.contains("answering in “First”"), "{why}");
+    hear(first, "\x1eturn model_ns=1 agent_ns=1\n");
+
+    // Nobody uses this one, so it goes at once. Its record comes first.
+    let audit = crate::audit::dir(&dir.0);
+    std::fs::write(&audit, "").unwrap();
+    assert!(unload("two", None).is_err());
+    assert_eq!(lock(&there).len(), 2);
+    std::fs::remove_file(&audit).unwrap();
+    assert_eq!(unload("two", None), Ok(json!({})));
+    assert_eq!(*lock(&there), ["one:latest"]);
+    let list = work.agent.as_ref().unwrap().0.list();
+    assert_eq!(of(&list, "two")["loaded"], Value::Null, "an old list");
+
+    let number = |got: Value| got["confirm"].as_str().unwrap().to_string();
+    let asked = unload("one:latest", None).unwrap();
+    let user = |id: u32, name: &str, known| json!({ "task": id, "name": name, "known": known });
+    assert_eq!(asked["tasks"], json!([user(first, "First", true)]));
+    // One more came, whose model nobody knows.
+    let joined = work.board.with(|t| t.join(9, now)).unwrap();
+    let again = unload("one:latest", Some(&number(asked))).unwrap();
+    let name = again["tasks"][1]["name"].as_str().unwrap();
+    assert_eq!(again["tasks"][1], user(joined, name, false));
+    assert_eq!(lock(&there).len(), 1, "unloaded without its number");
+    assert_eq!(unload("one:latest", Some(&number(again))), Ok(json!({})));
+    assert!(lock(&there).is_empty());
+    let (_, records) = told(&work);
+    let record = json!({ "kind": "model-unload", "model": "one:latest", "tasks": [first, joined] });
+    assert!(records.contains(&record.to_string()), "{records}");
     let _ = std::fs::remove_dir_all(&dir.0);
 }

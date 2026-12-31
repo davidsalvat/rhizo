@@ -2,6 +2,7 @@
 // it and call it; they keep nothing of a conversation themselves.
 
 import {
+  type Affected,
   type Event,
   type Models,
   type More,
@@ -297,6 +298,19 @@ export class Store {
       () => undefined,
       (e) => why(e),
     );
+  }
+
+  /** Has the model server unload `model`: whom it affects, if that is to be
+   * confirmed with its number, or why not. */
+  async unload(model: string, confirm?: string): Promise<Affected | string | undefined> {
+    try {
+      const { confirm: number, tasks } = await this.server.unload(model, confirm);
+      if (number && tasks) return { confirm: number, tasks };
+    } catch (e) {
+      return why(e);
+    } finally {
+      await this.askModels();
+    }
   }
 
   /** Has an agent propose the cell for `text`, and goes to it. */

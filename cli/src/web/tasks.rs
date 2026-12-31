@@ -313,6 +313,26 @@ impl Tasks {
         }
     }
 
+    /// The tasks that use `model`, or may, as their model is not known here;
+    /// an error while one of the first is answering.
+    pub fn users(&self, model: &str) -> Result<Vec<Value>, String> {
+        let mut users = Vec::new();
+        for task in self.tasks.iter().filter(|t| !t.ended && !t.made) {
+            let known = task.model.as_deref();
+            // How Ollama lists a name without a tag.
+            let is = |m: &str| m == model || model.strip_suffix(":latest") == Some(m);
+            if !known.is_none_or(is) {
+                continue;
+            }
+            if known.is_some() && task.busy.is_some() {
+                let name = &task.name;
+                return Err(format!("it is answering in “{name}”: wait until it ends"));
+            }
+            users.push(json!({ "task": task.id, "name": task.name, "known": known.is_some() }));
+        }
+        Ok(users)
+    }
+
     /// Task `id` has `model` from now on.
     pub fn changed(&mut self, id: u32, model: &str, now: Instant) {
         if let Some(task) = self.find(id) {
