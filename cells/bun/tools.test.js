@@ -1,0 +1,93 @@
+// `bun test ./cells/bun/`: the tools' server as its agent sees it.
+
+import { beforeAll, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { answer, start } from "./tools.js";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rhizo-tools-"));
+let id = 0;
+
+async function call(tool, args) {
+  const reply = JSON.parse(await answer(JSON.stringify({ id: ++id, tool, ...args })));
+  expect(reply.id).toBe(id);
+  return reply;
+}
+const js = async (code, seconds = 5) => (await call("run_js", { code, seconds })).output;
+
+beforeAll(start);
+
+test("the first reply says that it is", async () => {
+  expect((await call("run_js", { code: "1" })).first).toBe(true);
+  expect((await call("run_js", { code: "1" })).first).toBeUndefined();
+});
+
+test("a last expression shows its value, and what is printed comes first", async () => {
+  expect(await js("console.log('a', {b: 1}); 6 * 7")).toBe("a { b: 1 }\n42\n");
+  expect(await js("process.stdout.write('x')")).toStartWith("x");
+  expect(await js("const shown = 1;")).toBe("1\n");
+  expect(await js("undefined")).toBe("(no output)");
+});
+
+test("TypeScript, await and import work, and names stay", async () => {
+  expect(await js("const n: number = 5; let s = 'a';")).toBe("'a'\n");
+  expect(await js("const n: number = 6; n + s")).toBe("'6a'\n");
+  expect(await js("await Bun.sleep(1); import { join } from 'node:path'; join('a', 'b')")).toBe("'a/b'\n");
+  expect(await js("require('node:path').basename('/a/c')")).toBe("'c'\n");
+});
+
+test("errors are told", async () => {
+  expect(await js("null.x")).toContain("TypeError");
+  expect(await js("throw 3")).toBe("3\n");
+  expect(await js("Bun.sleepSync(5000)")).toContain("Bun.sleep(ms)");
+  expect(await js("let let let")).not.toBe("(no output)");
+});
+
+test("output is cut", async () => {
+  expect(await js("console.log('x'.repeat(5000))")).toBe(`${"x".repeat(4000)}\n[1001 more characters dropped]`);
+});
+
+test("a loop is stopped and variables are kept", async () => {
+  await js("var kept = 7");
+  for (const loop of ["while (true) {}", "for (;;) try { for (;;) {} } catch {}"]) {
+    expect(await js(`console.log('in'); ${loop}`, 0.3)).toBe(
+      "in\n[stopped after 0.3 seconds; variables and files are kept]",
+    );
+  }
+  expect(await js("kept")).toBe("7\n");
+});
+
+test("what a loop cannot be stopped in costs the variables, not the files", async () => {
+  for (const stuck of [
+    "(async () => { for (;;) await 1 })(); await new Promise(() => {})",
+    "await new Promise(() => {})",
+    "setTimeout(() => { throw new Error('late') }, 1); await Bun.sleep(3000)",
+    "process.exit(3)",
+  ]) {
+    await js(`var lost = 1; await Bun.write('${dir}/kept', 'here')`);
+    expect(await js(stuck, 0.3)).toContain("files are kept, variables are lost");
+    expect(await js(`typeof lost + await Bun.file('${dir}/kept').text()`)).toBe("'undefinedhere'\n");
+  }
+}, 30000);
+
+test("files are written, added to, read and listed", async () => {
+  const name = `${dir}/new/deep/f.txt`;
+  expect((await call("write_file", { path: name, content: "ñ1" })).output).toBe(`wrote 2 characters to ${name}`);
+  expect((await call("write_file", { path: name, content: "2", append: true })).output).toBe(`added 1 characters to ${name}`);
+  expect((await call("read_file", { path: name })).output).toBe("ñ12");
+  expect(await js(`await Bun.file('${name}').text()`)).toBe("'ñ12'\n");
+  expect((await call("list_dir", { path: `${dir}/new` })).output).toBe("deep/");
+  expect((await call("read_file", { path: `${dir}/none` })).error).toContain("ENOENT");
+  await call("write_file", { path: name, content: "ñ".repeat(9000) });
+  expect((await call("read_file", { path: name })).output).toBe(`${"ñ".repeat(8000)}\n[truncated]`);
+});
+
+test("every message gets a reply that fits one", async () => {
+  for (const bad of ["", "[", "null", "3", "{}", '{"id": 1, "tool": "toString"}', '{"id": 1, "tool": "write_file"}']) {
+    expect(JSON.parse(await answer(bad)).error).toBeString();
+  }
+  await call("write_file", { path: `${dir}/zeros`, content: "\u0000".repeat(16000) });
+  const reply = await answer(JSON.stringify({ id: 1, tool: "read_file", path: `${dir}/zeros` }));
+  expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(64 << 10);
+});
