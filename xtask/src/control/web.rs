@@ -1399,6 +1399,12 @@ pub(super) fn a_page_in_a_full_vm(
 
     // Spec `web-chat`, "An idea makes room": what was set aside first goes.
     let rest = fill(3)?;
+    // At once after an answer, whose copy for Stop may not have ended yet.
+    let early = page.does(&json!({ "do": "new", "text": "Zero" }))?["task"].clone();
+    page.said(1)?;
+    page.does(&json!({ "do": "ideas", "task": early, "texts": ["a", "b"] }))?;
+    page.said(2)?;
+    page.deletes(&early)?;
     let origin = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
     page.said(1)?;
     let many = json!({ "do": "ideas", "task": origin, "texts": ["a", "b", "c", "d"] });

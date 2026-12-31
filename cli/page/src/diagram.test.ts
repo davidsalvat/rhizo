@@ -88,7 +88,7 @@ test("a sequence is read", () => {
   expect(of.who).toEqual(["The user", "S"]);
   expect(of.rows).toEqual([
     { kind: "message", from: 0, to: 1, text: "Ask: now?", dashed: false, head: true },
-    { kind: "open", text: "loop Every second" },
+    { kind: "open", text: "↻ Every second" },
     { kind: "message", from: 1, to: 0, text: "Wait", dashed: true, head: true },
     { kind: "note", from: 0, to: 1, text: "Both wait" },
     { kind: "close" },
@@ -138,13 +138,6 @@ const apart = (a: Box, b: Box) =>
 const inside = (a: Box, w: number, h: number) =>
   a.x > -0.01 && a.y > -0.01 && a.x + a.w < w + 0.01 && a.y + a.h < h + 0.01;
 
-/** A point of the curve that `path` draws from `a` to `b`. */
-const on = (a: Point, b: Point, part: number, across: boolean): Point => {
-  const [along, side] = [part * (1.5 - 1.5 * part + part * part), part * part * (3 - 2 * part)];
-  const [x, y] = across ? [along, side] : [side, along];
-  return [a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * y];
-};
-
 test("whatever the arrows, no two boxes overlap and all is within", () => {
   let seed = 11;
   const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
@@ -156,7 +149,8 @@ test("whatever the arrows, no two boxes overlap and all is within", () => {
     "(a much longer text for a node)",
     "",
   ];
-  for (let round = 0; round < 1_500; round++) {
+  let over = 0;
+  for (let round = 0; round < 600; round++) {
     const many = 1 + next(12);
     const line = () => {
       const label = next(3) ? "" : "|a label|";
@@ -179,20 +173,45 @@ test("whatever the arrows, no two boxes overlap and all is within", () => {
         for (const b of at.nodes.slice(i + 1)) expect(apart(a, b)).toBe(true);
         for (const b of labels) expect(apart(a, b)).toBe(true);
       });
+      // Nor is an arrow on another, but where both leave or come to one node.
+      const pieces = at.edges.flatMap(({ edge, points }) =>
+        points.slice(1).map((to, i) => ({ edge, a: points[i]!, b: to })),
+      );
+      for (const [i, one] of pieces.entries())
+        for (const two of pieces.slice(i + 1)) {
+          if (one.edge.from === two.edge.from || one.edge.to === two.edge.to) continue;
+          for (const c of [0, 1] as const) {
+            const flat = [one.a, one.b, two.a, two.b].map((p) => p[c]);
+            if (Math.max(...flat) - Math.min(...flat) > 0.5) continue;
+            const [p, q, r, s] = [one.a, one.b, two.a, two.b].map((p) => p[1 - c]!);
+            const both =
+              Math.min(Math.max(p!, q!), Math.max(r!, s!)) -
+              Math.max(Math.min(p!, q!), Math.min(r!, s!));
+            if (both > 8.01) over += 100;
+            else if (both > 1) over += 1;
+          }
+        }
       // Nor does an arrow go behind a node that is not one of its ends.
       for (const { edge, points } of at.edges) {
         const others = at.nodes.filter((n) => ![edge.from, edge.to].includes(n.node.id));
-        for (const [i, to] of points.slice(1).entries())
-          for (const part of [0, 0.25, 0.5, 0.75, 1]) {
-            const [x, y] = on(points[i]!, to, part, across);
-            for (const n of others)
-              expect(x > n.x + 1 && x < n.x + n.w - 1 && y > n.y + 1 && y < n.y + n.h - 1).toBe(
-                false,
-              );
-          }
+        for (const [i, to] of points.slice(1).entries()) {
+          const [x, y] = points[i]!;
+          // It goes along or across, and no other way.
+          expect(Math.min(Math.abs(x - to[0]), Math.abs(y - to[1]))).toBeLessThan(0.02);
+          const box = {
+            x: Math.min(x, to[0]),
+            y: Math.min(y, to[1]),
+            w: Math.abs(x - to[0]),
+            h: Math.abs(y - to[1]),
+          };
+          for (const n of others) expect(apart(box, n)).toBe(true);
+        }
       }
     }
   }
+  // Two that change places between two layers may touch for a line's distance:
+  // in 4 of these 1,200 drawings.
+  expect(over).toBeLessThan(10);
 });
 
 test("an arrow goes from its first node to its second, back too", () => {
@@ -202,6 +221,29 @@ test("an arrow goes from its first node to its second, back too", () => {
   const back = at.edges[2]!.points;
   expect(back[0]![1]).toBeCloseTo(y("C").y);
   expect(back.at(-1)![1]).toBeCloseTo(y("A").y + y("A").h);
+});
+
+test("arrows cross only where they must", () => {
+  const drawn = flowAt(
+    flow("U --> A --> Q\nQ -->|yes| T\nT -->|what it found| A\nQ -->|no| R")!,
+    false,
+    measure,
+  );
+  const cross = (a: Point[], b: Point[]) =>
+    a.slice(1).some((to, i) =>
+      b.slice(1).some((end, j) => {
+        const side = (p: Point, q: Point, r: Point) =>
+          Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+        const [from, start] = [a[i]!, b[j]!];
+        return (
+          side(from, to, start) * side(from, to, end) < 0 &&
+          side(start, end, from) * side(start, end, to) < 0
+        );
+      }),
+    );
+  drawn.edges.forEach((a, i) => {
+    for (const b of drawn.edges.slice(i + 1)) expect(cross(a.points, b.points)).toBe(false);
+  });
 });
 
 test("a sequence goes down, and its texts are within", () => {

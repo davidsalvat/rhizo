@@ -7,7 +7,6 @@ import {
   LINE,
   type Lines,
   type Measure,
-  path,
   type Point,
   sequenceAt,
 } from "./layout.ts";
@@ -55,14 +54,7 @@ function Whole({ of }: { of: Diagram }) {
       // What does not fit from left to right may from the top down.
       const across = of.across && asked.w * LEAST <= room;
       const at = across === of.across ? asked : flowAt(of, across, measure);
-      setDrawn(
-        <Plane
-          {...at}
-          room={room}
-          name={flowSaid(of)}
-          children={<Boxes of={at} across={across} />}
-        />,
-      );
+      setDrawn(<Plane {...at} room={room} name={flowSaid(of)} children={<Boxes of={at} />} />);
     };
     draw();
     const watch = new ResizeObserver(draw);
@@ -144,23 +136,33 @@ function Words({ box, lines, className }: { box: Box; lines: string[]; className
 }
 
 /** The head of an arrow that comes to `to` from the side of `from`. */
-function Head({ from, to }: { from: Point; to: Point }) {
+function Head({ from, to, faint }: { from: Point; to: Point; faint: boolean }) {
   const long = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
   const [x, y] = [(to[0] - from[0]) / long, (to[1] - from[1]) / long];
   const at = (back: number, side: number) =>
     `${(to[0] - x * back - y * side).toFixed(1)} ${(to[1] - y * back + x * side).toFixed(1)}`;
-  return <path d={`M${at(0, 0)}L${at(8, 4.5)}L${at(8, -4.5)}Z`} className="fill-edge" />;
+  return (
+    <path
+      d={`M${at(0, 0)}L${at(8, 4.5)}L${at(8, -4.5)}Z`}
+      className={faint ? "fill-edge" : "fill-text"}
+    />
+  );
 }
 
-function Shape({ at }: { at: Drawn["nodes"][number] }) {
+/** Where the eye goes first: `choice` is what decides the way, `end` where it
+ * ends. */
+type Weight = "choice" | "end" | undefined;
+
+function Shape({ at, weight }: { at: Drawn["nodes"][number]; weight: Weight }) {
   const { x, y, w, h, node } = at;
-  const looks = "fill-panel stroke-edge";
+  const looks = weight === "end" ? "fill-accent" : "fill-panel stroke-edge";
   if (node.shape === "choice") {
     const [mx, my] = [x + w / 2, y + h / 2];
     return (
       <path
         d={`M${mx} ${y}L${x + w} ${my}L${mx} ${y + h}L${x} ${my}Z`}
         className="fill-bg stroke-accent"
+        strokeWidth="2"
       />
     );
   }
@@ -176,59 +178,61 @@ function Shape({ at }: { at: Drawn["nodes"][number] }) {
     );
   }
   return (
-    <rect
-      x={x}
-      y={y}
-      width={w}
-      height={h}
-      rx={node.shape === "round" ? Math.min(h / 2, 16) : 6}
-      className={looks}
-    />
+    <rect x={x} y={y} width={w} height={h} rx={node.shape === "round" ? 10 : 3} className={looks} />
   );
 }
 
-function Boxes({ of, across }: { of: Drawn; across: boolean }) {
+function Boxes({ of }: { of: Drawn }) {
+  const out = new Set(of.edges.map(({ edge }) => edge.from));
+  const into = new Set(of.edges.map(({ edge }) => edge.to));
+  const choices = new Set(of.nodes.filter((n) => n.node.shape === "choice").map((n) => n.node.id));
+  // More of them would stand out from nothing.
+  const ends = of.nodes.filter(
+    ({ node: { id, shape } }) => into.has(id) && !out.has(id) && shape !== "store",
+  );
+  const weight = ({ node }: Drawn["nodes"][number]): Weight =>
+    choices.has(node.id)
+      ? "choice"
+      : ends.length <= 2 && of.nodes.length > 2 && ends.some((e) => e.node === node)
+        ? "end"
+        : undefined;
+  // What goes back is behind what goes on.
+  const edges = of.edges.toSorted((a, b) => Number(b.back) - Number(a.back));
   return (
     <>
       {of.groups.map((g, i) => (
+        <rect
+          key={i}
+          x={g.x}
+          y={g.y}
+          width={g.w}
+          height={g.h}
+          rx="3"
+          className="fill-none stroke-line"
+          strokeWidth="1.5"
+        />
+      ))}
+      {edges.map(({ edge, points, back }, i) => (
         <Fragment key={i}>
-          <rect
-            x={g.x}
-            y={g.y}
-            width={g.w}
-            height={g.h}
-            rx="8"
-            className="fill-none stroke-line"
-            strokeWidth="1.5"
+          <path
+            d={`M${points.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join("L")}`}
+            className={`fill-none ${back ? "stroke-edge" : "stroke-text"}`}
+            strokeWidth={back ? "1.25" : "1.5"}
+            strokeDasharray={edge.dashed ? "4 4" : undefined}
           />
+          {edge.head && <Head from={points.at(-2)!} to={points.at(-1)!} faint={back} />}
         </Fragment>
       ))}
-      {of.edges.map(({ edge, points }, i) => {
-        const end = points.at(-1)!;
-        // It comes straight, as the line does.
-        const near = points.findLast(
-          (p) => Math.abs(p[across ? 0 : 1] - end[across ? 0 : 1]) > 0.1,
-        );
-        const by = Math.sign(end[across ? 0 : 1] - (near?.[across ? 0 : 1] ?? 0));
-        const before: Point = across ? [end[0] - by, end[1]] : [end[0], end[1] - by];
-        return (
-          <Fragment key={i}>
-            <path
-              d={path(points, across)}
-              className="fill-none stroke-edge"
-              strokeWidth="1.25"
-              strokeDasharray={edge.dashed ? "4 4" : undefined}
-            />
-            {edge.head && <Head from={before} to={end} />}
-          </Fragment>
-        );
-      })}
-      {of.edges.map(
-        ({ label }, i) =>
+      {edges.map(
+        ({ label, edge }, i) =>
           label && (
             <Fragment key={i}>
               <rect x={label.x} y={label.y} width={label.w} height={label.h} className="fill-bg" />
-              <Words box={label} lines={label.lines} className="fill-muted" />
+              <Words
+                box={label}
+                lines={label.lines}
+                className={choices.has(edge.from) ? "fill-text font-semibold" : "fill-muted"}
+              />
             </Fragment>
           ),
       )}
@@ -237,11 +241,17 @@ function Boxes({ of, across }: { of: Drawn; across: boolean }) {
       ))}
       {of.nodes.map((at) => (
         <Fragment key={at.node.id}>
-          <Shape at={at} />
+          <Shape at={at} weight={weight(at)} />
           <Words
             box={at.node.shape === "store" ? { ...at, y: at.y + 6 } : at}
             lines={at.lines}
-            className="fill-text"
+            className={
+              {
+                choice: "fill-text font-semibold",
+                end: "fill-on-accent font-semibold",
+                "": "fill-text",
+              }[weight(at) ?? ""]
+            }
           />
         </Fragment>
       ))}
@@ -254,16 +264,10 @@ function Titled({ of }: { of: Drawn["groups"][number] }) {
   const text = useRef<SVGGElement>(null);
   const [wide, setWide] = useState(0);
   useLayoutEffect(() => setWide(text.current!.getBBox().width), [of]);
-  const at = { ...of, y: of.y + 6, h: LINE };
+  const at = { x: of.x + 10, y: of.y + 6, w: wide, h: LINE };
   return (
     <>
-      <rect
-        x={of.x + (of.w - wide) / 2 - 4}
-        y={at.y}
-        width={wide + 8}
-        height={LINE}
-        className="fill-bg"
-      />
+      <rect x={at.x - 4} y={at.y} width={wide + 8} height={LINE} className="fill-bg" />
       <g ref={text}>
         <Words box={at} lines={[of.title]} className="fill-muted" />
       </g>
@@ -284,9 +288,9 @@ function Rows({ of }: { of: Lines }) {
             y={f.y}
             width={f.w}
             height={f.h}
-            rx="6"
-            className="fill-none stroke-edge"
-            strokeDasharray="4 4"
+            rx="3"
+            className="fill-none stroke-line"
+            strokeWidth="1.5"
           />
           <Words
             box={{ ...f, y: f.y + 4, h: f.lines.length * LINE }}
@@ -304,7 +308,7 @@ function Rows({ of }: { of: Lines }) {
                 y={row.box.y}
                 width={row.box.w}
                 height={row.box.h}
-                rx="4"
+                rx="2"
                 className="fill-hover"
               />
               <Words box={row.box} lines={row.lines} className="fill-text" />
@@ -318,8 +322,8 @@ function Rows({ of }: { of: Lines }) {
                 x2={row.x + row.w}
                 y1={row.y}
                 y2={row.y}
-                className="stroke-edge"
-                strokeDasharray="4 4"
+                className="stroke-line"
+                strokeWidth="1.5"
               />
               <Words
                 box={{ ...row, y: row.y + 4, h: row.lines.length * LINE }}
@@ -334,11 +338,13 @@ function Rows({ of }: { of: Lines }) {
           <Fragment key={i}>
             <path
               d={own ? `M${from} ${y - 16}h20v16H${to}` : `M${from} ${y}H${to}`}
-              className="fill-none stroke-edge"
-              strokeWidth="1.25"
+              className={`fill-none ${row.dashed ? "stroke-edge" : "stroke-text"}`}
+              strokeWidth={row.dashed ? "1.25" : "1.5"}
               strokeDasharray={row.dashed ? "4 4" : undefined}
             />
-            {row.head && <Head from={[own ? from + 20 : from, y]} to={[to, y]} />}
+            {row.head && (
+              <Head from={[own ? from + 20 : from, y]} to={[to, y]} faint={row.dashed} />
+            )}
             {text.lines.length > 0 && (
               <rect
                 x={text.x - 4}
@@ -354,15 +360,8 @@ function Rows({ of }: { of: Lines }) {
       })}
       {of.who.map((who, i) => (
         <Fragment key={i}>
-          <rect
-            x={who.x}
-            y={who.y}
-            width={who.w}
-            height={who.h}
-            rx="6"
-            className="fill-panel stroke-edge"
-          />
-          <Words box={who} lines={who.lines} className="fill-text font-semibold" />
+          <rect x={who.x} y={who.y} width={who.w} height={who.h} rx="3" className="fill-text" />
+          <Words box={who} lines={who.lines} className="fill-bg font-semibold" />
         </Fragment>
       ))}
     </>

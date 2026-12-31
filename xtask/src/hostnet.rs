@@ -687,8 +687,14 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
-    let hash = fnv(body["messages"].to_string().as_bytes());
+    // Nor does what the agent is told of its work.
     let said = body["messages"].as_array().map_or(&[][..], |all| all);
+    let talk: Value = said
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .cloned()
+        .collect();
+    let hash = fnv(talk.to_string().as_bytes());
     let last = said.last().unwrap_or(&Value::Null);
     let content = last["content"].as_str().unwrap_or_default();
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
