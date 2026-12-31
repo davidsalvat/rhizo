@@ -80,7 +80,7 @@ conversation of its origin up to the copy.
 
 #### Scenario: Too many for the memory
 - **WHEN** more ideas are tried than the VM has memory for
-- **THEN** none is, the page says so, and what was written stays
+- **THEN** none is, the page says so, what was written stays, and nothing set aside is ended for them
 
 #### Scenario: One model for all copies
 - **WHEN** the model of a task with copies is to be changed

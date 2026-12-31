@@ -1092,16 +1092,22 @@ pub(super) fn a_page_in_a_full_vm(
     let ideas = page.does(&tries)?["tasks"].clone();
     page.said(2)?;
     page.does(&json!({ "do": "use", "task": ideas[0] }))?;
+    let there = |page: &Page, task: &Value| -> Result<bool> {
+        let (status, _) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+        Ok(status == 200)
+    };
+    // All that is set aside would not be enough: none of it goes.
+    let many = json!({ "do": "ideas", "task": ideas[0], "texts": ["a", "b", "c", "d"] });
+    let (status, _) = page.ask("POST", "/do", &many)?;
+    if status != 409 || !there(&page, &origin)? || !there(&page, &ideas[1])? {
+        return Err(format!("ended for ideas that were refused: {status}"));
+    }
     let fourth = page.does(&json!({ "do": "new", "text": "Four" }))?["task"].clone();
     let got = printed(&page.said(1)?);
     if !got.contains("No tools: message 1.") {
         return Err(format!("no room was made for a task: {got}"));
     }
-    let there = |task: &Value| -> Result<bool> {
-        let (status, _) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
-        Ok(status == 200)
-    };
-    if there(&origin)? || !there(&ideas[0])? || !there(&ideas[1])? {
+    if there(&page, &origin)? || !there(&page, &ideas[0])? || !there(&page, &ideas[1])? {
         return Err("not the one set aside first went".into());
     }
     // The other idea ends with the one that went on.

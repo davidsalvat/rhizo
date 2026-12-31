@@ -548,8 +548,11 @@ impl Work {
                 maker::there(&work.dir, python, group.as_deref())
             });
             let mut session = Session::new(client);
-            let full = |why: &Unstarted| matches!(why, Unstarted::Full { .. });
-            let started = work.in_room(full, || match &there {
+            let needs = |why: &Unstarted, _: &dyn Fn(u32) -> u64| match why {
+                Unstarted::Full { needs, .. } => Some(*needs),
+                Unstarted::Other(_) => None,
+            };
+            let started = work.in_room(needs, || match &there {
                 Some(there) => (session.giver((llm, model), Role::Design, there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
                 None => session.start(llm, model, *agent, screen::say),
@@ -614,7 +617,7 @@ impl Work {
             .board
             .with(|t| t.try_ideas(id, texts, Instant::now()))?;
         let copies = self.in_room(
-            |e: &String| is_full(e),
+            |e: &String, limit| is_full(e).then(|| limit(cell).saturating_mul(texts.len() as u64)),
             || self.copies(cell, texts.len() as u32),
         );
         // Those of a cell from a sheet are suspended and ended as it is.
@@ -650,23 +653,41 @@ impl Work {
         Ok(json!({ "tasks": ideas }))
     }
 
-    /// Does `go`. If the VM is `full`, it is done again without the copies kept
-    /// for Stop, and then without the idea set aside first: a task that starts
-    /// needs the memory more.
+    /// Does `go`. If the VM has no room for what it `needs`, which is given
+    /// what each cell has set aside, it is done again without as many of the
+    /// copies kept for Stop and the ideas set aside as that takes: a task that
+    /// starts needs the memory more. If all are not enough they stay.
     fn in_room<T, E>(
         &self,
-        full: impl Fn(&E) -> bool,
+        needs: impl Fn(&E, &dyn Fn(u32) -> u64) -> Option<u64>,
         mut go: impl FnMut() -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut done = go();
-        let less: [fn(&mut Tasks) -> bool; 2] = [|t| t.stay_all(Instant::now()), Tasks::drop_aside];
-        for less in less {
-            if done.as_ref().is_err_and(&full) && self.board.with(less) {
-                self.sweep();
-                done = go();
-            }
+        let done = go();
+        let Err(why) = &done else { return done };
+        let made = || -> Option<bool> {
+            let mut client = Client::connect(&self.dir).ok()?;
+            let Body::List(cells) = client.list(&Request::List).ok()?.body else {
+                return None;
+            };
+            let Body::Stats(stats) = client.call(&Request::Stats).ok()?.body else {
+                return None;
+            };
+            let limit = |cell| {
+                let cell = cells.iter().find(|c| c.id == cell);
+                let tree = cell.and_then(|c| c.tree.as_ref());
+                tree.map_or(0, |t| t.limits.memory)
+            };
+            let short = needs(why, &limit)?.saturating_sub(stats.memory_free);
+            Some(
+                self.board
+                    .with(|t| t.make_room(short, limit, Instant::now())),
+            )
+        };
+        if made() != Some(true) {
+            return done;
         }
-        done
+        self.sweep();
+        go()
     }
 
     /// Ends the cells that are of no task any more.
@@ -713,6 +734,7 @@ impl Work {
             if cells.is_empty() {
                 continue;
             }
+            let asked = Instant::now();
             // Without a VM there is nothing to look at.
             let reply = Client::connect(&self.dir).and_then(|mut c| c.list(&Request::List));
             let Ok(Body::List(there)) = reply.map(|r| r.body) else {
@@ -720,7 +742,7 @@ impl Work {
             };
             for cell in there.iter().filter(|c| cells.contains(&c.id)) {
                 let is = matches!(cell.state, State::Suspended { .. });
-                (self.board).with(|t| t.suspended(cell.id, is, Instant::now()));
+                self.board.with(|t| t.suspended(cell.id, is, asked));
             }
         }
     }
