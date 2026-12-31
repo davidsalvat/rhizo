@@ -81,7 +81,7 @@ export RHIZO_CPYTHON_SRC=$PWD/Python-3.13.18.tar.xz
 
 ```bash
 cargo build -p rhizo-cli
-alias rhizo=$PWD/target/debug/rhizo
+export PATH=$PWD/target/debug:$PATH
 ```
 
 - A model that can call tools. Small ones work: Qwen2.5 1.5B Instruct,
