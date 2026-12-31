@@ -73,11 +73,12 @@ use alloc::vec::Vec;
 /// `add-volumes`; 17: what each cell uses, design D3 of `show-cell-usage`;
 /// 18: volumes that grow, design D2 and D4 of `grow-volumes`; 19: images that
 /// stay loaded, design D7 of `add-images`, and budgets in `run`, design D7 of
-/// `add-budgets-v2`).
-pub const VERSION: u8 = 19;
+/// `add-budgets-v2`; 20: the files of a cell, read by the host, design D8 of
+/// `add-web-chat`).
+pub const VERSION: u8 = 20;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 18;
+pub const PREVIOUS: u8 = 19;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -91,6 +92,8 @@ pub const MAX_OUTPUT: usize = MAX_PAYLOAD - 8;
 /// holds (a pipe of 64 KiB), so an accepted request always fits an empty
 /// one.
 pub const MAX_INPUT: usize = 64 << 10;
+/// Most bytes one `read-file` request gets.
+pub const MAX_READ: usize = 64 << 10;
 /// Most data one [`Piece`] of a published connection carries.
 pub const MAX_PIECE: usize = 16 << 10;
 /// The virtio-vsock port a control kernel listens on (change
@@ -197,6 +200,8 @@ mod kind {
     pub const USAGE: u8 = 0x2e;
     pub const VOLUME_GROW: u8 = 0x2f;
     pub const LOAD_IMAGE: u8 = 0x30;
+    pub const FILES: u8 = 0x31;
+    pub const READ_FILE: u8 = 0x32;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -1677,6 +1682,23 @@ pub enum Request {
     /// `cell` alone, 0: every one (version 17, design D3 of
     /// `show-cell-usage`); replies a [`Body::Part`] of [`Body::Usage`].
     Usage { from: u32, cell: u32 },
+    /// The names of directory `path` among a running cell's own files, those
+    /// after `after` in their order or from the first when it is empty
+    /// (version 20, design D8 of `add-web-chat`); replies [`Body::Files`].
+    Files {
+        cell: u32,
+        path: Vec<u8>,
+        after: Vec<u8>,
+    },
+    /// At most `len` bytes from `at` on, and at most [`MAX_READ`], of a
+    /// regular file among a running cell's own (version 20); replies
+    /// [`Body::File`].
+    ReadFile {
+        cell: u32,
+        path: Vec<u8>,
+        at: u64,
+        len: u32,
+    },
 }
 
 /// A lockfile a cell asked for a module with, in a
@@ -1780,14 +1802,10 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] for another, and in the one before
-    /// for what only this one has: an image that stays loaded, and budgets in
-    /// `run`.
+    /// for what only this one has: a cell's files.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         match self {
-            Request::LoadImage { .. } if version != VERSION => return Err(Error::Version),
-            Request::Run(run)
-                if version != VERSION && (run.digest.is_some() || run.budgets != Budgets::NONE) =>
-            {
+            Request::Files { .. } | Request::ReadFile { .. } if version != VERSION => {
                 return Err(Error::Version);
             }
             _ if version != VERSION && version != PREVIOUS => return Err(Error::Version),
@@ -2116,6 +2134,19 @@ impl Request {
                 w.u32(*from).u32(*cell);
                 kind::USAGE
             }
+            Request::Files { cell, path, after } => {
+                w.u32(*cell).bytes(path).bytes(after);
+                kind::FILES
+            }
+            Request::ReadFile {
+                cell,
+                path,
+                at,
+                len,
+            } => {
+                w.u32(*cell).bytes(path).u64(*at).u32(*len);
+                kind::READ_FILE
+            }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
@@ -2145,7 +2176,7 @@ impl Request {
             ..Run::default()
         };
         let watch = r.u8()?;
-        let known = WATCH | VOLUMES | if r.1 { DIGEST | BUDGETS } else { 0 };
+        let known = WATCH | VOLUMES | DIGEST | BUDGETS;
         if watch & !known != 0 {
             return Err(Error::Malformed);
         }
@@ -2340,7 +2371,7 @@ impl Request {
                     bind_volume,
                 }
             }
-            kind::LOAD_IMAGE if r.1 => Request::LoadImage {
+            kind::LOAD_IMAGE => Request::LoadImage {
                 size: r.u64()?,
                 host: r.host()?,
                 digest: r.digest()?,
@@ -2517,6 +2548,17 @@ impl Request {
                 from: r.u32()?,
                 cell: r.u32()?,
             },
+            kind::FILES if r.1 => Request::Files {
+                cell: r.u32()?,
+                path: r.bytes()?,
+                after: r.bytes()?,
+            },
+            kind::READ_FILE if r.1 => Request::ReadFile {
+                cell: r.u32()?,
+                path: r.bytes()?,
+                at: r.u64()?,
+                len: r.u32()?,
+            },
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
@@ -2683,6 +2725,40 @@ pub enum Body {
         left_out: u32,
         body: alloc::boxed::Box<Body>,
     },
+    /// Names of a cell's directory, in their order (version 20); `more`:
+    /// there are others after them.
+    Files {
+        rows: Vec<FileInfo>,
+        more: bool,
+    },
+    /// Bytes of a cell's file, and its size as it was then (version 20).
+    /// Fewer than were asked for when the file ends there or memory is short.
+    File {
+        size: u64,
+        data: Vec<u8>,
+    },
+}
+
+/// A name in a [`Body::Files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub name: Vec<u8>,
+    pub kind: FileKind,
+}
+
+/// What a name of a cell's directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// A regular file of so many bytes.
+    File(u64),
+    Dir,
+    /// A symbolic link, not followed.
+    Link,
+    /// A socket's name: nothing to read.
+    Other,
+    /// Not the cell's own, and not entered: a view of another cell's files,
+    /// a volume, or a directory the kernel keeps.
+    Mount,
 }
 
 /// What a running or suspended cell uses, in a [`Body::Usage`] (version 17,
@@ -2935,6 +3011,21 @@ impl Body {
             Body::Usage(rows) => {
                 w.u8(16).list(rows, |w, u| u.write(w));
             }
+            Body::Files { rows, more } => {
+                w.u8(18).u8(*more as u8).list(rows, |w, f| {
+                    w.bytes(&f.name);
+                    match f.kind {
+                        FileKind::File(size) => w.u8(0).u64(size),
+                        FileKind::Dir => w.u8(1),
+                        FileKind::Link => w.u8(2),
+                        FileKind::Other => w.u8(3),
+                        FileKind::Mount => w.u8(4),
+                    };
+                });
+            }
+            Body::File { size, data } => {
+                w.u8(19).u64(*size).bytes(data);
+            }
         }
     }
 
@@ -3088,6 +3179,26 @@ impl Body {
                 volumes: r.volumes(Reader::bytes)?,
             },
             16 => Body::Usage(r.list(UsageInfo::read)?),
+            18 if r.1 => Body::Files {
+                more: r.flag()?,
+                rows: r.list(|r| {
+                    Ok(FileInfo {
+                        name: r.bytes()?,
+                        kind: match r.u8()? {
+                            0 => FileKind::File(r.u64()?),
+                            1 => FileKind::Dir,
+                            2 => FileKind::Link,
+                            3 => FileKind::Other,
+                            4 => FileKind::Mount,
+                            _ => return Err(Error::Malformed),
+                        },
+                    })
+                })?,
+            },
+            19 if r.1 => Body::File {
+                size: r.u64()?,
+                data: r.bytes()?,
+            },
             _ => return Err(Error::Malformed),
         })
     }

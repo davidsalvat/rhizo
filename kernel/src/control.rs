@@ -31,6 +31,7 @@
 mod accel;
 mod apply;
 mod budgets;
+mod files;
 mod grants;
 mod publish;
 mod saves;
