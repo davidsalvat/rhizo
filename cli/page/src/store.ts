@@ -22,7 +22,14 @@ export type Link = "waiting" | "inside" | "lost" | "outside";
 export type Mode = "comfortable" | "compact";
 
 /** A message drawn before the server has said that it has it. */
-export type Mine = { key: number; text: string; n?: number; failed?: string };
+export type Mine = {
+  key: number;
+  text: string;
+  n?: number;
+  failed?: string;
+  /** The server has told of one like it, and not answered yet: that one shows. */
+  told?: boolean;
+};
 
 /** What is kept of a task here. */
 type Open = {
@@ -240,8 +247,13 @@ export class Store {
     // The server keeps it until it is asked for.
     if (open.asked === "no") return;
     if (open.asked === "now") open.meanwhile.push(change);
-    if ("said" in change) open.talk.add(change.said);
-    else open.talk.grow(change.more);
+    if ("said" in change) {
+      const { kind, text } = change.said;
+      const like = (m: Mine) => !m.told && !m.n && !m.failed && m.text === text;
+      const mine = kind === "waiting" ? open.mine.find(like) : undefined;
+      if (mine) mine.told = true;
+      open.talk.add(change.said);
+    } else open.talk.grow(change.more);
     open.mine = open.mine.filter((m) => m.n === undefined || !open.talk.has(m.n));
   }
 
@@ -577,9 +589,9 @@ export class Store {
     if (id < NEW) return;
     try {
       const n = await this.server.say(id, text);
-      change(mine, open.talk.has(n) ? [] : [{ ...mine, n }]);
+      change(mine, open.talk.has(n) ? [] : [{ ...mine, n, told: false }]);
     } catch (e) {
-      change(mine, [{ ...mine, failed: why(e) }]);
+      change(mine, [{ ...mine, failed: why(e), told: false }]);
     }
   }
 }
