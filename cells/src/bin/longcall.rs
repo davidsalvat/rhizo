@@ -288,10 +288,14 @@ fn print_long(len: usize, n: usize) {
 fn pending(len: usize) {
     const PAGE: usize = 4096;
     let at = map(0, len + 2 * STEP, 0, 0).next_multiple_of(2 * STEP);
-    for i in (0..len).step_by(STEP) {
-        map(at + i, STEP, READ_WRITE, FIXED);
+    // All but the last page of each 2 MiB, so that none is a large page.
+    for i in (0..len).step_by(2 * STEP) {
+        map(at + i, 2 * STEP - PAGE, READ_WRITE, FIXED);
     }
     for i in (0..len).step_by(PAGE) {
+        if (i + PAGE) % (2 * STEP) == 0 {
+            continue;
+        }
         // SAFETY: mapped above, and nothing else is there.
         unsafe { ((at + i) as *mut u8).write_volatile(1) };
     }
