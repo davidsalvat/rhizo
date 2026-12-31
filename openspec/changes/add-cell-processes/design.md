@@ -117,14 +117,15 @@ Alternatives:
 The host serves a process clone, as it serves the kernel endpoint's `spawn`,
 because it needs the tree and the scheduler:
 
-1. `rhizo-abi` (`process.rs`) checks the flags, puts the request in the
-   thread's process record (flags, stack, TLS, the `tid` pointers), makes the
-   thread wait (below) and returns `Outcome::Block`. The kernel queues
-   `{cell, tid}` and sets `ASKED`, the flag the host's loop tests already.
+1. `rhizo-abi` (`process.rs`) checks the flags, gives the kernel the thread's
+   number and what it asks for (`Fork`: exit signal, stack, TLS, the `tid`
+   pointers), makes the thread wait (below) and returns `Outcome::Block`. The
+   kernel queues it with the cell and sets `ASKED`, the flag the host's loop
+   tests already.
 2. `Host::serve_requests` (`asks.rs`) takes it as one more request, within its
    bounds (64 requests or 5 ms in one look). `Host::copies(id, 1, false)` makes
-   the native copy. What it returns has not run yet, so `procs.rs` changes it
-   there: only the calling thread stays, renamed to the child's number, with
+   the native copy. What it returns has not run yet, so it is changed there
+   (`Abi::starts_as`): only the calling thread stays, renamed to the child's number, with
    result 0 and the stack, TLS and `clear_tid` the call gave; pending signals
    and the timer go; wipe-on-fork ranges read as zero. It is entered under the
    lead in mode `crew` (D5).
@@ -142,8 +143,9 @@ say it failed. A signal with a handler stays pending until the reply, as on
 Linux, where `fork` is not interrupted and a `vfork` parent waits until the
 child lets it go.
 
-A `Wait::Reply` before the copy is made is not recorded: a suspend serves the
-request first. A `vfork` parent's is (D12).
+The thread is back at its system-call instruction meanwhile, and past it with the
+answer. So a `Wait::Reply` before the copy is made is not recorded: a cell
+restored without its answer asks again. A `vfork` parent's is (D12).
 
 Alternatives:
 
@@ -452,7 +454,21 @@ a test in it.
   the files, which in a crew is the wrong order. A process takes from the files what
   to ask, lets go, and asks. It joins the sockets' queues with the look at them, under
   their lock, as today; and it goes among those that wait for the files only if they
-  did not change since the first hold. So what gets ready in between is seen.
+  did not change since the first hold, its own pieces apart; else it is woken at
+  once and looks again. So what gets ready in between is seen.
+- *A one-shot entry of `epoll` fires for one.* Of several processes that wait with one
+  instance, the one that takes the event in its piece has it; one whose memory cannot
+  take the answer gives it back.
+  A call whose events others all took looks again. Only calls of the same crew
+  can make it look over and over, by asking for an event again and taking it; it
+  gives up the CPU at the end of its slice, and looks again when it runs next,
+  with the time it may wait still counted from its start.
+- *So does an edge* (`report-edges-once`). It is noted as reported in the hold that saw
+  it. One whose memory cannot take the answer moves the count of changes, which makes
+  every note void and wakes who waits.
+- *A pipe gives bytes only to pages that are there.* A read looks at them in the same
+  hold. A missing one is brought in outside and the read starts over, so no other
+  process reads in the middle of it.
 
 **What a call counts is what its pieces changed.** A call counts against the memory
 limit the difference between two readings of what the files hold. In a crew another
@@ -1008,7 +1024,7 @@ half a crew is no state its programs could be in.
   else `EBUSY`. Copies share a template's pages, as today: one gives them back at
   no credit it was not charged for (D5).
 
-## D12. Snapshots (format 24) and protocol 20
+## D12. Snapshots (format 24) and protocol 21
 
 Format version 24 adds:
 
@@ -1042,7 +1058,7 @@ one number, a locked range of no member, of no regular file, past the bounds on
 ranges, or over another member's where one of the two is exclusive, a `vfork` wait for a number that is no live child, an executable that is no
 regular file of the snapshot.
 
-Control protocol version 20 carries `procs` in `run`, the mark and the parent in
+Control protocol version 21 carries `procs` in `run`, the mark and the parent in
 `ps`, and the limits taken in the answer to `run`. The cells' `spawn` frame gets
 the flag too.
 
@@ -1060,7 +1076,7 @@ Each line is one small pull request. New files: `crates/rhizo-cell/src/procs.rs`
 | 4 | `rhizo-cap`: `procs`, mode `crew`, the party of a cell | the kernel part of `tree-in-parts`, which changes the same byte of `Node` |
 | 5 | `rhizo-fs`: `Tables` in two halves with no change in behaviour; then the shared half behind its lock | `bound-file-copies` in `Tables` |
 | 6 | Kernel: `fork`; ends and `wait4`; `vfork` and `execve` with threads; groups; hostile tests | 1 to 5 |
-| 7 | The host: `--procs`, `ps`, protocol 20 | 6 |
+| 7 | The host: `--procs`, `ps`, protocol 21 | 6 |
 | 8 | Snapshots: format 24, whole crews | 7, `tree-in-parts`' marks |
 | 9 | Benchmarks, documents, workloads | 6 and 7 |
 
@@ -1119,7 +1135,7 @@ packed tree (the differential check):
 9. **`--procs` sets the three bounds** if they are not given, and refuses only an
    explicit `unlimited` (D11).
 10. **Only a whole crew** is saved, forked or suspended (D11).
-11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 20
+11. **Numbers**: snapshot format 24 (23 is `add-images`'), control protocol 21
     (18 until other changes took the versions up to 19).
 12. From the first version: **`vfork` is a copy** (D2), with the exit status 127 of
     a failed `posix_spawn` as a recorded limitation; **`SIGCHLD`** only for

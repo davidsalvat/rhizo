@@ -54,10 +54,10 @@ export class Talk {
   }
 
   /** Drops the first lines, more than needed: not for each line again. What
-   * was thought goes before what was said. */
+   * was thought, and a review, goes before what was said. */
   private shrink() {
     const lines = this.lines();
-    const thought = (l: Said) => l.kind === "thought";
+    const thought = (l: Said) => l.kind === "thought" || l.kind === "review";
     for (const line of [...lines.filter(thought), ...lines.filter((l) => !thought(l))]) {
       if (this.size <= (MOST / 4) * 3) return;
       this.drop(line.n);
@@ -82,13 +82,51 @@ export type Step = { tool: string; args: string[]; result: string[] };
  * milliseconds after the message. */
 export type Thought = { thought: string[]; from?: number; to?: number };
 
+/** What it said of its own work so far, when the agent asked it to doubt it. */
+export type Review = { review: string[] };
+
+/** What it did before it said something: each thought, step and review in
+ * its order. */
+export type Work = { work: (Thought | Step | Review)[] };
+
 /** What an agent said and did after a message, in the order it came. */
-export type Answer = { n: number; parts: Part[]; end?: Said };
+export type Answer = { n: number; parts: Part[]; asked?: Said; end?: Said };
 
 /** How a program is written: line by line, and in the end its checks and it. */
 export type Written = { written: string[]; checks: string; program: string };
 
-export type Part = Thought | { text: string[] } | { steps: Step[] } | { proposed: Said } | Written;
+/** What the agent itself says of how it answered: in words, and `raw` as it
+ * came if that says more. The model `failed` if its server knows nothing of
+ * the message. */
+export type Notice = { notice: string; raw?: string; failed: boolean };
+
+export type Part = Work | { text: string[] } | Notice | { proposed: Said } | Written;
+
+/** What the agent prints when a model gave no answer, or not all of it. */
+const NOTICE = /^\[agent\] (?=the model failed: |stopped after |the answer reached )/;
+
+/** What the agent printed of an answer, in words. */
+function notice(line: string): Notice {
+  const said = line.replace(NOTICE, "");
+  const why = said.replace(/^the model failed: /, "");
+  if (why === said) return { notice: said, failed: false };
+  const [, code, reason, body] = /^HTTP\/[\d.]+ (\d+) ?([^:]*):? ?(.*)$/.exec(why) ?? [];
+  if (!code) return { notice: said, failed: true };
+  // It may be cut anywhere, so it is not read as JSON.
+  const [, quoted] = /"(?:message|error)" *: *"((?:[^"\\]|\\.)+)/.exec(body!) ?? [];
+  let words = `${reason} (${code})`;
+  try {
+    if (quoted) words = JSON.parse(`"${quoted}"`);
+  } catch {
+    words = quoted!;
+  }
+  return { notice: `the model's server failed: ${words}`, raw: why, failed: true };
+}
+
+/** Whether a step ended in an error, as the agent's tools say it. */
+export function failed(step: Step): boolean {
+  return /^(error: |Traceback \()/.test(step.result[0] ?? "");
+}
 
 export type Block = { line: Said } | { answer: Answer };
 
@@ -96,14 +134,17 @@ export type Block = { line: Said } | { answer: Answer };
 export function blocks(lines: Said[]): Block[] {
   const all: Block[] = [];
   let answer: Answer | null = null;
+  let asked: Said | undefined;
   for (const line of lines) {
     if (["you", "unsent", "model", "end"].includes(line.kind)) {
       answer = null;
+      if (line.kind === "you") asked = line;
       all.push({ line });
       continue;
     }
     if (line.kind === "stopped") {
-      const last = answer?.parts.at(-1);
+      const part = answer?.parts.at(-1);
+      const last = part && "work" in part ? part.work.at(-1) : undefined;
       if (last && "thought" in last) last.to = line.at_ms;
       if (answer) answer.end = line;
       answer = null;
@@ -113,22 +154,28 @@ export function blocks(lines: Said[]): Block[] {
     // It waits for the end of an answer, wherever it was written.
     if (line.kind === "waiting") continue;
     if (!answer) {
-      answer = { n: line.n, parts: [] };
+      answer = { n: line.n, parts: [], asked };
       all.push({ answer });
     }
     const { parts } = answer;
     const last = parts.at(-1);
-    if (line.kind === "thought") {
-      if (last && "thought" in last) last.thought.push(line.text);
-      else parts.push({ thought: [line.text], from: line.at_ms });
-      continue;
-    }
-    if (last && "thought" in last) last.to = line.at_ms;
-    const steps = last && "steps" in last ? last.steps : [];
-    const step = steps.at(-1);
-    if (line.kind === "tool") {
-      if (!step) parts.push({ steps });
-      steps.push({ tool: line.text, args: [], result: [] });
+    const work = last && "work" in last ? last.work : [];
+    const at = work.at(-1);
+    if (at && "thought" in at && line.kind !== "thought") at.to = line.at_ms;
+    const step = at && "tool" in at ? at : undefined;
+    if (line.kind === "thought" || line.kind === "tool" || line.kind === "review") {
+      if (at && "review" in at && line.kind === "review") {
+        at.review.push(line.text);
+        continue;
+      }
+      if (at && "thought" in at && line.kind === "thought") {
+        at.thought.push(line.text);
+        continue;
+      }
+      if (!at) parts.push({ work });
+      if (line.kind === "tool") work.push({ tool: line.text, args: [], result: [] });
+      else if (line.kind === "review") work.push({ review: [line.text] });
+      else work.push({ thought: [line.text], from: line.at_ms });
     } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);
     else if (line.kind === "sheet") parts.push({ proposed: line });
@@ -139,6 +186,8 @@ export function blocks(lines: Said[]): Block[] {
       if (line.kind === "writing") part.written.push(line.text);
       else if (line.kind === "checks") part.checks = line.text;
       else part.program = line.text;
+    } else if (line.kind === "text" && NOTICE.test(line.text)) {
+      parts.push(notice(line.text));
     } else if (line.kind === "text") {
       if (last && "text" in last) last.text.push(line.text);
       else parts.push({ text: [line.text] });

@@ -8,13 +8,42 @@ export type Inline =
   | { kind: "strong"; of: Inline[] }
   | { kind: "em"; of: Inline[] }
   | { kind: "code"; text: string }
-  | { kind: "link"; of: Inline[]; to: string };
+  | { kind: "link"; of: Inline[]; to: string }
+  | Math;
+
+/** A formula in TeX, on lines of its own if it is `display`. */
+export type Math = { kind: "math"; tex: string; display: boolean; source: string };
+
+/** The longest formula: a longer one stays as it was written. */
+export const MOST_TEX = 4000;
+
+/** What a text may have in formulas for them to be drawn, in letters: a second
+ * or two of a browser. */
+const MOST_DRAWN = 40_000;
+
+/** Whether what may be formulas in `text` is no more than that, with some
+ * letters for each mark. */
+export function fewFormulas(text: string): boolean {
+  let all = 0;
+  let last: { mark: string; end: number } | undefined;
+  for (const { 0: mark, index } of text.matchAll(/\$\$?|\\[()[\]]|\n|$/g)) {
+    // Only between dollars, one each side, may no line end.
+    if (last && (mark !== "\n" || last.mark === "$")) {
+      all += 10 + Math.min(index - last.end, MOST_TEX);
+      last = undefined;
+    }
+    if (mark !== "\n" && !/[)\]]/.test(mark)) last = { mark, end: index + mark.length };
+    if (all > MOST_DRAWN) return false;
+  }
+  return true;
+}
 
 /** What is in an item or a quote is read when it is shown. */
 type Part =
   | { kind: "text" | "code" | "quote"; text: string }
   | { kind: "heading"; level: number; text: string }
   | { kind: "rule" }
+  | { kind: "math"; tex: string }
   | { kind: "list"; first?: number; items: string[] }
   | { kind: "table"; rows: string[][] };
 
@@ -25,6 +54,8 @@ const FENCE = /^ {0,3}(```+|~~~+)([^`]*)$/;
 const HEADING = /^(#{1,6}) +(.*)$/;
 const RULE = /^(?:-{3,}|\*{3,}|_{3,})$/;
 const ITEM = /^( *)([-*+]|\d{1,9}[.)]) +(?=\S)/;
+/** How a formula on lines of its own ends, by how it begins. */
+const ENDS = { "\\[": /(?<!\\)\\\][.,;:]?$/, $$: /\$\$[.,;:]?$/ };
 const DASHES = /^:?-+:?$/;
 
 function cells(line: string): string[] {
@@ -54,6 +85,29 @@ export function blocks(text: string): Block[] {
     const from = at;
     while (at < lines.length && goes(lines[at]!)) at++;
     return lines.slice(from, at);
+  };
+  const starts = new Map<RegExp, number>();
+  /** The formula that begins with the line at `at`, up to a line that ends it. */
+  const formula = (): { tex: string; after: number } | undefined => {
+    const line = lines[at]!.trim();
+    const begin = line.startsWith("\\[") ? "\\[" : line.startsWith("$$") ? "$$" : undefined;
+    if (!begin) return undefined;
+    const end = ENDS[begin];
+    const first = line.slice(2);
+    let last = at;
+    if (!end.test(first)) {
+      // The same end is found once for all that begin before it.
+      last = Math.max(starts.get(end) ?? 0, at + 1);
+      while (last < lines.length && !end.test(lines[last]!.trimEnd())) last++;
+      starts.set(end, last);
+    }
+    if (last >= lines.length || last - at > MOST_TEX) return undefined;
+    const all = [first, ...lines.slice(at + 1, last + 1)].join("\n").trimEnd();
+    if (all.length > MOST_TEX) return undefined;
+    // What ends the sentence goes with it, as in a printed one.
+    const tex = all.replace(end, "") + (/[.,;:]$/.exec(all)?.[0] ?? "");
+    const inner = begin === "$$" ? /\$\$/ : /(?<!\\)\\[[\]]/;
+    return inner.test(tex) ? undefined : { tex, after: last + 1 };
   };
   const list = (marker: RegExpExecArray): Part => {
     const [, before, mark] = marker;
@@ -88,6 +142,11 @@ export function blocks(text: string): Block[] {
       at++;
       return { kind: "code", text: code.join("\n") };
     }
+    const math = formula();
+    if (math) {
+      at = math.after;
+      return { kind: "math", tex: math.tex };
+    }
     const heading = HEADING.exec(line);
     if (heading) {
       at++;
@@ -115,7 +174,8 @@ export function blocks(text: string): Block[] {
           l.startsWith(">") ||
           [FENCE, HEADING, ITEM].some((mark) => mark.test(l)) ||
           RULE.test(l.trim()) ||
-          isTable(l, lines[at + 1])
+          isTable(l, lines[at + 1]) ||
+          formula()
         ),
     );
     return { kind: "text", text: lines.slice(from, at).join("\n") };
@@ -133,8 +193,22 @@ export function blocks(text: string): Block[] {
 
 type Open = { mark: string; of: Inline[] };
 
-const TOKEN = /\\[!-/:-@[-`{-~]|`+|\*+|_+|!?\[|\]\(?|[^\\`*_![\]]+|[^]/g;
+const TOKEN = /\\[!-/:-@[-`{-~]|`+|\*+|_+|\$+|!?\[|\]\(?|[^\\`*_$![\]]+|[^]/g;
+/** What ends a formula within a line, by what begins it. */
+const CLOSES = new Map([
+  ["\\(", "\\)"],
+  ["\\[", "\\]"],
+  ["$$", "$$"],
+  ["$", "$"],
+]);
 const WORD = /[\p{L}\p{N}]/u;
+
+/** Whether `tex`, between two dollar signs, can be no money: "$5 and $10" is
+ * not, nor "$5, or 10$". */
+function isFormula(tex: string, before: string, after: string): boolean {
+  if (/^\s|\s$|\n/.test(tex) || WORD.test(before) || WORD.test(after)) return false;
+  return !/^[-+]?[.,]?\d/.test(tex) || /[\\^_]|^\d+$/.test(tex);
+}
 
 function add(to: Inline[], what: Inline) {
   if (typeof what === "string" && typeof to.at(-1) === "string") to[to.length - 1] += what;
@@ -145,15 +219,16 @@ function add(to: Inline[], what: Inline) {
  * there are never more than five, one in the other. */
 export function inline(text: string): Inline[] {
   const tokens = [...text.matchAll(TOKEN)];
-  /** For each run of backticks, the next one as long. */
+  /** For each run of backticks, the next one as long; for what begins a
+   * formula, what ends it. */
   const twin = new Map<number, number>();
-  const runs = new Map<number, number>();
+  const runs = new Map<string, number>();
   for (let i = tokens.length - 1; i >= 0; i--) {
     const [token] = tokens[i]!;
-    if (token[0] !== "`") continue;
-    const next = runs.get(token.length);
+    if (token[0] !== "`" && token[0] !== "$" && !/^\\[()[\]]/.test(token)) continue;
+    const next = runs.get(CLOSES.get(token) ?? token);
     if (next !== undefined) twin.set(i, next);
-    runs.set(token.length, i);
+    runs.set(token, i);
   }
   const open: Open[] = [{ mark: "", of: [] }];
   const top = () => open.at(-1)!;
@@ -187,6 +262,18 @@ export function inline(text: string): Inline[] {
     return stop;
   };
 
+  /** The formula that begins with token `i`. */
+  const formula = (i: number): Math | undefined => {
+    const [{ 0: begin, index }, to] = [tokens[i]!, tokens[twin.get(i) ?? tokens.length]];
+    if (!to || !CLOSES.has(begin)) return undefined;
+    const end = to.index + to[0].length;
+    if (end - index > MOST_TEX) return undefined;
+    const tex = text.slice(index + begin.length, to.index);
+    if (begin === "$" && !isFormula(tex, text[index - 1] ?? "", text[end] ?? "")) return undefined;
+    const display = begin === "$$" || begin === "\\[";
+    return { kind: "math", tex, display, source: text.slice(index, end) };
+  };
+
   let skip = 0;
   for (let i = 0; i < tokens.length; i++) {
     const { 0: token, index } = tokens[i]!;
@@ -197,7 +284,12 @@ export function inline(text: string): Inline[] {
       continue;
     }
     const c = token[0]!;
-    if (c === "\\" && token.length > 1) add(top().of, token[1]!);
+    const math = formula(i);
+    if (math) {
+      add(top().of, math);
+      skip = index + math.source.length;
+    } else if (/^\\[()[\]]/.test(token)) add(top().of, token);
+    else if (c === "\\" && token.length > 1) add(top().of, token[1]!);
     else if (c === "`" && twin.has(i)) {
       const to = tokens[twin.get(i)!]!;
       add(top().of, { kind: "code", text: text.slice(after, to.index).replace(/^ (.+) $/s, "$1") });

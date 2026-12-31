@@ -5,14 +5,19 @@ use crate::far::Far;
 use crate::http::{BODY, Failure, too_long};
 use crate::json::{self, Json};
 use crate::model::Model;
+use crate::repeats::{self, Repeats};
+use crate::review::{self, Pace};
 use crate::skills::{READ_SKILL, Skills};
 use crate::tools::{self, Tool, Tools, as_text};
 use std::io::{self, BufRead, Write};
 use std::ops::Range;
 use std::time::Instant;
 
-/// Most model requests per message: each round of tools is one.
-const STEPS: usize = 8;
+/// Most model requests per message unless [`run`] is told another number: each
+/// round of tools is one, and the last offers none.
+pub const STEPS: u32 = 30;
+/// Most of them that only ask again, as a call could not be read.
+const AGAINS: u32 = 6;
 /// Most bytes read in search of calls in one text.
 const SEARCHED: usize = 16 << 20;
 /// Most bytes of a failure that are shown.
@@ -27,8 +32,15 @@ const THINK: &[u8] = b"\x1ethink ";
 /// The host's fake model (`xtask/src/fake_api.rs`) knows the agent by
 /// "inside an isolated Rhizo cell".
 const SYSTEM: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run inside the cell: Python snippets, and files in its own file system. Use them when they help, then answer briefly.";
-/// The same with the tools' cell.
-const BUN: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. Your tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help, then answer briefly.";
+/// With a tools' cell the model reads one of these first, by its name, as
+/// OpenCode chooses: `cargo xtask opencode` makes them of its files.
+const GPT: &[u8] = include_bytes!("../words/gpt.txt");
+const BASE: &[u8] = include_bytes!("../words/base.txt");
+/// Then where its tools are.
+const BUN: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: JavaScript snippets, and files in its own file system. Use them when they help. ";
+const PYTHON: &[u8] = b"# Tools\nYour tools run in a cell of their own beside it: Python snippets, and files in its own file system. Use them when they help. ";
+/// How to go about it, after either.
+const HOW: &[u8] = b"First think what the task needs and which way gets there most directly. Then let the code do the whole of it: with what the language already has, or with a program of your own that finds the result, not with one guess after another. If a way gets you no nearer, look for another one instead of repeating it. Read what each result tells you, and as soon as you have what was asked, answer briefly.";
 /// The same without any tool.
 const BARE: &[u8] = b"You are a helpful agent running inside an isolated Rhizo cell. You have no tools: answer from what you know and what was said, briefly.";
 
@@ -89,6 +101,27 @@ impl Role {
     }
 }
 
+/// What the model reads after the results of the last round of tools.
+const LAST: &[u8] =
+    b"\n[no more tool calls for this message: answer now with what you have, and say what you did, what is missing and what to do next]";
+/// What it reads if they do not fit.
+const NO_ROOM: &[u8] =
+    b"[not from the user: there is no room for the results of the last calls, and no more tool calls for this message: answer now with what you have, and say what you did, what is missing and what to do next]";
+
+/// What Ollama says, for a whole request, of a call whose arguments the model
+/// wrote as no JSON, and what the model is told of it: asked again it mostly
+/// writes them well.
+const UNREADABLE: &[u8] = b"error parsing tool call";
+const AGAIN: &[u8] = b"Your last tool call could not be read: its arguments were not a JSON object. Nothing ran. Call the tool again with its arguments as JSON, or answer.";
+
+/// What each line of a review starts with.
+const REVIEW: &[u8] = b"\x1ereview ";
+
+/// Whether what `tool` is called with is for `rhizo`.
+fn gives(tool: &Tool) -> bool {
+    [PROPOSE.name, CHECKS.name, WRITE.name].contains(&tool.name)
+}
+
 /// What the line of a proposal starts with, and the most bytes of one.
 const PROPOSED: &[u8] = b"\x1epropose ";
 const PROPOSAL: usize = 16 << 10;
@@ -102,7 +135,7 @@ const LOST: &str = "\x1etools lost ";
 /// an error is one of `out`.
 pub fn run(
     model: Model,
-    name: &[u8],
+    (name, steps): (&[u8], u32),
     offered: &[Tool],
     far: Option<Far>,
     skills: Skills,
@@ -110,12 +143,21 @@ pub fn run(
     out: impl Write,
 ) -> io::Result<()> {
     let mut system = match (offered, skills.is_empty()) {
-        ([], true) => BARE,
-        ([], false) => SKILLED,
-        _ if far.is_some() => BUN,
-        _ => SYSTEM,
-    }
-    .to_vec();
+        ([], true) => BARE.to_vec(),
+        ([], false) => SKILLED.to_vec(),
+        ([first, ..], _) if far.is_some() => {
+            let words = match has(&name.to_ascii_lowercase(), b"gpt") {
+                true => GPT,
+                false => BASE,
+            };
+            let tools = match first.name {
+                "run_python" => PYTHON,
+                _ => BUN,
+            };
+            [words, b"\n", tools, HOW].concat()
+        }
+        _ => SYSTEM.to_vec(),
+    };
     skills.tell(&mut system);
     let mut offered = offered.to_vec();
     if !skills.is_empty() {
@@ -126,6 +168,7 @@ pub fn run(
         offered,
         tools: Tools::with(skills, far),
         talk: Talk::new(name, &system),
+        steps,
     };
     agent.serve(input, out)
 }
@@ -146,6 +189,7 @@ pub fn give(
         offered: vec![tool],
         tools: Tools::default(),
         talk: Talk::new(name, &[system, there].concat()),
+        steps: STEPS,
     };
     agent.serve(input, out)
 }
@@ -191,6 +235,15 @@ impl Talk {
         }
     }
 
+    /// Adds `text` in the user's place.
+    fn add_said(&mut self, user: bool, text: &[u8]) -> Result<(), Failure> {
+        self.add(user, |m| {
+            m.extend(b"{\"role\": \"user\", \"content\": ");
+            json::write_text(m, text);
+            m.push(b'}');
+        })
+    }
+
     /// Adds what the model answered, with its thinking if calls follow.
     fn add_answer(&mut self, message: &Message) -> Result<(), Failure> {
         let mut thought = 0..0;
@@ -221,6 +274,18 @@ impl Talk {
         });
         self.thoughts.push(thought);
         added
+    }
+
+    /// Where it ends now, for [`Talk::go_back`].
+    fn end(&self) -> [usize; 3] {
+        [self.request.len(), self.starts.len(), self.thoughts.len()]
+    }
+
+    /// Drops all that was added after `end`.
+    fn go_back(&mut self, end: [usize; 3]) {
+        self.request.truncate(end[0]);
+        self.starts.truncate(end[1]);
+        self.thoughts.truncate(end[2]);
     }
 
     /// Takes the thinking of the turn out of the request.
@@ -256,6 +321,8 @@ struct Agent {
     offered: Vec<Tool>,
     tools: Tools,
     talk: Talk,
+    /// Most model requests for a message.
+    steps: u32,
 }
 
 impl Agent {
@@ -307,41 +374,107 @@ impl Agent {
         input: &mut impl BufRead,
         out: &mut impl Write,
     ) -> io::Result<Result<(), Failure>> {
-        let said = self.talk.add(true, |m| {
-            m.extend(b"{\"role\": \"user\", \"content\": ");
-            json::write_text(m, text);
-            m.push(b'}');
-        });
-        if let Err(why) = said {
+        if let Err(why) = self.talk.add_said(true, text) {
             return Ok(Err(why));
         }
-        for _ in 0..STEPS {
-            let message = match self.ask(out)? {
+        let (mut repeats, mut pace) = (Repeats::default(), Pace::new(self.steps));
+        let (mut left, mut agains) = (self.steps, AGAINS);
+        while left > 0 {
+            left -= 1;
+            let message = match self.ask(left > 0, out)? {
                 Ok(message) => message,
+                Err(Failure::Bad(why)) if left > 0 && has(&why, UNREADABLE) => {
+                    // It is not the user who says it: a turn starts before.
+                    match self.talk.add_said(false, AGAIN) {
+                        Ok(()) if agains > 0 => agains -= 1,
+                        Ok(()) => left = 1,
+                        Err(why) => return Ok(Err(why)),
+                    }
+                    continue;
+                }
                 Err(why) => return Ok(Err(why)),
             };
-            if let Err(why) = self.talk.add_answer(&message) {
-                return Ok(Err(why));
-            }
+            let before = self.talk.end();
+            let mut added = self.talk.add_answer(&message);
             if message.calls.is_empty() {
-                return Ok(Ok(()));
+                return Ok(added);
             }
             for call in &message.calls {
-                if let Err(why) = self.call(call, input, out)? {
+                if added.is_ok() {
+                    let way = (&mut repeats, &mut pace);
+                    added = self.call(call, left == 1, way, input, out)?;
+                }
+            }
+            if added.is_err() && left > 0 {
+                // There is no room for this round: an answer comes of what
+                // was there before.
+                self.talk.go_back(before);
+                if let Err(why) = self.talk.add_said(false, NO_ROOM) {
+                    return Ok(Err(why));
+                }
+                left = 1;
+                continue;
+            }
+            if let Err(why) = added {
+                return Ok(Err(why));
+            }
+            let (stuck, now) = repeats.stuck();
+            // One that no call could follow is of no use.
+            if pace.spend(stuck, now) && left > 2 && self.is_paced() {
+                left -= 1;
+                pace.reviewed();
+                if let Err(why) = self.review(out)? {
                     return Ok(Err(why));
                 }
             }
         }
-        writeln!(out, "[agent] stopped after {STEPS} model requests")?;
+        writeln!(out, "[agent] stopped after {} model requests", self.steps)?;
         Ok(Ok(()))
+    }
+
+    /// Whether its calls are its own way to an answer: those of an agent that
+    /// only gives `rhizo` something are not.
+    fn is_paced(&self) -> bool {
+        self.offered.iter().any(|t| !gives(t))
+    }
+
+    /// Asks the model to challenge its way, apart from the conversation, and
+    /// adds what it says. The request begins as the next one does, tools
+    /// included: its server has read all of that. One that fails, says
+    /// nothing or calls a tool is left out.
+    fn review(&mut self, out: &mut impl Write) -> io::Result<Result<(), Failure>> {
+        let before = self.talk.end();
+        let message = match self.talk.add_said(false, review::QUESTION) {
+            Ok(()) => self.hear(true, &mut Shown::new(&mut io::sink(), false))?,
+            Err(why) => Err(why),
+        };
+        self.talk.go_back(before);
+        let Ok(message) = message else {
+            return Ok(Ok(()));
+        };
+        let text = strip(&message.text);
+        let calls = !message.calls.is_empty() || text_call(text, &self.offered).is_some();
+        if text.is_empty() || calls {
+            return Ok(Ok(()));
+        }
+        let text = review::cut(text);
+        for line in text.split(|b| *b == b'\n') {
+            out.write_all(REVIEW)?;
+            show(out, &[line])?;
+        }
+        Ok(self.talk.add_said(false, &review::said(text)))
     }
 
     /// The model's next message, shown as it comes. A call written into its
     /// text is made a real one, which its result answers; the text is then no
-    /// answer.
-    fn ask(&mut self, out: &mut impl Write) -> io::Result<Result<Message, Failure>> {
+    /// answer. It is told of the tools if it `may_call` them.
+    fn ask(
+        &mut self,
+        may_call: bool,
+        out: &mut impl Write,
+    ) -> io::Result<Result<Message, Failure>> {
         let mut shown = Shown::new(out, !self.offered.is_empty());
-        let mut message = match self.hear(&mut shown)? {
+        let mut message = match self.hear(may_call, &mut shown)? {
             Ok(message) => message,
             Err(why) => {
                 shown.end()?;
@@ -368,13 +501,18 @@ impl Agent {
     }
 
     /// Sends what was said, and gives `shown` what comes.
-    fn hear(&mut self, shown: &mut Shown<impl Write>) -> io::Result<Result<Message, Failure>> {
+    fn hear(
+        &mut self,
+        may_call: bool,
+        shown: &mut Shown<impl Write>,
+    ) -> io::Result<Result<Message, Failure>> {
         let request = &mut self.talk.request;
         let messages = request.len();
         request.push(b']');
-        if !self.offered.is_empty() {
+        if may_call && !self.offered.is_empty() {
             request.extend(b", \"tools\": ");
-            tools::tell(request, &self.offered);
+            let paced = self.offered.iter().any(|t| !gives(t));
+            tools::tell(request, &self.offered, paced);
         }
         request.extend(b", \"stream\": true}");
         let head = self.model.ask(request);
@@ -423,6 +561,13 @@ impl Agent {
             Err(why) => return Ok(Err(why)),
         };
         if !head.ok() {
+            // The words of its server, if it is JSON as OpenAI's errors are.
+            if let Ok(mut error) = json::parse(&body)
+                && let Some(mut error) = take(&mut error, "error")
+                && let Some(Json::Text(words)) = take(&mut error, "message")
+            {
+                return Ok(Err(Failure::Bad(words)));
+            }
             let body = &body[..body.len().min(SHOWN)];
             let why = [&head.status, &b": "[..], body].concat();
             return Ok(Err(Failure::Bad(why)));
@@ -436,16 +581,19 @@ impl Agent {
         })
     }
 
-    /// Runs one tool call, shows it and adds its result.
+    /// Runs one tool call, shows it and adds its result, with [`LAST`] if it
+    /// is of the `last` round.
     fn call(
         &mut self,
         call: &Json,
+        last: bool,
+        (repeats, pace): (&mut Repeats, &mut Pace),
         input: &mut impl BufRead,
         out: &mut impl Write,
     ) -> io::Result<Result<(), Failure>> {
         let function = call.get("function").unwrap_or(&Json::Null);
         let name = function.get("name").and_then(Json::text).unwrap_or(b"");
-        let args = match function.get("arguments") {
+        let mut args = match function.get("arguments") {
             None | Some(Json::Null | Json::Bool(false)) => Some(Vec::new()),
             Some(Json::Text(raw)) if raw.is_empty() => Some(Vec::new()),
             Some(Json::Text(raw)) => match json::parse(raw) {
@@ -457,10 +605,35 @@ impl Agent {
         };
         // What was written of the call holds its arguments, so they are
         // within the writer's bound.
-        let gives = |t: &Tool| [PROPOSE.name, CHECKS.name, WRITE.name].contains(&t.name);
         let offered = |t: &Tool| gives(t) && t.name.as_bytes() == name;
         let proposal = self.offered.iter().any(offered);
-        let result = match (
+        // This one is for the agent alone.
+        if let (false, Some(args)) = (proposal, &mut args)
+            && let Some(at) = args.iter().position(|(name, _)| name == review::NAME)
+        {
+            pace.expects(&args.remove(at).1);
+        }
+        // `rhizo` shows what it read in a proposal.
+        if !proposal {
+            show(out, &[b"  [tool] ", name])?;
+            for (name, value) in args.iter().flatten() {
+                if args.as_ref().is_some_and(|a| a.len() > 1) {
+                    show(out, &[b"    ", name, b":"])?;
+                }
+                indented(out, &as_text(value))?;
+            }
+            // It may take a while: what runs is seen meanwhile.
+            out.flush()?;
+        }
+        let digest = match &args {
+            Some(args) => repeats::digest(name, args),
+            None => {
+                let raw = function.get("arguments").cloned();
+                repeats::digest(name, &[(Vec::new(), raw.unwrap_or(Json::Null))])
+            }
+        };
+        let refused = repeats.refuses(digest);
+        let mut result = match (
             &args,
             self.offered.iter().find(|t| t.name.as_bytes() == name),
         ) {
@@ -472,24 +645,22 @@ impl Agent {
                 [b"error: no tool named '", inside, b"'"].concat()
             }
             (Some(args), Some(_)) if proposal => propose(args, input, out)?,
+            _ if refused => repeats::REFUSED.into(),
             (Some(args), Some(tool)) => self.tools.run(tool, args),
         };
-        let args = args.unwrap_or_default();
-        // `rhizo` shows what it read in a proposal.
         if proposal {
             return Ok(self.answer_call(call, &result));
         }
-        show(out, &[b"  [tool] ", name])?;
-        for (name, value) in &args {
-            if args.len() > 1 {
-                show(out, &[b"    ", name, b":"])?;
-            }
-            indented(out, &as_text(value))?;
+        if !refused {
+            repeats.note(digest, &mut result);
         }
         show(out, &[b"  [tool] ->"])?;
         indented(out, &result)?;
         if let Some(channel) = self.tools.take_lost() {
             writeln!(out, "{LOST}{channel}")?;
+        }
+        if last {
+            result.extend(LAST);
         }
         Ok(self.answer_call(call, &result))
     }
@@ -697,6 +868,10 @@ fn may_be_call(text: &[u8]) -> bool {
         || text.starts_with(b"<")
         || text.starts_with(fence)
         || fence.starts_with(text)
+}
+
+fn has(text: &[u8], words: &[u8]) -> bool {
+    text.windows(words.len()).any(|w| w == words)
 }
 
 /// Takes member `name` out of `of`.

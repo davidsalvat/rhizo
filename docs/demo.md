@@ -81,7 +81,7 @@ export RHIZO_CPYTHON_SRC=$PWD/Python-3.13.18.tar.xz
 
 ```bash
 cargo build -p rhizo-cli
-alias rhizo=$PWD/target/debug/rhizo
+export PATH=$PWD/target/debug:$PATH
 ```
 
 - A model that can call tools. Small ones work: Qwen2.5 1.5B Instruct,
@@ -195,10 +195,13 @@ rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:7b --tools bun
 The first time, `rhizo` asks whether it may fetch Bun's image (84 MiB) and
 starts it, which takes 402 MiB of the VM once; it says what it is doing. The
 next chats in that VM share it and take 160 MiB each, and a fork 128 more
-while it runs. `rhizo web` takes the same options, once a chat has fetched
-the image or with `--yes`. Variables and files last from one message to the
+while it runs. `rhizo web` takes the same options, and asks before it serves
+the page. Variables and files last from one message to the
 next, and a branch of `/fork` has its own. `--tools-memory` and
 `--tools-cpus` size the tools' cell.
+
+For one message the agent asks the model 30 times at most, the last time for
+an answer with what there is. `--steps N`, from 4 to 200, sets another limit.
 
 Inside a chat:
 

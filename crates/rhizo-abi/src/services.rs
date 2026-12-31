@@ -64,6 +64,17 @@ pub trait Services: Console {
     /// The calling thread's FP/SIMD state in memory replaced the CPU's copy
     /// (`rt_sigreturn`): the CPU's registers no longer hold it.
     fn fp_replaced(&mut self) {}
+    /// Whether the cell may make processes (`rhizo run --procs`, design D1 of
+    /// `add-cell-processes`).
+    fn makes_processes(&mut self) -> bool {
+        false
+    }
+    /// The calling cell's thread `tid` asks for a process, and waits until
+    /// the host answers ([`Abi::replied`]). Only where
+    /// [cells make them](Self::makes_processes).
+    fn fork(&mut self, tid: u32, fork: Fork) {
+        let _ = (tid, fork);
+    }
     /// The frame of the AArch64 return page (design D5 of `add-signals`),
     /// with a reference for the mapping that takes it; `None` if there is
     /// none.
@@ -115,11 +126,11 @@ pub trait Sockets {
     /// (`rhizo_net::Net::hold`): [`output`](Self::output) has somewhere to
     /// go from now on.
     fn observing(&mut self) {}
-    /// A signal for another cell (change `add-signals`, design D8), filed
+    /// A signal of cell `from` for another (change `add-signals`, design D8), filed
     /// for the kernel to post: whether it was (`false` past the bounds of
     /// `rhizo_cell::signals::Notices`, or where the kernel keeps none).
-    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        let _ = notice;
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice, from: u32) -> bool {
+        let _ = (notice, from);
         false
     }
 }

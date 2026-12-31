@@ -4,7 +4,7 @@
 //! to give to which cell: it speaks to nobody itself.
 
 use super::files::Held;
-use crate::chat::session::{Event, Heard, MAX_LINE};
+use crate::chat::session::{Event, Heard, Kind, MAX_LINE};
 use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
@@ -31,6 +31,8 @@ const MAX_HELD: usize = 64 << 20;
 const LINE: usize = 64;
 /// The kind of a line of what a model thought before its answer.
 const THOUGHT: &str = "thought";
+/// That of a line of its review of its own work.
+const REVIEW: &str = "review";
 
 /// A message for a task's cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +182,8 @@ struct Task {
     ended: bool,
     /// Its cell is suspended, as nobody used it or by somebody.
     suspended: bool,
+    /// When that was last known.
+    known: Option<Instant>,
     heard: Heard,
     /// Its agent's tools' cell, behind the channel of this number, is of no
     /// use, and nobody has looked at that yet.
@@ -188,7 +192,8 @@ struct Task {
     going: Option<Going>,
     /// The last line was a thought.
     thinking: bool,
-    /// What was said, and apart from it what was thought, by number.
+    /// What was said, and apart from it what was thought and the reviews, by
+    /// number.
     said: VecDeque<Line>,
     thoughts: VecDeque<Line>,
     /// What both take.
@@ -892,6 +897,7 @@ impl Tasks {
             family: id,
             ended: false,
             suspended: false,
+            known: None,
             heard: Heard::default(),
             lost: None,
             part: Part::default(),
@@ -1044,24 +1050,42 @@ impl Tasks {
         self.over.extend(back.and_then(|b| b.to.ok()));
     }
 
-    /// No task can go back any more, as another needs the room of the
-    /// copies; whether there was any.
-    pub fn stay_all(&mut self, now: Instant) -> bool {
-        let before = self.over.len();
-        let mut told = Vec::new();
-        for task in &mut self.tasks {
-            if let Some(Back { to, .. }) = &mut task.back
-                && let Ok(copy) = *to
-            {
-                *to = Err("another task needed the memory of the copy".into());
-                self.over.push(copy);
-                told.push(task.id);
+    /// Ends as many of the copies kept for Stop, and then of the ideas set
+    /// aside from the first, as leave `short` bytes more, each having those
+    /// that `limit` gives for its cell. If all are not enough none is ended.
+    pub fn make_room(&mut self, short: u64, limit: impl Fn(u32) -> u64, now: Instant) -> bool {
+        let copies = self.tasks.iter().filter_map(|t| match t.back {
+            Some(Back { to: Ok(copy), .. }) => Some((t.id, None, copy)),
+            _ => None,
+        });
+        let aside = self.tasks.iter();
+        let aside = aside.filter_map(|t| Some((t.id, Some(t.aside?), t.cell?)));
+        let mut all: Vec<_> = copies.chain(aside).collect();
+        // Those of Stop have no number, which is before any.
+        all.sort_by_key(|&(_, aside, _)| aside);
+        let (mut left, mut ends) = (short, Vec::new());
+        for (id, aside, cell) in all {
+            let has = limit(cell);
+            if left > 0 && has > 0 {
+                left = left.saturating_sub(has);
+                ends.push((id, aside, cell));
             }
         }
-        for id in told {
+        if left > 0 {
+            return false;
+        }
+        for (id, aside, cell) in ends {
+            self.over.push(cell);
+            if aside.is_some() {
+                self.delete(id);
+                continue;
+            }
+            if let Some(back) = &mut self.at(id).back {
+                back.to = Err("another task needed the memory of the copy".into());
+            }
             self.tell(id, now);
         }
-        self.over.len() > before
+        true
     }
 
     /// Stops the turn of task `id`, which goes on in the copy from before it
@@ -1134,8 +1158,8 @@ impl Tasks {
         while let Some(event) = self.at(id).heard.events.pop_front() {
             match event {
                 Event::Said {
-                    thought, text, end, ..
-                } => self.printed(id, thought, &text, end, now),
+                    kind, text, end, ..
+                } => self.printed(id, kind, &text, end, now),
                 Event::Proposed { sheet, .. } => {
                     if let Some(designer) = &mut self.at(id).designer {
                         designer.proposed = Some(sheet);
@@ -1174,21 +1198,22 @@ impl Tasks {
     /// Shows `text` on task `id`, a line of its own.
     pub fn note(&mut self, id: u32, text: &str, now: Instant) {
         if self.find(id).is_some() {
-            self.printed(id, false, text, true, now);
+            self.printed(id, Kind::Said, text, true, now);
         }
     }
 
     /// The cell of task `id` printed `text`, which goes on its line if that
     /// did not end.
-    fn printed(&mut self, id: u32, thought: bool, text: &str, end: bool, now: Instant) {
+    fn printed(&mut self, id: u32, of: Kind, text: &str, end: bool, now: Instant) {
         let task = self.at(id);
-        let (kind, text) = match (&task.going, thought) {
+        let (kind, text) = match (&task.going, of) {
             (Some(going), _) => (going.kind, text),
-            (None, true) => {
+            (None, Kind::Thought | Kind::Review) => {
                 task.part = Part::Text;
-                (THOUGHT, text)
+                let review = of == Kind::Review;
+                (if review { REVIEW } else { THOUGHT }, text)
             }
-            (None, false) => match task.part.of(text) {
+            (None, _) => match task.part.of(text) {
                 Some(is) => is,
                 None => return,
             },
@@ -1235,7 +1260,7 @@ impl Tasks {
             ..going
         });
         let lines = match kind {
-            THOUGHT => &mut task.thoughts,
+            THOUGHT | REVIEW => &mut task.thoughts,
             _ => &mut task.said,
         };
         // It may have been dropped already.
@@ -1259,13 +1284,20 @@ impl Tasks {
         there.filter_map(|t| t.cell).collect()
     }
 
-    /// `cell` was suspended, or runs again.
-    pub fn suspended(&mut self, cell: u32, is: bool, now: Instant) {
-        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended && t.suspended != is;
-        if let Some(task) = self.tasks.iter_mut().find(of) {
-            task.suspended = is;
+    /// `cell` was suspended, or ran, at `then`: nothing if what is known of it
+    /// is newer.
+    pub fn suspended(&mut self, cell: u32, is: bool, then: Instant) {
+        let of = |t: &&mut Task| t.cell == Some(cell) && !t.ended;
+        let Some(task) = self.tasks.iter_mut().find(of) else {
+            return;
+        };
+        if task.known.is_some_and(|known| known > then) {
+            return;
+        }
+        task.known = Some(then);
+        if std::mem::replace(&mut task.suspended, is) != is {
             let id = task.id;
-            self.tell(id, now);
+            self.tell(id, Instant::now());
         }
     }
 
@@ -1335,7 +1367,7 @@ impl Tasks {
         let told = line.told(id);
         task.size += size;
         match kind {
-            THOUGHT => task.thoughts.push_back(line),
+            THOUGHT | REVIEW => task.thoughts.push_back(line),
             _ => task.said.push_back(line),
         }
         self.size += size;
@@ -1359,7 +1391,7 @@ impl Tasks {
         }
     }
 
-    /// Drops the oldest thought of task `id`, or without one the first thing
+    /// Drops the oldest thought or review of task `id`, or without one the first thing
     /// said.
     fn drop_first(&mut self, id: u32, now: Instant) {
         let task = self.at(id);
@@ -2007,9 +2039,9 @@ mod tests {
         assert_eq!(std::mem::take(&mut tasks.over), [9]);
 
         let give = given(tasks.say(id, "another needs it", now).unwrap().1);
-        assert!(!tasks.stay_all(now));
+        assert!(!tasks.make_room(1, |_| 32, now));
         tasks.copied(&give, Ok(10), now);
-        assert!(tasks.stay_all(now));
+        assert!(tasks.make_room(32, |_| 32, now));
         assert_eq!(std::mem::take(&mut tasks.over), [10]);
         assert!(tasks.stop(id, now).is_err());
         tasks.hear(id, output(7, TURN), now);
@@ -2027,6 +2059,48 @@ mod tests {
         tasks.copied(&give, Ok(13), now);
         assert_eq!(tasks.delete(id), Some(12));
         assert_eq!(tasks.over, [13]);
+    }
+
+    /// Only as much is ended as makes the room, copies for Stop before ideas
+    /// and those by age, and nothing if all would not be enough.
+    #[test]
+    fn nothing_is_ended_for_too_little_room() {
+        let (mut tasks, id, [red, blue], now) = tried();
+        tasks.use_idea(blue, now).unwrap();
+        let other = tasks.join(20, now).unwrap();
+        let give = given(tasks.say(other, "x", now).unwrap().1);
+        tasks.copied(&give, Ok(21), now);
+        // The one of 7 was set aside first, then that of 8; 8 has ended.
+        let limit = |cell| match cell {
+            8 => 0,
+            7 | 21 => 32,
+            _ => panic!("{cell} is not to be ended"),
+        };
+        assert!(!tasks.make_room(65, limit, now));
+        assert!(tasks.over.is_empty());
+        assert!(tasks.has(id) && tasks.has(red));
+        assert_eq!(told(&tasks, other)["stop"], true);
+        assert!(tasks.make_room(32, limit, now));
+        assert_eq!(std::mem::take(&mut tasks.over), [21]);
+        assert_eq!(told(&tasks, other)["stop"], Value::Null);
+        assert!(tasks.has(id) && tasks.has(red));
+        assert!(tasks.make_room(1, limit, now));
+        assert_eq!(tasks.over, [7]);
+        assert!(!tasks.has(id) && tasks.has(red));
+    }
+
+    /// A list that was taken before a task was woken says nothing of it after.
+    #[test]
+    fn what_was_known_before_a_wake_is_old() {
+        let (mut tasks, id, now) = joined();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        tasks.suspended(7, true, at(1));
+        assert!(tasks.is_suspended(id));
+        tasks.suspended(7, false, at(3));
+        tasks.suspended(7, true, at(2));
+        assert!(!tasks.is_suspended(id));
+        tasks.suspended(7, true, at(4));
+        assert!(tasks.is_suspended(id));
     }
 
     /// An agent that did not start is said so, with all that waits for it kept
@@ -2148,7 +2222,7 @@ mod tests {
         }
     }
 
-    const THINKS: &str = "\x1ethink The \u{1f331} grows.\n\x1ethink \n\x1ethink  So.\n";
+    const THINKS: &str = "\x1ethink The \u{1f331} grows.\n\x1ethink \n\x1ethink  So.\n\x1ereview Why?\n\x1ereview \n";
 
     /// Spec `streamed-answers`, "Any cut": what a cell prints makes the same
     /// conversation in pieces of any size, in the one a browser follows and in
@@ -2178,8 +2252,10 @@ mod tests {
         let first = |i: usize| (whole[i]["kind"].clone(), whole[i]["text"].clone());
         assert_eq!(first(0), ("thought".into(), "The \u{1f331} grows.".into()));
         assert_eq!(first(1), ("thought".into(), "".into()));
+        assert_eq!(first(3), ("review".into(), "Why?".into()));
+        assert_eq!(first(4), ("review".into(), "".into()));
         assert_eq!(
-            first(3),
+            first(5),
             ("text".into(), "Some \u{1f331}\\u{1b}[2J text".into())
         );
         for size in [1, 2, 3, 7, 1000] {
@@ -2222,6 +2298,22 @@ mod tests {
                 3100,
                 " words",
                 json!({"more": {"task": 1, "n": 5, "at": 3, "text": " words"}}),
+            ),
+            (
+                4000,
+                "\n\x1ereview Is it",
+                json!({"said": {"task": 1, "n": 6, "kind": "review", "text": "Is it"}}),
+            ),
+            (
+                4100,
+                " so?",
+                json!({"more": {"task": 1, "n": 6, "at": 5, "text": " so?"}}),
+            ),
+            (
+                4200,
+                "\n\x1ethink No",
+                json!({"said": {"task": 1, "n": 7, "kind": "thought", "text": "No",
+                "at_ms": 4200}}),
             ),
         ] {
             let seen = tasks.count();
@@ -2423,6 +2515,73 @@ mod tests {
         let why = full.words(DELETE);
         r.does(300, |t, now| t.ended(2, &why, now));
         r.is("conversation");
+    }
+
+    /// Eight rounds of thinking and a tool before the answer, one of them
+    /// failed, and then an answer that the model did not finish.
+    #[test]
+    fn the_recorded_eight_rounds_are_what_the_server_sends() {
+        let now = Instant::now();
+        let tasks = Tasks {
+            fresh: true,
+            ..Tasks::default()
+        };
+        let mut r = Recorder::new(tasks, now);
+        let first = "How many primes are there below a million?";
+        r.does(200, |t, now| _ = t.new_task(first, now));
+        r.does(0, |t, now| _ = t.started(1, 7, "p", Tools::Afresh, now));
+        r.prints(400, 1, 7, READY);
+        let sum = "let n = 0;\n      for (let i = 2; i < 100; i++) {\n        \
+                   if (prime(i)) n++;\n      }\n      console.log(n);";
+        let sieve = "const sieve = new Uint8Array(1e6);\n      console.log(sieve.length);";
+        let rounds = [
+            (
+                "A sieve will do.\nFirst what is there.",
+                "list_dir",
+                "/",
+                "notes.txt",
+            ),
+            ("There are notes.", "read_file", "/notes.txt", "Use Bun."),
+            (
+                "Try it below 100.",
+                "run_js",
+                sum,
+                "error: ReferenceError: prime is not defined",
+            ),
+            (
+                "The function is missing.",
+                "run_js",
+                "globalThis.prime = (n) => n > 1;",
+                "",
+            ),
+            ("Again.", "run_js", sum, "98"),
+            (
+                "98 is too many: it must divide.",
+                "run_js",
+                sieve,
+                "1000000",
+            ),
+            (
+                "Now count them.",
+                "run_js",
+                "console.log(count(1e6));",
+                "78498",
+            ),
+            ("Check it.", "run_js", "console.log(count(100));", "25"),
+        ];
+        for (thought, tool, given, result) in rounds {
+            for line in thought.lines() {
+                r.prints(350, 1, 7, &format!("\x1ethink {line}\n"));
+            }
+            r.prints(900, 1, 7, &format!("  [tool] {tool}\n      {given}\n"));
+            r.prints(110, 1, 7, &format!("  [tool] ->\n      {result}\n"));
+        }
+        let answer = "There are **78,498** primes below a million.\n";
+        r.prints(1500, 1, 7, &format!("{answer}{TURN}"));
+        r.does(500, |t, now| _ = t.say(1, "And below a billion?", now));
+        let cut = "[agent] the answer reached the model's limit";
+        r.prints(2000, 1, 7, &format!("Let me see: there are\n{cut}\n{TURN}"));
+        r.is("eight-rounds");
     }
 
     #[test]

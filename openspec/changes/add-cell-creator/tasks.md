@@ -14,7 +14,7 @@ there is works.
 ## 2. The card and the form
 
 - [x] 2.1 The card and the form (D7), for the sessions there are: all of this computer. That a network session gets 403 is checked with the task that brings them (5.x of `add-web-chat`). Verify: a host test that an answer with another digest makes nothing; the browser test with a hostile cell puts marks, markup and characters that reorder text in the purpose and in the agent's words, and the card's figures stay those of the sheet.
-- [ ] 2.2 Files over 1 MiB, in parts. Tell the coordinator before starting: a protocol version. Verify: decoding tests; an in-kernel test of a cell that ends between parts and of no memory for one.
+- [ ] 2.2 Files over 1 MiB, in parts, before the program starts (D2). A protocol version of the coordinator's, after that of `add-cell-processes`, which changes `run` too. Verify: decoding tests; an in-kernel test of a cell that ends between parts and of no memory for one.
 - [x] 2.3 `[model]`: an agent to talk to, with its model and its skills, by `rhizo create`, on the page and within the rules of a group (D2, D5). Verify: host tests of what is refused beside it, of a server on another computer and of a group without models; a browser test; the `control` step makes one in a group, which answers with its model, reaches the gate alone and is given another model.
 
 ## 3. By talking
@@ -32,7 +32,7 @@ there is works.
 ## 5. Builder and tester
 
 - [x] 5.1 The checks, run and compared by `rhizo` (D9): how a cell ends and what it prints. Verify: host tests of a wrong code, a wrong text and made-up data; the `control` step has a program that says that it works and a check that fails, one that does not end, and the result is a failure.
-- [ ] 5.1b A file that a check expects, once the host can read a cell's files (a protocol version of the coordinator's). Verify: a host test of a wrong file; the `control` step has one right and one wrong.
+- [ ] 5.1b A file that a check expects (D9). After `add-cell-processes`: the host reads the files of a cell that runs, and a program ends as it has written its own. Verify: a host test of a wrong file; the `control` step has one right and one wrong.
 - [x] 5.2a The two agents, `rhizo write SHEET CHECKS`: one writes the checks and another the program, which is kept once it passes them. Verify: the `control` step goes from a sheet to a tested program with the fake model, by way of one that fails, and keeps none that never passes; a known word in the name and the data of the owner's file is in no request to the model.
 - [x] 5.2b On the page: a cell that its designer proposed and that needs a program gets one so, and a group's summary has the checks passed and failed. Verify: the `control` step goes from a message to a tested cell, with and without a group, and to one whose program never passes; host tests of what is refused before anything is tried, and that a file of the owner's is never taken for one of these programs.
 

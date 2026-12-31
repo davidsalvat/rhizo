@@ -103,8 +103,15 @@ fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
         return -ENOBUFS;
     }
     gather(cx, iov, at, n, |cx, bytes| {
-        cx.copying(|cx| cx.fs.on(|t| t.write_pipe(fd, bytes)))
-            .map_or_else(err, |n| n as i64)
+        match cx.copying(|cx| cx.fs.on(|t| t.write_pipe(fd, bytes))) {
+            Ok(n) => n as i64,
+            // Another process filled it since the look.
+            Err(rhizo_fs::Error::Again) if cx.fs.alone().is_none() => {
+                let nonblocking = cx.fs.look(|t| t.nonblocking(fd)).unwrap_or(true);
+                would_wait(cx, nonblocking, None)
+            }
+            Err(e) => err(e),
+        }
     })
 }
 

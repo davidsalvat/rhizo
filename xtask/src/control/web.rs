@@ -12,9 +12,26 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// One that is free now.
+fn free_port() -> Result<u16> {
+    let at = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr());
+    at.map(|at| at.port())
+        .map_err(|e| format!("no free port: {e}"))
+}
+
+/// A program that ends with this.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
-    child: Child,
+    _child: Ended,
     port: u16,
     /// The headers that prove its session.
     keys: String,
@@ -27,20 +44,9 @@ struct Page {
     no_stop: String,
 }
 
-impl Drop for Page {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 impl Page {
     fn open(rhizo: &Path, state: &Path, words: &[&str]) -> Result<Self> {
-        // One that is free now.
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|l| l.local_addr())
-            .map_err(|e| format!("no free port: {e}"))?
-            .port();
+        let port = free_port()?;
         let mut child = Command::new(rhizo)
             .arg("--state")
             .arg(state)
@@ -53,7 +59,7 @@ impl Page {
             .map_err(|e| format!("cannot run `rhizo web`: {e}"))?;
         let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let mut page = Page {
-            child,
+            _child: Ended(child),
             port,
             keys: String::new(),
             events: None,
@@ -1198,6 +1204,67 @@ pub(super) fn a_page_with_bun(
     ok(&["kill", &rest]).map(drop)
 }
 
+/// Reads `out` into `said` until it holds `what`.
+fn until(out: &mut impl Read, said: &mut String, what: &str) -> Result {
+    let mut part = [0; 512];
+    while !said.contains(what) {
+        match out.read(&mut part) {
+            Ok(n) if n > 0 => said.push_str(&String::from_utf8_lossy(&part[..n])),
+            other => return Err(format!("no `{what}` ({other:?}): {said}")),
+        }
+    }
+    Ok(())
+}
+
+/// Spec `web-chat`, "Bun is asked for", before Bun was fetched: `rhizo web`
+/// asks at a terminal and serves nothing until then; without one it refuses.
+pub(super) fn bun_is_asked_for(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let port = free_port()?;
+    let web = "exec \"$RHIZO\" --state \"$STATE\" web --llm \"$LLM\" --model fake \
+               --tools bun --port \"$PORT\"";
+    let run = |program: &str, words: &[&str]| -> Result<Ended> {
+        Command::new(program)
+            .args(words)
+            .env("RHIZO", rhizo)
+            .env("STATE", state)
+            .env("LLM", llm)
+            .env("PORT", port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map(Ended)
+            .map_err(|e| format!("cannot run `{program}`: {e}"))
+    };
+    let mut alone = run("sh", &["-c", &format!("{web} 2>&1")])?;
+    let (mut out, mut said) = (alone.0.stdout.take().expect("it is piped"), String::new());
+    until(&mut out, &mut said, "`--yes` lets it be fetched and run")?;
+    if said.contains("[y/N]") || alone.0.wait().is_ok_and(|status| status.success()) {
+        return Err(format!("not refused without a terminal: {said}"));
+    }
+    // `script`, of util-linux, gives it a terminal, whose text is its output.
+    for (answer, then) in [
+        ("n", "not approved: nothing fetched"),
+        // It is ended here: a chat fetches it whole.
+        ("y", "fetching Bun, "),
+    ] {
+        let mut asked = run("script", &["-qefc", web, "/dev/null"])?;
+        let (mut out, mut said) = (asked.0.stdout.take().expect("it is piped"), String::new());
+        until(&mut out, &mut said, "[y/N] ")?;
+        for told in ["to fetch", "of the VM's memory", "for each chat"] {
+            if !said.contains(told) {
+                return Err(format!("`{told}` is not in the question: {said}"));
+            }
+        }
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Err("a page is served before the answer".into());
+        }
+        let stdin = asked.0.stdin.as_mut().expect("it is piped");
+        writeln!(stdin, "{answer}").map_err(|e| format!("cannot answer: {e}"))?;
+        until(&mut out, &mut said, then)?;
+    }
+    Ok(())
+}
+
 /// The same of ideas, in a VM with room for two: each has what snippets kept.
 pub(super) fn a_page_tries_ideas_with_bun(rhizo: &Path, state: &Path, llm: &str) -> Result {
     let words = ["--llm", llm, "--model", "fake", "--tools", "bun"];
@@ -1315,16 +1382,22 @@ pub(super) fn a_page_in_a_full_vm(
     let ideas = page.does(&tries)?["tasks"].clone();
     page.said(2)?;
     page.does(&json!({ "do": "use", "task": ideas[0] }))?;
+    let there = |page: &Page, task: &Value| -> Result<bool> {
+        let (status, _) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
+        Ok(status == 200)
+    };
+    // All that is set aside would not be enough: none of it goes.
+    let many = json!({ "do": "ideas", "task": ideas[0], "texts": ["a", "b", "c", "d"] });
+    let (status, _) = page.ask("POST", "/do", &many)?;
+    if status != 409 || !there(&page, &origin)? || !there(&page, &ideas[1])? {
+        return Err(format!("ended for ideas that were refused: {status}"));
+    }
     let fourth = page.does(&json!({ "do": "new", "text": "Four" }))?["task"].clone();
     let got = printed(&page.said(1)?);
     if !got.contains("No tools: message 1.") {
         return Err(format!("no room was made for a task: {got}"));
     }
-    let there = |task: &Value| -> Result<bool> {
-        let (status, _) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
-        Ok(status == 200)
-    };
-    if there(&origin)? || !there(&ideas[0])? || !there(&ideas[1])? {
+    if there(&page, &origin)? || !there(&page, &ideas[0])? || !there(&page, &ideas[1])? {
         return Err("not the one set aside first went".into());
     }
     // The other idea ends with the one that went on.
@@ -1419,5 +1492,21 @@ pub(super) fn a_page_talks_to_an_agent(
     let mut page = Page::open(rhizo, state, &words)?;
     page.does(&json!({ "do": "new", "text": STRANGE }))?;
     unended(&page.said(1)?, "=\n")?;
-    agents(2)
+    agents(2)?;
+    drop(page);
+    // Of 8 requests one is a review, and the last an answer.
+    let words = ["--llm", llm, "--model", "fake", "--steps", "8"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    page.does(&json!({ "do": "new", "text": hostnet::CALLING }))?;
+    let said = page.said(1)?;
+    let of = |kind: &str| {
+        said.iter()
+            .filter(|s| s["kind"] == kind)
+            .collect::<Vec<_>>()
+    };
+    let reviews = of("review");
+    if of("tool").len() != 6 || reviews.len() != 1 || reviews[0]["text"] != hostnet::REVIEWED {
+        return Err(format!("not 6 calls and a review: {}", printed(&said)));
+    }
+    agents(3)
 }

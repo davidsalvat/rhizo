@@ -74,6 +74,10 @@ version = "1.0.0"
 - **Bounds**: 16 KiB, 4 skills, 32 files. The files go to the kernel in the
   request that makes the cell, which has 1 MiB, so they hold 960 KiB together
   until larger ones can be written in parts (2.2).
+  Larger ones have to be whole before the program reads them. So the cell is made
+  first and does not run; its files come in parts, each counted in its limit as a write
+  of its own is, and refused with the cell's end if there is no room; then it starts. If
+  the connection that made it ends before that, so does the cell.
 - **A key comes with what does it**, so no sheet says something that nothing holds.
   A limit of tokens (`tokens`) is refused until the model gate counts them.
 - **As built (2.3): `[model]` makes the cell an agent to talk to**, the static one of
@@ -263,6 +267,11 @@ Whether a 7B model fills in eight fields well is to try, on the owner's computer
   holds. The sheet's files are not read: each needs made-up data in its place, or
   nothing runs. The exit code is compared, and all that is printed if the check says
   it. A file that the program writes is compared later (5.1b).
+- **A file that a check expects (5.1b).** The host reads only the files of a cell that
+  runs (D8 of `add-web-chat`), and a program often writes its file last and ends. So the
+  check's cell gets, as its first process, a small one of ours that starts the program,
+  gives its exit code and stays until `rhizo` has read the files. No files of ended cells
+  are kept by the kernel for this: they would hold memory that nobody asked for.
 - **As built (5.2a): `rhizo write SHEET CHECKS`.** The sheet is whole and does not
   change: the program is the one of its files that is not beside it yet. If there are
   no checks, an agent writes them from the sheet's words, and they are kept in a file

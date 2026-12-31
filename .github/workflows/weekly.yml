@@ -53,6 +53,34 @@ jobs:
           cargo test -p rhizo-cell -- hostile
           cargo test -p rhizo-net -- hostile::
 
+  words:
+    name: New instructions in OpenCode's git (`cargo xtask opencode`)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - name: Look for what is new, and open one issue for it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cargo build -p xtask
+          if target/debug/xtask opencode --check > said.txt 2>&1; then exit; fi
+          cat said.txt
+          # Anything else that went wrong is a failure of this job.
+          grep -q "OpenCode changed what we look at" said.txt
+          title="OpenCode changed its instructions"
+          open=$(gh api "repos/$REPO/issues?state=open&per_page=100" --paginate \
+            --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number")
+          if [ -n "$open" ]; then echo "already in issue $open"; exit; fi
+          { echo 'Read the difference before it goes in: `cargo xtask opencode`, then `git diff`.'
+            echo '```'; cat said.txt; echo '```'; } > body.md
+          gh api "repos/$REPO/issues" -f title="$title" -F body=@body.md --jq .html_url
+
   soak:
     name: Long reference workloads (server and laptop)
     runs-on: ubuntu-24.04

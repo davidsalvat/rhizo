@@ -8,6 +8,7 @@
 
 use super::*;
 use rhizo_abi::Delivered;
+use rhizo_cap::Actor;
 use rhizo_cell::signals::{Notice, Notices, SIGKILL, Signals};
 use rhizo_hal::PhysicalMemory;
 use rhizo_snapshot::SignalState;
@@ -46,7 +47,7 @@ pub(super) fn has_kept(id: u32) -> bool {
 /// Keeps `n` for its parked target; past a bound it is dropped and
 /// counted in [`KEPT_DROPPED`].
 fn keep_notice(n: Notice) {
-    if KEPT.with(|k| k.push(n)).is_ok() {
+    if KEPT.with(|k| k.push(n, 0)).is_ok() {
         KEPT_ANY.store(true, Ordering::Release);
     } else {
         KEPT_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -96,11 +97,11 @@ pub(super) fn forget_kept(id: u32) {
     }
 }
 
-/// A system call files `notice` for the host: whether it fit. The boot
+/// A system call of cell `from` files `notice` for the host: whether it fit. The boot
 /// CPU is told as of a request on a kernel endpoint ([`asked`]): it looks
 /// before it waits, and is woken if another CPU made the call.
-pub(super) fn notify(notice: Notice) -> bool {
-    if TABLE.with(|t| t.push(notice)).is_err() {
+pub(super) fn notify(notice: Notice, from: u32) -> bool {
+    if TABLE.with(|t| t.push(notice, from)).is_err() {
         return false;
     }
     NOTICES.store(true, Ordering::Release);
@@ -159,13 +160,16 @@ impl Host {
             pid: 0,
             addr: 0,
         };
-        notify(Notice {
-            target,
-            tid: 0,
-            sig,
-            domain: target,
-            info,
-        })
+        notify(
+            Notice {
+                target,
+                tid: 0,
+                sig,
+                domain: target,
+                info,
+            },
+            0,
+        )
     }
 
     /// Posts the notices between cells that wait (design D8, 4), from
@@ -175,8 +179,13 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_notices(&mut self) {
         NOTICES.store(false, Ordering::Release);
-        for notice in TABLE.with(Notices::take) {
-            self.post_notice(notice);
+        for (notice, from) in TABLE.with(Notices::take) {
+            // Whoever sent it pays, as for a request (change `count-signals`).
+            let by = match from {
+                0 => Actor::Host,
+                cell => Actor::Cell(cell),
+            };
+            self.at_cost_of(by, |h| h.post_notice(notice));
         }
     }
 

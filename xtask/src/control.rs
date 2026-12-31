@@ -2083,7 +2083,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "run",
                 "python",
                 "--file",
-                "/app/answer.py=import os; print(6 * 7, os.environ['WHO'])",
+                "/app/answer.py=import os, time; print(6 * 7, os.environ['WHO'], int(time.time()))",
                 "--env",
                 "WHO=cell",
                 "--",
@@ -2093,6 +2093,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 out.contains("42 cell") && out.contains(" exited 0"),
                 "`rhizo run python` runs a file it was given, with its environment",
                 "`42 cell` and `exited 0`",
+            )?;
+            let told = (out.split("42 cell ").nth(1))
+                .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            must(
+                told.is_some_and(|t| now.abs_diff(t) < 60),
+                "a cell knows the time (change `tell-the-time`)",
+                &format!("within a minute of {now}"),
             )?;
             // A builder (design D5 of `add-cell-modules`) installs the
             // wheel its lockfile pins from the package proxy, prints the
@@ -2683,6 +2693,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             for other in children[1..].iter().chain([&parent]) {
                 ok(&["kill", other])?;
             }
+            chat::as_many_steps_as_told(rhizo, &state, &llm, &log, &ok)
+                .map_err(|e| fail(&e, "`--steps 8` gives 6 calls, a review and an answer"))?;
             let cells = web::a_page_talks_to_an_agent(rhizo, &state, &llm, &|| ok(&["ps"]))
                 .map_err(|e| fail(&e, "a conversation through `rhizo web`"))?;
             for cell in &cells {
@@ -2928,6 +2940,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         None => {
             up_with(&["--memory", "1536"])?;
             let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            web::bun_is_asked_for(rhizo, &state, &llm)
+                .map_err(|e| fail(&e, "a page asks before it fetches Bun"))?;
             let said = std::cell::RefCell::default();
             let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
             done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
