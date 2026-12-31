@@ -261,7 +261,12 @@ impl Host {
             if let Some(state) = &mut signals
                 && !binds.as_deref().is_some_and(|b| b.bundle)
             {
-                let own = (lazy.snapshot().tree().pid, cell.pid);
+                // A lead keeps its crew's.
+                let pid = match self.tree.get().has_procs(id) {
+                    true => LEAD,
+                    false => cell.pid,
+                };
+                let own = (lazy.snapshot().tree().pid, pid);
                 signals::moved(&mut state.signals, &[own]);
             }
         }
@@ -319,6 +324,7 @@ impl Host {
         let mut live = self.new_live(cell, capture, echo, fs, 1); // its root
         if let Some(crew) = crew {
             crew.with(|c| c.lead_is(id));
+            live.cell.pid = LEAD; // its crew's, not its domain's
             live.rare.crew = Some(crew);
         }
         if limit / FRAME_SIZE < Quota::NONE.frames() {

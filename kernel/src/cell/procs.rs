@@ -128,8 +128,7 @@ pub(super) fn wake_others(files: &mut CrewFiles, crew: Option<&Arc<Crew>>) {
 
 /// Lets the threads of `live`, woken for its files, look again if they wait
 /// for another process's turn: such a call waits as one for a disk does.
-#[cold]
-#[inline(never)]
+#[inline(always)]
 pub(super) fn turn_ended(live: &mut Live) {
     if let CellFiles::Crew(_) = live.fs {
         live.disk_answered();
@@ -144,10 +143,10 @@ pub(super) fn waits_for_turn(live: &Live) -> bool {
 }
 
 /// Has `live`, a process that ends, leave the files of its crew: it closes its
-/// own, and what is left is its alone if it was the last, or nothing.
+/// own. Returns what is left, its alone, if it was the last, or none.
 #[cold]
 #[inline(never)]
-pub(super) fn leave_crew(live: &mut Live) {
+pub(super) fn leave_crew(live: &mut Live) -> Fs {
     changes::count_names(live, |l| {
         if let CellFiles::Crew(files) = &mut l.fs {
             files.close_all();
@@ -161,10 +160,9 @@ pub(super) fn leave_crew(live: &mut Live) {
         wake_others(files, live.rare.crew.as_ref());
     }
     let files = core::mem::replace(&mut live.fs, CellFiles::One(no_files()));
-    if let CellFiles::Crew(files) = files
-        && let Some(last) = files.leave()
-    {
-        live.fs = CellFiles::One(last);
+    match files {
+        CellFiles::Crew(files) => files.leave().unwrap_or_else(no_files),
+        CellFiles::One(files) => files,
     }
 }
 
@@ -302,9 +300,8 @@ impl Host {
         let mut cell = parent.cell.clone();
         (cell.id, cell.root, cell.cpu_ns) = (id, root, 0);
         cell.generation += 1;
-        let (output, files) = (parent.output.is_some(), Box::new(files));
-        let files = || CellFiles::Crew(files);
-        let mut child = self.live_of(cell, output, parent.echo, files, || meter);
+        let (output, files) = (parent.output.is_some(), CellFiles::Crew(Box::new(files)));
+        let mut child = live_of(cell, self.new_tag(), output, parent.echo, files, meter);
         child.shares = true;
         child.demand.wx = parent.demand.wx.clone();
         let started = parent.abi.starts_as(&mut child.cell, tid, number, fork);

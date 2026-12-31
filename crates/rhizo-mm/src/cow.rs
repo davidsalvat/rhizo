@@ -321,6 +321,7 @@ impl<F: EntryFormat> PageTable<F> {
     /// cells need). Allocates only the new root. Writes that this hierarchy
     /// could make before are now refused until resolved by
     /// [`resolve_write`](Self::resolve_write): the caller flushes its TLB.
+    #[inline(always)] // a cell's fork is this, whoever else calls it
     pub fn fork_lower_half(
         &self,
         mem: &mut impl PhysicalMemory,

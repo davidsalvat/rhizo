@@ -392,9 +392,19 @@ impl Host {
         };
         let mut full = false;
         while !full {
+            let asked = self.with_handles(|net, _, _| take(net));
+            if let Some(asked) = &asked {
+                self.pass_on();
+                self.settle();
+                #[cfg(feature = "ktest")]
+                LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
+                served += 1;
+                let ((), now) = self.costing(asked.cell, |h| h.serve(asked));
+                full = ends(served, now);
+            }
             // A process and a request in turn: neither waits for all of the
             // other's.
-            if procs::any_asked() {
+            if !full && procs::any_asked() {
                 self.pass_on();
                 self.settle();
                 if let Some(_cell) = self.serve_fork() {
@@ -403,23 +413,9 @@ impl Host {
                     served += 1;
                     full = ends(served, now_ns());
                 }
-                if full {
-                    break;
-                }
-            }
-            let Some(asked) = self.with_handles(|net, _, _| take(net)) else {
-                if procs::any_asked() {
-                    continue;
-                }
+            } else if asked.is_none() {
                 break;
-            };
-            self.pass_on();
-            self.settle();
-            #[cfg(feature = "ktest")]
-            LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
-            served += 1;
-            let ((), now) = self.costing(asked.cell, |h| h.serve(&asked));
-            full = ends(served, now);
+            }
         }
         if full {
             ASKED.store(true, Ordering::Release);

@@ -155,7 +155,7 @@ impl Host {
         // Not of a crew: what it took counts for nobody else (design D5 of
         // `add-cell-processes`). Nor of a lead yet: what it draws next, its
         // copy would draw.
-        if parent.rare.crew.is_some() {
+        if frames::in_crew(&parent) {
             self.requeue(parent, wake);
             return None;
         }
@@ -332,7 +332,7 @@ impl Host {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
-        let undone = live.rare.crew.is_none() && undo_cut(&mut live);
+        let undone = !frames::in_crew(&live) && undo_cut(&mut live);
         let lazy = live.demand.lazy.as_mut();
         if !undone || lazy.is_some_and(|l| !l.finish(&pt, &live.frames)) {
             self.requeue(live, wake);

@@ -197,6 +197,7 @@ pub struct Label(Option<Arc<[u8]>>);
 
 impl Label {
     /// The label `bytes`, or [`Error::Invalid`].
+    #[inline]
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
         let ok = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
         if bytes.len() > LABEL_MAX || !bytes.iter().all(ok) {

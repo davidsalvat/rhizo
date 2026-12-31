@@ -858,10 +858,10 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
                 false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
             });
         }
-        if let CellFiles::Crew(_) = live.fs {
-            leave_crew(&mut live);
-        }
-        let fs = live.fs.into_sole();
+        let fs = match live.fs {
+            CellFiles::One(fs) => fs,
+            CellFiles::Crew(_) => leave_crew(&mut live),
+        };
         release_sockets(&fs, live.cell.id, ending != Ending::Suspended);
         signals::forget_kept(live.cell.id);
         // Its queues go first: their part of the limit is then free to be
