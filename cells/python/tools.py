@@ -3,6 +3,7 @@
 # `/run/rhizo/chan/tools-K` with `{"id": N, "output" or "error": TEXT}`, as
 # `cells/bun/tools.js` does.
 import ast
+import builtins
 import importlib
 import io
 import json
@@ -81,8 +82,30 @@ main = types.ModuleType("__main__")
 seen = generation()
 
 
+class Returned(BaseException):
+    pass
+
+
+class Returns(ast.NodeTransformer):
+    """Lets a snippet `return` outside a function, as in JavaScript: it shows
+    the value and ends. Names that no snippet can write stand for the two."""
+
+    vars(builtins).update({"<show>": sys.__displayhook__, "<returned>": Returned})
+
+    def visit_Return(self, node):
+        value = node.value or ast.Constant(None)
+        show = ast.Expr(ast.Call(ast.Name("<show>", ast.Load()), [value], []))
+        end = ast.Raise(ast.Name("<returned>", ast.Load()))
+        return [ast.fix_missing_locations(ast.copy_location(n, node)) for n in (show, end)]
+
+    def leave(self, node):
+        return node
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = leave
+
+
 def execute(code):
-    tree = ast.parse(code, SNIPPET)
+    tree = Returns().visit(ast.parse(code, SNIPPET))
     last = tree.body[-1:] if tree.body and isinstance(tree.body[-1], ast.Expr) else []
     if last:
         tree.body.pop()
@@ -119,6 +142,8 @@ def run_python(code, seconds=SECONDS):
             execute(code)
         except TimeUp:
             raise
+        except Returned:
+            pass
         except BaseException as e:
             printed.write(failed(e))
     except TimeUp:
