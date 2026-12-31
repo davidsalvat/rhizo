@@ -6,7 +6,7 @@
 - [ ] 1.3 The weekly job opens one issue, and no second while it is open. Verify: a run by hand with an old commit in `SOURCE`.
 
 ## 2. Repeated calls
-- [ ] 2.1 D3. Verify: the agent's tests: a second and a third equal call, an equal call with another result, three equal errors.
+- [x] 2.1 D3, without the review, which is 3.1. Verify: the agent's tests: a second and a third equal call, an equal call after something new, three equal errors.
 
 ## 3. Limits
 - [ ] 3.1 The soft limit and the review. Verify: the agent's tests: with and without `calls_left`, a number out of bounds, failed rounds, two reviews at most, a review that fails or calls a tool; the bytes before the review's question are those of the request before.
