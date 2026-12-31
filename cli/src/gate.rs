@@ -10,6 +10,7 @@
 mod book;
 mod child;
 mod model;
+mod pieces;
 
 pub use child::main as serve;
 
