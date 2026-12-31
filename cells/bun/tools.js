@@ -17,6 +17,8 @@ const MESSAGE = 64 << 10; // a channel's longest message
 const OUTPUT = 4000; // characters of a snippet's output kept
 const READ = 16000; // bytes of a file or a list kept
 const SECONDS = 10;
+// The lines of an error's stack that are of this file, not of the snippet.
+const OURS = /\n +at (?:runInContext |[^\n]*\/tools\.js:)[^\n]*/g;
 
 // ---- The thread that runs snippets
 
@@ -116,7 +118,7 @@ function runSnippets() {
       printed.add(
         e?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT"
           ? `[stopped after ${seconds} seconds; variables and files are kept]`
-          : `${inspect(e)}\n`,
+          : `${inspect(e).replace(OURS, "")}\n`,
       );
     }
     return printed.take() || "(no output)";

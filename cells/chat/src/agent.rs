@@ -97,6 +97,12 @@ impl Role {
 const LAST: &[u8] =
     b"\n[no more tool calls for this message: answer now with what you have, and say what is missing]";
 
+/// What Ollama says, for a whole request, of a call whose arguments the model
+/// wrote as no JSON, and what the model is told of it: asked again it mostly
+/// writes them well.
+const UNREADABLE: &[u8] = b"error parsing tool call";
+const AGAIN: &[u8] = b"Your last tool call could not be read: its arguments were not a JSON object. Nothing ran. Call the tool again with its arguments as JSON, or answer.";
+
 /// What the line of a proposal starts with, and the most bytes of one.
 const PROPOSED: &[u8] = b"\x1epropose ";
 const PROPOSAL: usize = 16 << 10;
@@ -203,6 +209,15 @@ impl Talk {
                 json::WRITTEN >> 20
             ))),
         }
+    }
+
+    /// Adds `text` in the user's place.
+    fn add_said(&mut self, user: bool, text: &[u8]) -> Result<(), Failure> {
+        self.add(user, |m| {
+            m.extend(b"{\"role\": \"user\", \"content\": ");
+            json::write_text(m, text);
+            m.push(b'}');
+        })
     }
 
     /// Adds what the model answered, with its thinking if calls follow.
@@ -321,17 +336,19 @@ impl Agent {
         input: &mut impl BufRead,
         out: &mut impl Write,
     ) -> io::Result<Result<(), Failure>> {
-        let said = self.talk.add(true, |m| {
-            m.extend(b"{\"role\": \"user\", \"content\": ");
-            json::write_text(m, text);
-            m.push(b'}');
-        });
-        if let Err(why) = said {
+        if let Err(why) = self.talk.add_said(true, text) {
             return Ok(Err(why));
         }
         for left in (0..STEPS).rev() {
             let message = match self.ask(left > 0, out)? {
                 Ok(message) => message,
+                Err(Failure::Bad(why)) if left > 0 && has(&why, UNREADABLE) => {
+                    // It is not the user who says it: a turn starts before.
+                    match self.talk.add_said(false, AGAIN) {
+                        Ok(()) => continue,
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
                 Err(why) => return Ok(Err(why)),
             };
             if let Err(why) = self.talk.add_answer(&message) {
@@ -724,6 +741,10 @@ fn may_be_call(text: &[u8]) -> bool {
         || text.starts_with(b"<")
         || text.starts_with(fence)
         || fence.starts_with(text)
+}
+
+fn has(text: &[u8], words: &[u8]) -> bool {
+    text.windows(words.len()).any(|w| w == words)
 }
 
 /// Takes member `name` out of `of`.
