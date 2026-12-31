@@ -128,7 +128,8 @@ writes into its text instead of making it (`{"name": "run_python",
 Type a message, read
 the answer as the model writes it, type the next; after each answer `rhizo`
 prints the turn's time, the model's apart from Rhizo's. When the model thinks
-before it answers, the chat says `[thinking]`.
+before it answers, the chat says `[thinking]`, and `rhizo web` shows a line
+"Thinking" that opens: what is in it may be wrong, and it is not the answer.
 
 ```text
 $ rhizo up
