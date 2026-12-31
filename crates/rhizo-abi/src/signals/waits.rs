@@ -485,9 +485,11 @@ fn waited(s: &Signals, t: &Thread, b: u64) -> bool {
         )
 }
 
-/// Whether a thread in `wait` waits in a call a signal can end.
+/// Whether a thread in `wait` waits in a call a signal can end. Not one that
+/// makes a process, which would then exist and be told to nobody: its
+/// handler runs once the host answered (design D3 of `add-cell-processes`).
 fn waits(wait: Wait) -> bool {
-    !wait.is_ready() && !matches!(wait, Wait::Commit { .. } | Wait::Rest(_))
+    !wait.is_ready() && !matches!(wait, Wait::Commit { .. } | Wait::Reply | Wait::Rest(_))
 }
 
 /// The waiting thread's call is over (it runs next); its saved mask stays
