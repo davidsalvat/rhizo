@@ -23,6 +23,8 @@ struct Page {
     bare: bool,
     /// The tasks that are cells made from a sheet, as events told.
     made: Vec<Value>,
+    /// Why answers cannot be stopped, as events told: a line each.
+    no_stop: String,
 }
 
 impl Drop for Page {
@@ -57,6 +59,7 @@ impl Page {
             events: None,
             bare: false,
             made: Vec::new(),
+            no_stop: String::new(),
         };
         let mut line = String::new();
         let _ = out.read_line(&mut line);
@@ -140,6 +143,36 @@ impl Page {
         Err(format!("nothing happened in {CHAT_STEP:?}"))
     }
 
+    /// Stops the answer that goes on once it can be and has `said` so much:
+    /// the message that comes back.
+    fn stops(&mut self, said: &str) -> Result<String> {
+        let (mut told, mut task) = (String::new(), Value::Null);
+        while task.is_null() || !told.contains(said) {
+            let event = self.event().map_err(|e| format!("{e} after {told}"))?;
+            if event["said"]["kind"] == "turn" {
+                return Err(format!("the answer ended first: {told}"));
+            }
+            for part in [&event["said"], &event["more"]] {
+                told += part["text"].as_str().unwrap_or_default();
+            }
+            if event["task"]["stop"] == true {
+                task = event["task"]["id"].clone();
+            }
+            if let Some(why) = event["task"]["no_stop"].as_str() {
+                return Err(format!("it cannot be stopped: {why}"));
+            }
+        }
+        let back = self.does(&json!({ "do": "stop", "task": task }))?;
+        Ok(back["text"].as_str().unwrap_or_default().into())
+    }
+
+    /// Deletes `task`: its cell and the copy of it have ended after that, so
+    /// the next test has their room.
+    fn deletes(&self, task: &Value) -> Result {
+        self.does(&json!({ "do": "delete", "task": task }))
+            .map(drop)
+    }
+
     /// What is said in the agent's task until `turns` answers ended, as the
     /// events tell it: not what the cells print that it had made.
     fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
@@ -154,6 +187,9 @@ impl Page {
             }
             grow(&mut said, &event["more"])?;
             self.bare |= event["task"]["bare"] == true;
+            if let Some(why) = event["task"]["no_stop"].as_str() {
+                self.no_stop += &format!("{why}\n");
+            }
             if event["said"]["kind"] == "end" {
                 return Err(format!("the agent ended: {event}"));
             }
@@ -163,6 +199,30 @@ impl Page {
             }
         }
         Ok(said)
+    }
+}
+
+/// The cells that run, of those `ps` lists.
+fn listed(ps: &str) -> Vec<String> {
+    let running = ps.lines().filter(|l| l.contains(" running "));
+    let ids = running.filter_map(|l| l.split(' ').next());
+    ids.map(String::from).collect()
+}
+
+/// The cells that run, once they are `n`: a copy made for Stop is ended just
+/// after its turn.
+fn cells(ps: &dyn Fn() -> Result<String>, n: usize) -> Result<Vec<String>> {
+    let started = Instant::now();
+    loop {
+        let all = ps()?;
+        let ids = listed(&all);
+        if ids.len() == n {
+            return Ok(ids);
+        }
+        if started.elapsed() > CHAT_STEP {
+            return Err(format!("not {n} cells that run: {ids:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -229,11 +289,12 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         .take(2 - usize::from(python))
     {
         let mut page = Page::open(rhizo, state, words)?;
-        page.does(&json!({ "do": "new", "text": "One" }))?;
+        let task = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
         let got = printed(&page.said(1)?);
         if !got.contains("No tools: message 1.") || !page.bare {
             return Err(format!("not said to have no tools: {got}"));
         }
+        page.deletes(&task)?;
     }
     Ok(())
 }
@@ -316,13 +377,14 @@ pub(super) fn a_page_has_a_cell_designed(
         }
     }
     let made = ok(&["audit", "tail"])?;
-    let mut made = made.lines().filter(|l| l.contains(" created "));
+    // Not the copies its answers can be stopped with.
+    let made = made.lines().filter(|l| !l.contains(" copies of cell "));
+    let mut made = made.filter(|l| l.contains(" created "));
     let its = made.next_back().unwrap_or_default();
     if !its.contains("run chat, a root") || its.matches("Rule").count() != 2 {
         return Err(format!("the last cell made is not the designer's: {its}"));
     }
-    page.does(&json!({ "do": "delete", "task": task }))
-        .map(drop)
+    page.deletes(&task)
 }
 
 /// Spec `cell-creator`, "Checks are compared, not judged": the sheet for which
@@ -671,7 +733,7 @@ pub(super) fn words_come_as_they_are_sent(rhizo: &Path, state: &Path, llm: &str)
         ["turn", ""],
     ];
     match lines == wanted && !told.contains("three") {
-        true => Ok(()),
+        true => page.deletes(&new["task"]),
         false => Err(format!("told {told}, then {lines:?}")),
     }
 }
@@ -692,6 +754,7 @@ pub(super) fn two_models_at_once(
     let mut page = Page::open(rhizo, state, &words)?;
     let administer = |page: &Page, command: Value| page.ask("POST", "/administer", &command);
     let which = hostnet::WHICH;
+    let there = listed(&ps()?).len();
 
     let (_, list) = administer(&page, json!({ "do": "models" }))?;
     let names: Vec<_> = body(&list)?["models"]
@@ -704,7 +767,7 @@ pub(super) fn two_models_at_once(
 
     let slow = page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?["task"].clone();
     let new = json!({ "do": "new", "text": which, "model": "other" });
-    administer(&page, new)?;
+    let (_, other) = administer(&page, new)?;
     let got = printed(&page.said(1)?);
     let change = json!({ "do": "model", "task": slow, "model": "other" });
     let (early, why) = administer(&page, change.clone())?;
@@ -720,11 +783,7 @@ pub(super) fn two_models_at_once(
     }
     page.said(1)?;
 
-    let cells = |ps: String| -> Vec<String> {
-        let ids = ps.lines().filter_map(|l| l.split(' ').next());
-        ids.map(String::from).collect()
-    };
-    let before = cells(ps()?);
+    let before = cells(ps, there + 2)?;
     let (status, why) = administer(&page, change)?;
     if status != 200 {
         return Err(format!("not changed: {status} {why}"));
@@ -734,15 +793,97 @@ pub(super) fn two_models_at_once(
     if !got.contains("other: message 2.") {
         return Err(format!("the new model did not get all of it: {got}"));
     }
-    let after = cells(ps()?);
+    let after = cells(ps, there + 2)?;
     if after != before {
         return Err(format!("other cells: {before:?}, then {after:?}"));
     }
+    // What Stop goes back to has the new model too.
+    page.does(&json!({ "do": "say", "task": slow, "text": hostnet::SLOWLY }))?;
+    let stopped = page.stops("One two");
+    hostnet::go_on();
+    stopped?;
+    page.does(&json!({ "do": "say", "task": slow, "text": which }))?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("other: message 3.") {
+        return Err(format!("not the new model after a stop: {got}"));
+    }
+    page.deletes(&slow)?;
+    page.deletes(&body(&other)?["task"])?;
     let records = tail()?;
     match records.contains("task-model") && records.contains("\"before\":\"fake\"") {
         true => Ok(()),
         false => Err(format!("no record of the change: {records}")),
     }
+}
+
+/// Spec `web-chat`, "Stop": a turn whose model does not answer is stopped, the
+/// task answers the next message and knows nothing of the first, and no copy
+/// is left, also of a turn that ended by itself.
+pub(super) fn a_page_stops_an_answer(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ps: &dyn Fn() -> Result<String>,
+) -> Result {
+    let there = listed(&ps()?).len();
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let task = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
+    page.said(1)?;
+    let origin = cells(ps, there + 1)?;
+    let say =
+        |page: &Page, text: &str| page.does(&json!({ "do": "say", "task": task, "text": text }));
+    say(&page, hostnet::SLOWLY)?;
+    let stopped = page.stops("One two");
+    // The server is not left waiting.
+    hostnet::go_on();
+    let text = stopped?;
+    if text != hostnet::SLOWLY {
+        return Err(format!("another message came back: {text}"));
+    }
+    say(&page, "Two")?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("No tools: message 2.") || got.contains("three") {
+        return Err(format!("the agent knows of what was stopped: {got}"));
+    }
+    if cells(ps, there + 1)? == origin {
+        return Err("the stopped cell goes on".into());
+    }
+    page.deletes(&task)
+}
+
+/// The same of an agent with tools: a file is as it was before the message
+/// that changed it, and its Python answers again.
+fn a_stop_brings_the_files_back(page: &mut Page) -> Result {
+    let task = page.does(&json!({ "do": "new", "text": writes("before") }))?["task"].clone();
+    // The answer repeats the name, whose last word waits.
+    hostnet::go_on();
+    page.said(1)?;
+    let say =
+        |page: &Page, text: &str| page.does(&json!({ "do": "say", "task": task, "text": text }));
+    say(page, &writes("after"))?;
+    let stopped = page.stops("The snippet printed");
+    hostnet::go_on();
+    stopped?;
+    let read = json!({ "name": "read_file", "arguments": { "path": FILE } });
+    say(page, &format!("call: {read}"))?;
+    say(page, expected::CHAT_MESSAGES[0])?;
+    let got = printed(&page.said(2)?);
+    if !got.contains("printed before.") || got.contains("error") {
+        return Err(format!("not the files from before: {got}"));
+    }
+    page.deletes(&task)
+}
+
+const FILE: &str = "/one three";
+
+/// What has the fake model write `text` in [`FILE`].
+fn writes(text: &str) -> String {
+    let arguments = json!({ "path": FILE, "content": text });
+    format!(
+        "call: {}",
+        json!({ "name": "write_file", "arguments": arguments })
+    )
 }
 
 /// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
@@ -755,13 +896,19 @@ pub(super) fn a_page_in_a_full_vm(
     ok: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result {
     const AGENT: u64 = 32;
-    let stats: Value = serde_json::from_str(ok(&["stats", "--json"])?.lines().next().unwrap_or(""))
-        .map_err(|e| format!("no JSON: {e}"))?;
-    let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
-    let most = format!("{}M", free.saturating_sub(AGENT + AGENT / 2));
-    let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
-    let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
-    let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
+    // Takes all but the room of so many agents, and a half: its cell.
+    let fill = |agents: u64| -> Result<String> {
+        let stats = ok(&["stats", "--json"])?;
+        let stats: Value = serde_json::from_str(stats.lines().next().unwrap_or(""))
+            .map_err(|e| format!("no JSON: {e}"))?;
+        let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
+        let most = format!("{}M", free.saturating_sub(AGENT * agents + AGENT / 2));
+        let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
+        let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
+        let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
+        Ok(rest.into())
+    };
+    let rest = fill(1)?;
 
     let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
     let mut page = Page::open(rhizo, state, &words)?;
@@ -808,8 +955,31 @@ pub(super) fn a_page_in_a_full_vm(
     if status != 404 {
         return Err(format!("a deleted task is still there: {status}"));
     }
+    if !page.no_stop.contains("no memory for the copy") {
+        return Err(format!(
+            "not said that it cannot be stopped: {}",
+            page.no_stop
+        ));
+    }
     page.does(&json!({ "do": "delete", "task": second }))?;
-    ok(&["kill", rest]).map(|_| ())
+    ok(&["kill", &rest])?;
+
+    // Spec `web-chat`, "A new task needs the room".
+    let rest = fill(2)?;
+    page.does(&json!({ "do": "new", "text": hostnet::SLOWLY }))?;
+    while page.event()?["task"]["stop"] != true {}
+    page.does(&json!({ "do": "new", "text": "Three" }))?;
+    let said = page.said(1);
+    hostnet::go_on();
+    let got = printed(&said?);
+    if !got.contains("No tools: message 1.") || !page.no_stop.contains("another task") {
+        return Err(format!(
+            "a copy was in a new task's place: {got}, {}",
+            page.no_stop
+        ));
+    }
+    page.said(1)?;
+    ok(&["kill", &rest]).map(drop)
 }
 
 /// A conversation through the page's server (spec `web-chat`, "A page for
@@ -825,6 +995,7 @@ pub(super) fn a_page_talks_to_an_agent(
 ) -> Result<Vec<String>> {
     let before = ps()?;
     let mut page = Page::open(rhizo, state, &["--llm", llm, "--model", "fake"])?;
+    a_stop_brings_the_files_back(&mut page)?;
     let messages = &expected::CHAT_MESSAGES[..2];
     let new = page.does(&json!({ "do": "new", "text": messages[0] }))?;
     let task = &new["task"];
@@ -865,26 +1036,35 @@ pub(super) fn a_page_talks_to_an_agent(
             return Err(format!("{command} gives {got}, not {status}"));
         }
     }
-    drop(page);
     // Not their module children, which end with them.
-    let agents = || -> Result<Vec<String>> {
-        let now = ps()?;
+    let agents = |n: usize| -> Result<Vec<String>> {
         let new =
             |l: &&str| l.contains(" running ") && !l.ends_with(" python") && !before.contains(l);
-        let ids = now.lines().filter(new).filter_map(|l| l.split(' ').next());
-        Ok(ids.map(String::from).collect())
+        let new = || {
+            ps().map(|all| {
+                all.lines()
+                    .filter(new)
+                    .map(|l| l.to_string() + "\n")
+                    .collect()
+            })
+        };
+        cells(&new, n)
     };
-    let [cell] = &agents()?[..] else {
-        return Err(format!("not the agent's cell alone goes on: {}", ps()?));
-    };
+    let cell = &agents(1)?[0];
+    drop(page);
+    if agents(1)? != [cell.as_str()] {
+        return Err(format!("the agent's cell does not go on: {}", ps()?));
+    }
     // Its agent goes on with the conversation, on a page that has none of it.
     let mut page = Page::open(rhizo, state, &[cell])?;
     page.does(&json!({ "do": "say", "task": 1, "text": messages[0] }))?;
     page.said(1)?;
+    // Killed before the turn's copy ended, it would leave it (design D2).
+    agents(1)?;
     drop(page);
     let words = ["--llm", llm, "--model", "fake", "--agent", "python"];
     let mut page = Page::open(rhizo, state, &words)?;
     page.does(&json!({ "do": "new", "text": STRANGE }))?;
     unended(&page.said(1)?, "=\n")?;
-    agents()
+    agents(2)
 }

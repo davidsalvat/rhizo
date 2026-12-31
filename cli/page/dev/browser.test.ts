@@ -329,6 +329,36 @@ test("a task is deleted once one says so, and in every page", async () => {
   await log(page).getByText("This is a pretend answer").waitFor();
 });
 
+test("an answer is stopped, and its message is in the box again", async () => {
+  await using site = await open("conversation");
+  const { page, pretend } = site;
+  const stop = page.getByRole("button", { name: "Stop", exact: true });
+  pretend.slow = 60_000;
+  await page.getByRole("button", { name: "New task" }).click();
+  await send(page, "Count to a million");
+  await stop.waitFor();
+  // By keyboard, from what one writes meanwhile.
+  await box(page).fill("then this");
+  await box(page).press("Tab");
+  await page.keyboard.press("Enter");
+  await log(page).getByText("Stopped. The conversation and its files are as they were").waitFor();
+  await page.waitForFunction(() => document.activeElement?.id === "message");
+  expect(await box(page).inputValue()).toBe("Count to a million\nthen this");
+  expect(await stop.count()).toBe(0);
+
+  pretend.slow = 20;
+  await send(page, "Count to ten");
+  await log(page).getByText("Worked").waitFor();
+  // The stopped answer does not go on beside the new one.
+  expect(await log(page).getByText("a pretend answer").count()).toBe(1);
+
+  pretend.slow = 60_000;
+  pretend.noStop = "the VM has no memory for the copy that takes";
+  await send(page, "Another");
+  await log(page).getByText(`cannot be stopped: ${pretend.noStop}.`).waitFor();
+  expect(await stop.count()).toBe(0);
+});
+
 test("a task says when its agent has no tools", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;

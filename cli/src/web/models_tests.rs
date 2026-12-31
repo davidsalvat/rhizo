@@ -361,6 +361,7 @@ fn work(name: &str) -> (Dir, Arc<Work>) {
             crate::args::Agent::Bare,
         )),
         starting: Mutex::default(),
+        sweeping: Mutex::default(),
         confirm: Default::default(),
         python: std::sync::OnceLock::new(),
     };

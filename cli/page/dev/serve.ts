@@ -81,6 +81,10 @@ export class Pretend {
     cut: false,
     models: [model("gpt-oss:20b"), model("qwen3:8b", { size: 5.2e9, parameters: "8.2B" })],
   };
+  /** Why no answer can be stopped, if so. */
+  noStop?: string;
+  /** How many answers of each task were stopped. */
+  private stops = new Map<number, number>();
   /** Whether every request fails. */
   down = false;
 
@@ -131,21 +135,38 @@ export class Pretend {
   }
 
   private async answer(task: number, text: string, was: number) {
+    const stops = this.stops.get(task);
+    const stopped = () => this.stops.get(task) !== stops;
     this.says(task, "you", text, { was });
-    this.stands(task, { state: "working", busy_ms: 0 });
+    const { noStop } = this;
+    this.stands(task, { state: "working", busy_ms: 0, stop: !noStop, no_stop: noStop });
     await Bun.sleep(this.slow);
+    if (stopped()) return;
     const [first, ...words] = "This is a pretend answer: there is no agent.".split(/(?= )/);
     let at = first!.length;
     const n = this.says(task, "text", first!);
     for (const word of words) {
       await Bun.sleep(this.slow / 20);
+      if (stopped()) return;
       this.tell({ more: { task, n, at, text: word } });
       at += word.length;
     }
     await Bun.sleep(this.slow);
+    if (stopped()) return;
     const [agent_ns, model_ns] = [2.02e9, 2e9];
     const answer = this.says(task, "turn", "", { total_ns: 2.05e9, model_ns, agent_ns });
-    this.stands(task, { state: "idle", busy_ms: null, answer });
+    this.stands(task, { state: "idle", busy_ms: null, answer, stop: false, no_stop: undefined });
+  }
+
+  private stop(task: number): Response {
+    if (!this.tasks.get(task)?.stop)
+      return Response.json({ why: "it is not answering" }, { status: 409 });
+    this.stops.set(task, (this.stops.get(task) ?? 0) + 1);
+    this.turns.delete(task);
+    const { text } = this.said.findLast((s) => s.task === task && s.kind === "you")!;
+    this.says(task, "stopped", "");
+    this.stands(task, { state: "idle", busy_ms: null, stop: false });
+    return Response.json({ text });
   }
 
   /** Its card: what the real server reads in a sheet is not here. */
@@ -254,6 +275,7 @@ export class Pretend {
       this.stands(asked.task!, { state: "idle" });
       return Response.json({});
     }
+    if (asked.do === "stop") return this.stop(asked.task!);
     if (asked.do === "summary")
       return Response.json({
         rows: [

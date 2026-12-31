@@ -102,6 +102,14 @@ export function blocks(lines: Said[]): Block[] {
       all.push({ line });
       continue;
     }
+    if (line.kind === "stopped") {
+      const last = answer?.parts.at(-1);
+      if (last && "thought" in last) last.to = line.at_ms;
+      if (answer) answer.end = line;
+      answer = null;
+      all.push({ line });
+      continue;
+    }
     // It waits for the end of an answer, wherever it was written.
     if (line.kind === "waiting") continue;
     if (!answer) {

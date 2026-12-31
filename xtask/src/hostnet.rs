@@ -673,7 +673,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// number of the user's messages so far (change `add-web-models`).
 /// One that begins with `js: ` is answered with a call to `run_js` with the
 /// rest as its code, and one without tools gets the number of the user's
-/// messages so far (change `add-chat-tools`).
+/// messages so far (change `add-chat-tools`). One that begins with `call: `
+/// gets the call of the JSON that follows, `name` and `arguments`.
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
@@ -684,7 +685,12 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
     let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
-    let code = code.flatten();
+    let code = code.flatten().map(|code| {
+        let code = serde_json::json!({ "code": code });
+        serde_json::json!({ "name": "run_js", "arguments": code })
+    });
+    let call = (last["role"] == "user").then(|| content.strip_prefix("call: "));
+    let call = call.flatten().and_then(|c| serde_json::from_str(c).ok());
     let message = match last["role"].as_str() {
         _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
         _ if body["tools"][0]["function"]["name"] == "checks" => checks_answer(said),
@@ -699,9 +705,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
             let n = said.iter().filter(|m| m["role"] == "user").count();
             format!(r#""content": "No tools: message {n}.""#)
         }
-        _ if let Some(code) = code => {
-            let call = serde_json::json!({"name": "run_js", "arguments":
-                serde_json::json!({ "code": code }).to_string()});
+        _ if let Some(mut call) = code.or(call) => {
+            call["arguments"] = call["arguments"].to_string().into();
             format!(
                 r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {call}}}]"#,
                 hash as u32

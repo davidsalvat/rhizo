@@ -117,6 +117,13 @@ struct Going {
     units: usize,
 }
 
+/// The message a task works on, and the cell from before it: a copy that Stop
+/// goes back to, or why there is none.
+struct Back {
+    text: String,
+    to: Result<u32, String>,
+}
+
 struct Task {
     id: u32,
     name: String,
@@ -142,6 +149,8 @@ struct Task {
     busy: Option<Instant>,
     /// Why its agent did not start: its messages wait until one does.
     unstarted: Option<String>,
+    /// While it works on a message whose cell was copied, or could not be.
+    back: Option<Back>,
     ended: bool,
     /// Its cell is suspended, as nobody used it or by somebody.
     suspended: bool,
@@ -175,6 +184,16 @@ struct Designer {
     shown: bool,
     /// The program of one is being written.
     writing: bool,
+}
+
+impl Designer {
+    /// For another message: a program that is being written goes on.
+    fn again(self) -> Self {
+        Self {
+            writing: self.writing,
+            ..Self::default()
+        }
+    }
 }
 
 /// After so many sheets that are wrong, the form is there for the rest.
@@ -251,6 +270,11 @@ impl Task {
         if let Some(why) = &self.unstarted {
             summary["why"] = why.as_str().into();
         }
+        match &self.back {
+            Some(Back { to: Ok(_), .. }) => summary["stop"] = json!(true),
+            Some(Back { to: Err(why), .. }) => summary["no_stop"] = why.as_str().into(),
+            None => {}
+        }
         summary
     }
 }
@@ -278,6 +302,8 @@ pub struct Tasks {
     cards: Vec<Card>,
     /// What was asked of a group and answered no, and when.
     noes: VecDeque<(String, String, Instant)>,
+    /// Cells of no task any more, to be ended.
+    pub over: Vec<u32>,
 }
 
 impl Tasks {
@@ -610,6 +636,7 @@ impl Tasks {
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             unstarted: None,
+            back: None,
             ended: false,
             suspended: false,
             heard: Heard::default(),
@@ -667,6 +694,7 @@ impl Tasks {
     /// Forgets task `id`, and all that was said in it. Gives the cell it had,
     /// which nobody can end from here afterwards.
     pub fn delete(&mut self, id: u32) -> Option<u32> {
+        self.stay(id);
         let at = self.tasks.iter().position(|t| t.id == id)?;
         let task = self.tasks.remove(at);
         self.size -= task.size;
@@ -713,18 +741,14 @@ impl Tasks {
     /// The next message that waits on task `id`, which works on it from now
     /// on; without one, it is idle.
     fn next(&mut self, id: u32, now: Instant) -> Option<Give> {
+        self.stay(id);
         let task = self.at(id);
         let next = task.cell.zip(task.waiting.pop_front());
         task.busy = next.is_some().then_some(now);
         let give = next.map(|(cell, (n, text))| {
             // The clock starts here, before its cell can end the turn.
             task.heard.ask(cell, now);
-            if let Some(designer) = &mut task.designer {
-                *designer = Designer {
-                    writing: designer.writing,
-                    ..Designer::default()
-                };
-            }
+            task.designer = task.designer.take().map(Designer::again);
             let task = id;
             Give {
                 task,
@@ -740,10 +764,87 @@ impl Tasks {
         give
     }
 
+    /// The cell of `give` was copied to `to` before it gets it, or why not.
+    pub fn copied(&mut self, give: &Give, to: Result<u32, String>, now: Instant) {
+        let works = |t: &&mut Task| t.cell == Some(give.cell) && t.busy.is_some();
+        let Some(task) = self.find(give.task).filter(works) else {
+            self.over.extend(to.ok());
+            return;
+        };
+        let to = to.map_err(|why| shown_lines(why.as_bytes()));
+        let text = give.text.clone();
+        task.back = Some(Back { text, to });
+        self.tell(give.task, now);
+    }
+
+    /// Task `id` does not go back any more.
+    fn stay(&mut self, id: u32) {
+        let back = self.find(id).and_then(|t| t.back.take());
+        self.over.extend(back.and_then(|b| b.to.ok()));
+    }
+
+    /// No task can go back any more, as another needs the room of the
+    /// copies; whether there was any.
+    pub fn stay_all(&mut self, now: Instant) -> bool {
+        let before = self.over.len();
+        let mut told = Vec::new();
+        for task in &mut self.tasks {
+            if let Some(Back { to, .. }) = &mut task.back
+                && let Ok(copy) = *to
+            {
+                *to = Err("another task needed the memory of the copy".into());
+                self.over.push(copy);
+                told.push(task.id);
+            }
+        }
+        for id in told {
+            self.tell(id, now);
+        }
+        self.over.len() > before
+    }
+
+    /// Stops the turn of task `id`, which goes on in the copy from before it
+    /// once that is [`heard`](Self::heard): the message it worked on.
+    pub fn stop(&mut self, id: u32, now: Instant) -> Result<String, String> {
+        let task = self.find(id).ok_or("it was deleted")?;
+        let (text, copy) = match &task.back {
+            None => return Err("it is not answering".into()),
+            Some(Back { to: Err(why), .. }) => return Err(why.clone()),
+            Some(Back { to: Ok(copy), text }) => (text.clone(), *copy),
+        };
+        task.back = None;
+        let stopped = task.cell.replace(copy);
+        task.heard = Heard::default();
+        (task.part, task.going) = (Part::Text, None);
+        task.designer = task.designer.take().map(Designer::again);
+        let waiting = std::mem::take(&mut task.waiting);
+        self.over.extend(stopped);
+        self.add(id, "stopped", "", json!({}), now);
+        for (n, text) in waiting {
+            self.unsent(id, n, &text, "you stopped the answer before it", now);
+        }
+        let task = self.at(id);
+        (task.starting, task.busy) = (true, Some(now));
+        self.tell(id, now);
+        Ok(text)
+    }
+
+    /// The copy that task `id` went back to is heard from now on: the message
+    /// to give it, if one was written meanwhile.
+    pub fn heard(&mut self, id: u32, now: Instant) -> Option<Give> {
+        self.find(id)?.starting = false;
+        self.next(id, now)
+    }
+
     /// The kernel did not take `give`: it comes back to who wrote it, and the
     /// next message is to be given.
     pub fn refused(&mut self, give: &Give, why: &str, now: Instant) -> Option<Give> {
-        self.find(give.task)?.heard.asked.remove(&give.cell);
+        let task = self.find(give.task)?;
+        // It was stopped, and its message came back so.
+        if task.cell != Some(give.cell) {
+            return None;
+        }
+        task.heard.asked.remove(&give.cell);
         self.unsent(give.task, give.n, &give.text, why, now);
         match self.at(give.task).ended {
             true => None,
@@ -759,6 +860,12 @@ impl Tasks {
     /// Takes what the kernel says of the cell of task `id`: the message to
     /// give it next, if its turn ended and one waits.
     pub fn hear(&mut self, id: u32, message: Message, now: Instant) -> Option<Give> {
+        if let Message::Output { cell, .. } | Message::Ended { cell, .. } = &message
+            && self.cell(id) != Some(*cell)
+        {
+            // It was stopped.
+            return None;
+        }
         if let Err(why) = self.find(id)?.heard.hear(message, now) {
             self.ended(id, &why, now);
         }
@@ -908,6 +1015,8 @@ impl Tasks {
         if std::mem::replace(&mut task.ended, true) {
             return;
         }
+        self.stay(id);
+        let task = self.at(id);
         task.busy = None;
         for (n, text) in std::mem::take(&mut task.waiting) {
             self.unsent(id, n, &text, "its agent has ended", now);
@@ -1165,13 +1274,16 @@ mod tests {
         // whatever is said meanwhile.
         assert!(tasks.writing(id, now).unwrap().contains(NO_MORE));
         tasks.hear(id, output(7, TURN), now);
-        given(tasks.say(id, "a third", now).unwrap().1);
+        let third = given(tasks.say(id, "a third", now).unwrap().1);
         assert_eq!(propose(&mut tasks), Some((7, String::new())));
         assert_eq!(tasks.not_now(id), BUSY);
         assert!(tasks.wrote(id, now));
         assert!(propose(&mut tasks).is_some_and(|(_, sheet)| !sheet.is_empty()));
         tasks.writing(id, now);
         assert_eq!(tasks.writes(id, "writing", "ok", now), Ok(()));
+        tasks.copied(&third, Ok(8), now);
+        assert_eq!(tasks.stop(id, now), Ok("a third".into()));
+        assert_eq!(tasks.not_now(id), BUSY, "it is written all the same");
         tasks.delete(id);
         assert!(tasks.writes(id, "writing", "ok", now).is_err());
         assert!(!tasks.wrote(id, now));
@@ -1371,6 +1483,107 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["you", "unsent", "end", "unsent"]);
         assert!(tasks.say(id, "more", now).is_err());
+    }
+
+    fn told(tasks: &Tasks, id: u32) -> Value {
+        let whole: Value = serde_json::from_str(&tasks.whole(Instant::now()).0).unwrap();
+        whole["tasks"][id as usize - 1].clone()
+    }
+
+    /// Spec `web-chat`, "Stop": the task goes on in the copy, and nothing that
+    /// the stopped cell says later is heard.
+    #[test]
+    fn a_stopped_task_goes_on_in_the_copy() {
+        let (mut tasks, id, now) = joined();
+        assert!(tasks.stop(id, now).is_err(), "it does nothing");
+        let give = given(tasks.say(id, "first", now).unwrap().1);
+        assert!(tasks.stop(id, now).is_err(), "it has no copy yet");
+        tasks.copied(&give, Ok(8), now);
+        assert_eq!(told(&tasks, id)["stop"], true);
+        tasks.say(id, "second", now).unwrap();
+        tasks.hear(id, output(7, "half an ans"), now);
+
+        assert_eq!(tasks.stop(id, now), Ok("first".into()));
+        assert_eq!(std::mem::take(&mut tasks.over), [7]);
+        assert_eq!(told(&tasks, id)["stop"], Value::Null);
+        assert!(tasks.stop(id, now).is_err(), "it is stopped already");
+        assert_eq!(tasks.refused(&give, "no such cell", now), None);
+        assert_eq!(
+            tasks.hear(id, output(7, &format!("wer\n{TURN}")), now),
+            None
+        );
+        let (cell, state_) = (7, State::Killed);
+        let signal = None;
+        let ended = Message::Ended {
+            cell,
+            state: state_,
+            signal,
+        };
+        assert_eq!(tasks.hear(id, ended, now), None);
+        assert_eq!(tasks.cell(id), Some(8));
+        // Until the copy is heard, what is written waits.
+        assert_eq!(tasks.say(id, "third", now).unwrap().1, Then::Wait);
+        let give = tasks.heard(id, now).unwrap();
+        assert_eq!((give.cell, &*give.text), (8, "third"));
+        tasks.copied(&give, Ok(9), now);
+        tasks.hear(id, output(8, &format!("whole\n{TURN}")), now);
+        assert_eq!(tasks.over, [9], "a turn that ended leaves no copy");
+        assert_eq!(state(&tasks, id), "idle");
+        let said = shown(&tasks, id);
+        let said: Vec<_> = said.iter().map(|(k, t)| (&k[..], &t[..])).collect();
+        let wanted = [
+            ("you", "first"),
+            ("text", "half an ans"),
+            ("stopped", ""),
+            ("unsent", "second"),
+            ("you", "third"),
+            ("text", "whole"),
+            ("turn", ""),
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    /// Without a copy the message is given, and why it cannot be stopped is
+    /// said; whatever becomes of a turn, its copy is to be ended.
+    #[test]
+    fn a_copy_is_for_one_turn() {
+        let (mut tasks, id, now) = joined();
+        let give = given(tasks.say(id, "first", now).unwrap().1);
+        tasks.copied(&give, Err("no room".into()), now);
+        assert_eq!(told(&tasks, id)["no_stop"], "no room");
+        assert_eq!(tasks.stop(id, now), Err("no room".into()));
+        tasks.hear(id, output(7, TURN), now);
+        assert_eq!(told(&tasks, id)["no_stop"], Value::Null);
+
+        let give = given(tasks.say(id, "refused", now).unwrap().1);
+        tasks.copied(&give, Ok(8), now);
+        tasks.refused(&give, "no", now);
+        assert_eq!(std::mem::take(&mut tasks.over), [8]);
+        // It came too late for its turn.
+        tasks.copied(&give, Ok(9), now);
+        assert_eq!(std::mem::take(&mut tasks.over), [9]);
+
+        let give = given(tasks.say(id, "another needs it", now).unwrap().1);
+        assert!(!tasks.stay_all(now));
+        tasks.copied(&give, Ok(10), now);
+        assert!(tasks.stay_all(now));
+        assert_eq!(std::mem::take(&mut tasks.over), [10]);
+        assert!(tasks.stop(id, now).is_err());
+        tasks.hear(id, output(7, TURN), now);
+
+        let give = given(tasks.say(id, "ends", now).unwrap().1);
+        tasks.copied(&give, Ok(11), now);
+        tasks.ended(id, "killed", now);
+        assert_eq!(std::mem::take(&mut tasks.over), [11]);
+        let id = tasks.join(12, now).unwrap();
+        let give = given(
+            tasks
+                .hear(id, output(12, READY), now)
+                .map_or_else(|| tasks.say(id, "deleted", now).unwrap().1, Then::Give),
+        );
+        tasks.copied(&give, Ok(13), now);
+        assert_eq!(tasks.delete(id), Some(12));
+        assert_eq!(tasks.over, [13]);
     }
 
     /// An agent that did not start is said so, with all that waits for it kept
