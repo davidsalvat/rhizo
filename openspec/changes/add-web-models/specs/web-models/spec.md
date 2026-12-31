@@ -32,7 +32,7 @@ its model when the command that started it ends, and while the VM runs.
 - **THEN** the connection to the model server is closed
 
 ### Requirement: Only this computer administers
-Choosing, changing and unloading models, and keys, sign-ins and limits, SHALL be
+Choosing, changing and unloading models, and keys and limits, SHALL be
 only for sessions opened on this computer, checked at the server by how the
 session began. A session of the local network SHALL NOT have them, after a
 restart either. No cell SHALL reach them.
@@ -181,17 +181,3 @@ SHALL be counted by an estimate. The page SHALL say that it is no limit in money
 #### Scenario: An answer that never comes
 - **WHEN** the provider takes a request and closes the connection
 - **THEN** what was set aside for it stays as used
-
-### Requirement: A ChatGPT plan
-The page SHALL offer to sign in with ChatGPT in the browser, by the flow OpenAI
-documents for open-source applications, and use the plan for the tasks that
-choose it. `rhizo web` SHALL NOT see the password. It SHALL say when the plan is
-in use, link to where OpenAI shows its use, and delete the tokens at sign-out.
-
-#### Scenario: An answer to a sign-in not asked for
-- **WHEN** the return address gets a code with another `state`, or an identity token with a bad signature or another `nonce`
-- **THEN** nothing is kept, and who was signed in stays so
-
-#### Scenario: A plan used up
-- **WHEN** OpenAI answers that the plan's limit is reached
-- **THEN** the page says so with the link, and the task can go on with another model

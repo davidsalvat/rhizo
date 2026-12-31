@@ -4,8 +4,7 @@
 
 Read on 30 December 2026, in each one's own documentation: Ollama's API, FAQ,
 context length and cloud pages; the README of `llama-server`; the manual of
-`nvidia-smi`; OpenAI's "Sign in with ChatGPT" for open-source apps; Anthropic's
-legal page and its OpenAI-compatible interface; GitHub's Copilot SDK. **None of
+`nvidia-smi`; Anthropic's legal page and its OpenAI-compatible interface; GitHub's Copilot SDK. **None of
 it was tried**: this machine has no graphics card, no Ollama and no account.
 What only a trial can tell is marked "to try", and has a task.
 
@@ -141,12 +140,11 @@ cannot be written, nothing is done:
 | Key kept or removed | the provider's name and address, never the key |
 | Hosted model accepted for a task | the task, the provider, the limit |
 | Limit raised | the task, from and to |
-| Signed in, signed out | that it happened, and with whom |
 
 **If it opens to the network later**, as a permission of its own change: an
 option of each start, never kept; a second password, so that who may talk may
-not administer; typed again for what has a second confirmation; keys and
-sign-in still only from here; and records with the session's address. Nothing
+not administer; typed again for what has a second confirmation; keys
+still only from here; and records with the session's address. Nothing
 here has to be undone for it.
 
 ## D3. What is there
@@ -332,44 +330,29 @@ proposal; it can be changed before starting and raised later.
 At the limit the agent's question fails, the page says why, and an administrator
 may raise it. The counts are kept with the paths (D1).
 
-## D11. Plans one signs in with
+## D11. Claude and Copilot with one's own plan: another change
 
-**ChatGPT: yes**, last, on what OpenAI documents today as a preview:
+The owner wants these two, with the plans they pay for. Neither is a model that
+the gate can ask for in their name:
 
-- **Conditions.** For open-source projects and personal ones that run locally;
-  people with Plus or Pro. Rhizo is MIT and `rhizo web` runs on one's computer.
-  Paid or remotely hosted applications have to ask first. The owner reads
-  OpenAI's terms before the first release with it.
-- **Registering.** Nothing beforehand and no secret: the first sign-in starts as
-  `dynamic_agent_client` and brings back an identifier for this installation and
-  account, which is kept. We send a random identifier of the computer.
-- **The sign-in** is in the browser, at OpenAI. `rhizo web` never sees the
-  password. It uses PKCE, `state` and `nonce`, and checks the identity token's
-  signature, for which `ring`, already here, is named as a dependency.
-- **Kept** as the keys are (D8), in the same file. The token that renews the
-  others changes each time, so both are replaced together. Signing out deletes
-  them here; the page says where to remove the permission at OpenAI.
-- **Requests** go to the public Responses API, another shape: the gate
-  translates messages, tools and answers. A piece of its own, with its tests.
-- **The limit is weaker**: this way takes no limit of the answer. The gate
-  counts, and stops the next request. The plan has limits of its own, and the
-  page links to where OpenAI shows them, as it asks.
-- **To try first, before writing any of it.** The browser comes back to
-  `http://127.0.0.1:PORT`, and OpenAI does not allow `localhost` instead. On the
-  owner's Windows with WSL2, 127.0.0.1 may not arrive (`add-web-chat`, D4). If
-  it does not, one copies the address the browser ended at into the page.
+- **Claude.** Anthropic lets no other program offer its sign-in, nor send
+  requests with a plan's credentials. It does let a person sign in themselves to
+  the unmodified Claude Code
+  ([its legal page](https://code.claude.com/docs/en/legal-and-compliance)).
+- **GitHub Copilot.** Its SDK may use the signed-in person's plan
+  ([its page on signing in](https://docs.github.com/en/copilot/how-tos/copilot-sdk/auth/authenticate)).
+  What it runs is GitHub's own agent, with its tools for files and commands. On
+  the host it would act as the owner, and that its tools stay off would rest on a
+  setting of a program we do not build. An agent outside a cell is what Rhizo
+  exists to avoid.
 
-**Claude: no.** Anthropic does not let other programs offer its sign-in, nor
-send requests with a plan's credentials. By key only.
-
-**GitHub Copilot: no.** Its SDK is allowed to use the signed-in person's plan,
-and has a mode, `empty`, that starts with no tools. But what it runs is not a
-model: it is an agent of GitHub's, a program with its own tools for files and
-commands, on the host, as the owner. That they stay off would rest on a setting
-of a program we do not build, right in every version. An agent outside a cell is
-what Rhizo exists to avoid. It can enter another way: that program *inside* a
-cell, as another agent. Another change, with its own question: its token would
-be in the cell.
+So both are the same thing: **the maker's own program, unmodified, as another
+agent inside a cell**, where the person signs in to it. It is a change of its
+own, and needs cells that run several processes, which those programs start. It
+has to say where the token is, what a fork, a suspend and a snapshot do with it,
+and that the cell reaches only what the program needs. Orca (MIT), which offers
+one's own Claude plan, does it this way too: it starts the real `claude`, with a
+directory for each account.
 
 **No sign-in is taken from another program's files**, whichever it is.
 
@@ -395,11 +378,10 @@ be in the cell.
 - **A hosted model can tell the agent anything**, as a local one can. The agent
   is in its cell. New is that what it reads can leave through the provider, which
   is what D9 says.
-- **Others' interfaces change**, and ChatGPT's is a preview. Each has its own
-  piece: if one breaks, the rest go on.
+- **Others' interfaces change.** Each has its own piece: if one breaks, the rest
+  go on.
 
 ## For the owner to decide
 
 1. 200,000 tokens as the limit a task starts with.
 2. That with `--lan` the page administers nothing, not even from this computer.
-3. ChatGPT last, and Copilot not in this way.
