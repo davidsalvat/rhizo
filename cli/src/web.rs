@@ -945,6 +945,8 @@ impl Work {
         let done = go();
         let Err(why) = &done else { return done };
         let made = || -> Option<bool> {
+            // The copy of an answer that just ended may still have its room.
+            self.sweep();
             let mut client = Client::connect(&self.dir).ok()?;
             let Body::List(cells) = client.list(&Request::List).ok()?.body else {
                 return None;
