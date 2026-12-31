@@ -244,7 +244,16 @@ fn words_are_shown_as_they_come() {
     let (mut shown, out) = std::io::pipe().expect("a pipe");
     let agent = thread::spawn(move || {
         let model = Model::at(&url).expect("a model");
-        agent::run(model, b"m", TOOLS, Skills::default(), &b"one\n"[..], out).expect("written");
+        agent::run(
+            model,
+            b"m",
+            TOOLS,
+            None,
+            Skills::default(),
+            &b"one\n"[..],
+            out,
+        )
+        .expect("written");
     });
     let mut from = BufReader::new(listener.accept().expect("a connection").0);
     request(&mut from).expect("a request");
