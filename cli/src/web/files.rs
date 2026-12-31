@@ -16,7 +16,7 @@ pub const MAX_TIME: Duration = Duration::from_secs(10);
 const MAX_SHOWN: usize = 256 << 10;
 
 /// Asks the kernel.
-type Ask<'a> = &'a mut dyn FnMut(&Request) -> Result<Body, String>;
+pub type Ask<'a> = &'a mut dyn FnMut(&Request) -> Result<Body, String>;
 
 /// What is under each path of a cell, in the order of the paths.
 type Names = BTreeMap<Vec<u8>, FileKind>;
@@ -122,7 +122,7 @@ fn names(ask: Ask, cell: u32) -> Result<(Names, bool), String> {
 }
 
 /// What is in file `path` of `cell`, at most `most` bytes.
-fn whole(ask: Ask, cell: u32, path: &[u8], most: usize) -> Result<Vec<u8>, String> {
+pub fn whole(ask: Ask, cell: u32, path: &[u8], most: usize) -> Result<Vec<u8>, String> {
     let mut whole = Vec::new();
     loop {
         let read = Request::ReadFile {

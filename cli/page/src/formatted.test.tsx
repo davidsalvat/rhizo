@@ -102,6 +102,17 @@ test("a link is its text and its address, which cannot be pressed", () => {
     p(`${link("a", "b")} or <em>c</em> ${link("d", "e_f_g")}, <em>h</em>`),
   );
   expect(shown("![i](javascript:1)")).toBe(p(`!${link("i", "javascript:1")}`));
+  // A picture of the task is its words where nothing shows pictures, and one
+  // of another place is a link.
+  expect(shown("a ![**the** plot](/out/a.png)!")).toBe(p(`a ${link("the plot", "/out/a.png")}!`));
+  for (const to of [
+    "https://x.example/a.png",
+    "//x.example/a",
+    "/\\x.example/a",
+    "data:image/png,a",
+  ])
+    expect(shown(`![i](${to})`)).toBe(p(`!${link("i", to)}`));
+  expect(shown("\\![a](b) ![c] d")).toBe(p(`!${link("a", "b")} ![c] d`));
   expect(shown("https://x.example")).toBe(p("https://x.example"));
 });
 
