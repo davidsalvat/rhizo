@@ -261,6 +261,17 @@ files reach the cell and leave it as in any task (`add-web-chat`).
 - **The door is a new way out for a cell**, in the process that holds the models'
   paths. Its review is whole.
 
+## Decided by the owner
+
+- **Claude Code first**, Copilot CLI after it (2026-12-31). Copilot CLI misses
+  fewer calls and its licence is wider; Claude Code is documented better for
+  this use.
+
+## Decided by the coordinator
+
+- **Programs started from a volume** (D3) are worth a change of their own, in the
+  lane of images, after `add-cell-processes` 6 to 8.
+
 ## Open questions
 
 For the owner:
@@ -269,10 +280,3 @@ For the owner:
    the case of a page that drives it (D1). For your own use, on your own
    computer, does this reading do for you, or do you want to ask them first?
 2. Is signing in once per task, from a terminal, acceptable to begin with (D5)?
-3. Which of the two first? Copilot CLI misses fewer calls and its licence is
-   wider; Claude Code is documented better for this use.
-
-For the coordinator:
-
-4. Programs started from a volume (D3): is it a change worth making now, and in
-   which lane?
