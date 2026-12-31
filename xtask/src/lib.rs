@@ -41,6 +41,8 @@ use vmm::{Accel, Guest, RunOptions, VmResult, VmRun, Vmm};
 const KERNEL_PACKAGE: &str = "rhizo-kernel";
 /// Test programs run as cells (bare-metal targets only).
 const CELLS_PACKAGE: &str = "rhizo-cells";
+/// The chat agent, a cell that uses the standard library.
+const CHAT_PACKAGE: &str = "rhizo-chat";
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30;
 /// A test VM runs for this many times the limit on its silence at most, 10
 /// minutes by default (spec `kernel-testing`). On CI the longest takes 6.4
@@ -1662,20 +1664,25 @@ fn kernel_fresh(messages: &str) -> Option<bool> {
 /// architecture) and returns the directory holding them. They have their own
 /// target directory so their link flags never invalidate the kernel build.
 pub(crate) fn build_cells() -> Result<PathBuf> {
-    let target = arch::current().target();
+    let (target, std_target) = (arch::current().target(), arch::current().std_target());
     let dir = target_dir().join("cells");
     let dir_str = dir.to_string_lossy().into_owned();
-    cargo(&[
-        "build",
-        "-p",
-        CELLS_PACKAGE,
-        "--target",
-        target,
-        "--release",
-        "--target-dir",
-        &dir_str,
-    ])?;
+    for (package, target) in [(CELLS_PACKAGE, target), (CHAT_PACKAGE, std_target)] {
+        cargo(&[
+            "build",
+            "-p",
+            package,
+            "--target",
+            target,
+            "--release",
+            "--target-dir",
+            &dir_str,
+        ])?;
+    }
     let out = cells_dir();
+    let chat = dir.join(std_target).join("release").join("chat");
+    std::fs::copy(&chat, out.join("chat"))
+        .map_err(|e| format!("cannot copy {}: {e}", chat.display()))?;
     build_c_cells(&out)?;
     build_micropython(&out)?;
     cpython::build(&out)?;

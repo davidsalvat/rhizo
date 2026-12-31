@@ -62,7 +62,7 @@ jobs:
           images=false
           if grep -qE '\.svg$|^docs/img/' changed.txt; then images=true; fi
           page=false
-          if [ "$EVENT" != pull_request ] || grep -qE '^cli/page/|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
+          if [ "$EVENT" != pull_request ] || grep -qE '^cli/(page|src/web)|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
           echo "$(wc -l < changed.txt) changed paths: class $class; changes: ${changes:-none}; images: $images; page: $page"
           {
             echo "class=$class"
@@ -108,11 +108,11 @@ jobs:
   page:
     # `cargo` uses the built files as they are (design D10 of `add-web-chat`),
     # so only this job sees one that its source does not give.
-    name: Page of `rhizo web` (types, lint, tests, built files)
+    name: Page of `rhizo web` (types, lint, tests, built files, hostile cell)
     needs: changes
     if: needs.changes.outputs.page == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: cli/page
@@ -133,6 +133,15 @@ jobs:
             echo "::error title=page::cli/page/dist is not what its source gives: run \`bun run build\` in cli/page and commit it"
             exit 1
           }
+      - uses: ./.github/actions/setup
+      - name: The built page, from the real server, with a hostile cell
+        env:
+          RHIZO_BROWSER: "1"
+        # `grep`: a test renamed is not a test passed.
+        run: |
+          set -o pipefail
+          cargo test -p rhizo-cli a_hostile_cell_only_shows_text 2>&1 | tee test.log
+          grep -q "a_hostile_cell_only_shows_text ... ok" test.log
 
   quick:
     name: Quick checks (fmt, clippy, host tests, dependency rules)
