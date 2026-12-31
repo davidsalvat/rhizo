@@ -214,6 +214,8 @@ test("eight rounds of an agent are one line", async () => {
   expect(await line.innerText()).toMatch(/^Worked .+ s · 8 steps · 1 failed$/);
   expect(await log(page).getByText("A sieve will do.").count()).toBe(0);
   await line.click();
+  // It is drawn once the browser said that the line opened.
+  await log(page).getByRole("listitem").first().waitFor();
   // What it thought and did, in its order, and which one failed.
   const text = await log(page).getByRole("listitem").allInnerTexts();
   expect(text.length).toBe(16);
