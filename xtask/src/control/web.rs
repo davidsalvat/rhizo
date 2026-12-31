@@ -405,14 +405,15 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     let member = state.join("paged.toml");
     let sheet = "rhizo-cell = 1\nname = \"m\"\nprogram = \"idle\"\nmemory = \"16M\"\n";
     std::fs::write(&member, sheet).map_err(|e| format!("{}: {e}", member.display()))?;
-    let member = member.display().to_string();
-    let create = ["create", "--group", "paged", &member];
+    let of = member.display().to_string();
+    let create = ["create", "--group", "paged", &of];
     for fits in [true, true, false] {
         let (made, out) = run(&create)?;
         if made != fits || !made && !out.contains("memory") {
             return Err(format!("not up to the total and no further: {out}"));
         }
     }
+    std::fs::remove_file(&member).map_err(|e| format!("{of}: {e}"))?;
     match run(&["group", "stop", "paged"])? {
         (true, _) => Ok(()),
         (false, out) => Err(format!("the group does not stop: {out}")),
