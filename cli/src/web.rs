@@ -3,6 +3,7 @@
 //! VM: nothing is done for a request that did not prove its session, and
 //! everything a stranger can make it hold is bounded.
 
+mod confirm;
 mod door;
 pub(crate) mod http;
 mod maker;
@@ -77,8 +78,8 @@ enum Asked {
     Files(String),
     /// One of the page's commands.
     Do(Value),
-    /// One that administers, from this computer.
-    Administer(Value),
+    /// One that administers, from this computer, and its session.
+    Administer(Value, door::Digest),
 }
 
 struct Server<F> {
@@ -267,7 +268,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         let Some(visit) = self.door.visit(host, &self.cookie, cookies, token, now) else {
             return Some(Reply::status(403));
         };
-        let here = visit.here;
+        let (here, session) = (visit.here, visit.cookie);
         if !place.enter(visit) {
             return Some(Reply::status(503));
         }
@@ -282,7 +283,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             // Refused before what it asks is read.
             ("POST", "/administer") if !here => return Some(Reply::status(403)),
             ("POST", "/administer") => match body(&head, from).ok()? {
-                Ok(command) => Asked::Administer(command),
+                Ok(command) => Asked::Administer(command, session),
                 Err(status) => return Some(Reply::status(status)),
             },
             (_, "/events" | "/task" | "/files" | "/do" | "/administer") => {
@@ -358,6 +359,7 @@ struct Work {
     agent: Option<(Models, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
+    confirm: confirm::Confirm,
     /// Whether the VM has Python, once a designer was told.
     python: OnceLock<bool>,
 }
@@ -402,7 +404,7 @@ impl Work {
                     _ => return Reply::status(400),
                 }
             }
-            Asked::Administer(command) => match command["do"].as_str() {
+            Asked::Administer(command, session) => match command["do"].as_str() {
                 Some("models") => self.has_model().map(|(models, _)| models.list()),
                 Some("new") => match (command["text"].as_str(), command["model"].as_str()) {
                     (Some(text), Some(model)) => self.new_with(text, model),
@@ -415,6 +417,10 @@ impl Work {
                         _ => return Reply::status(400),
                     }
                 }
+                Some("unload") => match command["model"].as_str() {
+                    Some(model) => self.unload(model, command["confirm"].as_str(), *session),
+                    None => return Reply::status(400),
+                },
                 _ => return Reply::status(400),
             },
         };
@@ -469,6 +475,30 @@ impl Work {
             return Err(self.record(&not).err().unwrap_or(why));
         }
         self.board.with(|t| t.changed(id, &model, Instant::now()));
+        Ok(json!({}))
+    }
+
+    /// Has the model server unload the model that the page has as `model`. If
+    /// tasks use it, only once `session` sent the `number` it got for that.
+    fn unload(
+        &self,
+        model: &str,
+        number: Option<&str>,
+        session: door::Digest,
+    ) -> Result<Value, String> {
+        let models = &self.has_model()?.0;
+        let model = models.loaded(model)?;
+        let users = lock(&self.board.tasks).users(&model)?;
+        if !users.is_empty() {
+            let what = json!({ "unload": model, "tasks": users });
+            let confirm = self.confirm.ask(session, number, what, Instant::now())?;
+            if let Some(number) = confirm {
+                return Ok(json!({ "confirm": number, "tasks": users }));
+            }
+        }
+        let ids: Vec<_> = users.iter().map(|u| u["task"].clone()).collect();
+        self.record(&json!({ "kind": "model-unload", "model": model, "tasks": ids }))?;
+        models.unload(&model)?;
         Ok(json!({}))
     }
 
@@ -625,6 +655,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
+        confirm: confirm::Confirm::default(),
         python: OnceLock::new(),
     };
     let mut joined = None;
