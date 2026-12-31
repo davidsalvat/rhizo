@@ -10,7 +10,7 @@ mod maker;
 mod models;
 mod tasks;
 
-use crate::chat::session::Session;
+use crate::chat::session::{Role, Session};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
@@ -522,7 +522,7 @@ impl Work {
             });
             let mut session = Session::new(client);
             let started = match there {
-                Some(there) => (session.design(llm, model, &there, screen::say))
+                Some(there) => (session.giver((llm, model), Role::Design, &there, screen::say))
                     .map(|(cell, way)| (cell, args::Agent::Bare, way)),
                 None => session.start(llm, model, *agent, screen::say),
             };

@@ -33,7 +33,8 @@ there is works.
 
 - [x] 5.1 The checks, run and compared by `rhizo` (D9): how a cell ends and what it prints. Verify: host tests of a wrong code, a wrong text and made-up data; the `control` step has a program that says that it works and a check that fails, one that does not end, and the result is a failure.
 - [ ] 5.1b A file that a check expects, once the host can read a cell's files (a protocol version of the coordinator's). Verify: a host test of a wrong file; the `control` step has one right and one wrong.
-- [ ] 5.2 The two agents, and in a group's summary the checks passed and failed. Verify: the `control` step goes from a request to a tested cell with the fake model; a known word in the owner's file is found in no message, file or memory of the builder or the tester.
+- [x] 5.2a The two agents, `rhizo write SHEET CHECKS`: one writes the checks and another the program, which is kept once it passes them. Verify: the `control` step goes from a sheet to a tested program with the fake model, by way of one that fails, and keeps none that never passes; a known word in the name and the data of the owner's file is in no request to the model.
+- [ ] 5.2b On the page: a cell that its designer proposed and that needs a program gets one so, and a group's summary has the checks passed and failed. Verify: the `control` step goes from a message to a tested cell.
 
 ## 6. Keeping one
 

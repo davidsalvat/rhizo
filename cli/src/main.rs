@@ -178,6 +178,12 @@ fn main() -> ExitCode {
                 None => Ok(()),
             },
             Command::Test { sheet, checks } => sheet::check::test(&dir, &sheet, &checks),
+            Command::Write {
+                sheet,
+                checks,
+                llm,
+                model,
+            } => sheet::write::write(&dir, &sheet, &checks, (&llm, &model)),
             Command::GroupStart { file, code, check } => {
                 sheet::group::start(&dir, &file, code.as_deref(), check)
             }

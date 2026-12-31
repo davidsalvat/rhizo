@@ -1,6 +1,7 @@
 //! `rhizo create`: a cell from its sheet (change `add-cell-creator`).
 
 use super::*;
+use crate::hostnet;
 
 /// Runs `rhizo` with these words: whether it succeeded, and what it said.
 pub(super) type Run<'a> = &'a dyn Fn(&[&str]) -> Result<(bool, String)>;
@@ -149,6 +150,85 @@ pub(super) fn tested(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: 
     ] {
         must(!passed && out.contains(says), says, &out)?;
     }
+    Ok(())
+}
+
+/// Spec `cell-creator`, "Checks are compared, not judged": one agent writes
+/// the checks, another a program that fails them and then one that does not,
+/// and neither gets the name or the data of the owner's file.
+pub(super) fn written(
+    files: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    run: Run,
+) -> Result {
+    let dir = files.join("written");
+    let at = |name: &str| dir.join(name);
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let owners = at(&format!("{}.csv", hostnet::OWNERS));
+    write(&owners, hostnet::OWNERS)?;
+    let sheet = |name: &str, ends: &str| {
+        let text = format!(
+            "rhizo-cell = 1\nname = \"{name}\"\npurpose = \"Prints that it works{ends}\"\n\
+             program = \"spill\"\nargs = [\"1\"]\nmemory = \"8M\"\n[[file]]\nfrom = \"{name}.txt\"\n\
+             at = \"/spill\"\n[[file]]\nfrom = \"{}\"\nat = \"/data\"\n",
+            owners.display()
+        );
+        write(&at(&format!("{name}.toml")), &text)
+    };
+    let words = |name: &str| {
+        let path = |end: &str| at(&format!("{name}{end}")).display().to_string();
+        let of = ["--llm", llm, "--model", "fake"].map(String::from);
+        let first = ["write".to_string(), path(".toml"), path(".checks")];
+        [&first[..], &of[..]].concat()
+    };
+    let must = |good: bool, what: &str, out: &str| match good {
+        true => Ok(()),
+        false => Err(format!("{what}: {out}")),
+    };
+    let live = || ok(&["ps"]).map(|out| out.matches("running").count());
+    let before = live()?;
+    sheet("right", "")?;
+    let all = words("right");
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    let out = ok(&all)?;
+    let tries = out.contains("try 2") && !out.contains("try 3");
+    must(
+        tries && out.contains("FAILED check 1"),
+        "the second passes",
+        &out,
+    )?;
+    let held = std::fs::read_to_string(at("right.txt")).unwrap_or_default();
+    must(held == "it works\n", "what was kept", &held)?;
+    let (again, out) = run(&all)?;
+    must(
+        !again && out.contains("there is none"),
+        "written over",
+        &out,
+    )?;
+    // The owner runs the same checks on what is there.
+    let out = ok(&["test", all[1], all[2]])?;
+    must(out.contains("2 of 2 checks passed"), "tested again", &out)?;
+    write(&at("right.txt"), "it breaks\n")?;
+    let (passed, out) = run(&["test", all[1], all[2]])?;
+    must(!passed, "one that was changed", &out)?;
+
+    sheet("wrong", &format!(" {}", hostnet::HOPELESS))?;
+    let all = words("wrong");
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    let (passed, out) = run(&all)?;
+    let tries = out.contains("try 3") && !out.contains("try 4");
+    must(
+        !passed && tries && !at("wrong.txt").exists(),
+        "none passes",
+        &out,
+    )?;
+    must(live()? == before, "an agent was left behind", "")?;
+    let log = ok(&["audit", "tail"])?;
+    must(log.contains("program-written"), "the log", &log)?;
     Ok(())
 }
 
