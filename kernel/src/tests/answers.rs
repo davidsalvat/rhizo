@@ -5,7 +5,7 @@
 use super::*;
 use crate::cell::{drag_work_for, last_look, now_ns};
 use rhizo_cap::modules::{Approver, Budget, Policy};
-use rhizo_cap::{Actor, Egress, HOST, Limits, Spec};
+use rhizo_cap::{Actor, Egress, HOST, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_control::cell::kernel;
 
@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_request_counts_against_the_cap, 30),
     ktest_case!(a_request_of_a_cell_that_ends_is_its_domains, 20),
     ktest_case!(an_add_is_paid_by_the_cell_that_asked, 20),
+    ktest_case!(a_ready_cell_runs_while_requests_are_answered, 30),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -317,4 +318,41 @@ fn an_add_is_paid_by_the_cell_that_asked() {
     assert!(asked >= MUCH && approved < MUCH, "{asked} ns, {approved}");
     assert_eq!(host.output(agent), Some(&b"add 0\n"[..]), "it was made");
     assert!(host.kill(agent) && host.kill(parent));
+}
+
+/// Spec `scheduling`, "Cells on every CPU": a cell of another domain, ready
+/// as the boot CPU begins to answer a request, runs on an idle CPU before
+/// that work ends.
+fn a_ready_cell_runs_while_requests_are_answered() {
+    if crate::smp::count() < 2 {
+        return; // no other CPU to run it
+    }
+    let mut host = Host::new();
+    let asks = spawn(&mut host, "asker", &[b"tells"]);
+    let ready = spawn(&mut host, "asker", &[b"told"]);
+    let talk = Rights::SEND | Rights::RECEIVE;
+    host.grant_channel(asks, ready, talk, b"peer")
+        .expect("a channel");
+    host.grant_kernel(asks, kernel::CHANNEL)
+        .expect("kernel endpoint");
+    host.run(|h| h.asleep(asks) && h.waits(ready));
+    drag_work_for(asks, MUCH);
+    // More than one, as another CPU may run the cell that asks, and then
+    // takes the other itself.
+    for _ in 0..3 {
+        last_look();
+        assert!(host.wake(asks));
+        let mut said = None;
+        host.run(|h| {
+            if !last_look().cells().is_empty() {
+                said = h.output(ready).map(<[u8]>::to_vec);
+            }
+            said.is_some()
+        });
+        assert_eq!(said.as_deref(), Some(&b"told\n"[..]), "it ran meanwhile");
+        host.run(|h| h.asleep(asks) && h.waits(ready));
+        host.take_output(ready);
+    }
+    drag_work_for(0, 0);
+    assert!(host.kill(asks) && host.kill(ready));
 }

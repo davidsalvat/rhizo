@@ -529,6 +529,11 @@ pub mod testing {
     use crate::space::Frames;
     use rhizo_mm::paging::PageSize;
     use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
+
+    std::thread_local! {
+        /// This thread holds a lock nothing may be counted or taken under.
+        pub static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     use std::collections::BTreeMap;
     use std::vec::Vec;
 
@@ -653,6 +658,7 @@ pub mod testing {
         }
 
         fn take(&mut self, size: PageSize) -> Option<u64> {
+            assert!(!LOCKED.get(), "a frame taken under a lock");
             if self.live.len() >= self.limit {
                 return None;
             }
@@ -790,6 +796,7 @@ pub mod testing {
         }
 
         fn charge(&mut self, bytes: u64) -> bool {
+            assert!(!LOCKED.get(), "{bytes} bytes counted under a lock");
             match self.kernel.checked_add(bytes) {
                 Some(more) if more <= self.kernel_limit => {
                     self.kernel = more;

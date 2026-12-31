@@ -238,20 +238,27 @@ impl Volume {
         out.expect("a volume's lock runs the closure")
     }
 
-    /// Runs `f`, a cell's change of it, with `room` for what it copies of
-    /// what other volumes share (module `copies`), less what its tables take
-    /// of it from then on; without enough, what it needs, and nothing
-    /// changed.
+    /// Runs `f`, a change of it by the cell or process that `own` is of, with
+    /// its room for what it copies of what other volumes share (module
+    /// `copies`), less what the tables take of it from then on; without
+    /// enough, what it needs, and nothing changed.
     fn change<R>(
         &self,
-        room: &mut u64,
+        own: &mut Own,
         f: impl FnOnce(&mut Tables) -> Result<R>,
     ) -> core::result::Result<Result<R>, Copies> {
         let mut f = Some(f);
         let mut out = None;
-        let mut run = |t: &mut Tables, room| {
+        let mut run = |t: &mut Tables, own: &mut Own, room| {
             let was = core::mem::replace(&mut t.own.room, room);
+            let crew = own.aside.is_some();
+            if crew {
+                core::mem::swap(&mut t.own.aside, &mut own.aside);
+            }
             let done = f.take().map(|f| f(t));
+            if crew {
+                core::mem::swap(&mut t.own.aside, &mut own.aside);
+            }
             t.own.room = was;
             out = done.map(|done| match done {
                 Err(Error::NoMemory) => Err(t.copies()),
@@ -260,19 +267,23 @@ impl Volume {
         };
         let mut needs = None;
         let tree = self.0.tree.tree(&mut |t| match t.cost() {
-            bytes if bytes > *room => {
+            bytes if bytes > own.room => {
                 needs = Some(Copies {
                     bytes,
                     ..Copies::default()
                 })
             }
             bytes => {
-                *room -= if *room == u64::MAX { 0 } else { bytes };
-                run(t.tables(), *room)
+                let room = match own.room {
+                    u64::MAX => u64::MAX,
+                    room => room - bytes,
+                };
+                own.room = room;
+                run(t.tables(), own, room)
             }
         });
         if !tree {
-            self.0.tree.with(&mut |t| run(t, u64::MAX));
+            self.0.tree.with(&mut |t| run(t, own, u64::MAX));
         }
         match needs {
             Some(needs) => Err(needs),
@@ -584,13 +595,16 @@ impl ViewFd {
         self.volume.read(|t| f(t, self.fd))
     }
 
-    /// [`Volume::change`] through this descriptor.
+    /// [`Volume::change`] through this descriptor, which leaves the room.
     pub(crate) fn change<R>(
         &self,
-        room: u64,
+        own: &mut Own,
         f: impl FnOnce(&mut Tables, Fd) -> Result<R>,
     ) -> core::result::Result<Result<R>, Copies> {
-        self.volume.change(&mut { room }, |t| f(t, self.fd))
+        let room = own.room;
+        let done = self.volume.change(own, |t| f(t, self.fd));
+        own.room = room;
+        done
     }
 }
 
@@ -910,6 +924,12 @@ impl Fs {
     }
 }
 
+/// Live mount `m` of `views`.
+fn live_of(views: Option<&Views>, m: u32) -> &Live {
+    let views = views.expect("routed to a live view");
+    views.mount(m).live.as_ref().expect("a live mount")
+}
+
 impl Tables {
     pub(crate) fn views(&self) -> Option<&Views> {
         self.views.as_deref()
@@ -1013,6 +1033,20 @@ impl Tables {
         Ok(views.and_then(|v| v.open[slot as usize].as_mut()))
     }
 
+    /// The live view's file that `fd`, open for writing, is open on, if it
+    /// is open on one, and what of the tables its change needs beside it.
+    pub(crate) fn file_to_write(&mut self, fd: Fd) -> Result<Option<(&ViewFd, &mut Own)>> {
+        let Some(file) = self.through(fd)? else {
+            return Ok(None);
+        };
+        self.may_write(fd, file)?;
+        let Target::View(slot) = self.desc(fd)?.target else {
+            return Ok(None);
+        };
+        let file = self.views.as_deref().and_then(|v| v.file(slot));
+        Ok(file.map(|file| (file, &mut self.own)))
+    }
+
     /// [`write_with`](Self::write_with) through a live view, within its
     /// volume's limit. Out of line: most writes are to a cell's own files.
     #[inline(never)]
@@ -1023,10 +1057,9 @@ impl Tables {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<Option<usize>> {
-        let file = self.through(fd)?.ok_or(Error::Io)?;
-        self.may_write(fd, file)?;
+        let (file, own) = self.file_to_write(fd)?.ok_or(Error::Io)?;
         let limit = &file.volume.0.limit;
-        let done = file.change(self.own.room, |t, fd| {
+        let done = file.change(own, |t, fd| {
             match t.write_cost(fd, at).0 {
                 0 => {}
                 _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
@@ -1070,13 +1103,13 @@ impl Tables {
         grow: u64,
         f: impl FnOnce(&mut Tables) -> Result<R>,
     ) -> Result<R> {
-        let live = self.live(m);
+        let Self { views, own, .. } = self;
+        let live = live_of(views.as_deref(), m);
         if change && !live.write {
             return Err(Error::ReadOnly);
         }
         let limit = &live.volume.0.limit;
-        let mut room = self.own.room;
-        let done = live.volume.change(&mut room, |t| {
+        let done = live.volume.change(own, |t| {
             t.disk_works()?;
             if change {
                 t.admit_change()?;
@@ -1086,13 +1119,11 @@ impl Tables {
             }
             f(t)
         });
-        self.own.room = room;
         self.changed(done)
     }
 
     pub(crate) fn live(&self, m: u32) -> &Live {
-        let views = self.views().expect("routed to a live view");
-        views.mount(m).live.as_ref().expect("a live mount")
+        live_of(self.views(), m)
     }
 
     pub(crate) fn live_mut(&mut self, m: u32) -> &mut Live {
@@ -1106,7 +1137,8 @@ impl Tables {
             .views
             .as_mut()
             .and_then(|v| v.open[slot as usize].take());
-        drop(file); // closes the volume's descriptor, outside its lock
+        // It closes the volume's descriptor, outside its lock.
+        Aside::file(&mut self.own.aside, file);
     }
 
     /// Opens again what is open at `slot`, for another process of the crew.

@@ -3,6 +3,7 @@
 
 use crate::errors;
 use crate::json::{self, Json};
+use crate::skills::Skills;
 use rhizo_control::Limits;
 use rhizo_control::cell::{Add, CellReply, CellRequest};
 use std::ffi::OsStr;
@@ -17,11 +18,11 @@ const READ: usize = 16_000;
 const MESSAGE: usize = 64 << 10;
 
 /// A tool: its name, its parameters in order and what the model is told.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Tool {
     pub name: &'static str,
-    params: &'static [&'static str],
-    told: &'static str,
+    pub(crate) params: &'static [&'static str],
+    pub(crate) told: &'static str,
 }
 
 /// All of them, as `agent_chat.py` tells the model of them.
@@ -80,6 +81,7 @@ type Outcome = Result<Vec<u8>, Vec<u8>>;
 /// What the tools keep between calls.
 #[derive(Debug, Default)]
 pub struct Tools {
+    skills: Skills,
     python: Option<File>,
     /// Requests sent to modules `python`, and modules added: each takes a
     /// label of its own, so that a copy of this cell adds one beside its
@@ -89,6 +91,13 @@ pub struct Tools {
 }
 
 impl Tools {
+    pub fn with(skills: Skills) -> Self {
+        Self {
+            skills,
+            ..Self::default()
+        }
+    }
+
     /// Runs `tool` with the members `args`, as Python calls a function
     /// with keyword arguments.
     pub fn run(&mut self, tool: &Tool, args: &[(Vec<u8>, Json)]) -> Vec<u8> {
@@ -96,6 +105,7 @@ impl Tools {
             "run_python" => self.run_python(&a[0]),
             "read_file" => read_file(&a[0]),
             "write_file" => write_file(&a[0], &a[1]),
+            "read_skill" => self.skills.read(&a[0]),
             _ => list_dir(&a[0]),
         });
         outcome.unwrap_or_else(|why| [b"error: ", &why[..]].concat())

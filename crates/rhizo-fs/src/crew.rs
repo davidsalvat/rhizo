@@ -26,6 +26,10 @@ pub trait Files {
     /// Runs `piece` on the tables, to change them ([`Process::on`]).
     fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R;
 
+    /// Sets `blocks` aside for the next piece, which adds or copies as many:
+    /// none is allocated or freed while the files are held for others too.
+    fn spare(&mut self, blocks: usize);
+
     /// The files of a cell of one process, whose tables a copy of it may
     /// share.
     fn alone(&mut self) -> Option<&mut Fs>;
@@ -70,6 +74,9 @@ impl Files for Fs {
     fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
         piece(self)
     }
+
+    #[inline(always)]
+    fn spare(&mut self, _: usize) {}
 
     #[inline(always)]
     fn alone(&mut self) -> Option<&mut Fs> {
@@ -131,6 +138,11 @@ impl<L: CrewLock> Files for Process<L> {
         Process::on(self, piece)
     }
 
+    fn spare(&mut self, blocks: usize) {
+        let aside = self.mine.own.aside.as_mut().expect("a process has one");
+        aside.spare.resize_with(blocks, empty_block);
+    }
+
     fn alone(&mut self) -> Option<&mut Fs> {
         None
     }
@@ -158,6 +170,8 @@ impl<L: CrewLock> Files for Process<L> {
     fn lend(&mut self, paid: u64) {
         if paid > 0 {
             let mut asked = core::mem::take(&mut self.mine.asked);
+            // Not in the hold: as many as the operation asked for.
+            asked.reserve(self.mine.own.sharing.len());
             self.on(|t| t.lends(paid, |old| asked.push(old)));
             self.mine.asked = asked;
         }
@@ -225,7 +239,8 @@ struct Mine {
 const START: u64 = 1 << 40;
 
 impl Mine {
-    fn new(own: Own) -> Self {
+    fn new(mut own: Own) -> Self {
+        own.aside = Some(Box::default());
         Self {
             own,
             works: None,
@@ -264,6 +279,9 @@ impl Own {
         room: 0,
         copies: Copies::NONE,
         sharing: Vec::new(),
+        released: Vec::new(),
+        dropped: Vec::new(),
+        aside: None,
     };
 }
 
@@ -386,12 +404,18 @@ impl<L: CrewLock> Process<L> {
     /// their [`Fs`], of which it could keep a copy that shares them.
     pub fn on<R>(&mut self, piece: impl FnOnce(&mut Tables) -> R) -> R {
         let Self { crew, mine } = self;
-        crew.with(|crew| {
+        let (done, account) = crew.with(|crew| {
             let was = crew.enter(mine);
             let done = piece(crew.tables());
             crew.leave(mine, &was);
-            done
-        })
+            (done, crew.fs.tables.account)
+        });
+        if let Some(aside) = &mut mine.own.aside {
+            let (kept, copied) = aside.let_go(account);
+            mine.sums.kept += kept;
+            mine.copied += copied;
+        }
+        done
     }
 
     /// The process is to be woken by the next change of a pipe, an event

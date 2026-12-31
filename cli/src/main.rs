@@ -17,6 +17,7 @@ mod chat;
 mod client;
 mod confine;
 mod floor;
+mod gate;
 mod hostcheck;
 mod image;
 mod keys;
@@ -31,6 +32,7 @@ mod review;
 mod scope;
 mod screen;
 mod serve;
+mod sheet;
 mod state;
 mod stats;
 mod tree;
@@ -118,6 +120,11 @@ fn main() -> ExitCode {
     {
         proxy::serve(given);
     }
+    if let [command, given @ ..] = &words[..]
+        && command == gate::COMMAND
+    {
+        gate::serve(given);
+    }
     if matches!(&words[..], [command] if command == image::reader::COMMAND) {
         image::reader::main();
     }
@@ -154,7 +161,20 @@ fn main() -> ExitCode {
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
             }
-            Command::Run(run) => cmd_run(&dir, &run),
+            Command::Run(run) => cmd_run(&dir, &run).map(drop),
+            Command::Create {
+                file,
+                group,
+                code,
+                check,
+            } => match sheet::approved(&dir, &file, group.as_deref(), code.as_deref(), check)? {
+                Some(run) => cmd_run(&dir, &run).map(drop),
+                None => Ok(()),
+            },
+            Command::GroupStart { file, code, check } => {
+                sheet::group::start(&dir, &file, code.as_deref(), check)
+            }
+            Command::GroupStop(name) => sheet::group::stop(&dir, &name),
             Command::Chat(chat) => chat::run(&mut Client::connect(&dir)?, &chat),
             Command::Web(web) => web::run(&dir, web),
             Command::Ps => cmd_ps(&dir, false),
@@ -758,6 +778,7 @@ fn files(run: &args::Run) -> Result<Vec<Put>, String> {
     let read = |(path, value): &(String, FileValue)| {
         let data = match value {
             FileValue::Text(text) => text.clone().into_bytes(),
+            FileValue::Read(data) => data.clone(),
             FileValue::Host(host) => std::fs::read(host)
                 .map_err(|e| format!("--file {path}: cannot read {}: {e}", host.display()))?,
         };
@@ -854,7 +875,8 @@ pub(crate) fn index_rules(client: &Client, what: &str) -> Result<Vec<Rule>, Stri
     Ok(index)
 }
 
-fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
+/// Starts the cell of `run`, and returns it.
+fn cmd_run(dir: &Dir, run: &args::Run) -> Result<u32, String> {
     let mut client = Client::connect(dir)?;
     let place = tree::Place {
         llm: run.llm.clone(),
@@ -911,7 +933,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     screen::say(&format!("cell {id} started in {}", reply.timing()));
     published.iter().for_each(|line| screen::say(line));
     if run.detach {
-        return Ok(());
+        return Ok(id);
     }
     let state = attach_to(&mut client, id, watch.then_some(reply.id))?;
     // The end that came says no more than `faulted`: the host's log says
@@ -922,7 +944,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     {
         screen::say(&format!("cell {id} {why}"));
     }
-    Ok(())
+    Ok(id)
 }
 
 /// What `run` prints of a cell whose end the kernel recorded as `detail`,

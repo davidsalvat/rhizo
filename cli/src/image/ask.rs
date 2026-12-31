@@ -33,7 +33,7 @@ pub fn given(image: &Image, run: &args::Run, placement: &Placement) -> Result<Gi
     let port = |p: &crate::publish::Port| format!("{} to its {}", p.host, p.cell);
     list("ports", ports.map(port).collect());
     let files = run.files.iter().map(|(path, from)| match from {
-        args::FileValue::Text(_) => path.clone(),
+        args::FileValue::Text(_) | args::FileValue::Read(_) => path.clone(),
         args::FileValue::Host(host) => format!("{path} from {}", host.display()),
     });
     list("files", files.collect());

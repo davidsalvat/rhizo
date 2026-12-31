@@ -40,6 +40,27 @@ impl Content {
     pub(crate) fn account(&self) -> Account {
         self.account
     }
+
+    /// Becomes what `other` is, in the memory it has.
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        *self.data = *other.data;
+        self.account = other.account;
+    }
+}
+
+impl Changing {
+    /// A block of zeros that `account` counts.
+    #[inline]
+    pub(crate) fn fresh(&mut self, account: Account) -> Shared {
+        match self.spare.take() {
+            Some(mut spare) => {
+                let content = Arc::get_mut(&mut spare).expect("held by nobody else");
+                content.account = account;
+                spare
+            }
+            None => Content::new([0; BLOCK], account),
+        }
+    }
 }
 
 impl core::ops::Deref for Content {
@@ -77,13 +98,11 @@ impl core::ops::AddAssign for Sum {
 }
 
 /// `block` to change, from now on counted by `account`, which did not: a copy
-/// if others hold it. Returns whether it is one others still did then.
-pub(crate) fn take_over(block: &mut Shared, account: Account) -> bool {
-    let mut copied = 0;
-    to_change(block, &mut copied);
+/// if others hold it.
+pub(crate) fn take_over(block: &mut Shared, account: Account, changing: &mut Changing) {
+    to_change(block, changing);
     // Nobody else has it now.
     Arc::make_mut(block).account = account;
-    copied > 0
 }
 
 impl Tables {

@@ -386,6 +386,11 @@ impl Host {
         };
         let mut full = false;
         while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            // Ready cells do not wait for this work (change
+            // `pass-on-ready-cells`).
+            if self.others {
+                super::sched::wake_cpus(self.shared.with(super::sched::left_by_host));
+            }
             self.settle();
             #[cfg(feature = "ktest")]
             LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
