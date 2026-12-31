@@ -35,6 +35,10 @@ not from the user. A message SHALL have two at most.
 - **WHEN** the review fails, is empty or calls a tool
 - **THEN** no tool runs for it, and the conversation goes on without it
 
+#### Scenario: Whoever reads sees it
+- **WHEN** the model reviews its work
+- **THEN** the page shows the review as the model's own, folded with the thoughts and steps, and the terminal says that there is one
+
 ### Requirement: Hard limit of a message
 The static chat agent SHALL send the model no more requests for a message than
 its limit, 30 unless the user gives another, reviews included. The last one

@@ -2,7 +2,13 @@
 // `add-web-chat`).
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright";
+import {
+  type Browser,
+  type BrowserContextOptions,
+  chromium,
+  type Locator,
+  type Page,
+} from "playwright";
 import type { Said } from "../src/server.ts";
 import { model, Pretend, recording } from "./serve.ts";
 
@@ -215,6 +221,10 @@ test("eight rounds of an agent are one line", async () => {
   expect(await log(page).getByText("A sieve will do.").count()).toBe(0);
   await line.click();
   await log(page).getByRole("listitem").nth(15).waitFor();
+  // One reads from there on, however many there are.
+  const top = async (of: Locator) => (await of.boundingBox())!.y;
+  // Moved by whole pixels, it may be off by less than one.
+  expect(await top(line)).toBeGreaterThan((await top(log(page))) - 1);
   // What it thought and did, in its order, and which one failed.
   const text = await log(page).getByRole("listitem").allInnerTexts();
   expect(text.length).toBe(16);
@@ -248,6 +258,21 @@ test("eight rounds of an agent are one line", async () => {
     .getByText(/^Using add \d+ s · 2 steps$/)
     .waitFor();
   expect(await log(page).locator("summary").count()).toBe(3);
+
+  // It is asked to doubt its own work, and that is told apart.
+  says(5, "review", "It guessed a file's name.");
+  const reviewing = log(page).getByText(/^Reviewing its work \d+ s · 2 steps$/);
+  await reviewing.waitFor();
+  await reviewing.click();
+  says(6, "review", "Look at <b>what is there</b>.");
+  says(7, "thought", "So I look.");
+  const review = log(page).getByRole("listitem").filter({ hasText: "Review of its own work" });
+  await review.getByText("Look at <b>what is there</b>.").waitFor();
+  expect(await review.innerText()).toContain("It guessed a file's name.");
+  expect(await review.innerText()).not.toContain("So I look.");
+  await log(page)
+    .getByText(/^Thinking \d+ s · 2 steps$/)
+    .waitFor();
 });
 
 test("a model that failed is said in words, and is asked again", async () => {
