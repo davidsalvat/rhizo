@@ -18,7 +18,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: |
-          cp -R probe/tools "$RUNNER_TEMP/tools"; read -r c e < probe/chatbun
+          cp -R probe/tools "$RUNNER_TEMP/tools"; read -r c e _ < probe/chatbun
           git config user.name probe; git config user.email probe@localhost
           git checkout --quiet "$c"; git merge-base --is-ancestor "$e" HEAD || git merge --quiet --no-edit "$e"
           git log --oneline -3
