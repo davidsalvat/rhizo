@@ -356,7 +356,7 @@ fn files(dir: &Dir, name: &str) -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Which VM the cells of `client` are of.
-fn vm(client: &Client) -> String {
+pub(super) fn vm(client: &Client) -> String {
     format!("{} {}", client.info.vmm_pid, client.info.boot_ms)
 }
 
@@ -369,7 +369,7 @@ pub fn kept(dir: &Dir, name: &str) -> Result<Rules, String> {
 }
 
 /// The rules of group `name`, and its cell if it runs in this VM.
-fn read(client: &mut Client, name: &str) -> Result<(Rules, Option<u32>), String> {
+pub(super) fn read(client: &mut Client, name: &str) -> Result<(Rules, Option<u32>), String> {
     let rules = self::kept(&client.dir, name)?;
     let (_, cell) = files(&client.dir, name)?;
     let kept = std::fs::read_to_string(&cell).unwrap_or_default();

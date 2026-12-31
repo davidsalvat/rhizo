@@ -16,9 +16,12 @@ use rhizo_control::{Egress, OnDeadline, Proto, Rule};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 pub mod group;
 pub mod skill;
+pub mod summary;
+pub mod unused;
 
 use skill::Skill;
 
@@ -51,6 +54,8 @@ pub struct Sheet {
     pub network: Egress,
     /// Time it may be live before it is ended.
     pub ends: u64,
+    /// Time without work before it is suspended, 0 for never.
+    pub unused: u64,
     pub files: Vec<File>,
     pub skills: Vec<Asked>,
 }
@@ -237,6 +242,7 @@ impl Sheet {
             sockets: 16,
             network: Egress::None,
             ends: 24 * 3_600_000_000_000,
+            unused: 3_600_000_000_000,
             files: Vec::new(),
             skills: Vec::new(),
         }
@@ -363,6 +369,8 @@ impl Sheet {
             }
             "cpu-time" => self.cpu_ns = long(value)?,
             "ends" => self.ends = long(value)?,
+            "unused" if value == Value::Text("never".into()) => self.unused = 0,
+            "unused" => self.unused = long(value)?,
             // The host cannot give a cell the right to make others yet.
             "children" if value == Value::Bare("0".into()) => {}
             "children" => return Err("a cell made from a sheet cannot have children yet".into()),
@@ -561,7 +569,8 @@ impl Resolved {
         };
         let mut out = format!(
             "rhizo-cell = 1\nname = {}\npurpose = {}\n{of}args = [{}]\nmemory = {}\n\
-             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n",
+             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n\
+             unused = {}\n",
             quoted(&s.name),
             quoted(&s.purpose),
             args.join(", "),
@@ -572,6 +581,10 @@ impl Resolved {
             s.sockets,
             quoted(&tree::show_egress(&s.network)),
             ms(s.ends),
+            match s.unused {
+                0 => "\"never\"".into(),
+                ns => ms(ns),
+            },
         );
         for f in &s.files {
             out += &format!(
@@ -640,6 +653,13 @@ impl Resolved {
         field("sockets", count(s.sockets));
         field("network", tree::show_egress(&s.network).replace(',', "\n"));
         field("ends after", time(s.ends));
+        field(
+            "suspended",
+            match s.unused {
+                0 => "never".into(),
+                ns => format!("after {} without work", time(ns)),
+            },
+        );
         if s.files.is_empty() {
             field("files", "none of yours".into());
         }
@@ -745,8 +765,8 @@ impl Proposal {
         self.group.is_none() || !self.outside.is_empty()
     }
 
-    /// The `run` of its cell, approved: that is in the audit log first.
-    pub fn approve(self, dir: &Dir) -> Result<Run, String> {
+    /// Its cell, approved: that is in the audit log first.
+    pub fn approve(self, dir: &Dir) -> Result<Approved, String> {
         let by = match self.is_asked() {
             true => "the owner",
             false => "the group's rules",
@@ -755,17 +775,38 @@ impl Proposal {
         let mut record = json!({
             "kind": "sheet-approved", "code": sheet.code(), "by": by, "sheet": sheet.text(),
         });
+        let of = Duration::from_nanos;
+        let times = unused::Times {
+            unused: Some(sheet.sheet.unused).filter(|&ns| ns > 0).map(of),
+            ends: of(sheet.sheet.ends),
+        };
         let mut run = sheet.run();
         if let Some((rules, cell)) = self.group {
             record["group"] = json!(rules.name);
             run.place.parent = Some(cell);
         }
         audit::append_host(&audit::dir(&dir.0), &record)?;
-        Ok(run)
+        Ok(Approved { run, times })
     }
 }
 
-/// `rhizo create FILE [CODE]`: the `run` of its cell, once the owner has seen
+/// A cell that may be made.
+#[derive(Debug)]
+pub struct Approved {
+    run: Run,
+    times: unused::Times,
+}
+
+impl Approved {
+    /// Makes it, once: its number.
+    pub fn make(&self, dir: &Dir) -> Result<u32, String> {
+        let cell = crate::cmd_run(dir, &self.run)?;
+        unused::note(dir, cell, self.times)?;
+        Ok(cell)
+    }
+}
+
+/// `rhizo create FILE [CODE]`: its cell, once the owner has seen
 /// the sheet and said yes, or given the code of what they saw; `None` with
 /// `check`, which only shows it. Of a sheet for a `group`, only what is
 /// outside its rules is asked.
@@ -775,7 +816,7 @@ pub fn approved(
     group: Option<&str>,
     given: Option<&str>,
     check: bool,
-) -> Result<Option<Run>, String> {
+) -> Result<Option<Approved>, String> {
     let at = |e: String| format!("{}: {e}", file.display());
     let mut source = String::new();
     (std::fs::File::open(file))

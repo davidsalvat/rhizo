@@ -3,7 +3,7 @@ import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
 import { Groups } from "./groups.tsx";
 import { Logo } from "./logo.tsx";
-import { Maker } from "./maker.tsx";
+import { Maker, reason } from "./maker.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -38,6 +38,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         <span className="sr-only">
           {said}
           {task.state === "ended" && ", ended"}
+          {task.state === "suspended" && ", suspended"}
           {task.state === "unstarted" && ", not started"}
         </span>
       </button>
@@ -227,6 +228,30 @@ function Head({ store, task }: { store: Store; task: Task }) {
   );
 }
 
+/** That its cell is suspended, and the way to have it go on. */
+function Suspended({ store, task }: { store: Store; task: Task }) {
+  const [failed, setFailed] = useState("");
+  return (
+    <div className="px-6 pb-2 text-sm max-md:px-4 compact:px-4 compact:pb-1">
+      <p>
+        Its cell is suspended, as one that does nothing for a while is. It keeps all it had, and is
+        ended if nobody has it go on.
+      </p>
+      <button
+        className="button mt-1.5"
+        onClick={() => void store.server.wake(task.id).catch((e: unknown) => setFailed(reason(e)))}
+      >
+        Have it go on
+      </button>
+      {failed && (
+        <p className="mt-1 text-danger" role="alert">
+          {failed}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function begin(store: Store) {
   store.go(NEW);
   focusBox();
@@ -341,6 +366,7 @@ export function App({ store }: { store: Store }) {
                     What this cell prints. Nothing is written to it.
                   </p>
                 )}
+                {task.state === "suspended" && <Suspended store={store} task={task} />}
                 <Conversation key={task.id} store={store} task={task} />
               </>
             ) : (

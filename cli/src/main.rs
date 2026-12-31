@@ -168,7 +168,7 @@ fn main() -> ExitCode {
                 code,
                 check,
             } => match sheet::approved(&dir, &file, group.as_deref(), code.as_deref(), check)? {
-                Some(run) => cmd_run(&dir, &run).map(drop),
+                Some(cell) => cell.make(&dir).map(drop),
                 None => Ok(()),
             },
             Command::GroupStart { file, code, check } => {
