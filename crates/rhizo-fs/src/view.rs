@@ -77,7 +77,7 @@ pub trait Lock: Send + Sync {
 #[derive(Debug)]
 pub struct Tree {
     own: Option<Tables>,
-    shared: Option<Arc<Tables>>,
+    pub(crate) shared: Option<Arc<Tables>>,
     /// Descriptors closed while others share the tables, closed there once
     /// they are copied: a close, and so the end of a cell, needs no memory.
     closed: Vec<Fd>,
@@ -125,7 +125,7 @@ impl Tree {
     }
 
     /// The tables, to read them.
-    fn look(&self) -> &Tables {
+    pub(crate) fn look(&self) -> &Tables {
         let shared = || self.shared.as_deref().expect("tables, its own or shared");
         self.own.as_ref().unwrap_or_else(shared)
     }
@@ -201,6 +201,11 @@ fn with_aside<R>(
 }
 
 impl Volume {
+    /// [`Lock::tree`] of its tree.
+    pub(crate) fn tree(&self, f: &mut dyn FnMut(&mut Tree)) -> bool {
+        self.0.tree.tree(f)
+    }
+
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Tables) -> R) -> R {
         let mut f = Some(f);
         let mut out = None;
@@ -227,7 +232,7 @@ impl Volume {
         let mut f = Some(f);
         let mut out = None;
         let mut run = |t: &Tables, l: &mut Locks| out = f.take().map(|f| f(t, l));
-        let tree = self.0.tree.tree(&mut |t| {
+        let tree = self.tree(&mut |t| {
             let mut locks = core::mem::take(&mut t.locks);
             run(t.look(), &mut locks);
             t.locks = locks;
@@ -251,7 +256,7 @@ impl Volume {
         let mut f = Some(f);
         let mut out = None;
         let mut run = |t: &Tables| out = f.take().map(|f| f(t));
-        if !self.0.tree.tree(&mut |t| run(t.look())) {
+        if !self.tree(&mut |t| run(t.look())) {
             self.0.tree.with(&mut |t| run(t));
         }
         out.expect("a volume's lock runs the closure")
@@ -280,7 +285,7 @@ impl Volume {
             });
         };
         let mut needs = None;
-        let tree = self.0.tree.tree(&mut |t| match t.cost() {
+        let tree = self.tree(&mut |t| match t.cost() {
             bytes if bytes > own.room => {
                 needs = Some(Copies {
                     bytes,
@@ -308,13 +313,13 @@ impl Volume {
     /// Bytes its next change copies whole.
     pub(crate) fn cost(&self) -> u64 {
         let mut cost = 0;
-        self.0.tree.tree(&mut |t| cost = t.cost());
+        self.tree(&mut |t| cost = t.cost());
         cost
     }
 
     /// Closes its descriptor `fd` by `close`. Needs no memory.
     fn close(&self, fd: Fd, mut close: impl FnMut(&mut Tables)) {
-        if !self.0.tree.tree(&mut |t| t.close(fd, &mut close)) {
+        if !self.tree(&mut |t| t.close(fd, &mut close)) {
             self.with(close);
         }
     }
@@ -803,6 +808,20 @@ impl Clone for Views {
 }
 
 impl Views {
+    /// What others share of the volumes that are the cell's alone, its own
+    /// tables among those that do. A volume whose tables nobody shared since
+    /// they were last used is copied for it, to be let go of at once.
+    pub(crate) fn held(&self) -> Vec<HeldFiles> {
+        let live = self.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+        let mut held = Vec::new();
+        for live in live.filter(|l| l.alone) {
+            live.volume.tree(&mut |t| {
+                held.extend(t.copy().shared.map(HeldFiles::whole));
+            });
+        }
+        held
+    }
+
     pub(crate) fn mount(&self, m: u32) -> &Mount {
         self.mounts[m as usize]
             .as_ref()
