@@ -222,18 +222,19 @@ one drawing or none in each; more, or only one, is an answer with headings.
 **What the reader has:**
 
 - The names of the slides in a row, the one they are at marked, each a press away;
-  arrows of the keyboard, a swipe on a phone. No slide passes by itself.
-- Three ways to read it: *Slides*, *All* (one under another) and *Text*. A new answer
-  comes as the reader's level says: quick, slides; normal, slides; detailed, all. What
-  they choose is kept for the next ones, in that browser.
+  buttons for the one before and the next, and the arrows of the keyboard. No slide
+  passes by itself.
+- Three ways to read it: *Slides*, *All* (one under another) and *Text*. What they
+  choose is kept for the next answers, in that browser. Until they choose, slides, and
+  all in a row for whoever reads in detail once the page has levels.
 - While it is written the first slide shows as soon as it has its drawing, the names of
-  the others come to the row, and the reader is not moved. The height does not jump.
+  the others come to the row, and the reader is not moved. The height does not shrink.
 
 **Words tied to the drawing.** A name of the drawing (a box, a series, an item, a thing
 that moves) that is also in the text is tied to it, in slides and in any answer: the
 pointer or the keyboard on one makes the other stand out and the rest step back. On a
 phone, a touch. The page finds the names by itself, as whole words of three letters or
-more, the first time in each paragraph, so a model spends nothing on it. Nothing is said
+more, once in each stretch of text between two marks, so a model spends nothing on it. Nothing is said
 only there: it shows where, not what.
 
 **A press on a part** puts a question about it in the box, for the reader to send or
