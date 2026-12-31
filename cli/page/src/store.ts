@@ -266,8 +266,8 @@ export class Store {
   }
 
   /** Has an agent propose the cell for `text`, and goes to it. */
-  async design(text: string): Promise<void> {
-    this.go(await this.server.design(text));
+  async design(text: string, group: string): Promise<void> {
+    this.go(await this.server.design(text, group));
   }
 
   /** Makes the cell whose card has `code`, and goes to it. */

@@ -499,7 +499,7 @@ pub fn names(dir: &Dir) -> Vec<String> {
 }
 
 /// The group `name` and its cell, for a sheet to be made in.
-pub(super) fn running(dir: &Dir, name: &str) -> Result<(Rules, u32), String> {
+pub fn running(dir: &Dir, name: &str) -> Result<(Rules, u32), String> {
     let mut client = Client::connect(dir)?;
     match read(&mut client, name)? {
         (rules, Some(cell)) => Ok((rules, cell)),

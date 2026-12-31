@@ -3,6 +3,7 @@
 
 use super::chat::CHAT_STEP;
 use super::expected;
+use super::sheets::Run;
 use crate::{Result, hostnet};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -313,6 +314,99 @@ pub(super) fn a_page_has_a_cell_designed(
     }
     page.does(&json!({ "do": "delete", "task": task }))
         .map(drop)
+}
+
+/// Spec `cell-creator`, "Rules once, then exceptions": within the rules of its
+/// group a designer's cell is made without asking; outside them its owner is
+/// asked, a no is remembered, and "always" shows the rule it changes. The
+/// totals hold without the page.
+pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let mut rules = json!({ "do": "rules", "rules": {
+        "name": "paged", "memory": "40M", "each-memory": "16M", "programs": ["hello", "idle"],
+    } });
+    let card = page.does(&rules)?;
+    (rules["do"], rules["code"]) = ("start-group".into(), "0".into());
+    let (status, _) = page.ask("POST", "/do", &rules)?;
+    if status != 409 {
+        return Err(format!("rules nobody saw were taken: {status}"));
+    }
+    rules["code"] = card["code"].clone();
+    page.does(&rules)?;
+
+    let design = json!({ "do": "design", "text": "A cell that greets", "group": "paged" });
+    let task = page.does(&design)?["task"].clone();
+    let sheet = |said: &[Value]| -> Result<Value> {
+        let line = said.iter().find(|s| s["kind"] == "sheet");
+        line.cloned().ok_or_else(|| format!("no sheet: {said:?}"))
+    };
+    let ask = |page: &mut Page, size: &str| {
+        let text = format!("{}{size}", hostnet::SIZED);
+        page.does(&json!({ "do": "say", "task": task, "text": text }))?;
+        sheet(&page.said(1)?)
+    };
+    let made = |line: &Value| line["made"].is_u64() && line["outside"].is_null();
+    let line = sheet(&page.said(1)?)?;
+    if !made(&line) {
+        return Err(format!("asked for one within the rules: {line}"));
+    }
+    let line = ask(&mut page, "24M")?;
+    let outside = &line["outside"];
+    if outside.as_array().map(Vec::len) != Some(1)
+        || outside[0]["what"] != "memory"
+        || outside[0]["asks"] != "24 MiB"
+        || !line["made"].is_null()
+    {
+        return Err(format!("not asked for its memory alone: {line}"));
+    }
+    let answer = |line: &Value, answer: &str| json!({ "do": "answer", "task": task, "n": line["n"], "answer": answer });
+    page.does(&answer(&line, "no"))?;
+    if page.does(&answer(&line, "once")).is_ok() {
+        return Err("a card was answered twice".into());
+    }
+    let line = ask(&mut page, "24M")?;
+    let why = line["why"].as_str().unwrap_or_default();
+    if !why.contains("said no to this") {
+        return Err(format!("a no was not remembered: {line}"));
+    }
+    let line = ask(&mut page, "20M")?;
+    let mut always = answer(&line, "always");
+    let change = page.does(&always)?;
+    let rows = change["rows"].as_array().map_or(&[][..], |r| r);
+    let [row] = rows else {
+        return Err(format!("more than one rule changes: {change}"));
+    };
+    let has = |at: usize, text: &str| row[at].as_str().is_some_and(|t| t.contains(text));
+    if row[0] != "each" || !has(1, "16 MiB") || !has(2, "20 MiB") {
+        return Err(format!("not the rule that changes: {change}"));
+    }
+    always["code"] = change["code"].clone();
+    if !page.does(&always)?["task"].is_u64() {
+        return Err("approved, and not made".into());
+    }
+    let line = ask(&mut page, "20M")?;
+    if !made(&line) {
+        return Err(format!("asked again after an always: {line}"));
+    }
+    page.does(&json!({ "do": "delete", "task": task }))?;
+
+    drop(page);
+    let member = state.join("paged.toml");
+    let sheet = "rhizo-cell = 1\nname = \"m\"\nprogram = \"idle\"\nmemory = \"16M\"\n";
+    std::fs::write(&member, sheet).map_err(|e| format!("{}: {e}", member.display()))?;
+    let member = member.display().to_string();
+    let create = ["create", "--group", "paged", &member];
+    for fits in [true, true, false] {
+        let (made, out) = run(&create)?;
+        if made != fits || !made && !out.contains("memory") {
+            return Err(format!("not up to the total and no further: {out}"));
+        }
+    }
+    match run(&["group", "stop", "paged"])? {
+        (true, _) => Ok(()),
+        (false, out) => Err(format!("the group does not stop: {out}")),
+    }
 }
 
 /// Spec `streamed-answers`, "A slow model": the page is told of the first words

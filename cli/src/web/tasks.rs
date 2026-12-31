@@ -305,7 +305,7 @@ impl Tasks {
     pub fn looked_at(
         &mut self,
         id: u32,
-        sheet: Value,
+        sheet: &Value,
         why: Option<String>,
         now: Instant,
     ) -> Option<String> {
@@ -339,7 +339,7 @@ impl Tasks {
 
     /// The cell of `sheet`, within the rules of the group of task `id`, is
     /// being made in task `made`: what the agent is told.
-    pub fn made(&mut self, id: u32, sheet: Value, made: u32, now: Instant) -> Option<String> {
+    pub fn made(&mut self, id: u32, sheet: &Value, made: u32, now: Instant) -> Option<String> {
         self.find(id)?;
         self.sheet(id, json!({ "sheet": sheet, "made": made }), now);
         Some(format!(
@@ -386,7 +386,7 @@ impl Tasks {
                 "It is outside the rules of the group: the user is asked. {NO_MORE}"
             ));
         };
-        self.looked_at(id, sheet, Some(why.into()), now)
+        self.looked_at(id, &sheet, Some(why.into()), now)
     }
 
     /// The card in line `n` of task `id`, if it waits still. Who takes it
@@ -951,7 +951,7 @@ mod tests {
         let sheet = json!({ "name": "a" });
         let looked = |tasks: &mut Tasks, why: Option<&str>| {
             let why = why.map(String::from);
-            tasks.looked_at(id, sheet.clone(), why, now).unwrap()
+            tasks.looked_at(id, &sheet, why, now).unwrap()
         };
         let sheets = |tasks: &Tasks| {
             let shown = shown(tasks, id).into_iter();
@@ -980,6 +980,66 @@ mod tests {
         let (mut tasks, id, now) = joined();
         tasks.hear(id, output(7, "\x1epropose {}\n"), now);
         assert_eq!((tasks.proposed(id), shown(&tasks, id).len()), (None, 0));
+    }
+
+    /// Spec `cell-creator`, "Rules once, then exceptions": what is outside
+    /// waits, eight at most and a day each, a no is remembered for a day, and
+    /// what is within goes on meanwhile.
+    #[test]
+    fn a_card_waits_and_a_no_is_remembered() {
+        let mut now = Instant::now();
+        let mut tasks = Tasks::default();
+        let design = |tasks: &mut Tasks, now| {
+            let id = tasks.design("a cell", Some("team"), now).unwrap();
+            tasks.started(id, 100 + id, true, now);
+            tasks.hear(id, output(100 + id, READY), now).unwrap();
+            id
+        };
+        let sheet = json!({ "name": "a" });
+        let ask = |tasks: &mut Tasks, id, what: &str, now| {
+            let asks = ("c0de".to_string(), json!([{ "what": what }]));
+            tasks.ask(id, sheet.clone(), asks, now).unwrap()
+        };
+        let line = |tasks: &Tasks, id: u32, n: u64| -> Value {
+            let said: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
+            let lines = said["said"].as_array().unwrap();
+            lines.iter().find(|l| l["n"] == n).unwrap().clone()
+        };
+        let waiting = |tasks: &Tasks| tasks.cards.clone();
+
+        let id = design(&mut tasks, now);
+        assert!(ask(&mut tasks, id, "memory", now).contains("is asked"));
+        let card = waiting(&tasks)[0].clone();
+        assert_eq!(line(&tasks, id, card.n)["outside"][0]["what"], "memory");
+        // Taken by one answer, it is not there for another.
+        assert_eq!(tasks.take_card(id, card.n), Some(card.clone()));
+        assert_eq!(tasks.take_card(id, card.n), None);
+        tasks.answered(&card, Said::No, now);
+        assert_eq!(line(&tasks, id, card.n)["answer"], "no");
+        assert!(ask(&mut tasks, id, "memory", now).contains("said no to this today"));
+        // To that only, and in that group.
+        assert!(ask(&mut tasks, id, "network", now).contains("is asked"));
+        let card = waiting(&tasks)[0].clone();
+        let taken = tasks.take_card(id, card.n).unwrap();
+        tasks.answered(&taken, Said::Yes(9), now);
+        assert_eq!(line(&tasks, id, card.n)["answer"], 9);
+
+        for i in 0..MAX_CARDS {
+            assert!(ask(&mut tasks, id, &format!("w{i}"), now).contains("is asked"));
+        }
+        assert!(ask(&mut tasks, id, "ninth", now).contains("too many"));
+        let made = tasks.made(id, &sheet, 5, now).unwrap();
+        assert!(made.contains("is made"));
+        let other = design(&mut tasks, now);
+        tasks.delete(id);
+        assert!(waiting(&tasks).is_empty());
+
+        assert!(ask(&mut tasks, other, "late", now).contains("is asked"));
+        let late = waiting(&tasks)[0].clone();
+        now += DAY;
+        assert!(ask(&mut tasks, other, "memory", now).contains("is asked"));
+        assert_eq!(line(&tasks, other, late.n)["answer"], "late");
+        assert_eq!(tasks.take_card(other, late.n), None);
     }
 
     /// The first message waits for the agent, those written in a turn for

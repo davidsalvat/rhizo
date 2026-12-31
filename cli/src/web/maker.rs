@@ -303,12 +303,11 @@ impl Work {
         let now = Instant::now();
         let group = self.board.with(|t| t.group(id));
         let (Some(group), None) = (group, &why) else {
-            return self.board.with(|t| t.looked_at(id, sheet, why, now));
+            return self.board.with(|t| t.looked_at(id, &sheet, why, now));
         };
         let wrong = |why: String| {
             let why = Some(crate::shown(why.as_bytes()));
-            self.board
-                .with(|t| t.looked_at(id, sheet.clone(), why, now))
+            self.board.with(|t| t.looked_at(id, &sheet, why, now))
         };
         let it = match read(&self.dir, &json!({ "sheet": sheet, "group": group })) {
             Ok(it) => it,
@@ -319,7 +318,7 @@ impl Work {
             return self.board.with(|t| t.ask(id, sheet, asks, now));
         }
         match self.made(it) {
-            Ok(made) => self.board.with(|t| t.made(id, sheet, made, now)),
+            Ok(made) => self.board.with(|t| t.made(id, &sheet, made, now)),
             Err(why) => wrong(why),
         }
     }

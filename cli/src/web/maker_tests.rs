@@ -159,8 +159,8 @@ fn a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host() {
     let none = proposal(&dir, false, r#"{"program": "python"}"#).1;
     assert!(none.unwrap().contains("no python"));
     assert!(
-        super::there(&dir, true).contains("python")
-            && !super::there(&dir, false).contains("python")
+        super::there(&dir, true, None).contains("python")
+            && !super::there(&dir, false, None).contains("python")
     );
     std::fs::remove_dir_all(&dir.0).unwrap();
 }

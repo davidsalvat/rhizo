@@ -326,8 +326,9 @@ export function App({ store }: { store: Store }) {
                 <Head key={`head ${task.id}`} store={store} task={task} />
                 {task.designer && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
-                    It proposes a cell for what you say. It makes none: you do, once you have seen
-                    what the cell gets.
+                    {task.group
+                      ? `It makes cells within the rules of ${task.group}, and asks you for anything else.`
+                      : "It proposes a cell for what you say. It makes none: you do, once you have seen what the cell gets."}
                   </p>
                 )}
                 {task.bare && !task.designer && (

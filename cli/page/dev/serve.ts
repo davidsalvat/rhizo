@@ -25,6 +25,8 @@ type Asked = {
   sheet: Sheet;
   group: string;
   code: string;
+  n?: number;
+  answer?: string;
   rules?: Rules;
 };
 
@@ -159,6 +161,20 @@ export class Pretend {
     return Response.json({ task: id });
   }
 
+  private answered(asked: Asked): Response {
+    if (asked.answer === "always" && !asked.code)
+      return Response.json({ code: "c0de", rows: [["each", "64 MiB", "128 MiB"]] });
+    const id = Math.max(0, ...this.tasks.keys()) + 1;
+    const line = this.said.find((s) => s.n === asked.n)!;
+    const yes = asked.answer !== "no";
+    this.tell({ said: { ...line, answer: yes ? id : "no" } });
+    if (yes) {
+      this.stands(id, { name: line.text, made: true });
+      this.says(id, "text", "This is what a pretend cell prints.");
+    }
+    return Response.json({});
+  }
+
   private command(asked: Asked): Response {
     if (asked.do === "choices")
       return Response.json({
@@ -172,6 +188,7 @@ export class Pretend {
       return Response.json(this.card(asked));
     }
     if (asked.do === "make") return this.make(asked);
+    if (asked.do === "answer") return this.answered(asked);
     if (/group|rules/.test(asked.do)) return this.ofGroups(asked);
     let id = asked.task ?? 0;
     if (asked.do === "delete") {
@@ -190,10 +207,18 @@ export class Pretend {
     if (asked.do === "start") return Response.json({});
     if (asked.do === "design") {
       id = Math.max(0, ...this.tasks.keys()) + 1;
-      this.stands(id, { name: asked.text.split("\n")[0]!, designer: true });
+      const { group } = asked;
+      this.stands(id, { name: asked.text.split("\n")[0]!, designer: true, group });
       const purpose = "Prints the first hundred primes";
       const sheet = { ...BLANK, name: "primes", purpose, image: "oven/bun:1.5.0-distroless" };
       this.says(id, "you", asked.text);
+      if (group) {
+        const outside = [{ what: "memory", asks: "128 MiB", allowed: "64 MiB" }];
+        this.says(id, "sheet", "within", { sheet, made: 1 });
+        this.says(id, "sheet", "first", { sheet, outside });
+        this.says(id, "sheet", "second", { sheet, outside });
+        return Response.json({ task: id });
+      }
       this.says(id, "sheet", "primes", { sheet: { ...sheet, args: ["-e", "1"] }, why: null });
       const wrong = "`memory` is a size such as 256M";
       this.says(id, "sheet", "primes", { sheet: { ...sheet, memory: "lots" }, why: wrong });

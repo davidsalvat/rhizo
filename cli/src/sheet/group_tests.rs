@@ -196,3 +196,30 @@ proptest! {
         prop_assert_eq!(rules.outside(&asked).len(), past);
     }
 }
+
+/// "Yes, always" allows what was asked and nothing else, and no total grows.
+#[test]
+fn a_rule_is_widened_by_what_was_asked() {
+    let of = |more: &str| sheet(more);
+    let asked = of("memory = \"200M\"\nends = \"30h\"\n[[skill]]\nname = \"csv\"");
+    let before = rules("");
+    let after = before.widened(&asked).unwrap();
+    assert!(after.outside(&asked).is_empty());
+    assert_eq!(after.all, before.all);
+    assert_eq!(after.cells, before.cells);
+    assert_eq!(after.programs, before.programs);
+    let more = after.outside(&of("memory = \"201M\"\ncpu-time = \"11m\""));
+    assert_eq!(
+        more.iter().map(|o| o.what).collect::<Vec<_>>(),
+        ["memory", "CPU time"]
+    );
+    // It is read again as it was approved.
+    assert_eq!(Rules::parse(&after.text()).unwrap(), after);
+    for (asks, why) in [
+        ("memory = \"300M\"", "total of the group"),
+        ("network = \"tcp:1.2.3.4:443\"", "total of the group"),
+    ] {
+        let said = before.widened(&of(asks)).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+}
