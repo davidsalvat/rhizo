@@ -6,6 +6,7 @@ import { Beyonds, reason } from "./maker.tsx";
 import { blocks as marked, outcome, REST } from "./marks.ts";
 import { Pictures } from "./picture.tsx";
 import type { Level, Said, Task, Widening } from "./server.ts";
+import { Ask, Under, useHold } from "./point.tsx";
 import { slidesOf } from "./slides.ts";
 import { Versions } from "./versions.tsx";
 import { Slided } from "./slides.tsx";
@@ -504,7 +505,18 @@ function more(rest: string): string {
 
 /** What it said. A `quick` reader has all but the first paragraph folded, from
  * when it comes: nothing that was shown is taken away. */
-function Says({ of, quick, written }: { of: Text; quick: boolean; written: boolean }) {
+function Says({
+  of,
+  quick,
+  written,
+  within,
+}: {
+  of: Text;
+  quick: boolean;
+  written: boolean;
+  /** Which of the texts of its answer it is. */
+  within: string;
+}) {
   const text = of.text.join("\n").trim();
   if (of.stopped)
     return (
@@ -514,15 +526,15 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
       </details>
     );
   const parts = quick ? outcome(text, written) : undefined;
-  if (!parts) return <Slided text={text} going={written} />;
+  if (!parts) return <Slided text={text} going={written} within={within} />;
   const [first, rest] = parts;
   return (
     <>
-      <Formatted text={first} />
+      <Formatted text={first} within={within} />
       <details data-rest className="text-sm text-muted">
         <Folded>{written ? "The rest is being written" : more(rest)}</Folded>
         <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
-          <Slided text={rest} going={written} />
+          <Slided text={rest} going={written} within={within} />
         </div>
       </details>
     </>
@@ -673,11 +685,20 @@ function Explained({ task, asked, store }: { task: Task; asked: boolean; store: 
   const working = task.state === "working";
   const [begun] = useState(asked || pinned);
   const [failed, setFailed] = useState<string>();
+  const block = useRef<HTMLDetailsElement>(null);
   useEffect(() => void store.ask(task.id));
+  useEffect(() => {
+    if (store.shows !== task.id) return;
+    store.shows = undefined;
+    block.current!.open = true;
+    block.current!.querySelector("summary")!.focus({ preventScroll: true });
+    block.current!.scrollIntoView({ block: "nearest" });
+  });
   const all = blocks(store.open(task.id).talk.lines());
   const end = all.findLast((b) => "line" in b && b.line.kind === "end");
   return (
     <details
+      ref={block}
       open={begun}
       className={`basis-full border-l-2 pl-3 ${pinned ? "border-accent" : "border-line"}`}
     >
@@ -730,6 +751,8 @@ function Explained({ task, asked, store }: { task: Task; asked: boolean; store: 
   );
 }
 
+const NOTHING = () => null;
+
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
 function Agent({
@@ -738,6 +761,8 @@ function Agent({
   again,
   say,
   store,
+  asks,
+  under,
   children,
 }: {
   answer: Answer;
@@ -746,6 +771,10 @@ function Agent({
   /** Writes to the agent, if this is the last it said. */
   say?: (text: string, level: Level) => void;
   store: Store;
+  /** What is selected in it can be asked about. */
+  asks?: boolean;
+  /** What was explained of the paragraph at a place. */
+  under?: (place: string) => ReactNode;
   children?: ReactNode;
 }) {
   const { parts, end } = answer;
@@ -756,31 +785,38 @@ function Agent({
   const said = parts.findLast((p) => "text" in p);
   return (
     <Turn who="Agent">
-      <div data-answer className="group/turn space-y-2 compact:space-y-1">
-        {parts.map((part, i) => {
-          // They are only added to.
-          if ("work" in part)
+      <div
+        data-answer
+        data-asks={asks && turn ? turn.n : undefined}
+        className="group/turn space-y-2 compact:space-y-1"
+      >
+        <Under value={under ?? NOTHING}>
+          {parts.map((part, i) => {
+            // They are only added to.
+            if ("work" in part)
+              return (
+                <Working
+                  key={i}
+                  of={part}
+                  busy={part === last ? busy : undefined}
+                  end={one ? turn : undefined}
+                />
+              );
+            if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
+            if ("correction" in part) return <Corrects key={i} of={part} />;
+            if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
+            if ("written" in part) return <Writes key={i} of={part} />;
             return (
-              <Working
+              <Says
                 key={i}
                 of={part}
-                busy={part === last ? busy : undefined}
-                end={one ? turn : undefined}
+                quick={store.level === "quick" && !answer.asked?.detailed}
+                written={!!busy && part === last}
+                within={String(parts.slice(0, i).filter((p) => "text" in p).length)}
               />
             );
-          if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
-          if ("correction" in part) return <Corrects key={i} of={part} />;
-          if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
-          if ("written" in part) return <Writes key={i} of={part} />;
-          return (
-            <Says
-              key={i}
-              of={part}
-              quick={store.level === "quick" && !answer.asked?.detailed}
-              written={!!busy && part === last}
-            />
-          );
-        })}
+          })}
+        </Under>
         {busy && !(last && "work" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />
         )}
@@ -833,8 +869,14 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
   const { talk, asked, mine } = store.open(task.id);
   const own = mine.filter((m) => !m.told);
   const view = useRef<HTMLDivElement>(null);
+  const inside = useRef<HTMLDivElement>(null);
   // What is sent is seen, wherever one was reading. An answer moves nobody.
   useEffect(() => void view.current?.scrollTo(0, 0), [store.sent]);
+  const pointed = store.explained(task.id).filter((t) => t.explains!.place);
+  const hold = useHold(
+    inside,
+    pointed.some((t) => t.state === "working"),
+  );
   const picture = useCallback(
     (path: string) => store.server.picture(task.id, path),
     [store, task.id],
@@ -869,6 +911,13 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           answer={block.answer}
           store={store}
           say={block === latest && asks ? say : undefined}
+          asks={!task.made && !task.designer && task.state !== "ended"}
+          under={(place) =>
+            pointed
+              .filter(({ explains: of }) => of!.n === block.answer.end?.n)
+              .filter(({ explains: of }) => of!.place!.split(".")[0] === place)
+              .map((t) => <Explained key={t.id} task={t} asked={false} store={store} />)
+          }
           busy={working && block === open ? busy : undefined}
         >
           {block.answer.explains && block.answer.end && (
@@ -927,7 +976,10 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           // Read out once it is whole, not at each word.
           aria-busy={working}
         >
-          <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1">
+          <div
+            ref={inside}
+            className="relative mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-[52rem] compact:px-4 compact:py-1"
+          >
             {(task.cut || talk.cut) && (
               <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
             )}
@@ -963,6 +1015,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
                 <Live step="Starting" busy={busy} />
               </Turn>
             )}
+            <Ask id={task.id} inside={inside} hold={hold} store={store} />
           </div>
         </div>
       </Versions>

@@ -14,27 +14,38 @@ const kept = (): Way => {
   return way in WAYS ? (way as Way) : "slides";
 };
 
+/** `within` tells it from what else an answer says. */
+type Said = { text: string; going: boolean; within: string };
+
 /** What an agent says, in slides if it wrote it so. More of it comes while it
  * is `going`. */
-export const Slided = memo(function Slided({ text, going }: { text: string; going: boolean }) {
+export const Slided = memo(function Slided({ text, going, within }: Said) {
   const slides = slidesOf(text, going);
   return (
     <Album>
       {slides ? (
-        <Shown of={slides} going={going} />
+        <Shown of={slides} going={going} within={within} />
       ) : (
-        <Formatted text={headed(text)} going={going} />
+        <Formatted text={headed(text)} going={going} within={within} />
       )}
     </Album>
   );
 });
 
-function Shown({ of: { before, slides }, going }: { of: Slides; going: boolean }) {
+function Shown({
+  of: { before, slides },
+  going,
+  within,
+}: {
+  of: Slides;
+  going: boolean;
+  within: string;
+}) {
   const [way, setWay] = useState(kept);
   const last = slides.length - 1;
   return (
     <div className="space-y-3 compact:space-y-2">
-      {before && <Formatted text={before} />}
+      {before && <Formatted text={before} within={within} />}
       <div className="flex justify-end">
         <div role="group" aria-label="How to read it" className="flex rounded-md bg-hover p-0.5">
           {(Object.keys(WAYS) as Way[]).map((one) => (
@@ -54,7 +65,7 @@ function Shown({ of: { before, slides }, going }: { of: Slides; going: boolean }
         </div>
       </div>
       {way === "slides" ? (
-        <OneByOne slides={slides} going={going} />
+        <OneByOne slides={slides} going={going} within={within} />
       ) : (
         slides.map(({ name, text }, i) => (
           <section key={i} className="space-y-2">
@@ -62,6 +73,7 @@ function Shown({ of: { before, slides }, going }: { of: Slides; going: boolean }
             <Formatted
               text={way === "text" ? undrawn(text) : text}
               going={going && i === last && way === "all"}
+              within={`${within} slide ${i}`}
             />
           </section>
         ))
@@ -72,7 +84,15 @@ function Shown({ of: { before, slides }, going }: { of: Slides; going: boolean }
 
 /** The slides, one seen and the names of all of them a press away. No other
  * comes by itself. */
-function OneByOne({ slides, going }: { slides: Slides["slides"]; going: boolean }) {
+function OneByOne({
+  slides,
+  going,
+  within,
+}: {
+  slides: Slides["slides"];
+  going: boolean;
+  within: string;
+}) {
   const [at, setAt] = useState(0);
   const id = useId();
   const box = useRef<HTMLDivElement>(null);
@@ -136,7 +156,11 @@ function OneByOne({ slides, going }: { slides: Slides["slides"]; going: boolean 
             aria-labelledby={`${id}n${i}`}
             hidden={i !== at}
           >
-            <Formatted text={text} going={going && i === slides.length - 1} />
+            <Formatted
+              text={text}
+              going={going && i === slides.length - 1}
+              within={`${within} slide ${i}`}
+            />
           </div>
         ))}
       </div>

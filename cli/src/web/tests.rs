@@ -1011,9 +1011,40 @@ fn a_hostile_cell_only_shows_text() {
     let began = files::Held::of("/changed", b"before".to_vec());
 
     let (tell, said) = channel();
+    let (tell_words, pointed) = channel();
+    let explanations = [marked[0].1.to_string(), marked[0].0.to_string()];
     let of = Arc::clone(&board);
     let inside = move |asked: Asked| match asked {
         Asked::Events => Reply::Lines(Box::new(Arc::clone(&of).events())),
+        // A copy explains what one points at, in words as bad.
+        Asked::Do(command, _) if command["do"] == "explain" => {
+            let id = command["task"].as_u64().unwrap() as u32;
+            let n = command["n"].as_u64().unwrap();
+            let words = command["words"].as_str().unwrap();
+            let point = Some(tasks::Point {
+                words,
+                around: command["around"].as_str().unwrap(),
+                place: command["place"].as_str().unwrap(),
+                question: "",
+                level: Level::Normal,
+            });
+            let copy = of.with(|t| {
+                t.try_explain(id, n, point, now).unwrap();
+                let copy = t.explained(id, n, point, 10 + id, now).unwrap();
+                t.goes_on(id, now);
+                t.heard(copy, now).unwrap();
+                copy
+            });
+            let said = &explanations[id as usize - 1];
+            for text in [said, "\nthat is all\n\u{1e}turn model_ns=1 agent_ns=1\n"] {
+                let data = text.as_bytes().to_vec();
+                let cell = 10 + id;
+                let message = rhizo_control::Message::Output { cell, data };
+                of.with(|t| t.hear(copy, message, now));
+            }
+            tell_words.send((id, words.to_string())).unwrap();
+            json_reply(200, json!({ "task": copy }).to_string())
+        }
         Asked::Do(command, _) => {
             let text = command["text"].as_str().unwrap();
             let id = command["task"].as_u64().unwrap() as u32;
@@ -1072,6 +1103,9 @@ fn a_hostile_cell_only_shows_text() {
     assert!(ended.success(), "the page is not as it should: see above");
     messages.extend(said.try_iter());
     assert_eq!(messages, ["print without end", "are you there?"]);
+    // What was pointed at went to the agent that said it, as text.
+    let words: Vec<_> = pointed.try_iter().collect();
+    assert_eq!(words, [(1, "a (b)".into()), (2, format!("a ({evil}/t)"))]);
     assert!(beside.accept().is_err(), "something was asked of {evil}");
 }
 
