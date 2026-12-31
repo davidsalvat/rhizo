@@ -150,6 +150,28 @@ Commands:
                              Lets --publish take an address other machines
                              reach (0.0.0.0:8080:80): nothing encrypts or
                              authenticates what they send
+  create [--group <name>] <file> [<code> | --check]
+                             Make a cell from its sheet, a TOML file that
+                             says all it gets: name, program or image (a
+                             file, or a name `image pull` fetched), args,
+                             memory, cpus, cpu-time, sockets, network, ends
+                             (when it is ended, by time running) and [[file]]
+                             tables (from, at). What it leaves out is closed or low:
+                             no network, 128M, one CPU, ten minutes of CPU
+                             time, one day. [[skill]] tables (name: csv, json,
+                             report or text; from: a folder of yours) go to
+                             /skills in the cell. It shows all that and asks;
+                             without a terminal it needs the code that
+                             --check, which makes nothing, prints. In a
+                             group, what its rules allow is not asked
+  group start <file> [<code> | --check]
+                             Start a group from its rules, a TOML file with
+                             what its cells may have in all (memory, cpus,
+                             cpu-time, sockets, cells, network) and each
+                             (each-memory and so on), and which programs,
+                             images and skills. The kernel holds the totals,
+                             set aside whole
+  group stop <name>          End a group and all its cells
   run --image <file|name> [options] [-- args...]
                              Start a cell of a container image: one that
                              `image pull` fetched, by its name, or one saved
@@ -505,6 +527,8 @@ pub enum FileValue {
     Text(String),
     /// A file on the host.
     Host(PathBuf),
+    /// What one held when it was read (`rhizo create`).
+    Read(Vec<u8>),
 }
 
 /// What `chat` talks to.
@@ -584,6 +608,22 @@ pub enum Command {
     Serve(Up),
     /// Boxed: the largest options by far.
     Run(Box<Run>),
+    /// A cell from its sheet (change `add-cell-creator`).
+    Create {
+        file: PathBuf,
+        /// The group it is made in (`--group`).
+        group: Option<String>,
+        code: Option<String>,
+        /// Only show it (`--check`).
+        check: bool,
+    },
+    /// A group from its rules.
+    GroupStart {
+        file: PathBuf,
+        code: Option<String>,
+        check: bool,
+    },
+    GroupStop(String),
     Chat(Chat),
     Web(Web),
     Ps,
@@ -894,6 +934,16 @@ fn split(
     Ok((words, place, on))
 }
 
+/// `<file> [<code> | --check]`: something shown to the owner first.
+fn approval(args: &[String], usage: &str) -> Result<(PathBuf, Option<String>, bool), String> {
+    match args {
+        [file, flag] if flag == "--check" => Ok((file.into(), None, true)),
+        [file] => Ok((file.into(), None, false)),
+        [file, code] if !code.starts_with('-') => Ok((file.into(), Some(code.clone()), false)),
+        _ => Err(usage.into()),
+    }
+}
+
 /// What `USAGE` says of command `name`, when `args` ask for it with
 /// `--help` or `-h` before any `--` (what follows is the cell's). A second
 /// word that `USAGE` has too, as in `module load`, narrows it to that one.
@@ -961,6 +1011,31 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "up" => Command::Up(parse_up(args)?),
         "__serve" => Command::Serve(parse_up(args)?),
         "run" => Command::Run(Box::new(parse_run(args)?)),
+        "create" => {
+            let usage = "usage: rhizo create [--group <name>] <file> [<code> | --check]";
+            let (group, args) = match args {
+                [flag, name, rest @ ..] if flag == "--group" => (Some(name.clone()), rest),
+                _ => (None, args),
+            };
+            let (file, code, check) = approval(args, usage)?;
+            Command::Create {
+                file,
+                group,
+                code,
+                check,
+            }
+        }
+        "group" => {
+            let usage = "usage: rhizo group start <file> [<code> | --check], or stop <name>";
+            match args {
+                [sub, rest @ ..] if sub == "start" => {
+                    let (file, code, check) = approval(rest, usage)?;
+                    Command::GroupStart { file, code, check }
+                }
+                [sub, name] if sub == "stop" => Command::GroupStop(name.clone()),
+                _ => return Err(usage.into()),
+            }
+        }
         "chat" => Command::Chat(parse_chat(args)?),
         "web" => Command::Web(parse_web(args)?),
         "ps" | "list" => match args {
