@@ -929,6 +929,14 @@ fn a_hostile_cell_only_shows_text() {
             "```mermaid\nflowchart TD\nA[some of-two-lines-as-the-other-one] -->|b| B\n```",
             "<script>alert(21)</script>".into(),
         ),
+        // The two moments have the same, so it is drawn alike at any time.
+        (
+            format!(
+                "```figure\n{{\"type\":\"play\",\"title\":\"<img src={evil}/r>\",\"items\":[{{\"text\":\"<script>alert(25)</script>\",\"rows\":{{\"<b onclick=alert(26)>\":[\"<i onclick=alert(27)>\"],\"__proto__\":[\"b\"]}}}},{{\"text\":\"c\",\"rows\":{{\"<b onclick=alert(26)>\":[\"<i onclick=alert(27)>\"],\"__proto__\":[\"b\"]}}}}]}}\n```"
+            ),
+            "```figure\n{\"type\":\"play\",\"title\":\"a\",\"items\":[{\"text\":\"b\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}},{\"text\":\"c\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}}]}\n```",
+            format!("<img src={evil}/r>"),
+        ),
     ];
     let board = Arc::new(Board::default());
     let now = Instant::now();

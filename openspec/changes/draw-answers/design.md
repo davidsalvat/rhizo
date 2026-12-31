@@ -126,16 +126,130 @@ drawing, and the instructions change. The owner then looks at one answer of each
 form beside the same in words, and says which was understood sooner: a form that
 loses is taken out.
 
+## D8. Icons before names
+
+A picture before a name says what a thing is before it is read. A model writes the
+name of one, `icon:database Orders`, or as Mermaid's users do, `fa:fa-database`;
+one that is not known is left out and the name stays. 42 icons are of Lucide (ISC)
+and 16 logos of Simple Icons (CC0-1.0, the marks are their owners'). `bun
+dev/icons.ts` takes them from the two packages, of 67 MB, into a file of 38 KB that
+is in the repository: nothing is fetched by a page or a build. They take the colour
+of the words beside them, one more colour would lead the eye away.
+
+A brand's name, written as its owner does, brings its logo by itself if it is the
+only one in the name, so a model spends nothing on it. `React`, `Go` and `Rust` are
+also words, so they do not.
+
+## D9. Drawings that move
+
+What changes in time is seen better if it changes in time, and nothing else is. Two
+things move:
+
+- **A diagram's way:** a point goes along its arrows in the order one follows them,
+  those that leave a node at once. All of the drawing is there meanwhile.
+- **`play`, a figure:** 2 to 24 moments, each with a text, up to 6 rows of up to 12
+  things, and what to look at. The page moves each thing from where it was to
+  where it is.
+
+A model writes moments, never code nor times: some lines of data are far fewer
+tokens than an animation, and a small model gets them right more often.
+
+How it moves is taken from those who have done it, not from taste:
+
+| Rule | From |
+|---|---|
+| The drawing follows from the time alone, so it can stop, go back, be tested at any moment, and be made a film later | Remotion, HyperFrames |
+| One thing at a time, about a second, slow at both ends; what crosses does not hide the other | [Heer and Robertson, 2007](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/InfoVis2007-DynaVis.pdf) |
+| In parts, with a pause after each and the reader in command | [Bétrancourt, 2005](https://tecfa.unige.ch/perso/mireille/papers/Betrancourt05.pdf) |
+| A line stays half a second and 0.3 s a word | HyperFrames' notes on movement |
+| Nothing bounces, nothing moves as an ornament | all of them |
+
+It plays once by itself when it is first seen whole, and then by its buttons: back,
+play or pause, on. Who asked their system for less motion gets the steps without the
+way between, and nothing starts by itself.
+
+**Libraries.** Remotion may not be used by a company of more than three without paying
+([its licence](https://github.com/remotion-dev/remotion/blob/main/LICENSE.md)), so
+Rhizo, under MIT, cannot hold it. Motion Canvas and Revideo (MIT) and HyperFrames
+(Apache-2.0) make films from code: the model would write that code, and the page
+would have to run it, which its rules forbid (D1). What the page needs of them is a
+clock and a line between two points, and it is 200 lines of ours.
+
+## D10. Where each part lives
+
+1. **In the page:** the drawing, the icons and the movement.
+2. **In the instructions of an agent on the page:** the forms and when to use each,
+   few enough to go with every conversation.
+3. **In skills** (`add-cell-creator`, D6): long guides, read only when needed.
+4. **A film as a file (MP4, GIF):** an optional skill with a cell of its own, for who
+   wants it, with HyperFrames first to be tried: it asks for Node, a browser and
+   FFmpeg, too much for all. Not begun; it gets a design of its own.
+
+There are no plugins: a skill has instructions, tools and the permissions it asks for,
+which is what a plugin would be.
+
+## D11. An answer in slides, and words tied to the drawing
+
+Some explanations are several drawings with something to say about each. They become
+short slides in the answer: a drawing, and its text under it.
+
+**What others do.** ChatGPT writes an interface out of small components and shows it
+while it is written ([how](https://openai.com/index/how-we-built-intelligent-ui/));
+Claude draws in HTML, and a press on a part asks about it
+([help](https://support.claude.com/en/articles/13979539-custom-visuals-in-chat-and-cowork)).
+Both run what a model wrote, which this page never does (D1). Among the formats
+that only describe, one short line for each thing cost under half the tokens of JSON
+([a test](https://medium.com/@shivanathd/a-field-guide-to-generative-ui-a2ui-json-render-openui-1d087911236d)).
+
+**What helps a reader.** Slides and one long page are understood alike in
+[five studies](https://quidproquo.cc/posts/design/2026-12-10-infographic-scroll-click-static-en);
+what made slides worse was not being able to look back at any time. Many never press a
+button, so nothing that matters may wait behind one. So the outcome comes before the
+slides, any slide is one press away, and the reader can have all of them in a row.
+
+**What a model writes** is an answer as any other, with one line before each slide:
+
+    [slide] The message comes in
+    ```mermaid
+    …
+    ```
+    The **Agent** reads it and decides.
+
+There is no block within a block and no JSON to close. Shown where slides are not known,
+as in a terminal, it is the same answer in order. 2 to 8 slides, a name of 60 letters,
+one drawing or none in each; more, or only one, is an answer with headings.
+
+**What the reader has:**
+
+- The names of the slides in a row, the one they are at marked, each a press away;
+  arrows of the keyboard, a swipe on a phone. No slide passes by itself.
+- Three ways to read it: *Slides*, *All* (one under another) and *Text*. A new answer
+  comes as the reader's level says: quick, slides; normal, slides; detailed, all. What
+  they choose is kept for the next ones, in that browser.
+- While it is written the first slide shows as soon as it has its drawing, the names of
+  the others come to the row, and the reader is not moved. The height does not jump.
+
+**Words tied to the drawing.** A name of the drawing (a box, a series, an item, a thing
+that moves) that is also in the text is tied to it, in slides and in any answer: the
+pointer or the keyboard on one makes the other stand out and the rest step back. On a
+phone, a touch. The page finds the names by itself, as whole words of three letters or
+more, the first time in each paragraph, so a model spends nothing on it. Nothing is said
+only there: it shows where, not what.
+
+**A press on a part** puts a question about it in the box, for the reader to send or
+change. Nothing is sent by itself. Once an explanation can be had in a copy
+(`fit-answers-to-the-reader`, D8) it goes there, beside the thread.
+
 ## Risks
 
 - **A chart that lies**: bars that do not start at 0, two axes. The page does
   not have them. The numbers are the model's, and the table shows them.
-- **Weight**: `page.js` has 571 KB. The charts and the diagrams together get
-  40 KB, counted in the PR.
+- **Weight**: `page.js` had 571 KB. Charts, figures and diagrams add 41 KB, the icons
+  and what moves 48.
 - **Hostile data**: the page's tests with a hostile cell get each block.
 
 ## Order
 
-Charts, then figures, then diagrams, then pictures, each of use alone. Charts are a file of
+Charts, then figures, then diagrams, then words tied to them, then slides, then pictures, each of use alone. Charts are a file of
 their own with one line in `formatted.tsx`, so they do not wait for the changes
 of the page under way.
