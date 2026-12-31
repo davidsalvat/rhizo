@@ -168,9 +168,9 @@ pub use publish::*;
 use sched::*;
 #[cfg(feature = "control")]
 pub use services::Captured;
-#[cfg(feature = "ktest")]
 pub use services::set_time;
 use services::*;
+#[cfg(feature = "ktest")]
 pub use services::{CALL_TURN_NS, PROMISES, captured, print_said};
 #[cfg(any(feature = "control", feature = "ktest"))]
 pub use signals::Posted;
