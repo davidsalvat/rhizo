@@ -1,0 +1,543 @@
+//! `rhizo create FILE` (change `add-cell-creator`): a cell from its sheet, a
+//! TOML file that says all the cell gets. What it does not say is closed or
+//! low, and a line that `rhizo` does not know is refused.
+//!
+//! [`Sheet::resolve`] reads the files it names, and [`Resolved::text`] writes
+//! all of it in one fixed form: itself a sheet, with each file's size and hash.
+//! Its digest is what is approved, and the cell is made from what was read
+//! (design D2). A program and files for now; images, skills and a model come
+//! with the tasks that give them.
+
+use crate::approvals::{bytes, count, foreign, row, time};
+use crate::args::{FileValue, Run};
+use crate::state::Dir;
+use crate::{audit, module, tree};
+use rhizo_control::{Egress, OnDeadline};
+use serde_json::json;
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+
+/// Most bytes of a sheet.
+const SHEET_MAX: usize = 16 << 10;
+/// Most files it names.
+const FILES_MAX: usize = 32;
+/// Most bytes of its files together: they go to the kernel in the request
+/// that makes the cell, of 1 MiB, with room for the rest of it.
+const CONTENTS_MAX: usize = 960 << 10;
+/// Most arguments, and most bytes of a text.
+const ARGS_MAX: usize = 64;
+const TEXT_MAX: usize = 1024;
+
+/// A sheet as written, what it left out filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sheet {
+    pub name: String,
+    /// Words, shown as words: they decide nothing.
+    pub purpose: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub memory: u64,
+    /// In thousandths of a CPU.
+    pub cpus: u32,
+    pub cpu_ns: u64,
+    pub sockets: u32,
+    pub network: Egress,
+    /// Time it may be live before it is ended.
+    pub ends: u64,
+    pub files: Vec<File>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct File {
+    /// On the host, as the sheet's folder sees it.
+    pub from: String,
+    pub at: String,
+    /// What a sheet in the fixed form says it holds.
+    pub pinned: Option<String>,
+}
+
+/// A sheet with its files read.
+#[derive(Debug)]
+pub struct Resolved {
+    pub sheet: Sheet,
+    /// Of each of its files, in order.
+    contents: Vec<Vec<u8>>,
+}
+
+/// A value of the few TOML forms a sheet has.
+#[derive(Debug, PartialEq, Eq)]
+enum Value {
+    Text(String),
+    List(Vec<String>),
+    /// Unquoted: a number.
+    Bare(String),
+}
+
+/// Takes a string off the front of `s`, past its first quote.
+fn text(s: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &s[i + 1..])),
+            '\\' => out.push(match chars.next()?.1 {
+                'n' => '\n',
+                't' => '\t',
+                c @ ('"' | '\\') => c,
+                _ => return None,
+            }),
+            // As TOML has it: the others are written as escapes, not taken here.
+            c if c.is_control() && c != '\t' => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// The value on the rest of a line, which may end in a comment.
+fn value(s: &str) -> Option<Value> {
+    let s = s.trim();
+    let (value, rest) = if let Some(s) = s.strip_prefix('"') {
+        let (t, rest) = text(s)?;
+        (Value::Text(t), rest)
+    } else if let Some(mut s) = s.strip_prefix('[') {
+        let mut list = Vec::new();
+        loop {
+            s = s.trim_start();
+            if let Some(rest) = s.strip_prefix(']') {
+                break (Value::List(list), rest);
+            }
+            let (t, rest) = text(s.strip_prefix('"')?)?;
+            list.push(t);
+            s = rest.trim_start();
+            match s.strip_prefix(',') {
+                Some(rest) => s = rest,
+                None if s.starts_with(']') => {}
+                None => return None,
+            }
+        }
+    } else {
+        let end = s.find(|c: char| c == '#' || c.is_whitespace());
+        let (n, rest) = s.split_at(end.unwrap_or(s.len()));
+        let number = n.starts_with(|c: char| c.is_ascii_digit())
+            && n.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        number.then(|| (Value::Bare(n.into()), rest))?
+    };
+    let rest = rest.trim();
+    (rest.is_empty() || rest.starts_with('#')).then_some(value)
+}
+
+/// `s` as [`text`] reads it.
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\n' => out += "\\n",
+            '\t' => out += "\\t",
+            '"' | '\\' => out.extend(['\\', c]),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// A place in a cell's files that a sheet may put one at.
+fn is_place(at: &str) -> bool {
+    let Some(path) = at.strip_prefix('/') else {
+        return false;
+    };
+    path.split('/')
+        .all(|p| !matches!(p, "" | "." | "..") && p.len() < 256)
+        && !["run/rhizo", "proc", "dev"]
+            .iter()
+            .any(|kept| path == *kept || path.starts_with(&format!("{kept}/")))
+}
+
+impl Sheet {
+    /// What a sheet that names only its program gives.
+    fn closed() -> Self {
+        Self {
+            name: String::new(),
+            purpose: String::new(),
+            program: String::new(),
+            args: Vec::new(),
+            memory: 128 << 20,
+            cpus: 1000,
+            cpu_ns: 600_000_000_000,
+            sockets: 16,
+            network: Egress::None,
+            ends: 24 * 3_600_000_000_000,
+            files: Vec::new(),
+        }
+    }
+
+    pub fn parse(source: &str) -> Result<Self, String> {
+        if source.len() > SHEET_MAX {
+            return Err("a sheet has at most 16 KiB".into());
+        }
+        let mut sheet = Self::closed();
+        let mut seen: Vec<String> = Vec::new();
+        for (n, line) in source.lines().enumerate() {
+            let at = |why: String| format!("line {}: {why}", n + 1);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("[[file]]")
+                && matches!(rest.trim_start().chars().next(), None | Some('#'))
+            {
+                if sheet.files.len() == FILES_MAX {
+                    return Err(at(format!("more than {FILES_MAX} files")));
+                }
+                sheet.files.push(File::default());
+                seen.retain(|k| !k.starts_with("file."));
+                continue;
+            }
+            let shown = crate::shown(line.as_bytes());
+            let (key, rest) = line
+                .split_once('=')
+                .ok_or_else(|| at(format!("`{shown}` is not known")))?;
+            let key = match sheet.files.is_empty() {
+                true => key.trim().to_string(),
+                false => format!("file.{}", key.trim()),
+            };
+            if seen.contains(&key) {
+                return Err(at(format!("`{}` twice", crate::shown(key.as_bytes()))));
+            }
+            let value = value(rest).ok_or_else(|| {
+                at(format!(
+                    "`{shown}`: a \"text\", a number or a list of texts"
+                ))
+            })?;
+            sheet.set(&key, value).map_err(at)?;
+            seen.push(key);
+        }
+        if !seen.iter().any(|k| k == "rhizo-cell") {
+            return Err("`rhizo-cell = 1` is missing: is it a sheet?".into());
+        }
+        if sheet.name.is_empty() {
+            sheet.name.clone_from(&sheet.program);
+        }
+        sheet.check()?;
+        Ok(sheet)
+    }
+
+    fn set(&mut self, key: &str, value: Value) -> Result<(), String> {
+        let name = key.strip_prefix("file.").unwrap_or(key);
+        let wants = |what: &str| format!("`{}` is {what}", crate::shown(name.as_bytes()));
+        let text = |value: Value| match value {
+            Value::Text(t) if t.len() <= TEXT_MAX => Ok(t),
+            _ => Err(wants("a \"text\" of at most 1024 bytes")),
+        };
+        // `256M` is a text, a number of bytes or CPUs is not.
+        let either = |value: Value| match value {
+            Value::Text(t) | Value::Bare(t) => Ok(t),
+            Value::List(_) => Err(wants("one value")),
+        };
+        let long = |value: Value| {
+            tree::time(&either(value)?)
+                .ok()
+                .filter(|&ns| ns > 0)
+                .ok_or_else(|| wants("a time above 0, such as \"90s\" or \"24h\""))
+        };
+        match key {
+            "rhizo-cell" if value == Value::Bare("1".into()) => {}
+            "rhizo-cell" => return Err("this `rhizo` reads sheets of version 1".into()),
+            "name" => self.name = text(value)?,
+            "purpose" => self.purpose = text(value)?,
+            "program" => self.program = text(value)?,
+            "args" => match value {
+                Value::List(l) if l.len() <= ARGS_MAX && l.iter().all(|a| a.len() <= TEXT_MAX) => {
+                    self.args = l;
+                }
+                _ => return Err(wants("a list of at most 64 texts")),
+            },
+            "memory" => {
+                self.memory = tree::size(&either(value)?)
+                    .ok()
+                    .filter(|&m| m > 0 && m != u64::MAX)
+                    .ok_or_else(|| wants("a size such as \"256M\""))?;
+            }
+            "cpus" => {
+                self.cpus = tree::cpu_max(&either(value)?)
+                    .map_err(|_| wants("a number of CPUs, such as 1.5"))?;
+            }
+            "cpu-time" => self.cpu_ns = long(value)?,
+            "ends" => self.ends = long(value)?,
+            // The host cannot give a cell the right to make others yet.
+            "children" if value == Value::Bare("0".into()) => {}
+            "children" => return Err("a cell made from a sheet cannot have children yet".into()),
+            "sockets" => {
+                self.sockets = (either(value)?.parse().ok())
+                    .filter(|&n| n != u32::MAX)
+                    .ok_or_else(|| wants("a number"))?;
+            }
+            "network" => {
+                self.network = match text(value)?.as_str() {
+                    "none" => Egress::None,
+                    "full" => Egress::Full,
+                    rules => Egress::Rules(
+                        (rules.split(',').map(tree::parse_rule)).collect::<Result<_, _>>()?,
+                    ),
+                }
+            }
+            "file.from" | "file.at" | "file.sha256" => {
+                let value = text(value)?;
+                let file = self.files.last_mut().expect("in a file");
+                match name {
+                    "from" => file.from = value,
+                    "at" => file.at = value,
+                    _ => file.pinned = Some(value),
+                }
+            }
+            _ => return Err(format!("`{}` is not known", crate::shown(name.as_bytes()))),
+        }
+        Ok(())
+    }
+
+    /// What no single line shows.
+    fn check(&self) -> Result<(), String> {
+        let label = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+        if self.name.is_empty() || self.name.len() > 64 || !self.name.bytes().all(label) {
+            return Err("`name` is 1 to 64 letters, digits, `.`, `_` or `-`".into());
+        }
+        if self.program.is_empty() || !self.program.bytes().all(label) {
+            return Err("`program` names one, such as \"python\"".into());
+        }
+        if self.args.iter().any(|a| a.contains('\0')) {
+            return Err("`args` holds a zero byte".into());
+        }
+        if matches!(&self.network, Egress::Rules(r) if r.len() > 64) {
+            return Err("`network` has at most 64 rules".into());
+        }
+        for (i, f) in self.files.iter().enumerate() {
+            if f.from.is_empty() || !is_place(&f.at) {
+                return Err(format!(
+                    "file {}: it needs `from`, on this computer, and `at`, its whole path in the \
+                     cell, outside /run/rhizo, /proc and /dev",
+                    i + 1
+                ));
+            }
+            if self.files[..i].iter().any(|other| other.at == f.at) {
+                return Err(format!("two files at {}", crate::shown(f.at.as_bytes())));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads its files, those of a relative path from `folder`.
+    pub fn resolve(mut self, folder: &Path) -> Result<Resolved, String> {
+        let mut contents = Vec::new();
+        let mut left = CONTENTS_MAX;
+        for f in &mut self.files {
+            let path = std::path::absolute(folder.join(&f.from))
+                .map_err(|e| format!("{}: {e}", crate::shown(f.from.as_bytes())))?;
+            let at = |why: &str| {
+                format!(
+                    "{}: {why}",
+                    crate::shown(path.as_os_str().as_encoded_bytes())
+                )
+            };
+            // Asked first, as opening a pipe would wait for its other end.
+            if !std::fs::metadata(&path)
+                .map_err(|e| at(&e.to_string()))?
+                .is_file()
+            {
+                return Err(at("not a file"));
+            }
+            let mut held = Vec::new();
+            (std::fs::File::open(&path))
+                .and_then(|file| file.take(left as u64 + 1).read_to_end(&mut held))
+                .map_err(|e| at(&e.to_string()))?;
+            left = (left.checked_sub(held.len()))
+                .ok_or_else(|| at("the files of a sheet hold at most 960 KiB together"))?;
+            let hash = module::sha256(&held);
+            if f.pinned.as_ref().is_some_and(|p| *p != hash) {
+                return Err(at("it is not what the sheet says it holds"));
+            }
+            f.pinned = Some(hash);
+            f.from = (path.to_str())
+                .filter(|p| !p.chars().any(|c| c.is_control() && !"\n\t".contains(c)))
+                .ok_or_else(|| at("its path has characters that a sheet does not hold"))?
+                .into();
+            contents.push(held);
+        }
+        Ok(Resolved {
+            sheet: self,
+            contents,
+        })
+    }
+}
+
+impl Resolved {
+    /// The fixed form: every line there is, in one order, written one way.
+    pub fn text(&self) -> String {
+        let s = &self.sheet;
+        let ms = |ns: u64| format!("\"{}ms\"", ns / 1_000_000);
+        let args: Vec<_> = s.args.iter().map(|a| quoted(a)).collect();
+        let mut out = format!(
+            "rhizo-cell = 1\nname = {}\npurpose = {}\nprogram = {}\nargs = [{}]\nmemory = {}\n\
+             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n",
+            quoted(&s.name),
+            quoted(&s.purpose),
+            quoted(&s.program),
+            args.join(", "),
+            s.memory,
+            s.cpus / 1000,
+            s.cpus % 1000,
+            ms(s.cpu_ns),
+            s.sockets,
+            quoted(&tree::show_egress(&s.network)),
+            ms(s.ends),
+        );
+        for f in &s.files {
+            out += &format!(
+                "\n[[file]]\nfrom = {}\nat = {}\nsha256 = {}\n",
+                quoted(&f.from),
+                quoted(&f.at),
+                quoted(f.pinned.as_deref().unwrap_or_default()),
+            );
+        }
+        out
+    }
+
+    /// What an approval names: half of the digest of [`text`](Self::text).
+    pub fn code(&self) -> String {
+        module::sha256(self.text().as_bytes())[..32].into()
+    }
+
+    /// For people, a line to each thing the cell gets. Never the writer's
+    /// words in the place of a figure.
+    pub fn card(&self) -> String {
+        let s = &self.sheet;
+        let mut out = format!("cell {}\n", s.name);
+        let mut field = |name: &str, text: &str| out += &row(name, text);
+        field("code", &self.code());
+        field("program", &s.program);
+        for (i, a) in s.args.iter().enumerate() {
+            field(
+                if i == 0 { "arguments" } else { "" },
+                &foreign(a.as_bytes()),
+            );
+        }
+        field("memory", &bytes(s.memory));
+        field("CPUs", &format!("{}", f64::from(s.cpus) / 1000.0));
+        field("CPU time", &time(s.cpu_ns));
+        field("sockets", &count(s.sockets));
+        field(
+            "network",
+            &tree::show_egress(&s.network).replace(',', "\n               "),
+        );
+        field("ends after", &time(s.ends));
+        if s.files.is_empty() {
+            field("files", "none of yours");
+        }
+        for (f, held) in s.files.iter().zip(&self.contents) {
+            field("file", &foreign(f.at.as_bytes()));
+            field("  a copy of", &foreign(f.from.as_bytes()));
+            field("  size", &format!("{} bytes", held.len()));
+        }
+        if s.network != Egress::None && !s.files.is_empty() {
+            field(
+                "CAREFUL",
+                "it has files of yours and network: they can leave this computer",
+            );
+        }
+        if !s.purpose.is_empty() {
+            field("it says", &foreign(s.purpose.as_bytes()));
+        }
+        out
+    }
+
+    /// The `run` that makes the cell, of what was read.
+    pub fn run(self) -> Run {
+        let s = self.sheet;
+        let (full, rules) = match s.network {
+            Egress::None => (false, Vec::new()),
+            Egress::Full => (true, Vec::new()),
+            Egress::Rules(rules) => (false, rules),
+        };
+        let files = s.files.into_iter().zip(self.contents);
+        Run {
+            template: s.program,
+            args: s.args,
+            files: files
+                .map(|(f, held)| (f.at, FileValue::Read(held)))
+                .collect(),
+            detach: true,
+            place: tree::Place {
+                label: Some(s.name),
+                egress: Some(tree::EgressArg {
+                    full,
+                    model: false,
+                    rules,
+                }),
+                memory: Some(s.memory),
+                cpu_ns: Some(s.cpu_ns),
+                cpu_max: Some(s.cpus),
+                sockets: Some(s.sockets),
+                cells: Some(0),
+                deadline: Some(Some(s.ends)),
+                on_deadline: Some(OnDeadline::Kill),
+                ..tree::Place::default()
+            },
+            ..Run::default()
+        }
+    }
+}
+
+/// `rhizo create FILE [CODE]`: the `run` of its cell, once the owner has seen
+/// the sheet and said yes, or given the code of what they saw; `None` with
+/// `check`, which only shows it. The approval is in the audit log first.
+pub fn approved(
+    dir: &Dir,
+    file: &Path,
+    given: Option<&str>,
+    check: bool,
+) -> Result<Option<Run>, String> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    let mut source = String::new();
+    (std::fs::File::open(file))
+        .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
+        .map_err(|e| at(e.to_string()))?;
+    let folder = file.parent().unwrap_or(Path::new(""));
+    let sheet = (Sheet::parse(&source).and_then(|s| s.resolve(folder))).map_err(at)?;
+    let code = sheet.code();
+    if check {
+        print!("{}", sheet.card());
+        return Ok(None);
+    }
+    match given {
+        Some(given) if given == code => {}
+        Some(_) => {
+            return Err(at(
+                "that is not the code of what it says now: `rhizo create FILE --check` shows it"
+                    .into(),
+            ));
+        }
+        None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
+            print!("{}Make it? [y/N] ", sheet.card());
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            (std::io::stdin().read_line(&mut line)).map_err(|e| format!("cannot read: {e}"))?;
+            if !matches!(line.trim(), "y" | "Y" | "yes") {
+                return Err("not approved: nothing was made".into());
+            }
+        }
+        None => {
+            return Err(at(
+                "making it needs the code that `rhizo create FILE --check` prints with what it \
+                 gets: `rhizo create FILE CODE`"
+                    .into(),
+            ));
+        }
+    }
+    audit::append_host(
+        &audit::dir(&dir.0),
+        &json!({ "kind": "sheet-approved", "code": code, "sheet": sheet.text() }),
+    )?;
+    Ok(Some(sheet.run()))
+}
+
+#[cfg(test)]
+mod tests;
