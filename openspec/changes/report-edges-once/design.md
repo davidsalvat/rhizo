@@ -40,6 +40,8 @@ The second row cannot happen in a call of a cell of one process: the call has th
 
 **One more than Linux.** The count is of all the pipes and counters of the cell, so a change of one is taken as an edge of every ready one. A program must bear that: Linux too may report an edge twice. A count in each object would be exact, and would cost an instruction or two in each pipe call.
 
+It shows with several threads. Two of them wait on a counter and on a pipe that is closed and already reported. The counter is written once: on Linux one thread is told, of the counter. In a cell the other is told too, of the pipe, which it finds closed as before. The counter itself is told of once. `libc_net` runs this case, and a host test names the two entries. Before this change every ready entry was told of at every call.
+
 **Sockets stay level-triggered.** The count of their changes is the kernel's, for all cells. An entry reported again because another cell used the network would tell this one of it. Bun lists no socket this way. A program that lists a socket which stays ready still loops: that needs a count for each socket, and is left out.
 
 An `epoll` instance listed in another stays level-triggered too, as it may hold sockets.

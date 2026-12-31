@@ -509,6 +509,30 @@ fn a_fork_has_edges_of_its_own() {
     assert!(!reported(&mut w, ep), "nothing of the other's");
 }
 
+/// A change is one of every ready entry, as the cell counts them together:
+/// two threads that wait, one after the other here, are then told of the
+/// counter written and of the pipe that stays closed. Linux tells of the
+/// counter alone. Each is told of once.
+#[test]
+fn a_change_is_an_edge_of_what_else_is_ready_too() {
+    let mut w = World::new(Arch::Aarch64);
+    let (ep, writers) = epoll_of_pipes(&mut w, 1, EPOLLIN | EPOLLET);
+    w.call(CLOSE, &[writers[0]]);
+    let counter = w.call(EVENTFD2, &[0, 0]).0 as u64;
+    assert_eq!(epoll_ctl(&mut w, ep, 1, counter, EPOLLIN | EPOLLET), 0);
+    let wait = [ep, OUT, 1, 0, 0];
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 1, "the closed pipe");
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0);
+    add_one(&mut w, counter);
+    let mut told = [(); 2].map(|()| {
+        assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 1);
+        u32::from_le_bytes(w.peek(OUT, 4).try_into().unwrap())
+    });
+    told.sort_unstable();
+    assert_eq!(told, [EPOLLIN, 0x10], "the counter, and EPOLLHUP of the pipe");
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0);
+}
+
 /// Sockets stay level-triggered.
 #[test]
 fn epoll_reports_a_ready_socket_each_time() {
