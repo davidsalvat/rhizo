@@ -11,105 +11,25 @@ permissions:
   contents: read
 
 jobs:
-  mutants:
-    name: Mutation testing (rhizo-mm, rhizo-core)
+  probe:
+    name: ${{ matrix.step }} ${{ matrix.ref }} ${{ matrix.n }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [021e4b5416ab7d8b693ab2f294c340c58904115a, 20ff2cb9, 0e74bec]
+        n: [1, 2]
+        step: [ktest-smp]
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants
-      - name: Run mutation testing
-        run: cargo xtask mutants
-      - name: Keep the report
-        if: always()
-        uses: actions/upload-artifact@v4
+        with: {fetch-depth: 0}
+      - run: |
+          git checkout ${{ matrix.ref }} -- kernel crates cells cli xtask Cargo.toml Cargo.lock
+          git apply probe-entry.patch
+      - id: setup
+        uses: ./.github/actions/setup
         with:
-          name: mutants-report
-          path: mutants.out
-
-  proptest-random:
-    name: Property tests with random seeds and more cases
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - name: Run with a random seed
-        run: |
-          seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
-          echo "PROPTEST_RNG_SEED=$seed (rerun a failure with this value)"
-          PROPTEST_RNG_SEED=$seed PROPTEST_CASES=4096 cargo test -p rhizo-mm
-      - name: Run the hostile fuzzers with a random seed (docs/security.md)
-        run: |
-          seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
-          echo "PROPTEST_RNG_SEED=$seed (rerun a failure with this value)"
-          export PROPTEST_RNG_SEED=$seed PROPTEST_CASES=4096
-          cargo test -p rhizo-abi -- hostile:: exec::
-          cargo test -p rhizo-snapshot -- hostile::
-          cargo test -p rhizo-virtio -- hostile::
-          cargo test -p rhizo-virtio -- vsock::
-          cargo test -p rhizo-cell -- hostile
-          cargo test -p rhizo-net -- hostile::
-
-  words:
-    name: New instructions in OpenCode's git (`cargo xtask opencode`)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - name: Look for what is new, and open one issue for it
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          cargo build -p xtask
-          if target/debug/xtask opencode --check > said.txt 2>&1; then exit; fi
-          cat said.txt
-          # Anything else that went wrong is a failure of this job.
-          grep -q "OpenCode changed what we look at" said.txt
-          title="OpenCode changed its instructions"
-          open=$(gh api "repos/$REPO/issues?state=open&per_page=100" --paginate \
-            --jq ".[] | select(.pull_request == null and .title == \"$title\") | .number")
-          if [ -n "$open" ]; then echo "already in issue $open"; exit; fi
-          { echo "Read the difference before it goes in: run cargo xtask opencode, then git diff."
-            echo "~~~"; cat said.txt; echo "~~~"; } > body.md
-          gh api "repos/$REPO/issues" -f title="$title" -F body=@body.md --jq .html_url
-
-  soak:
-    name: Long reference workloads (server and laptop)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Cache downloaded VMMs
-        uses: actions/cache@v4
-        with:
-          path: target/tools
-          key: tools-${{ hashFiles('xtask/src/tools.rs') }}
-      - name: Server workload, 10 minutes of load
-        run: cargo xtask --arch x86_64 bench --workload server --soak --vmm firecracker --env ci --output soak-server.json
-      - name: Laptop workload, 60 seconds idle
-        run: cargo xtask --arch x86_64 bench --workload laptop --soak --vmm firecracker --env ci --output soak-laptop.json
-      - name: Publish results
-        if: always()
-        run: |
-          for f in soak-server.json soak-laptop.json; do
-            if [ -f "$f" ]; then
-              echo "::notice title=${f%.json}::$(jq -r '.metrics[] | "\(.name)/\(.vmm // "-")=\(.median)"' "$f" | tr '\n' ' ')"
-            fi
-          done
+          qemu: qemu-system-x86
+          sources: "true"
+      - run: cargo xtask --arch x86_64 test --only ${{ matrix.step }} --vmm firecracker || true

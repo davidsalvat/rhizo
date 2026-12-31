@@ -1,0 +1,67 @@
+diff --git a/kernel/src/tests.rs b/kernel/src/tests.rs
+index 8697f67..21bcad6 100644
+--- a/kernel/src/tests.rs
++++ b/kernel/src/tests.rs
+@@ -256,7 +256,9 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
+ /// name fails the run.
+ pub fn chosen(cmdline: &[u8]) -> &'static [TestCase] {
+     let Some(name) = rhizo_core::options::self_check(cmdline) else {
+-        return ALL;
++        let at = ALL.iter().position(|t| t.name.contains("without_room_for_its_entry"));
++        let at = at.expect("the probe");
++        return &ALL[at..=at];
+     };
+     match SELF_CHECKS.iter().find(|(n, _)| n.as_bytes() == name) {
+         Some(&(_, cases)) => cases,
+diff --git a/kernel/src/tests/handles.rs b/kernel/src/tests/handles.rs
+index fc56320..012a3ff 100644
+--- a/kernel/src/tests/handles.rs
++++ b/kernel/src/tests/handles.rs
+@@ -1263,17 +1263,38 @@ fn a_childs_entry_counts_once_it_has_ended() {
+ /// Spec `cell-hierarchy`, "No room for an entry": a child whose entry the
+ /// limit of its parent has no room for is refused, nothing is left of it,
+ /// and the parent goes on.
++macro_rules! say {
++    ($($t:tt)*) => {{
++        use rhizo_hal::Console as _;
++        arch::console::BootConsole.write_bytes(alloc::format!("{}\n", format_args!($($t)*)).as_bytes())
++    }};
++}
++
+ fn a_child_without_room_for_its_entry_is_refused() {
++    for round in 0..60 {
++        say!("round {round}: {}", one_round());
++    }
++}
++
++fn one_round() -> &'static str {
+     let mut host = Host::new();
+     let asker = asks_for_children(&mut host, b"goes-on", 512 << 10);
+     let refused = |host: &mut Host| host.output(asker).is_some_and(|o| !o.is_empty());
+     let mut children = 0;
+     while !refused(&mut host) {
+         assert!(children < 1000, "never refused");
+-        assert!(host.wake(asker));
++        if !host.wake(asker) {
++            for f in host.take_finished() {
++                if f.id == asker {
++                    say!("ended after {children}: {:?} {}", f.ending, String::from_utf8_lossy(&f.output));
++                }
++            }
++            return "ENDED";
++        }
+         host.run(|h| h.asleep(asker) && h.tree().len() == 1);
+         children += 1;
+     }
++    say!("refused after {children}, {} frames", host.charged_frames(asker).expect("live"));
+     let counted = host.charged_heap(asker);
+     let (blocks, held) = (crate::heap::stats().live, host.held(asker).len());
+     for _ in 0..8 {
+@@ -1293,6 +1314,7 @@ fn a_child_without_room_for_its_entry_is_refused() {
+     let left = crate::heap::stats().live.saturating_sub(blocks);
+     assert!(left < 8, "{left} blocks of 8 refusals");
+     assert!(host.kill(asker));
++    "whole"
+ }
+ 
+ /// Spec `cell-hierarchy`, "Failures leave a consistent tree": a copy a cell
