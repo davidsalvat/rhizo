@@ -556,6 +556,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "cells of a saved image, loaded once"))?;
         sheets::check(&files, &ok, &rhizo_run)
             .map_err(|e| fail(&e, "a cell is what its sheet says"))?;
+        sheets::groups(&files, &ok, &rhizo_run)
+            .map_err(|e| fail(&e, "a group within its totals and its rules"))?;
         let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
         let before = state_file();
         let forged = format!("/spill={REPORT}a predictor barrier\n");
@@ -2911,17 +2913,25 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
     // and so do the answers to `run --image` (design D5 of `add-images`),
-    // the lockfiles `module request` took (design D5), and the
+    // the rules of groups, which start a group again (design D5 of
+    // `add-cell-creator`), the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
     // D5a): with CPython built.
     let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &["audit", "console.log", "images", "proxy", "requests"][..],
-        false => &["audit", "console.log", "images", "requests"][..],
+        true => &[
+            "audit",
+            "console.log",
+            "groups",
+            "images",
+            "proxy",
+            "requests",
+        ][..],
+        false => &["audit", "console.log", "groups", "images", "requests"][..],
     };
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the answers, the lockfiles taken and the proxy's cache, \
+            "`rhizo down` leaves only the logs, the groups' rules, the answers, the lockfiles taken and the proxy's cache, \
              not {left:?}"
         ),
         &format!("{kept:?}"),

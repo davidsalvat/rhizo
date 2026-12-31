@@ -62,7 +62,7 @@ jobs:
           images=false
           if grep -qE '\.svg$|^docs/img/' changed.txt; then images=true; fi
           page=false
-          if [ "$EVENT" != pull_request ] || grep -qE '^cli/(page|src/web)|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
+          if [ "$EVENT" != pull_request ] || grep -qE '^cli/(page|src/web)|^cells/bun/tools|^\.github/workflows/ci\.yml$' changed.txt; then page=true; fi
           echo "$(wc -l < changed.txt) changed paths: class $class; changes: ${changes:-none}; images: $images; page: $page"
           {
             echo "class=$class"
@@ -120,6 +120,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Bun (pinned)
         run: npm install --global bun@1.5.0
+      # The tools' server of a chat (change `add-chat-tools`), with no package.
+      - name: Test the chat's tools
+        working-directory: .
+        run: bun test ./cells/bun/
       - name: Install the packages of the lock file
         run: bun install --frozen-lockfile
       - name: Install the browser of the locked Playwright
