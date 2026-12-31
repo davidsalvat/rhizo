@@ -2444,3 +2444,194 @@ test("without room for a copy the page says so, and asks in the conversation if 
   await log(page).getByRole("button", { name: "Ask it in the conversation" }).click();
   await log(page).getByText("Explain this: How it got there").waitFor();
 });
+
+/** An answer with a paragraph, a list, a table, code and more, in the open
+ * task; what gives the words from `first` to `last` of it, selected. */
+async function answered(options?: BrowserContextOptions, after = 30) {
+  const at = await open("conversation", options);
+  const { page, pretend } = at;
+  if ((options?.viewport?.width ?? 1280) < 768)
+    await page.getByRole("button", { name: /^Tasks/ }).click();
+  await row(page, "The checkout test").click();
+  const text = [
+    "It uses **Spring Boot** with its Actuator.",
+    "- The health endpoint says it is up.\n- The other says why.",
+    "| Name | What |\n|---|---|\n| Micrometer | counts |\n| Tomcat | serves |",
+    "```\nmvn spring-boot:run\n```",
+    "Said twice.",
+    "Said twice.",
+    ...Array.from({ length: after }, (_, i) => `Paragraph ${i} of the rest.`),
+  ].join("\n\n");
+  answers(pretend, 900, [
+    ["you", "What does it use?"],
+    ["text", text],
+  ]);
+  await log(page).getByText("The other says why.").waitFor();
+  const select = async (first: string, last = first) => {
+    await log(page).getByText(first).last().scrollIntoViewIfNeeded();
+    await page.evaluate(
+      ([first, last]) => {
+        const find = (what: string, end: boolean): [Node, number] => {
+          const all = document.createTreeWalker(document.querySelector("[role=log]")!, 4);
+          let found: [Node, number] | undefined;
+          for (let node = all.nextNode(); node; node = all.nextNode()) {
+            const i = node.textContent!.indexOf(what);
+            if (i >= 0) found = [node, i + (end ? what.length : 0)];
+          }
+          return found!;
+        };
+        const [from, to] = [find(first!, false), find(last!, true)];
+        getSelection()!.setBaseAndExtent(from[0], from[1], to[0], to[1]);
+      },
+      [first, last],
+    );
+  };
+  const box = page.getByRole("form", { name: "About what is selected" });
+  /** What was explained, with the text of the element before it. */
+  const under = (name: string) =>
+    log(page)
+      .locator("details", { has: page.locator("summary", { hasText: name }) })
+      .last();
+  const before = (name: string) =>
+    under(name).evaluate((e) => (e.previousElementSibling as HTMLElement).innerText);
+  return { ...at, select, box, under, before };
+}
+
+test("what is selected is explained under its paragraph, and nothing above moves", async () => {
+  await using at = await answered();
+  const { page, box, under, before } = at;
+  const first = log(page).getByText("with its Actuator.");
+  await first.scrollIntoViewIfNeeded();
+  const top = async () => Math.round((await first.boundingBox())!.y);
+  // By the pointer: a word of it.
+  const place = (await first.boundingBox())!;
+  await page.mouse.dblclick(place.x + 60, place.y + 12);
+  await box.waitFor();
+  const was = await top();
+  await box.getByRole("button", { name: "Explain" }).click();
+  await under("Spring").getByText("This is a pretend answer: there is no agent.").waitFor();
+  await under("Spring").getByRole("button", { name: "Pin" }).waitFor();
+  expect(await before("Spring")).toBe("It uses Spring Boot with its Actuator.");
+  expect(await top()).toBe(was);
+  // The box goes once the server has answered, which may come after.
+  await expect.poll(() => box.count()).toBe(0);
+  // The conversation knows nothing of it.
+  expect(await log(page).getByText("Of what you answered").count()).toBe(0);
+  // It folds, and the same words show the same one.
+  await under("Spring").locator("summary").first().click();
+  await under("Spring").getByText("This is a pretend answer").waitFor({ state: "hidden" });
+  await page.mouse.dblclick(place.x + 60, (await top()) + 12);
+  await box.getByRole("button", { name: "Explain" }).click();
+  await under("Spring").getByText("This is a pretend answer").waitFor();
+  expect(await log(page).locator("summary", { hasText: "Spring" }).count()).toBe(1);
+});
+
+test("a paragraph at the end stays too while what explains it is written", async () => {
+  for (const after of [0, 30]) {
+    await using at = await answered({ viewport: { width: 1000, height: 420 } }, after);
+    const { page, pretend, select, box, under } = at;
+    pretend.slow = 100;
+    const words = after ? "Paragraph 29 of the rest" : "Said twice";
+    await select(words);
+    await box.waitFor();
+    const top = async () =>
+      Math.round(
+        (await log(page)
+          .getByText(words)
+          .nth(after ? 0 : 1)
+          .boundingBox())!.y,
+      );
+    const was = await top();
+    await box.getByRole("button", { name: "Explain" }).click();
+    await under(words).getByText("This is").waitFor();
+    expect(await top()).toBe(was);
+    await under(words).getByRole("button", { name: "Pin" }).waitFor();
+    expect(await top()).toBe(was);
+  }
+});
+
+test("a question about what is selected, by keyboard alone", async () => {
+  await using at = await answered();
+  const { page, select, box, under, before } = at;
+  await select("health endpoint");
+  await box.waitFor();
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("Who asks it?");
+  await page.keyboard.press("Enter");
+  await under("Who asks it? (health endpoint)").getByRole("button", { name: "Pin" }).waitFor();
+  // Under its item, not under the whole list, and one can go on from there.
+  expect(await before("Who asks it?")).toBe("The health endpoint says it is up.");
+  const at_ = () => page.evaluate(() => (document.activeElement as HTMLElement).innerText);
+  expect(await at_()).toContain("Who asks it?");
+  await select("Actuator");
+  await box.waitFor();
+  await page.keyboard.press("Escape");
+  await expect.poll(() => box.count()).toBe(0);
+});
+
+test("text over two paragraphs, in a table and in code can be asked about", async () => {
+  await using at = await answered();
+  const { page, pretend, select, box, under, before } = at;
+  const asked: { words?: string; around?: string }[] = [];
+  page.on("request", (r) => r.url().endsWith("/do") && asked.push(r.postDataJSON()));
+  for (const [first, last, name, over] of [
+    ["Actuator", "The health", "Actuator.", "The health endpoint says it is up."],
+    ["Micrometer", "Micrometer", "Micrometer", "Name\tWhat"],
+    ["spring-boot:run", "spring-boot:run", "spring-boot:run", "mvn spring-boot:run"],
+    ["Said twice", "Said twice", "Said twice", "Said twice."],
+  ] as const) {
+    await select(first, last);
+    await box.getByRole("button", { name: "Explain" }).click();
+    await under(name).getByRole("button", { name: "Pin" }).waitFor();
+    expect(await before(name)).toContain(over);
+    expect(await log(page).locator("summary", { hasText: name }).count()).toBe(1);
+    const { words, around } = asked.at(-1)!;
+    expect(words!.startsWith(first)).toBe(true);
+    expect(around).toContain(first);
+    expect(around!.length).toBeLessThanOrEqual(900);
+  }
+  // Not what somebody wrote, nor what is of two answers.
+  answers(pretend, 950, [
+    ["you", "And then?"],
+    ["text", "Nothing more."],
+  ]);
+  for (const [first, last] of [
+    ["And then", "And then"],
+    ["Actuator", "Nothing more"],
+  ]) {
+    await select(first!, last);
+    await Bun.sleep(400);
+    expect(await box.count()).toBe(0);
+  }
+  // Without room for a copy it says so where one is.
+  pretend.full = true;
+  await select("Tomcat");
+  await box.getByRole("button", { name: "Explain" }).click();
+  await box.getByText("Not explained: the VM has no memory.").waitFor();
+});
+
+test("on a touch screen the box leaves room for the menu of the system", async () => {
+  await using at = await answered({
+    viewport: { width: 360, height: 640 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  const { page, select, box, under } = at;
+  for (const words of ["Tomcat", "Micrometer"]) {
+    await log(page)
+      .getByText(words)
+      .evaluate((e) => e.scrollIntoView({ block: "center" }));
+    await select(words);
+    await box.waitFor();
+    const [it, at] = [
+      (await box.boundingBox())!,
+      (await log(page).getByText(words).boundingBox())!,
+    ];
+    expect(it.y + it.height + 48).toBeLessThan(at.y);
+    expect(it.x).toBeGreaterThanOrEqual(0);
+    expect(it.x + it.width).toBeLessThanOrEqual(360);
+    await box.getByRole("button", { name: "Explain" }).tap();
+    await under(words).getByRole("button", { name: "Pin" }).waitFor();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
+  }
+});

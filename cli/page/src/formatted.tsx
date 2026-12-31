@@ -7,6 +7,7 @@ import { Picture } from "./picture.tsx";
 import * as ties from "./ties.tsx";
 import { DRAWN } from "./tied.ts";
 import { charted, worth } from "./worth.ts";
+import { hash, Place } from "./point.tsx";
 import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
 
 /** How deep lists and quotes go, one in the other. What is deeper is shown as
@@ -66,9 +67,10 @@ export const Thoughts = memo(function Thoughts({ text }: { text: string }) {
   );
 });
 
-type Shown = { block: Block; deep: number; going: boolean };
+/** `place` tells the part from all others of an answer. */
+type Shown = { block: Block; deep: number; going: boolean; place: string };
 
-function Part({ block, deep, going }: Shown) {
+function Part({ block, deep, going, place }: Shown) {
   switch (block.kind) {
     case "text":
       return <p className="whitespace-pre-wrap">{show(inline(block.text))}</p>;
@@ -105,7 +107,7 @@ function Part({ block, deep, going }: Shown) {
     case "quote":
       return (
         <blockquote className="border-l-2 border-line pl-3 text-muted">
-          <Formatted text={block.text} deep={deep + 1} />
+          <Formatted text={block.text} deep={deep + 1} within={place} />
         </blockquote>
       );
     case "list": {
@@ -119,7 +121,7 @@ function Part({ block, deep, going }: Shown) {
           {items.map((item, i) => (
             // They are only added to.
             <li key={i}>
-              <Formatted text={item} deep={deep + 1} />
+              <Formatted text={item} deep={deep + 1} within={`${place} ${i}`} />
             </li>
           ))}
         </List>
@@ -162,7 +164,11 @@ function Part({ block, deep, going }: Shown) {
  * an answer grows by. */
 const Same = memo(
   Part,
-  (a, b) => a.block.source === b.block.source && a.deep === b.deep && a.going === b.going,
+  (a, b) =>
+    a.block.source === b.block.source &&
+    a.deep === b.deep &&
+    a.going === b.going &&
+    a.place === b.place,
 );
 
 /** A model's text with its marks shown: elements of the page's own and text,
@@ -171,16 +177,28 @@ export const Formatted = memo(function Formatted({
   text,
   deep = 0,
   going = false,
+  within = "",
 }: {
   text: string;
   deep?: number;
+  /** The place it is in, if it is of a part of another. */
+  within?: string;
   going?: boolean;
 }) {
   if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
   const all = worth(charted(blocks(text), going));
-  const parts = all.map((block, i) => (
-    <Same key={i} block={block} deep={deep} going={going && i === all.length - 1} />
-  ));
+  const had = new Map<string, number>();
+  const parts = all.map((block, i) => {
+    // One that was written twice is at two places.
+    const again = had.get(block.source) ?? 0;
+    had.set(block.source, again + 1);
+    const place = hash(`${within} ${again}\n${block.source}`);
+    return (
+      <Place key={i} place={place}>
+        <Same block={block} deep={deep} going={going && i === all.length - 1} place={place} />
+      </Place>
+    );
+  });
   if (deep) return <div className="space-y-1 wrap-anywhere">{parts}</div>;
   return (
     <Drawn value={fewFormulas(text)}>
