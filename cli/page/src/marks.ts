@@ -9,6 +9,8 @@ export type Inline =
   | { kind: "em"; of: Inline[] }
   | { kind: "code"; text: string }
   | { kind: "link"; of: Inline[]; to: string }
+  /** `path` is of the task's files. */
+  | { kind: "picture"; says: string; path: string }
   | Math;
 
 /** A formula in TeX, on lines of its own if it is `display`. */
@@ -218,8 +220,27 @@ function add(to: Inline[], what: Inline) {
   else if (what !== "") to.push(what);
 }
 
+/** An address of another place, which is no path of a file. */
+const ELSEWHERE = /^(?:[a-z][a-z0-9+.-]*:|[/\\]{2}|#|$)/i;
+
+/** The words of `parts` without their marks. */
+const plain = (parts: Inline[]): string =>
+  parts
+    .map((p) =>
+      typeof p === "string"
+        ? p
+        : p.kind === "code"
+          ? p.text
+          : p.kind === "math"
+            ? p.source
+            : p.kind === "picture"
+              ? p.says
+              : plain(p.of),
+    )
+    .join("");
+
 /** The marks within a line or a paragraph. A mark is open once at most, so
- * there are never more than five, one in the other. */
+ * there are never more than six, one in the other. */
 export function inline(text: string): Inline[] {
   const tokens = [...text.matchAll(TOKEN)];
   /** For each run of backticks, the next one as long; for what begins a
@@ -314,16 +335,24 @@ export function inline(text: string): Inline[] {
         if (n % 2) begin(c);
       } else add(top().of, c.repeat(n));
     } else if (token.endsWith("[")) {
-      add(top().of, token.slice(0, -1));
-      begin("[");
-    } else if (c === "]" && isOpen("[")) {
+      begin(token);
+    } else if (c === "]" && (isOpen("[") || isOpen("!["))) {
       const to = token === "](" ? end(after) : 0;
-      const of = close("[");
+      const mark = open.findLast((o) => o.mark.endsWith("["))!.mark;
+      const of = close(mark);
       if (to > after && text[to] === ")") {
-        add(top().of, { kind: "link", of, to: text.slice(after, to) });
+        const address = text.slice(after, to);
+        const picture = mark === "![" && !ELSEWHERE.test(address);
+        if (!picture) add(top().of, mark.slice(0, -1));
+        add(
+          top().of,
+          picture
+            ? { kind: "picture", says: plain(of), path: address }
+            : { kind: "link", of, to: address },
+        );
         skip = to + 1;
       } else {
-        add(top().of, "[");
+        add(top().of, mark);
         for (const what of of) add(top().of, what);
         add(top().of, token);
       }

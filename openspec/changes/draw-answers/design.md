@@ -32,6 +32,22 @@ A fenced block `chart` with JSON:
   and keyboard; bars lie down when their names have no room below them; a button that shows the same as a table. The table is what a
   screen reader gets.
 - Fewer than four values are shown as that table at once: they are read sooner.
+- What helps only at times is the model's to add, and the page's to leave out
+  when it is wrong: `axes` names what the title and the unit leave unsaid,
+  `look` is the one place that the answer is about, and stands out, and `notes`
+  say why a place is as it is, with a point at each.
+- A press on a place, or Enter, opens what there is to know of it under the
+  chart: its values, where each stands among the others, for a line how much it
+  changed, and its note. The page counts these: a model does not write them.
+- The text after a chart is not pushed far: up to twelve bars of one series lie
+  down, a line of text each with its value at its end and no axis, unless their
+  names are of a time, which goes from left to right. What the values are stands
+  beside the title, and not again if the title says it. Others are 180 px high.
+- One line alone is filled to its axis, bars grow from their 0 once, and of many
+  values only the highest or the one of `look` is written.
+- The table, and saving the picture (PNG) or the values (CSV), show when one is
+  at the chart, and always on a touch screen. Text that a spreadsheet would take
+  for a formula is made text.
 - While the answer comes, the block shows "Drawing" and the size it will have,
   so that the text below does not jump.
 
@@ -46,7 +62,16 @@ can hold script and addresses. An address on the network is never fetched and
 shows as a link: a picture's address can carry what the model read to somebody
 else.
 
-`img-src 'self'` is the one line that the policy gets.
+What a snippet writes is in the tools' cell: that one is asked first, then the
+agent's.
+
+The page asks for the bytes with its token, as for all else, and shows them from
+its own memory: `img-src blob:` is the one line that the policy gets, and with it
+no picture can be asked for by its address, not even of this server.
+
+A picture says its path, and offers to save it, only when one is at it, so an
+answer does not say where it was saved unless a file was asked for. What are
+figures is a chart (D2), whose values can be read, and no picture.
 
 ## D4. Diagrams
 
@@ -240,6 +265,36 @@ only there: it shows where, not what.
 **A press on a part** puts a question about it in the box, for the reader to send or
 change. Nothing is sent by itself. Once an explanation can be had in a copy
 (`fit-answers-to-the-reader`, D8) it goes there, beside the thread.
+
+## D12. Libraries of charts, and what has three dimensions
+
+The owner asked whether a library would draw better. Measured with Bun 1.5.0,
+the parts for bars, lines, pie and points, made small, beside the page of now
+(672 KB, 215 KB compressed, all in it):
+
+| | Licence | KB | compressed | Draws in |
+|---|---|---|---|---|
+| Chart.js 4.6.4 | MIT | 225 | 76 | a canvas |
+| uPlot 1.6.32 | MIT | 53 | 23 | a canvas |
+| Observable Plot 0.6.19 | ISC | 391 | 131 | SVG |
+| ECharts 6.1.0 | Apache-2.0 | 596 | 202 | SVG or a canvas |
+| Vega-Lite 6.6.0 | BSD-3-Clause | 862 | 294 | either |
+| three.js 0.188.0, a small scene | MIT | 551 | 136 | WebGL |
+
+- **Bars, lines, points and parts stay as they are.** A model writes the same few
+  lines of data whoever draws, so a library saves no tokens. On a canvas the
+  marks are no elements: words cannot be tied to them (D11), a keyboard cannot
+  go through them, and a screen reader finds nothing, unless all that is written
+  again beside it. Vega-Lite also makes code from text, which the policy of the
+  page refuses unless its slower interpreter is used.
+- **A kind of chart that is asked for and not here** (heat map, Sankey, map of
+  parts within parts) is where ECharts would come in, with its SVG and as a file
+  that is only fetched when an answer needs it. Not before one is missed.
+- **What has three dimensions** is drawn with three.js, also fetched only then: a
+  surface, simple solids and their places, points and what joins them. A model
+  writes a closed list of shapes with their names, never code. It turns with a
+  finger, the pointer or the arrows, does not turn by itself, and has its parts
+  in words below. Without WebGL the words are what shows.
 
 ## Risks
 

@@ -8,6 +8,12 @@ export type Chart = {
   /** Names, or for lines and points numbers. */
   x: string[] | number[];
   series: { name: string; y: (number | null)[] }[];
+  /** What `x` and the values are. */
+  axes?: [string, string];
+  /** The place in `x` that the answer is about. */
+  look?: number;
+  /** What there is to say of places in `x`. */
+  notes?: Map<number, string>;
 };
 
 export const MOST_CHART = 16 << 10;
@@ -49,7 +55,22 @@ export function chart(text: string): Chart | undefined {
     read.push({ name, y });
   }
   if (!read.some((s) => s.y.some((v) => v !== null))) return undefined;
+  const names = x.map(String);
+  // What is added to a chart is left out if it is wrong: the chart is not.
+  const { axes, look } = of;
+  const place = isName(look) || isNumber(look) ? names.indexOf(String(look)) : -1;
+  const notes = new Map<number, string>();
+  if (typeof of.notes === "object" && of.notes !== null)
+    for (const [name, note] of Object.entries(of.notes)) {
+      const at = names.indexOf(name);
+      if (at >= 0 && isName(note) && note.trim()) notes.set(at, note);
+    }
   return {
+    ...(Array.isArray(axes) &&
+      axes.length === 2 &&
+      axes.every(isName) && { axes: [axes[0], axes[1]] as [string, string] }),
+    ...(place >= 0 && { look: place }),
+    ...(notes.size > 0 && { notes }),
     type,
     title,
     unit,
@@ -96,4 +117,27 @@ export function shown(value: number): string {
 export function short(value: number, most: number): string {
   if (most < 1e4 || most >= 1e15) return shown(value);
   return value.toLocaleString(undefined, { notation: "compact", maximumSignificantDigits: 4 });
+}
+
+/** Where value `i` of `y` stands among the others, if there are enough of them
+ * to ask. */
+export function standing(y: (number | null)[], i: number): string {
+  const all = y.filter((v) => v !== null);
+  const value = y[i];
+  if (value === null || value === undefined || all.length < 4) return "";
+  const above = all.filter((v) => v > value).length;
+  if (all.every((v) => v === value)) return "";
+  if (above === 0) return `the highest of ${all.length}`;
+  if (!all.some((v) => v < value)) return `the lowest of ${all.length}`;
+  return `number ${above + 1} of ${all.length}`;
+}
+
+/** How much value `i` of `y` changed from the one before it. */
+export function change(y: (number | null)[], i: number): string {
+  const [before, now] = [y[i - 1], y[i]];
+  if (typeof before !== "number" || typeof now !== "number" || before <= 0 || now < 0) return "";
+  const by = (now / before - 1) * 100;
+  if (Math.abs(by) < 0.05) return "as the one before";
+  const size = shown(Number(Math.abs(by).toPrecision(2)));
+  return `${size} % ${by > 0 ? "more" : "less"} than the one before`;
 }
