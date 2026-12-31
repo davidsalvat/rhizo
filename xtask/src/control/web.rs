@@ -340,8 +340,7 @@ fn programmed(page: &mut Page, text: &str, task: Option<&Value>) -> Result<(Valu
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         let (_, said) = page.ask("GET", &format!("/task?id={task}"), &Value::Null)?;
-        let said: Value = serde_json::from_str(&said).map_err(|e| format!("{e}: {said}"))?;
-        let said = said["said"].as_array().cloned().unwrap_or_default();
+        let said = body(&said)?["said"].as_array().cloned().unwrap_or_default();
         let since = said.iter().rposition(|s| s["kind"] == "you").unwrap_or(0);
         if let Some(line) = said[since..].iter().find(|s| s["kind"] == "sheet") {
             return Ok((line.clone(), said[since..].to_vec()));

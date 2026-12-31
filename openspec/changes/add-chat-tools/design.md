@@ -82,6 +82,10 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 `rhizo chat --cell` and `rhizo web`, before they use an agent, **settle** it: its limits set as a new chat's, each tools' cell under it that shares no channel with it ended, and one made if none is left. The first conversation goes on with its own. A branch left without a channel starts with new tools, and its model is told.
 
+**One at a time.** Who settles an agent, forks it or replaces its tools' cell holds a lock, a file in the state directory (`tools/lock`), so none ends what another is making. Making the warm Bun has a lock of its own: a chat that waits for it then finds it.
+
+**Channels.** A cell's entry for a channel stays after the channel's end, counts as one of its sockets, and is copied with it. Both programs remove the entries of older channels when they take a newer one. The newest stays, so that its label is not given again; a label already taken makes the host try the next. The host does not see the channels of a copy that plain `rhizo fork` made and counts from 1 again there, so an agent takes any number but the last it used for a new channel. A new tools' cell gets one CPU whatever the first one had: the kernel's list does not say how many that was.
+
 **`/suspend`** and resume act on the agent's subtree. Both cells came back and answered, with variables and files kept.
 
 ## D5. A snippet that does not end (B)
@@ -94,7 +98,7 @@ The agent goes first because a copy takes its limits. Both copies find the old c
 
 Tried in a cell: the first stops `while (true) {}`, and the second an endless `await` loop. `Bun.sleepSync` is the one call found that only the third stops, so snippets do not have it.
 
-**The clocks.** The first two are the server's, inside the tools' cell, and hold for code that does not attack it. The third is the agent's, in its own cell: it stops waiting, tells the model, and tells `rhizo`, which ends the cell. With no `rhizo` attached the cell stays, within its limit of CPU, until one settles the agent (D4). The model is told each time which of the three happened.
+**The clocks.** The first two are the server's, inside the tools' cell, and hold for code that does not attack it. The third is the agent's, in its own cell: it stops waiting, tells the model, and tells `rhizo`, which ends the cell. With no `rhizo` attached the cell stays, within its limit of CPU, until one settles the agent (D4). The line that tells `rhizo` comes from a cell, which can print it without end: `rhizo chat` and `rhizo web` make at most 4 new cells for one message, then say so and make no other before the next. The model is told each time which of the three happened.
 
 ## D6. The tools' cell is hostile (B)
 
@@ -105,7 +109,7 @@ Tried in a cell: the first stops `while (true) {}`, and the second an endless `a
 - a result is cut as today: 4,000 characters of output, 16,000 of a file;
 - control characters are written out before a terminal sees them.
 
-The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it.
+The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it. A call takes 30 s in all at most, with the 10 s it may wait for a new channel.
 
 A snippet can still answer its own call, or one to come, with a lie. It was the model's own code.
 
@@ -120,3 +124,32 @@ So when `/run/rhizo/generation` changes, the server empties those stores before 
 - `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression, which is waited for if it is a promise. `import` works through an option of `node:vm`.
 - `write_file` takes `append`. A call that does not fit one message is refused with the bound, and the text to write in parts with `append`.
 - `--tools-memory` (128 MiB) and `--tools-cpus` (1) are set on the tools' cell itself.
+
+## D9. Times on machines with KVM (B)
+
+QEMU `microvm`, 1 CPU, 1 GiB, `rhizo` built by `cargo build`, a fake model that answers at once. Medians of 6 machines with 5 VMs each (run 52916410469, commit c21f1f4). Snippets are without the model's time.
+
+| | Xeon 6975P-C | EPYC 9V74 | EPYC 9V45 | All |
+|---|---|---|---|---|
+| First chat, with the download (84 MiB) | 11.6 s | 20.8 s | 14.4 s | 11.3–22.7 s |
+| First chat of a VM, the image on disk | 8.5 s | 15.1 s | 9.0 s | 8.4–17.1 s |
+| Next chat, ready | 8.7 ms | 9.7 ms | 8.0 ms | 7.3–11.6 ms, one 533 ms |
+| Its first snippet | 22.9 ms | 21.0 ms | 21.0 ms | 18.9–24.7 ms |
+| A later snippet | 0.59 ms | 0.48 ms | 0.47 ms | 0.38–3.6 ms |
+| `/fork 1` | 3.0 ms | 3.3 ms | 3.3 ms | 2.6–3.9 ms |
+| `/suspend` | 9.5 ms | 5.2 ms | 5.4 ms | 3.4–11.8 ms |
+| Resume | 6.6 ms | 3.0 ms | 3.1 ms | 2.7–8.8 ms |
+
+The chat of 533 ms is one of 90, the second of the fifth VM of an EPYC 9V74. Its console was not kept and its cause is not known.
+
+**The first chat waited for the host.** `rhizo` checks an image's layers by SHA-256 and unpacks their gzip, and `cargo build` left both unoptimized. The time until the warm Bun is ready, the image on disk, with those crates optimized (medians of 3, all on one machine in turns; run 52918240850):
+
+| Optimized | Xeon 6975P-C | EPYC 9V74 |
+|---|---|---|
+| nothing | 8.4 s | 13.2 s |
+| gzip | 6.6 s | 10.6 s |
+| SHA-256 | 3.6 s | 4.3 s |
+| both | 1.7 s | 1.7 s |
+| every dependency | 1.7 s | 1.7 s |
+
+So `Cargo.toml` optimizes both in `dev`: SHA-256 took about 4.8 s of the 8.4 and gzip about 1.9. A clean `cargo build -p rhizo-cli` takes as long as before, 32 to 36 s against 33 to 39 s, the unoptimized one first each time. With every dependency optimized it takes 64 to 66 s for no more speed.

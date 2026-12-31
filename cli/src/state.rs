@@ -110,8 +110,10 @@ impl Dir {
         ] {
             let _ = fs::remove_file(file);
         }
-        // The lock of who makes the warm Bun.
-        let _ = fs::remove_dir_all(self.0.join("tools-warm"));
+        // The locks of who makes the warm Bun, and of who changes tools.
+        for locks in ["tools-warm", "tools"] {
+            let _ = fs::remove_dir_all(self.0.join(locks));
+        }
         let _ = fs::remove_dir_all(self.programs());
     }
 }
@@ -295,8 +297,10 @@ mod tests {
         let audit = crate::audit::dir(&dir.0);
         fs::create_dir_all(&audit).unwrap();
         fs::write(audit.join("audit-000000.jsonl"), b"x").unwrap();
-        fs::create_dir(dir.0.join("tools-warm")).unwrap();
-        fs::write(dir.0.join("tools-warm/lock"), b"").unwrap();
+        for locks in ["tools-warm", "tools"] {
+            fs::create_dir(dir.0.join(locks)).unwrap();
+            fs::write(dir.0.join(locks).join("lock"), b"").unwrap();
+        }
         fs::create_dir(dir.programs()).unwrap();
         fs::write(dir.programs().join("0"), b"").unwrap();
         dir.clean();

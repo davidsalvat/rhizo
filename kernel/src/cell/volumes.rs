@@ -1001,7 +1001,7 @@ impl Live {
     /// A disk one of its volumes is on answered, or a volume went; whether a
     /// thread can run now that could not.
     pub(super) fn disk_answered(&mut self) -> bool {
-        self.abi.disk_answered(&mut self.cell, &self.fs)
+        self.abi.disk_answered(&mut self.cell, &mut self.fs)
     }
 }
 

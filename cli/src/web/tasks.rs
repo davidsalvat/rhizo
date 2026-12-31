@@ -146,6 +146,9 @@ struct Task {
     /// Its cell is suspended, as nobody used it or by somebody.
     suspended: bool,
     heard: Heard,
+    /// Its agent's tools' cell, behind the channel of this number, is of no
+    /// use, and nobody has looked at that yet.
+    lost: Option<(u32, u64)>,
     part: Part,
     going: Option<Going>,
     /// The last line was a thought.
@@ -604,6 +607,7 @@ impl Tasks {
             ended: false,
             suspended: false,
             heard: Heard::default(),
+            lost: None,
             part: Part::default(),
             going: None,
             thinking: false,
@@ -708,7 +712,7 @@ impl Tasks {
         task.busy = next.is_some().then_some(now);
         let give = next.map(|(cell, (n, text))| {
             // The clock starts here, before its cell can end the turn.
-            task.heard.asked.insert(cell, now);
+            task.heard.ask(cell, now);
             if let Some(designer) = &mut task.designer {
                 *designer = Designer {
                     writing: designer.writing,
@@ -763,6 +767,7 @@ impl Tasks {
                         designer.proposed = Some(sheet);
                     }
                 }
+                Event::Lost { cell, channel } => self.at(id).lost = Some((cell, channel)),
                 // Any cell can print this line again: it says nothing then.
                 Event::Ready { .. } => {
                     free |= std::mem::take(&mut self.at(id).starting);
@@ -783,6 +788,19 @@ impl Tasks {
         match free && !self.at(id).ended {
             true => self.next(id, now),
             false => None,
+        }
+    }
+
+    /// The cell of task `id` and the channel of its tools' cell, if that is
+    /// to be replaced.
+    pub fn take_lost(&mut self, id: u32) -> Option<(u32, u64)> {
+        self.find(id)?.lost.take()
+    }
+
+    /// Shows `text` on task `id`, a line of its own.
+    pub fn note(&mut self, id: u32, text: &str, now: Instant) {
+        if self.find(id).is_some() {
+            self.printed(id, false, text, true, now);
         }
     }
 
@@ -1080,6 +1098,20 @@ mod tests {
         let (mut tasks, now) = (Tasks::default(), Instant::now());
         let id = tasks.join(7, now).unwrap();
         (tasks, id, now)
+    }
+
+    /// What an agent says of its tools' cell is no line of its task, and is
+    /// looked at once.
+    #[test]
+    fn a_lost_tools_cell_is_looked_at_once() {
+        let (mut tasks, id, now) = joined();
+        tasks.hear(id, output(7, "\x1etools lost 2\n"), now);
+        assert!(shown(&tasks, id).is_empty());
+        assert_eq!(tasks.take_lost(id), Some((7, 2)));
+        assert_eq!(tasks.take_lost(id), None);
+        tasks.note(id, "cannot give it another", now);
+        assert_eq!(shown(&tasks, id).len(), 1);
+        assert_eq!(tasks.take_lost(99), None);
     }
 
     /// A sheet that is wrong is told to the designer, the third to its owner,
