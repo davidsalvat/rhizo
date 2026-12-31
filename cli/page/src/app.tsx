@@ -1,7 +1,10 @@
-import { type KeyboardEvent as Press, useEffect, useSyncExternalStore } from "react";
+import { type KeyboardEvent as Press, useEffect, useState, useSyncExternalStore } from "react";
 import { Box, focusBox } from "./box.tsx";
 import { Conversation, Mark } from "./conversation.tsx";
+import { Groups } from "./groups.tsx";
 import { Logo } from "./logo.tsx";
+import { Maker, reason } from "./maker.tsx";
+import { Change, Little } from "./models.tsx";
 import { type Link, type Mode, NEW, type Store } from "./store.ts";
 import type { Task } from "./server.ts";
 
@@ -14,7 +17,7 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
   const news = store.news(task);
   const is = news ? "news" : task.state === "working" ? "working" : "";
   const said = { news: ", new answer", working: ", working", "": "" }[is];
-  const current = store.current === task.id;
+  const current = store.current === task.id && store.view === "task";
   return (
     <li>
       <button
@@ -36,6 +39,8 @@ function Row({ store, task, stop }: { store: Store; task: Task; stop: boolean })
         <span className="sr-only">
           {said}
           {task.state === "ended" && ", ended"}
+          {task.state === "suspended" && ", suspended"}
+          {task.state === "unstarted" && ", not started"}
         </span>
       </button>
     </li>
@@ -111,6 +116,22 @@ function Side({ store }: { store: Store }) {
         <Logo />
         <Fresh store={store} />
       </div>
+      <div className="mx-2.5 mb-1 flex gap-1.5 max-md:mt-2.5 compact:mx-1.5">
+        <button
+          className="button flex-1"
+          aria-current={store.view === "cell"}
+          onClick={() => store.show("cell")}
+        >
+          New cell
+        </button>
+        <button
+          className="button flex-1"
+          aria-current={store.view === "groups"}
+          onClick={() => store.show("groups")}
+        >
+          Groups
+        </button>
+      </div>
       <ul className="flex-1 overflow-y-auto p-1.5" onKeyDown={arrows}>
         {store.tasks.map((task) => (
           <Row key={task.id} store={store} task={task} stop={task === stop} />
@@ -134,6 +155,102 @@ function Side({ store }: { store: Store }) {
         </a>
       </div>
     </nav>
+  );
+}
+
+/** The name of a task, and the way to delete it, which asks first. */
+function Head({ store, task }: { store: Store; task: Task }) {
+  // Who keeps it is where they were, by keyboard too.
+  const [asks, setAsks] = useState<"no" | "yes" | "kept">("no");
+  const [failed, setFailed] = useState<string>();
+  const forget = async () => {
+    const why = await store.delete(task.id);
+    if (why === undefined) return focusBox();
+    setFailed(why);
+    setAsks("kept");
+  };
+  return (
+    <header className="px-6 py-3 max-md:px-4 compact:px-4 compact:py-2">
+      <div className="flex items-center gap-3">
+        <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold compact:text-[15px]">
+          {task.name}
+        </h1>
+        {task.id > NEW && asks !== "yes" && (
+          <button
+            className="button flex shrink-0 items-center gap-1.5 text-muted hover:text-text"
+            autoFocus={asks === "kept"}
+            onClick={() => {
+              setFailed(undefined);
+              setAsks("yes");
+            }}
+          >
+            <svg
+              className="size-3.5"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9" />
+            </svg>
+            Delete task
+          </button>
+        )}
+      </div>
+      {task.model && <Change store={store} task={task} model={task.model} />}
+      {asks === "yes" && (
+        <div
+          className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm"
+          role="group"
+          aria-label="Delete task"
+          onKeyDown={(e) => e.key === "Escape" && setAsks("kept")}
+        >
+          <p className="min-w-52 flex-1">
+            Delete this task? Its agent ends, and what was said in it is lost.
+          </p>
+          <span className="flex gap-2">
+            <button className="button" autoFocus onClick={() => setAsks("kept")}>
+              Keep it
+            </button>
+            <button className="button text-danger" onClick={() => void forget()}>
+              Delete
+            </button>
+          </span>
+        </div>
+      )}
+      {failed && (
+        <p className="mt-1 text-sm text-danger" role="alert">
+          Not deleted: {failed}.
+        </p>
+      )}
+    </header>
+  );
+}
+
+/** That its cell is suspended, and the way to have it go on. */
+function Suspended({ store, task }: { store: Store; task: Task }) {
+  const [failed, setFailed] = useState("");
+  return (
+    <div className="px-6 pb-2 text-sm max-md:px-4 compact:px-4 compact:pb-1">
+      <p>
+        Its cell is suspended, as one that does nothing for a while is. It keeps all it had, and is
+        ended if nobody has it go on.
+      </p>
+      <button
+        className="button mt-1.5"
+        onClick={() => void store.server.wake(task.id).catch((e: unknown) => setFailed(reason(e)))}
+      >
+        Have it go on
+      </button>
+      {failed && (
+        <p className="mt-1 text-danger" role="alert">
+          {failed}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -224,19 +341,35 @@ export function App({ store }: { store: Store }) {
           <Side store={store} />
           <main
             className={`flex min-h-0 min-w-0 flex-1 flex-col ${store.list ? "max-md:hidden" : ""} ${
-              task ? "" : "justify-center compact:justify-end"
+              task || store.view !== "task" ? "" : "justify-center compact:justify-end"
             }`}
           >
-            {task ? (
+            {store.view === "cell" ? (
+              <Maker store={store} />
+            ) : store.view === "groups" ? (
+              <Groups store={store} />
+            ) : task ? (
               <>
-                <h1 className="truncate px-6 py-3 text-[17px] max-md:px-4 font-semibold compact:px-4 compact:py-2 compact:text-[15px]">
-                  {task.name}
-                </h1>
-                {task.bare && (
+                <Head key={`head ${task.id}`} store={store} task={task} />
+                {task.designer && (
+                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
+                    {task.group
+                      ? `It makes cells within the rules of ${task.group}, and asks you for anything else.`
+                      : "It proposes a cell for what you say. It makes none: you do, once you have seen what the cell gets."}
+                  </p>
+                )}
+                <Little store={store} task={task} />
+                {task.bare && !task.designer && (
                   <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
                     Its agent has no tools: it can only talk.
                   </p>
                 )}
+                {task.made && (
+                  <p className="px-6 pb-2 text-sm text-muted max-md:px-4 compact:px-4 compact:pb-1">
+                    What this cell prints. Nothing is written to it.
+                  </p>
+                )}
+                {task.state === "suspended" && <Suspended store={store} task={task} />}
                 <Conversation key={task.id} store={store} task={task} />
               </>
             ) : (
@@ -244,7 +377,9 @@ export function App({ store }: { store: Store }) {
                 {store.fresh ? "What should we do?" : "There is no task."}
               </h1>
             )}
-            {(task || store.fresh) && <Box store={store} task={task} />}
+            {store.view === "task" && !task?.made && (task || store.fresh) && (
+              <Box store={store} task={task} />
+            )}
           </main>
         </div>
       )}

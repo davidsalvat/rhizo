@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { type Mine, NEW, type Store } from "./store.ts";
+import { Choose } from "./models.tsx";
 import type { Task } from "./server.ts";
 
 export function focusBox() {
@@ -43,6 +44,7 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
   return (
     <div className="mx-auto mb-4 w-full max-w-3xl px-4 compact:mb-2 compact:max-w-[52rem]">
       {!task && open.mine.map((mine) => <Lost key={mine.key} store={store} mine={mine} />)}
+      {!task && <Choose store={store} />}
       <form
         className="flex items-end gap-1.5 rounded-xl border border-line p-1.5 focus-within:border-edge compact:rounded-lg compact:p-1"
         onSubmit={(e) => {

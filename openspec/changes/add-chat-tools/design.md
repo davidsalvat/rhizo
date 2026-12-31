@@ -105,7 +105,9 @@ Tried in a cell: the first stops `while (true) {}`, and the second an endless `a
 - a result is cut as today: 4,000 characters of output, 16,000 of a file;
 - control characters are written out before a terminal sees them.
 
-A snippet can still answer its own call with a lie. It was the model's own code.
+The time of a call counts from the call, so what the cell sends meanwhile does not lengthen it.
+
+A snippet can still answer its own call, or one to come, with a lie. It was the model's own code.
 
 ## D7. What a copy repeats (B)
 
@@ -115,6 +117,6 @@ So when `/run/rhizo/generation` changes, the server empties those stores before 
 
 ## D8. The language, the files and the limits (B)
 
-- `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression. `import` works through an option of `node:vm`.
+- `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression, which is waited for if it is a promise. `import` works through an option of `node:vm`.
 - `write_file` takes `append`. A call that does not fit one message is refused with the bound, and the text to write in parts with `append`.
 - `--tools-memory` (128 MiB) and `--tools-cpus` (1) are set on the tools' cell itself.

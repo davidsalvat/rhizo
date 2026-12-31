@@ -13,19 +13,19 @@ there is works.
 
 ## 2. The card and the form
 
-- [ ] 2.1 The card and the form (D7). Verify: host tests that a network session gets 403 and that an answer with another digest makes nothing; the browser test with a hostile cell puts marks, markup and characters that reorder text in the purpose and in the agent's words, and the card's figures stay those of the sheet.
+- [x] 2.1 The card and the form (D7), for the sessions there are: all of this computer. That a network session gets 403 is checked with the task that brings them (5.x of `add-web-chat`). Verify: a host test that an answer with another digest makes nothing; the browser test with a hostile cell puts marks, markup and characters that reorder text in the purpose and in the agent's words, and the card's figures stay those of the sheet.
 - [ ] 2.2 Files over 1 MiB, in parts. Tell the coordinator before starting: a protocol version. Verify: decoding tests; an in-kernel test of a cell that ends between parts and of no memory for one.
 
 ## 3. By talking
 
-- [ ] 3.1 The designer (D8). Verify: the `control` step with the fake model: a good sheet, one corrected, one that never is, which opens the form; its cell reaches nothing but its model.
+- [x] 3.1 The designer (D8). Verify: the `control` step with the fake model: a good sheet, one corrected, one that never is, which opens the form; its cell reaches nothing but its model.
 - [ ] 3.2 Tried by the owner: 20 requests on their model, and each skill with and without. Verify: the table is in the pull request, and D8's rule is followed.
 
 ## 4. Groups and their rules
 
-- [ ] 4.1 The group's cell and its button (D4). Verify: the `control` step has two cells that together ask for more than the total, and one is refused; stopping ends all; the total holds after `rhizo web` is killed.
-- [ ] 4.2 The rules and the exceptions (D5). Verify: a property test that a sheet made without asking is within the rules line by line; host tests of each thing that is always asked, of files and network together, of a no that is remembered, and that work goes on while a card waits.
-- [ ] 4.3 Unused cells, the end and the summary (D10). Verify: host tests with the time passed in; the `control` step has an unused cell suspended, one that polls ended by its deadline, and the summary equal to the audit log.
+- [x] 4.1 The group's cell and its rules, by `rhizo group` and `rhizo create --group` (D4, D5). Verify: a property test that a sheet made without asking is within the rules line by line; host tests of files, of files with network and of rules for what is always asked; the `control` step has two cells that together ask for more than the total, and one is refused, also with the owner's yes, and stopping ends all.
+- [x] 4.2 Groups on the page: their button, the cards that wait and the answers (D5). Verify: host tests of a no that is remembered, of the ninth card and that work goes on while a card waits; the total holds after `rhizo web` is killed.
+- [x] 4.3 Unused cells, the end and the summary (D10). Verify: host tests with the time passed in; the `control` step has an unused cell suspended, one that polls ended by its deadline, and the summary equal to the audit log.
 - [ ] 4.4 Children: the `spawn` right from the host, in a protocol version of the coordinator's. Verify: decoding and in-kernel tests; a child past its mother's limits or network is refused.
 
 ## 5. Builder and tester

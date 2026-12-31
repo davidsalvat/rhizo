@@ -4,7 +4,19 @@
 // `rhizo`.
 
 import page from "../index.html";
-import type { Event, Said, Task } from "../src/server.ts";
+import type {
+  Card,
+  Event,
+  Group,
+  Model,
+  Models,
+  Rules,
+  RulesCard,
+  Said,
+  Sheet,
+  Task,
+} from "../src/server.ts";
+import { BLANK } from "../src/store.ts";
 
 /** A line of a recording: an event, and how long after the one before. */
 type Step = { after: number; event: Event };
@@ -17,7 +29,26 @@ export async function recording(name: string): Promise<Step[]> {
     .map((line) => JSON.parse(line) as Step);
 }
 
-type Asked = { do: string; task?: number; text: string };
+type Asked = {
+  do: string;
+  task?: number;
+  text: string;
+  model?: string;
+  confirm?: string;
+  sheet: Sheet;
+  group: string;
+  code: string;
+  n?: number;
+  answer?: string;
+  rules?: Rules;
+};
+
+/** What Ollama may tell of a model, but for what `more` says. */
+export function model(name: string, more?: Partial<Model>): Model {
+  const [parameters, quantization] = ["20.9B", "MXFP4"];
+  const known = { size: 13.8e9, parameters, quantization, tools: true, fits: "yes" } as const;
+  return { name, hosted: false, loaded: null, ...known, ...more };
+}
 
 export class Pretend {
   readonly token = "pretend";
@@ -26,6 +57,9 @@ export class Pretend {
   private said: Said[] = [];
   private listeners = new Set<(event: Event) => void>();
   private n = 0;
+  private groups: Group[] = [
+    { name: "team", code: "c0de", rows: [["all", "256 MiB"]], cells: null, most: 4 },
+  ];
   /** The last turn of each task: a message waits for the one before. */
   private turns = new Map<number, Promise<void>>();
   /** How long an agent takes for each part of its answer, in milliseconds. */
@@ -34,14 +68,28 @@ export class Pretend {
   held?: Promise<void>;
   /** What a new task waits for, and fails with. */
   begins?: Promise<void>;
+  /** Whether there is no room for an agent that did not start. */
+  full = false;
+  /** What models there are; `undefined` for a browser that may not ask. */
+  models?: Models = {
+    kind: "ollama",
+    given: "gpt-oss:20b",
+    cut: false,
+    models: [model("gpt-oss:20b"), model("qwen3:8b", { size: 5.2e9, parameters: "8.2B" })],
+  };
   /** Whether every request fails. */
   down = false;
 
   /** Something happens. */
   tell(event: Event) {
     if ("tasks" in event) this.tasks = new Map(event.tasks.map((t) => [t.id, t]));
+    else if ("gone" in event) this.tasks.delete(event.gone);
     else if ("task" in event) this.tasks.set(event.task.id, event.task);
-    else {
+    else if ("more" in event) {
+      const { n, at, text } = event.more;
+      const grown = (s: Said) => ({ ...s, text: s.text.slice(0, at) + text });
+      this.said = this.said.map((s) => (s.n === n ? grown(s) : s));
+    } else {
       const { said } = event;
       this.n = Math.max(this.n, said.n);
       this.said = [...this.said.filter((s) => s.n !== said.was), said];
@@ -74,30 +122,200 @@ export class Pretend {
     this.tell({ task: { ...none, ...this.tasks.get(id), ...change } });
   }
 
+  suspend(task: number): void {
+    this.stands(task, { state: "suspended" });
+  }
+
   private async answer(task: number, text: string, was: number) {
     this.says(task, "you", text, { was });
     this.stands(task, { state: "working", busy_ms: 0 });
     await Bun.sleep(this.slow);
-    this.says(task, "text", "This is a pretend answer: there is no agent.");
+    const [first, ...words] = "This is a pretend answer: there is no agent.".split(/(?= )/);
+    let at = first!.length;
+    const n = this.says(task, "text", first!);
+    for (const word of words) {
+      await Bun.sleep(this.slow / 20);
+      this.tell({ more: { task, n, at, text: word } });
+      at += word.length;
+    }
     await Bun.sleep(this.slow);
     const [agent_ns, model_ns] = [2.02e9, 2e9];
     const answer = this.says(task, "turn", "", { total_ns: 2.05e9, model_ns, agent_ns });
     this.stands(task, { state: "idle", busy_ms: null, answer });
   }
 
+  /** Its card: what the real server reads in a sheet is not here. */
+  private card(asked: Asked): Card {
+    const { sheet, group } = asked;
+    const outside = group ? [{ what: "memory", asks: sheet.memory, allowed: "64 MiB" }] : [];
+    const rows: Card["rows"] = [
+      ["code", "c0de"],
+      ["program", sheet.program || sheet.image],
+      ["memory", sheet.memory || "128 MiB"],
+      ["network", sheet.network || "none"],
+      ...sheet.files.map((f): [string, string] => ["  a copy of", f.from]),
+      ["it says", sheet.purpose],
+    ];
+    const code = Bun.hash(JSON.stringify([sheet, group])).toString(16);
+    return { name: sheet.name || "cell", code, rows, outside, asked: true };
+  }
+
+  private ofGroups(asked: Asked): Response {
+    const { rules } = asked;
+    if (rules?.memory === "lots")
+      return Response.json({ why: "`memory` is a size such as 256M" }, { status: 409 });
+    if (rules) {
+      const code = Bun.hash(JSON.stringify(rules)).toString(16);
+      const rows: RulesCard["rows"] = [
+        ["code", code],
+        ["all", rules.memory || "512 MiB"],
+        ["programs", rules.programs.join("\n") || "none"],
+      ];
+      const card = { name: rules.name, code, rows };
+      if (asked.do === "rules") return Response.json(card);
+      if (asked.code !== code) return Response.json({ why: "changed" }, { status: 409 });
+      this.groups.push({ ...card, cells: 0, most: Number(rules.cells || 4) });
+    }
+    for (const group of this.groups) {
+      if (group.name !== asked.group) continue;
+      group.cells = asked.do === "start-group" ? 0 : null;
+    }
+    return Response.json({ groups: this.groups });
+  }
+
+  private make(asked: Asked): Response {
+    if (asked.code !== this.card(asked).code)
+      return Response.json({ why: "something in it changed" }, { status: 409 });
+    const id = this.tasks.size + 1;
+    this.stands(id, { name: this.card(asked).name, made: true });
+    this.says(id, "text", "This is what a pretend cell prints.");
+    return Response.json({ task: id });
+  }
+
+  private answered(asked: Asked): Response {
+    if (asked.answer === "always" && !asked.code)
+      return Response.json({ code: "c0de", rows: [["each", "64 MiB", "128 MiB"]] });
+    const id = Math.max(0, ...this.tasks.keys()) + 1;
+    const line = this.said.find((s) => s.n === asked.n)!;
+    const yes = asked.answer !== "no";
+    this.tell({ said: { ...line, answer: yes ? id : "no" } });
+    if (yes) {
+      this.stands(id, { name: line.text, made: true });
+      this.says(id, "text", "This is what a pretend cell prints.");
+    }
+    return Response.json({});
+  }
+
   private command(asked: Asked): Response {
+    if (asked.do === "choices")
+      return Response.json({
+        images: ["oven/bun:1.5.0-distroless"],
+        skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
+        groups: this.groups.map((g) => g.name),
+      });
+    if (asked.do === "sheet") {
+      if (asked.sheet.memory === "lots")
+        return Response.json({ why: "`memory` is a size such as 256M" }, { status: 409 });
+      return Response.json(this.card(asked));
+    }
+    if (asked.do === "make") return this.make(asked);
+    if (asked.do === "answer") return this.answered(asked);
+    if (asked.do === "wake") {
+      this.stands(asked.task!, { state: "idle" });
+      return Response.json({});
+    }
+    if (asked.do === "summary")
+      return Response.json({
+        rows: [
+          ["cells made", "3"],
+          ["cells ended", "1"],
+          ["you answered", "1 once, 0 always, 1 no"],
+          ["memory now", "48 MiB"],
+          ["CPU time of those there", "2.140 s"],
+        ],
+      });
+    if (/group|rules/.test(asked.do)) return this.ofGroups(asked);
     let id = asked.task ?? 0;
+    if (asked.do === "delete") {
+      this.tell({ gone: id });
+      return Response.json({});
+    }
+    if (this.tasks.get(id)?.state === "unstarted" && !this.full) {
+      this.stands(id, { state: "working", busy_ms: 0, why: undefined });
+      const waits = this.said.filter((s) => s.task === id && s.kind === "waiting");
+      const all = waits.reduce(
+        (before, { text, n }) => before.then(() => this.answer(id, text, n)),
+        Promise.resolve(),
+      );
+      this.turns.set(id, all);
+    }
+    if (asked.do === "start") return Response.json({});
+    if (asked.do === "design") {
+      id = Math.max(0, ...this.tasks.keys()) + 1;
+      const { group } = asked;
+      this.stands(id, { name: asked.text.split("\n")[0]!, designer: true, group });
+      const purpose = "Prints the first hundred primes";
+      const sheet = { ...BLANK, name: "primes", purpose, image: "oven/bun:1.5.0-distroless" };
+      this.says(id, "you", asked.text);
+      if (group) {
+        const outside = [{ what: "memory", asks: "128 MiB", allowed: "64 MiB" }];
+        this.says(id, "sheet", "within", { sheet, made: 1 });
+        this.says(id, "sheet", "first", { sheet, outside });
+        this.says(id, "sheet", "second", { sheet, outside });
+        return Response.json({ task: id });
+      }
+      this.says(id, "sheet", "primes", { sheet: { ...sheet, args: ["-e", "1"] }, why: null });
+      const wrong = "`memory` is a size such as 256M";
+      this.says(id, "sheet", "primes", { sheet: { ...sheet, memory: "lots" }, why: wrong });
+      const answer = this.says(id, "turn", "", { total_ns: 2e9, model_ns: 2e9, agent_ns: 2e9 });
+      this.stands(id, { answer });
+      return Response.json({ task: id });
+    }
     if (asked.do === "new") {
-      id = this.tasks.size + 1;
-      this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
+      id = Math.max(0, ...this.tasks.keys()) + 1;
+      this.stands(id, {
+        name: asked.text.split("\n")[0]!,
+        state: "working",
+        busy_ms: 0,
+        model: asked.model ?? this.models?.given,
+      });
     }
     const n = this.says(id, "waiting", asked.text);
+    if (this.tasks.get(id)?.state === "unstarted") return Response.json({ n });
     const before = this.turns.get(id) ?? Promise.resolve();
     this.turns.set(
       id,
       before.then(() => this.answer(id, asked.text, n)),
     );
     return Response.json(asked.do === "new" ? { task: id } : { n });
+  }
+
+  private administer(asked: Asked): Response {
+    const { models } = this;
+    if (!models) return new Response(null, { status: 403 });
+    if (asked.do === "models") return Response.json(models);
+    const refuse = (why: string) => Response.json({ why }, { status: 409 });
+    if (asked.do === "unload") {
+      const all = [...this.tasks.values()].filter((t) => t.model === asked.model);
+      const answers = all.find((t) => t.state === "working");
+      if (answers) return refuse(`it is answering in “${answers.name}”: wait until it ends`);
+      const tasks = all.map((t) => ({ task: t.id, name: t.name, known: true }));
+      if (tasks.length && asked.confirm !== "a number")
+        return Response.json({ confirm: "a number", tasks });
+      models.models = models.models.map((m) =>
+        m.name === asked.model ? { ...m, loaded: null } : m,
+      );
+      return Response.json({});
+    }
+    if (!models.models.some((m) => m.name === asked.model && !m.hosted))
+      return refuse("the model server does not have that model now");
+    if (asked.do === "new") return this.command(asked);
+    const id = asked.task!;
+    if (this.tasks.get(id)?.state === "working")
+      return refuse("it is answering: wait until it ends");
+    this.says(id, "model", asked.model!);
+    this.stands(id, { model: asked.model });
+    return Response.json({});
   }
 
   private events(over: AbortSignal): Response {
@@ -153,6 +371,10 @@ export class Pretend {
             const id = Number(new URL(request.url).searchParams.get("id"));
             return Response.json({ said: this.said.filter((s) => s.task === id) });
           }),
+        "/administer": {
+          POST: (request) =>
+            mine(request, async () => this.administer((await request.json()) as Asked)),
+        },
         "/do": {
           POST: (request) =>
             mine(request, async () => {

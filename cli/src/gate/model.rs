@@ -2,18 +2,19 @@
 //! what the gate knows of them and nothing else.
 
 use super::book::Model;
+use super::pieces::{Chunks, Pieces, Thinking, too_long};
 use crate::proxy::While;
 use crate::web::http::Head;
 use serde::de::{Error as _, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 /// Most bytes of an answer: what the agents read.
-const MAX_ANSWER: u64 = 1 << 20;
+pub const MAX_ANSWER: u64 = 1 << 20;
 /// How long a server may take to accept a connection, and each part of a
 /// request.
 const CONNECT: Duration = Duration::from_secs(10);
@@ -37,7 +38,16 @@ impl Server {
         }
     }
 
-    /// Where it is, and the path of its conversations.
+    pub fn address(&self) -> SocketAddrV4 {
+        self.parts().expect("checked when it was made").0
+    }
+
+    /// The path of `what` there, beside its `/v1`.
+    pub fn path(&self, what: &str) -> String {
+        self.parts().expect("checked when it was made").1 + what
+    }
+
+    /// Where it is, and the path that its interfaces are under.
     fn parts(&self) -> Option<(SocketAddrV4, String)> {
         let rest = self.0.strip_prefix("http://")?;
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -53,12 +63,15 @@ impl Server {
         }
         // As the agents read it.
         let path = path.trim_matches('/');
-        let path = match path == "v1" || path.ends_with("/v1") {
-            true => format!("/{path}"),
-            false if path.is_empty() => "/v1".into(),
-            false => format!("/{path}/v1"),
+        let path = match path.strip_suffix("v1") {
+            Some(before) if before.is_empty() || before.ends_with('/') => before,
+            _ => path,
         };
-        Some((SocketAddrV4::new(ip, port), path + "/chat/completions"))
+        let path = match path.trim_end_matches('/') {
+            "" => String::new(),
+            path => format!("/{path}"),
+        };
+        Some((SocketAddrV4::new(ip, port), path))
     }
 }
 
@@ -72,7 +85,15 @@ impl<'de> Deserialize<'de> for Server {
 /// tool can print.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
-struct Text(Box<RawValue>);
+pub struct Text(Box<RawValue>);
+
+impl Text {
+    /// It as it was written, without its quotes.
+    pub fn inside(&self) -> &str {
+        let text = self.0.get();
+        &text[1..text.len() - 1]
+    }
+}
 
 impl<'de> Deserialize<'de> for Text {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
@@ -109,15 +130,29 @@ struct Message {
     tool_calls: Option<Vec<Call>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<Text>,
+    /// What a model thought before its calls, which it gets back with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<Text>,
+    /// The same, for a server that has this name for it.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<Text>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Call {
+pub struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<Text>,
     #[serde(default, rename = "type")]
     kind: Kind,
     function: Called,
+}
+
+impl Call {
+    pub fn new(id: Option<Text>, name: Text, arguments: Option<Box<RawValue>>) -> Self {
+        let kind = Kind::Function;
+        let function = Called { name, arguments };
+        Self { id, kind, function }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -150,6 +185,9 @@ struct Asked {
     messages: Vec<Message>,
     #[serde(default)]
     tools: Option<Vec<Tool>>,
+    /// It takes its answer in pieces.
+    #[serde(default)]
+    stream: bool,
 }
 
 /// What a server gets.
@@ -164,7 +202,7 @@ struct Ask<'a> {
 
 /// What the gate reads of an answer, and what it gives.
 #[derive(Debug, Serialize, Deserialize)]
-struct Answer<M> {
+struct Replied<M> {
     choices: Vec<Choice<M>>,
 }
 
@@ -181,22 +219,38 @@ struct Said {
     tool_calls: Option<Vec<Call>>,
 }
 
-/// The request to `model` for what an agent asks in `body`.
-pub fn request(model: &str, body: &[u8]) -> Result<Vec<u8>, String> {
-    let asked: Asked = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+/// The request to `model` for what an agent asks in `body`, and whether the
+/// agent takes the answer in pieces. The server has the name `thinking` for
+/// what the model thought.
+pub fn request(
+    model: &str,
+    thinking: Option<Thinking>,
+    body: &[u8],
+) -> Result<(Vec<u8>, bool), String> {
+    let mut asked: Asked = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    for message in &mut asked.messages {
+        match thinking {
+            Some(Thinking::Reasoning) => {}
+            Some(Thinking::ReasoningContent) => {
+                message.reasoning_content = message.reasoning.take();
+            }
+            None => message.reasoning = None,
+        }
+    }
     let ask = Ask {
         model,
         messages: &asked.messages,
         tools: asked.tools.as_deref().filter(|t| !t.is_empty()),
-        stream: false,
+        stream: asked.stream,
     };
-    serde_json::to_vec(&ask).map_err(|e| e.to_string())
+    let request = serde_json::to_vec(&ask).map_err(|e| e.to_string())?;
+    Ok((request, asked.stream))
 }
 
 /// The answer an agent gets for the server's `body`.
 fn answer(body: &[u8]) -> Result<Vec<u8>, String> {
     let bad = |_| "the model server's answer is not one";
-    let answer: Answer<Said> = serde_json::from_slice(body).map_err(bad)?;
+    let answer: Replied<Said> = serde_json::from_slice(body).map_err(bad)?;
     let said = answer.choices.into_iter().next();
     let said = said.ok_or("the model server's answer is empty")?.message;
     let message = Message {
@@ -204,15 +258,17 @@ fn answer(body: &[u8]) -> Result<Vec<u8>, String> {
         content: said.content,
         tool_calls: said.tool_calls,
         tool_call_id: None,
+        reasoning: None,
+        reasoning_content: None,
     };
-    let answer = Answer {
+    let answer = Replied {
         choices: vec![Choice { message }],
     };
     serde_json::to_vec(&answer).map_err(|e| e.to_string())
 }
 
 /// What a server that refused says is wrong, if it says.
-fn why(body: &[u8]) -> Option<String> {
+pub fn why(body: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Refusal {
         error: Why,
@@ -244,44 +300,79 @@ impl From<String> for Failure {
     }
 }
 
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::BrokenPipe => Failure::Gone,
+            _ => Failure::Server(silent(&e)),
+        }
+    }
+}
+
+fn silent(e: &io::Error) -> String {
+    format!("the model server does not answer: {e}")
+}
+
+/// An answer for an agent.
+pub enum Answer<'a> {
+    Whole(Vec<u8>),
+    /// As it comes.
+    Pieces(Pieces<'a>),
+}
+
 /// Sends `request` to the server of `model` and waits for its answer while
 /// `agent` is there: a server learns that nobody wants it any more by its
-/// connection, which closes when this returns.
-pub fn ask(model: &Model, request: &[u8], agent: &TcpStream) -> Result<Vec<u8>, Failure> {
-    let (address, path) = model.server.parts().ok_or("no address".to_string())?;
-    let silent = |e: io::Error| format!("the model server does not answer: {e}");
-    let server = TcpStream::connect_timeout(&address.into(), CONNECT).map_err(silent)?;
+/// connection, which closes with the answer. The agent takes it in `pieces`,
+/// or whole.
+pub fn ask<'a>(
+    model: &Model,
+    request: &[u8],
+    pieces: bool,
+    agent: &'a TcpStream,
+) -> Result<Answer<'a>, Failure> {
+    let address = model.server.address();
+    let path = model.server.path("/v1/chat/completions");
+    let server = TcpStream::connect_timeout(&address.into(), CONNECT).map_err(|e| silent(&e))?;
     let _ = server.set_nodelay(true);
-    // HTTP/1.0: the answer comes in one piece, and the connection ends.
+    // HTTP/1.0: the connection ends with the answer.
     let head = format!(
         "POST {path} HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n",
         request.len()
     );
     let mut to = While(&server, CONNECT, || Ok(CONNECT));
-    to.write_all(head.as_bytes()).map_err(silent)?;
-    to.write_all(request).map_err(silent)?;
+    to.write_all(head.as_bytes()).map_err(|e| silent(&e))?;
+    to.write_all(request).map_err(|e| silent(&e))?;
     let mut from = BufReader::new(Awaited {
-        server: &server,
+        server,
         agent,
         until: Instant::now() + ANSWER,
     });
-    let gone = |e: io::Error| match e.kind() {
-        io::ErrorKind::BrokenPipe => Failure::Gone,
-        _ => Failure::Server(silent(e)),
-    };
-    let head = Head::read(&mut from).map_err(gone)?;
+    let head = Head::read(&mut from)?;
     let head = head.ok_or("the model server's answer has too long a head".to_string())?;
     let status = head.status().ok_or("it is no model server".to_string())?;
+    let is = |name, value: &str| {
+        let has = head.header(name).unwrap_or_default();
+        let has = has.split(';').next().unwrap_or_default().trim();
+        has.eq_ignore_ascii_case(value)
+    };
+    let mut from: Box<dyn BufRead + 'a> = match is("transfer-encoding", "chunked") {
+        true => Box::new(BufReader::new(Chunks::of(from))),
+        false => Box::new(from),
+    };
+    if status == 200 && pieces && is("content-type", "text/event-stream") {
+        return Ok(Answer::Pieces(Pieces::events(from)));
+    }
     let mut body = Vec::new();
     let length = head.header("content-length").and_then(|l| l.parse().ok());
     let most = length.unwrap_or(u64::MAX).min(MAX_ANSWER + 1);
-    from.take(most).read_to_end(&mut body).map_err(gone)?;
+    from.by_ref().take(most).read_to_end(&mut body)?;
     if body.len() as u64 > MAX_ANSWER {
-        return Err(format!("the answer is longer than {} MiB", MAX_ANSWER >> 20).into());
+        return Err(too_long());
     }
     match status {
-        200 => Ok(answer(&body)?),
+        200 if pieces => Ok(Answer::Pieces(Pieces::whole(body))),
+        200 => Ok(Answer::Whole(answer(&body)?)),
         _ => {
             let why = why(&body).map_or(String::new(), |why| format!(": {why}"));
             Err(format!("the model server answered {status}{why}").into())
@@ -292,7 +383,7 @@ pub fn ask(model: &Model, request: &[u8], agent: &TcpStream) -> Result<Vec<u8>, 
 /// What a server sends, for as long as `agent` waits for it: once it is gone,
 /// reading is a broken pipe.
 struct Awaited<'a> {
-    server: &'a TcpStream,
+    server: TcpStream,
     agent: &'a TcpStream,
     until: Instant,
 }
@@ -306,7 +397,7 @@ impl Read for Awaited<'_> {
                 revents: 0,
             };
             let mut both = [
-                fd(self.server, libc::POLLIN),
+                fd(&self.server, libc::POLLIN),
                 fd(self.agent, libc::POLLRDHUP),
             ];
             let left = self.until.saturating_duration_since(Instant::now());

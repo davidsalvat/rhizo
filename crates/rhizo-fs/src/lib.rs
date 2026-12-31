@@ -25,6 +25,7 @@ mod counted;
 mod crew;
 mod descriptors;
 mod dev;
+mod edges;
 mod io;
 mod leaving;
 mod links;
@@ -104,9 +105,11 @@ const PLACE_COST: u64 = 128;
 /// The most a description's place in a directory counts.
 pub const PLACE_MAX: u64 = PLACE_COST + NAME_MAX as u64;
 /// Kernel memory a descriptor watched by an `epoll` instance takes, counted
-/// against the cell's memory ([`Tables::charged`]): its entry, twice, as a
-/// list that grew may have room for as many again.
-pub const INTEREST_COST: u64 = 2 * core::mem::size_of::<io::Interest>() as u64;
+/// against the cell's memory ([`Tables::charged`]): its entry, and that it was
+/// reported (module `edges`), twice, as a list that grew may have room for as
+/// many again.
+pub const INTEREST_COST: u64 =
+    2 * (core::mem::size_of::<io::Interest>() + core::mem::size_of::<edges::Entry>()) as u64;
 const ROOT: Ino = 0;
 
 /// A place in a directory being read ([`Fs::dir_place`]): its offset, and

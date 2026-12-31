@@ -3,7 +3,7 @@
 use super::*;
 
 /// Runs `rhizo` with these words: whether it succeeded, and what it said.
-type Run<'a> = &'a dyn Fn(&[&str]) -> Result<(bool, String)>;
+pub(super) type Run<'a> = &'a dyn Fn(&[&str]) -> Result<(bool, String)>;
 
 /// The code on a sheet's card.
 pub(super) fn code_in(card: &str) -> Result<String> {
@@ -102,4 +102,79 @@ pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: R
         thread::sleep(Duration::from_millis(20));
     }
     ok(&["kill", &id]).map(drop)
+}
+
+/// Spec `cell-creator`, "The kernel holds a group's totals" and "Rules once,
+/// then exceptions".
+pub(super) fn groups(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: Run) -> Result {
+    let (rules, sheet) = (files.join("rules.toml"), files.join("member.toml"));
+    let (rules_at, path) = (rules.display().to_string(), sheet.display().to_string());
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let must = |good: bool, what: &str, out: &str| match good {
+        true => Ok(()),
+        false => Err(format!("{what}: {out}")),
+    };
+    write(
+        &rules,
+        "rhizo-rules = 1\nname = \"team\"\nmemory = \"16M\"\neach-memory = \"8M\"\n\
+         programs = [\"idle\"]\n",
+    )?;
+    let member = "rhizo-cell = 1\nname = \"member\"\nprogram = \"idle\"\n";
+    write(&sheet, &format!("{member}memory = \"8M\"\n"))?;
+    let create = ["create", "--group", "team", &path];
+    let (made, out) = run(&create)?;
+    must(!made && out.contains("no group"), "no group yet", &out)?;
+    let (made, out) = run(&["group", "start", &rules_at])?;
+    must(!made && out.contains("--check"), "rules nobody saw", &out)?;
+    let code = code_in(&ok(&["group", "start", &rules_at, "--check"])?)?;
+    ok(&["group", "start", &rules_at, &code])?;
+    let (made, out) = run(&["group", "start", &rules_at, &code])?;
+    must(!made && out.contains("runs already"), "it runs", &out)?;
+
+    // Within the rules nothing is asked; the total is the kernel's.
+    let two = [ok(&create)?, ok(&create)?];
+    let two = [cell_in(&two[0])?, cell_in(&two[1])?].map(|id| id.to_string());
+    let (made, out) = run(&create)?;
+    must(!made && out.contains("memory"), "past the total", &out)?;
+    // Outside them, only what is outside is.
+    write(&sheet, &format!("{member}memory = \"9M\"\n"))?;
+    let (made, out) = run(&create)?;
+    must(!made && out.contains("--check"), "outside the rules", &out)?;
+    let card = ok(&["create", "--group", "team", &path, "--check"])?;
+    let outside = card.split("outside the group's rules\n").nth(1);
+    let lines: Vec<_> = (outside.unwrap_or("").lines())
+        .map(str::trim_start)
+        .collect();
+    let [asks, allowed] = lines[..] else {
+        return Err(format!("not one line outside: {card}"));
+    };
+    must(
+        asks.starts_with("memory:") && allowed.starts_with("allowed:"),
+        "its memory is outside",
+        &card,
+    )?;
+    // The owner's yes passes the rules, not the total.
+    let approved = ["create", "--group", "team", &path, &code_in(&card)?];
+    ok(&["kill", &two[0]])?;
+    let (made, out) = run(&approved)?;
+    must(
+        !made && out.contains("memory"),
+        "a yes past the total",
+        &out,
+    )?;
+    ok(&["kill", &two[1]])?;
+    let third = cell_in(&ok(&approved)?)?.to_string();
+    ok(&["group", "stop", "team"])?;
+    let out = ok(&["ps"])?;
+    let runs = |id: &String| {
+        let mut rows = out
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>());
+        rows.any(|r| r.first() == Some(&id.as_str()) && r.contains(&"running"))
+    };
+    must(!runs(&third), "stopping ends all", &out)?;
+    let (stopped, out) = run(&["group", "stop", "team"])?;
+    must(!stopped && out.contains("does not run"), "it ended", &out)
 }

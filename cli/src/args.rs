@@ -1,6 +1,7 @@
 //! The command line of `rhizo`.
 
-use crate::tree::Place;
+use crate::chat::tools;
+use crate::tree::{Place, cpu_max};
 use std::path::PathBuf;
 use std::time::Duration;
 use xtask::arch::Arch;
@@ -99,7 +100,9 @@ Commands:
       --cpu-max <cpus>       CPU cap of its subtree (1.5)
       --llm <url>            The model endpoint `--egress model` names,
                              opened in the deny floor for this cell and
-                             those below it whose policy names it too
+                             those below it whose policy names it too;
+                             `gate`: the way of an agent of `chat`, `web` or
+                             `run python-agent`, saved and loaded again
       --net-rate <rate>      Network budget through the card, bytes per
                              second each way (256K, 10M; none), shared
                              with its children that have none of their own
@@ -150,7 +153,7 @@ Commands:
                              Lets --publish take an address other machines
                              reach (0.0.0.0:8080:80): nothing encrypts or
                              authenticates what they send
-  create <file> [<code> | --check]
+  create [--group <name>] <file> [<code> | --check]
                              Make a cell from its sheet, a TOML file that
                              says all it gets: name, program or image (a
                              file, or a name `image pull` fetched), args,
@@ -162,7 +165,16 @@ Commands:
                              report or text; from: a folder of yours) go to
                              /skills in the cell. It shows all that and asks;
                              without a terminal it needs the code that
-                             --check, which makes nothing, prints
+                             --check, which makes nothing, prints. In a
+                             group, what its rules allow is not asked
+  group start <file> [<code> | --check]
+                             Start a group from its rules, a TOML file with
+                             what its cells may have in all (memory, cpus,
+                             cpu-time, sockets, cells, network) and each
+                             (each-memory and so on), and which programs,
+                             images and skills. The kernel holds the totals,
+                             set aside whole
+  group stop <name>          End a group and all its cells
   run --image <file|name> [options] [-- args...]
                              Start a cell of a container image: one that
                              `image pull` fetched, by its name, or one saved
@@ -189,13 +201,19 @@ Commands:
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
                              forked into 3 branches at its decision point
-  chat --llm <url> --model <name> [--tools none] [--agent static|python]
+  chat --llm <url> --model <name> [--tools none|bun] [--agent static|python]
                              Talk to a new agent in a cell, its tools
                              running in the cell; /help inside. The static
                              agent (default) adds module `python` at its
                              first snippet; it has no tools with `--tools
                              none`, or when the kernel holds no Python.
-                             `--agent python` is CPython
+                             `--agent python` is CPython. With `--tools bun`
+                             it runs JavaScript instead, in a cell of its own
+                             with no network, from an image: the first time
+                             that is fetched, after a question
+      --tools-memory <size>  Memory of that cell (128M)
+      --tools-cpus <cpus>    CPUs of that cell (1)
+      --yes                  Fetch and run the image without asking
   chat <id>                  Talk to it again, resuming it if suspended
   web <the same> [--port <n>]
                              The same on a page that only this computer
@@ -543,6 +561,13 @@ pub enum Agent {
     Static,
     /// The static agent without tools (`--tools none`).
     Bare,
+    /// The static agent, its tools in a cell of their own with Bun
+    /// (`--tools bun`).
+    Bun {
+        size: tools::Size,
+        /// Its image is fetched and run without a question.
+        yes: bool,
+    },
     /// The CPython agent (`--agent python`).
     Python,
 }
@@ -602,10 +627,19 @@ pub enum Command {
     /// A cell from its sheet (change `add-cell-creator`).
     Create {
         file: PathBuf,
+        /// The group it is made in (`--group`).
+        group: Option<String>,
         code: Option<String>,
         /// Only show it (`--check`).
         check: bool,
     },
+    /// A group from its rules.
+    GroupStart {
+        file: PathBuf,
+        code: Option<String>,
+        check: bool,
+    },
+    GroupStop(String),
     Chat(Chat),
     Web(Web),
     Ps,
@@ -916,6 +950,16 @@ fn split(
     Ok((words, place, on))
 }
 
+/// `<file> [<code> | --check]`: something shown to the owner first.
+fn approval(args: &[String], usage: &str) -> Result<(PathBuf, Option<String>, bool), String> {
+    match args {
+        [file, flag] if flag == "--check" => Ok((file.into(), None, true)),
+        [file] => Ok((file.into(), None, false)),
+        [file, code] if !code.starts_with('-') => Ok((file.into(), Some(code.clone()), false)),
+        _ => Err(usage.into()),
+    }
+}
+
 /// What `USAGE` says of command `name`, when `args` ask for it with
 /// `--help` or `-h` before any `--` (what follows is the cell's). A second
 /// word that `USAGE` has too, as in `module load`, narrows it to that one.
@@ -984,16 +1028,28 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "__serve" => Command::Serve(parse_up(args)?),
         "run" => Command::Run(Box::new(parse_run(args)?)),
         "create" => {
-            let (file, code, check) = match args {
-                [file, flag] if flag == "--check" => (file, None, true),
-                [file] => (file, None, false),
-                [file, code] if !code.starts_with('-') => (file, Some(code.clone()), false),
-                _ => return Err("usage: rhizo create <file> [<code> | --check]".into()),
+            let usage = "usage: rhizo create [--group <name>] <file> [<code> | --check]";
+            let (group, args) = match args {
+                [flag, name, rest @ ..] if flag == "--group" => (Some(name.clone()), rest),
+                _ => (None, args),
             };
+            let (file, code, check) = approval(args, usage)?;
             Command::Create {
-                file: file.into(),
+                file,
+                group,
                 code,
                 check,
+            }
+        }
+        "group" => {
+            let usage = "usage: rhizo group start <file> [<code> | --check], or stop <name>";
+            match args {
+                [sub, rest @ ..] if sub == "start" => {
+                    let (file, code, check) = approval(rest, usage)?;
+                    Command::GroupStart { file, code, check }
+                }
+                [sub, name] if sub == "stop" => Command::GroupStop(name.clone()),
+                _ => return Err(usage.into()),
             }
         }
         "chat" => Command::Chat(parse_chat(args)?),
@@ -1900,10 +1956,11 @@ fn parse_web(args: &[String]) -> Result<Web, String> {
 }
 
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
-    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none] \
-                         [--agent static|python], \
-                         or rhizo chat <id>";
-    let (mut llm, mut model, mut python, mut tools) = (None, None, false, true);
+    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none|bun] \
+                         [--tools-memory SIZE] [--tools-cpus N] [--yes] \
+                         [--agent static|python], or rhizo chat <id>";
+    let (mut llm, mut model, mut python, mut tools) = (None, None, false, None);
+    let (mut size, mut yes, mut of_bun) = (tools::SIZE, false, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -1915,9 +1972,21 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
             "--llm" => llm = Some(value("--llm")?),
             "--model" => model = Some(value("--model")?),
             "--tools" => match value("--tools")?.as_str() {
-                "none" => tools = false,
-                other => return Err(format!("--tools: none, not `{other}`")),
+                "none" => tools = Some(Agent::Bare),
+                "bun" => tools = Some(Agent::Bun { size, yes }),
+                other => return Err(format!("--tools: none or bun, not `{other}`")),
             },
+            "--tools-memory" => {
+                of_bun = Some("--tools-memory");
+                size.memory = self::size("--tools-memory", &value("--tools-memory")?)?;
+            }
+            "--tools-cpus" => {
+                of_bun = Some("--tools-cpus");
+                let cpus = value("--tools-cpus")?;
+                size.cpus = cpu_max(&cpus)
+                    .map_err(|_| format!("--tools-cpus {cpus}: a number of CPUs, such as 1.5"))?;
+            }
+            "--yes" => (of_bun, yes) = (Some("--yes"), true),
             "--agent" => {
                 python = match value("--agent")?.as_str() {
                     "static" => false,
@@ -1932,13 +2001,16 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
     match (llm, model) {
         (Some(llm), Some(model)) if !model.is_empty() && !model.contains(char::is_whitespace) => {
             let agent = match (python, tools) {
-                (false, true) => Agent::Static,
-                (false, false) => Agent::Bare,
-                (true, true) => Agent::Python,
-                (true, false) => {
-                    return Err("--tools none is for the static agent, not --agent python".into());
+                (true, Some(_)) => {
+                    return Err("--tools is for the static agent, not --agent python".into());
                 }
+                (true, None) => Agent::Python,
+                (false, Some(Agent::Bun { .. })) => Agent::Bun { size, yes },
+                (false, tools) => tools.unwrap_or(Agent::Static),
             };
+            if let (Some(option), false) = (of_bun, matches!(agent, Agent::Bun { .. })) {
+                return Err(format!("{option} needs --tools bun"));
+            }
             Ok(Chat::New { llm, model, agent })
         }
         (Some(_), Some(_)) => Err("the model's name cannot be empty or hold spaces".into()),
@@ -3006,7 +3078,27 @@ mod tests {
                 agent: Agent::Bare,
             })
         );
-        for words in ["--tools", "--tools ruby", "--tools none --agent python"] {
+        let bun = |words: &str| match command(&format!("chat --llm http://h:1 --model m {words}")) {
+            Command::Chat(Chat::New { agent, .. }) => agent,
+            other => panic!("{other:?}"),
+        };
+        let (size, yes) = (tools::SIZE, false);
+        assert_eq!(bun("--tools bun"), Agent::Bun { size, yes });
+        let (memory, cpus, yes) = (64 << 20, 500, true);
+        let size = tools::Size { memory, cpus };
+        assert_eq!(
+            bun("--tools-memory 64M --yes --tools bun --tools-cpus 0.5"),
+            Agent::Bun { size, yes }
+        );
+        for words in [
+            "--tools",
+            "--tools ruby",
+            "--tools none --agent python",
+            "--tools bun --agent python",
+            "--tools none --yes",
+            "--tools-memory 64M",
+            "--tools bun --tools-cpus 0",
+        ] {
             assert!(parse_words(&format!("chat --llm http://h:1 --model m {words}")).is_err());
         }
         assert!(parse_words("chat --llm http://h:1 --model m --agent static").is_ok());

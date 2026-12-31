@@ -43,7 +43,7 @@ cpus = 1
 cpu-time = "10m"
 children = 0
 network = "none"                   # or a list of PROTO:CIDR:PORTS
-unused = { after = "30m", do = "suspend" }
+unused = "1h"
 ends = "24h"
 
 [model]
@@ -62,7 +62,7 @@ version = "1.0.0"
 - **A key that is not known is refused**, never ignored: what a person did not see
   must not be there.
 - **What is left out is closed or low**: 128 MiB, 1 CPU, 10 minutes of CPU, no
-  children, no network, no files, no model, unused after 30 minutes, ends after
+  children, no network, no files, no model, suspended after an hour without work, ends after
   24 hours. The figures are guesses, to try.
 - **Resolved before it is shown.** `rhizo` turns names into digests (image,
   skills, each file's content), adds what is left out, and writes the result in
@@ -74,8 +74,7 @@ version = "1.0.0"
 - **Bounds**: 16 KiB, 4 skills, 32 files. The files go to the kernel in the
   request that makes the cell, which has 1 MiB, so they hold 960 KiB together
   until larger ones can be written in parts (2.2).
-- **A key comes with what does it.** `unused` is refused until 4.3 and `[model]`
-  until 2.1, so no sheet says something that nothing holds.
+- **A key comes with what does it.** `[model]` is refused until 2.1, so no sheet says something that nothing holds.
 
 `children` over 0 needs the `spawn` right, which no request of the host gives to
 a cell it starts. Until then a sheet that asks for children is refused, saying so.
@@ -137,12 +136,16 @@ memory = "2G"
 cpus = 2
 cells = 8
 network = "none"
-each = { memory = "512M", cpu-time = "30m", ends = "24h" }
-programs = ["python", "bun"]
-images = []
-skills = ["csv@sha256:...", "report@sha256:..."]
-model = { name = "qwen2.5:7b", tokens = 1000000 }
+each-memory = "512M"           # and each-cpus, each-cpu-time, each-sockets, each-ends
+programs = ["python"]
+images = ["oven/bun:1.5.0-distroless"]
+skills = ["csv", "report"]
 ```
+
+What is left out is a sheet's own default for each, and 512 MiB, 1 CPU, 24 hours
+of CPU, 4 cells, no network, program, image or skill for all. The names of images and
+skills become digests before the owner sees the rules, so another version of one is
+outside them. A line for the model comes with `[model]` (2.1).
 
 A resolved sheet is **within** the rules when each of its lines is. Then the cell
 is made, with a record in the audit log. If not, there is a card with only the
@@ -216,12 +219,20 @@ one falls back to when the model does not manage.
 ## D8. The designer
 
 The agent of `rhizo chat` with one tool, `propose(sheet)`. No other tool, no files,
-no network but its model. It gets the list of programs, models and skills by name.
-It never gives a digest or an address: `rhizo` resolves names.
+no network but its model. It gets the list of programs and images by name, and
+later of models and skills: both are for a cell with a model (`[model]`), which a
+sheet does not have yet. It never gives a digest: `rhizo` resolves names.
 
-`rhizo` answers with what is wrong, in words. After three tries the form opens with
-what there is. A line that looks like a proposal in an answer is worth the same as
-one: it is a proposal, and grants nothing.
+The tool is a line that its cell prints, `\x1epropose` and the sheet in JSON, and
+the line that `rhizo` writes back. `rhizo` looks up a name of its only in the lists
+it gave, and leaves out files and skills: what it answers must not tell a cell what
+there is on the computer.
+
+`rhizo` answers with what is wrong, in words. A sheet with nothing wrong, or the
+third that is wrong with why, is shown in the conversation with a button that opens
+the form filled in with it, and the next is looked at after the next message. A
+line that looks like a proposal in an answer is worth the same as one: it is a
+proposal, and grants nothing.
 
 Whether a 7B model fills in eight fields well is to try, on the owner's computer:
 20 requests, how many sheets are right the first time, and after correcting. Under
@@ -256,9 +267,17 @@ the memory it holds.
 nothing new is made. **Considered: the gate**, which is always there. It reads what
 cells send and holds keys; making cells must not be in the same process.
 
-**The summary** of a group: cells made and ended, CPU time, most memory, tokens,
-checks passed and failed, cards and their answers. From the audit log and `stats`,
-not from what an agent says.
+**The summary** of a group since its start: cells made and ended, the answers to
+its cards, and the memory and CPU time of the cells there now; tokens come with
+`[model]`, and checks passed and failed with 5.1. From the audit log and `stats`,
+not from what an agent says. What cells that ended used is in neither, so the
+summary says that its figures are of those there.
+
+**As built (4.3).** `rhizo` notes the times of each cell it makes from a sheet in a
+file that goes with its VM, which `rhizo web` reads, so cells of `rhizo create` are kept too.
+Times are counted from when `rhizo web` first sees a cell; it looks every eighth of
+the shortest `unused`, between 1 and 30 seconds. A cell suspended by hand is ended
+after the same time as one suspended here.
 
 ## D11. Keeping one that works
 

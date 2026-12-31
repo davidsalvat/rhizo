@@ -3,8 +3,11 @@
 //! asked to the kernel, and makes events of what comes back. It prints
 //! nothing and reads no keyboard.
 
+use super::tools;
 use crate::args::Agent;
 use crate::client::{Client, Reply};
+use crate::gate::Way;
+use crate::image::ask;
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
@@ -12,7 +15,6 @@ use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
-use xtask::vmm::Vmm;
 
 /// What the `python` module the static agent adds needs at least, and
 /// the module budget `rhizo chat` gives the agent: room for one. A module
@@ -107,15 +109,61 @@ fn python_module(client: &mut Client, say: fn(&str)) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Most of a line without its end that is held: past it, what came is given
-/// as a line, and so is what follows.
-const MAX_LINE: usize = 64 << 10;
+/// Most of a line that is held until its end tells what it is: past it, it is
+/// something said.
+pub const MAX_LINE: usize = 64 << 10;
+
+/// Why no agent started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unstarted {
+    /// The VM, of `vm` MiB, has `free` bytes left of the `needs` an agent has
+    /// set aside for it.
+    Full {
+        needs: u64,
+        free: u64,
+        vm: u32,
+    },
+    Other(String),
+}
+
+impl Unstarted {
+    /// In words for people, `end` being how one of the others is ended.
+    pub fn words(&self, end: &str) -> String {
+        match self {
+            Unstarted::Full { needs, free, vm } => format!(
+                "the VM has no memory for one more agent: each takes {} MiB, and {} MiB are \
+                 free. {end}, or have a larger VM: `rhizo down`, which ends every conversation, \
+                 and then `rhizo up --memory {}` with the options it had",
+                needs >> 20,
+                free >> 20,
+                2 * vm
+            ),
+            Unstarted::Other(why) => why.clone(),
+        }
+    }
+}
+
+impl From<String> for Unstarted {
+    fn from(why: String) -> Self {
+        Unstarted::Other(why)
+    }
+}
 
 /// What a branch, named by its cell, did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Its agent printed a line: part of an answer, or a tool's call.
-    Line { cell: u32, text: String },
+    /// Its agent printed `text`, which goes on what it printed last until an
+    /// `end` of the line: part of an answer, what the model thought before it
+    /// if `thought`, or a tool's call, whose lines come whole.
+    Said {
+        cell: u32,
+        thought: bool,
+        text: String,
+        end: bool,
+    },
+    /// Its agent proposes the cell of `sheet`, and waits for a line that says
+    /// what of it is wrong. Any cell can print this: it grants nothing.
+    Proposed { cell: u32, sheet: String },
     /// Its agent reads its input from now on.
     Ready { cell: u32 },
     /// The answer to the message given to it is whole, `total` after it.
@@ -128,12 +176,95 @@ pub enum Event {
     Ended { cell: u32, state: State },
 }
 
-/// A cell's output after its last full line.
+/// What a line the agent prints is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Said,
+    Thought,
+    /// It is for `rhizo`, whole.
+    Mark,
+}
+
+/// How a line of thinking starts.
+const THINK: &str = "\x1ethink ";
+/// How a line with a proposal does.
+const PROPOSE: &str = "\x1epropose ";
+
+impl Kind {
+    /// What the line that starts with `text` is, if that says it already. One
+    /// that starts with a space may be a tool's: that is told by all of it.
+    fn of(text: &str, whole: bool) -> Option<Kind> {
+        match text.chars().next() {
+            _ if text.starts_with(THINK) => Some(Kind::Thought),
+            _ if text.len() > MAX_LINE => Some(Kind::Said),
+            Some('\x1e') => whole.then_some(Kind::Mark),
+            None | Some(' ') => whole.then_some(Kind::Said),
+            _ => Some(Kind::Said),
+        }
+    }
+}
+
+/// The line a cell is printing.
 #[derive(Debug, Default)]
 struct Partial {
-    data: Vec<u8>,
-    /// It goes on a line whose first [`MAX_LINE`] were given.
-    goes_on: bool,
+    /// The start of a character.
+    bytes: Vec<u8>,
+    /// What was not told of the line.
+    text: String,
+    /// What it is, once that is known.
+    kind: Option<Kind>,
+}
+
+impl Partial {
+    /// Adds `data` to the text, but for a character that is not whole yet.
+    fn read(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+        let bytes = std::mem::take(&mut self.bytes);
+        let mut chunks = bytes.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            self.text += chunk.valid();
+            let bad = chunk.invalid();
+            // Only at the end can one still become a character.
+            let short = std::str::from_utf8(bad).is_err_and(|e| e.error_len().is_none());
+            if short && chunks.peek().is_none() {
+                self.bytes = bad.to_vec();
+            } else if !bad.is_empty() {
+                self.text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+
+    /// The next of the text that can be told: what it is, and whether its
+    /// line ends there. However the output is cut, it makes the same lines.
+    fn next(&mut self) -> Option<(Kind, String, bool)> {
+        let end = self.text.find('\n');
+        let line = &self.text[..end.unwrap_or(self.text.len())];
+        let kind = match self.kind {
+            Some(kind) => kind,
+            None => {
+                let kind = Kind::of(line, end.is_some())?;
+                if kind == Kind::Thought {
+                    self.text.drain(..THINK.len());
+                }
+                kind
+            }
+        };
+        self.kind = Some(kind);
+        let Some(end) = self.text.find('\n') else {
+            // It may be of the line's end.
+            let held = self.text.ends_with('\r').then(|| self.text.pop());
+            let text = std::mem::take(&mut self.text);
+            self.text.extend(held.flatten());
+            return (!text.is_empty()).then_some((kind, text, false));
+        };
+        self.kind = None;
+        let mut line: String = self.text.drain(..=end).collect();
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        Some((kind, line, true))
+    }
 }
 
 /// What the kernel says of the branches, made into events.
@@ -146,34 +277,25 @@ pub struct Heard {
     pub events: VecDeque<Event>,
 }
 
-/// How much of `buf` makes the next line, and what ends it.
-fn line_end(buf: &[u8]) -> Option<(usize, usize)> {
-    match buf.iter().position(|&b| b == b'\n') {
-        Some(end) if end <= MAX_LINE => Some((end, 1)),
-        None if buf.len() <= MAX_LINE => None,
-        // Not within a character.
-        _ => {
-            let whole = |at: &usize| buf[*at] & 0xc0 != 0x80;
-            let end = (MAX_LINE - 3..=MAX_LINE).rev().find(whole);
-            Some((end.unwrap_or(MAX_LINE), 0))
-        }
-    }
-}
-
 impl Heard {
     /// Takes `message`, which came at `now`.
     pub fn hear(&mut self, message: Message, now: Instant) -> Result<(), String> {
         match message {
             Message::Output { cell, data } => {
-                let Partial { data: buf, goes_on } = self.partial.entry(cell).or_default();
-                buf.extend_from_slice(&data);
-                while let Some((end, newline)) = line_end(buf) {
-                    let line: Vec<u8> = buf.drain(..end + newline).collect();
-                    let text = String::from_utf8_lossy(&line[..end]).into_owned();
-                    // The agent's own lines are whole.
-                    let within = std::mem::replace(goes_on, newline == 0);
-                    let event = if within {
-                        Event::Line { cell, text }
+                let partial = self.partial.entry(cell).or_default();
+                partial.read(&data);
+                while let Some((kind, text, end)) = partial.next() {
+                    let event = if kind != Kind::Mark {
+                        let thought = kind == Kind::Thought;
+                        Event::Said {
+                            cell,
+                            thought,
+                            text,
+                            end,
+                        }
+                    } else if let Some(sheet) = text.strip_prefix(PROPOSE) {
+                        let sheet = sheet.into();
+                        Event::Proposed { cell, sheet }
                     } else if text == CHAT_READY {
                         Event::Ready { cell }
                     } else if let Some(times) = ChatTurn::parse(&text) {
@@ -183,10 +305,8 @@ impl Heard {
                         };
                         let total = now.duration_since(asked);
                         Event::Turn { cell, total, times }
-                    } else if text.starts_with('\x1e') {
-                        continue;
                     } else {
-                        Event::Line { cell, text }
+                        continue;
                     };
                     self.events.push_back(event);
                 }
@@ -233,7 +353,7 @@ impl<'a> Session<'a> {
     }
 
     /// Starts an agent in a cell of its own: the new branch, which is
-    /// [`Event::Ready`] later, and the agent it is. `say` gets what is done
+    /// [`Event::Ready`] later, the agent it is and its way to the model. `say` gets what is done
     /// meanwhile.
     pub fn start(
         &mut self,
@@ -241,10 +361,7 @@ impl<'a> Session<'a> {
         model: &str,
         agent: Agent,
         say: fn(&str),
-    ) -> Result<(u32, Agent), String> {
-        let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
-        let url = format!("http://{endpoint}");
-        let placement = agent::agent_placement(self.client, &endpoint)?;
+    ) -> Result<(u32, Agent, Way), Unstarted> {
         let agent = match agent {
             Agent::Static if !python_module(self.client, say)? => {
                 say("no Python in this kernel: the agent has no tools (`--tools none`)");
@@ -252,22 +369,45 @@ impl<'a> Session<'a> {
             }
             agent => agent,
         };
+        let warm = match agent {
+            Agent::Bun { size, yes } => {
+                let asked = |question: &str| match yes {
+                    true => Ok(Some(true)),
+                    false => ask::at_terminal(question),
+                };
+                Some((tools::template(self.client, size.memory, asked, say)?, size))
+            }
+            _ => None,
+        };
+        let way = crate::gate::open(self.client, llm, model)?;
+        let url = way.url.as_str();
+        let placement = agent::agent_placement(self.client, &way.endpoint)?;
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
         let run = match agent {
             Agent::Python => Run {
                 image: b"cpython".to_vec(),
                 files_from: b"cpython-files".to_vec(),
-                argv: words(&["/usr/bin/python3", "/app/agent_chat.py", &url, model]),
+                argv: words(&["/usr/bin/python3", "/app/agent_chat.py", url, model]),
                 input: true,
                 placement,
                 ..Run::default()
             },
             Agent::Bare => Run {
                 image: b"chat".to_vec(),
-                argv: words(&["chat", &url, model, "no-tools"]),
+                argv: words(&["chat", url, model, "no-tools"]),
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: BARE_LIMITS,
+                    ..placement
+                },
+                ..Run::default()
+            },
+            Agent::Bun { size, .. } => Run {
+                image: b"chat".to_vec(),
+                argv: words(&["chat", url, model, "bun"]),
+                input: true,
+                placement: rhizo_control::Placement {
+                    limits: tools::agent_limits(size.memory, 1),
                     ..placement
                 },
                 ..Run::default()
@@ -296,7 +436,7 @@ impl<'a> Session<'a> {
                 };
                 Run {
                     image: b"chat".to_vec(),
-                    argv: words(&["chat", &url, model]),
+                    argv: words(&["chat", url, model]),
                     input: true,
                     placement,
                     modules: Some(Box::new(policy)),
@@ -304,22 +444,87 @@ impl<'a> Session<'a> {
                 }
             }
         };
-        let reply = self.client.call(&Request::Run(run))?;
-        let &Body::Cell(id) = &reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
+        let what = match agent {
+            Agent::Python => "CPython with `agent_chat.py`",
+            Agent::Static => "the static agent",
+            Agent::Bare => "the static agent without tools",
+            Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
         };
-        say(&format!(
-            "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
-            match agent {
-                Agent::Python => "CPython with `agent_chat.py`",
-                Agent::Static => "the static agent",
-                Agent::Bare => "the static agent without tools",
+        let what = format!("{what}, model `{model}` at {llm}");
+        let id = self.begin(run, warm, &what, say)?;
+        Ok((id, agent, way))
+    }
+
+    /// As [`start`](Self::start), an agent that only proposes cells, made of
+    /// what `there` is. It has no tools, no files and no child.
+    pub fn design(
+        &mut self,
+        llm: &str,
+        model: &str,
+        there: &str,
+        say: fn(&str),
+    ) -> Result<(u32, Way), Unstarted> {
+        let way = crate::gate::open(self.client, llm, model)?;
+        let url = way.url.as_str();
+        let placement = agent::agent_placement(self.client, &way.endpoint)?;
+        let argv = ["chat", url, model, "design", there];
+        let run = Run {
+            image: b"chat".to_vec(),
+            argv: argv.iter().map(|w| w.as_bytes().to_vec()).collect(),
+            input: true,
+            placement: rhizo_control::Placement {
+                limits: BARE_LIMITS,
+                ..placement
             },
+            ..Run::default()
+        };
+        let what = format!("the designer of cells, model `{model}` at {llm}");
+        Ok((self.begin(run, None, &what, say)?, way))
+    }
+
+    /// Starts `run`, which is `what`, as a new branch, its tools a copy of the
+    /// template in `warm`, if any.
+    fn begin(
+        &mut self,
+        run: Run,
+        warm: Option<(u32, tools::Size)>,
+        what: &str,
+        say: fn(&str),
+    ) -> Result<u32, Unstarted> {
+        let needs = run.placement.limits.memory;
+        let reply = match self.client.call(&Request::Run(run)) {
+            Ok(reply) => reply,
+            Err(why) => return Err(self.unstarted(needs, why)),
+        };
+        let &Body::Cell(id) = &reply.body else {
+            return Err(format!("unexpected reply {:?}", reply.body).into());
+        };
+        if let Some((template, size)) = warm {
+            tools::give(self.client, id, template, size, 1).inspect_err(|_| {
+                let _ = self.client.call(&Request::Kill(id));
+            })?;
+        }
+        say(&format!(
+            "chat cell {id}: {what}; started in {}",
             reply.timing()
         ));
         self.branches.push(id);
         self.watch(id)?;
-        Ok((id, agent))
+        Ok(id)
+    }
+
+    /// Why an agent that has `needs` bytes set aside did not start, which the
+    /// kernel refused with `why`.
+    fn unstarted(&mut self, needs: u64, why: String) -> Unstarted {
+        let vm = self.client.info.memory_mib;
+        match self.client.call(&Request::Stats).map(|r| r.body) {
+            Ok(Body::Stats(s)) if needs != u64::MAX && s.memory_free < needs => Unstarted::Full {
+                needs,
+                free: s.memory_free,
+                vm,
+            },
+            _ => Unstarted::Other(why),
+        }
     }
 
     /// Makes cell `id` a branch that listens, resuming it if suspended;
@@ -406,6 +611,7 @@ impl<'a> Session<'a> {
 
     /// Makes `k` branches that share the conversation of `cell` up to here.
     pub fn fork(&mut self, cell: u32, k: u32) -> Result<(Vec<u32>, Reply), String> {
+        self.whole(cell, "forked")?;
         let reply = self.client.call(&Request::fork(cell, k)).map_err(|e| {
             match e.starts_with(rhizo_control::Error::NoMemory.as_str()) {
                 true => format!("{e}: make fewer branches, or a larger VM (`rhizo up --memory`)"),
@@ -422,12 +628,25 @@ impl<'a> Session<'a> {
 
     /// Suspends branch `cell`: the bytes of its snapshot, and the reply.
     pub fn suspend(&mut self, cell: u32) -> Result<(u64, Reply), String> {
+        self.whole(cell, "suspended")?;
         let reply = self.client.call(&Request::Suspend(cell))?;
         let bytes = match reply.body {
             Body::Bytes(b) => b,
             _ => 0,
         };
         Ok((bytes, reply))
+    }
+
+    /// Refuses what would leave the tools of `cell` behind, in a cell of
+    /// their own (task 2.5 of `add-chat-tools`).
+    fn whole(&mut self, cell: u32, done: &str) -> Result<(), String> {
+        match tools::are_apart(self.client, cell)? {
+            true => Err(format!(
+                "a chat whose tools run in Bun cannot be {done} yet; Ctrl-C leaves it running \
+                 and `rhizo chat {cell}` comes back to it"
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Ends branch `cell` at once.
@@ -452,8 +671,17 @@ mod tests {
     }
 
     fn line(cell: u32, text: &str) -> Event {
+        said(cell, false, text, true)
+    }
+
+    fn said(cell: u32, thought: bool, text: &str, end: bool) -> Event {
         let text = text.into();
-        Event::Line { cell, text }
+        Event::Said {
+            cell,
+            thought,
+            text,
+            end,
+        }
     }
 
     /// Two branches answer at once, in pieces that end anywhere: each has
@@ -482,8 +710,9 @@ mod tests {
         };
         let expected = [
             line(2, "two ñ"),
+            said(2, false, "and", false),
             line(1, "  [tool] run_python"),
-            line(2, "and more"),
+            line(2, " more"),
             turn(2, 40, 5, 6),
             line(1, "one"),
             turn(1, 80, 7, 8),
@@ -506,34 +735,104 @@ mod tests {
         assert_eq!(events[2..], [line(1, "late")]);
     }
 
-    /// A line without an end is given in pieces, none within a character, and
-    /// none of them ends a turn, whatever it holds.
+    /// A line without an end is not kept, and nothing in it ends a turn.
     #[test]
     fn a_line_without_an_end_is_not_held() {
-        let mut heard = Heard::default();
-        heard.asked.insert(1, Instant::now());
         let end = "\x1eturn model_ns=1 agent_ns=2";
-        // What follows it starts a piece, as a line of the agent's would.
-        let long = format!("a{}", "ñ".repeat(MAX_LINE - 1));
-        let mut all = String::new();
-        for piece in [&long[..], end, "\n", "next\n"] {
-            heard.hear(output(1, piece), Instant::now()).unwrap();
-            assert!(heard.partial[&1].data.len() <= MAX_LINE);
+        for start in ["a", " ", "\x1e", THINK] {
+            let mut heard = Heard::default();
+            heard.asked.insert(1, Instant::now());
+            let long = format!("{start}{}", "ñ".repeat(MAX_LINE));
+            for piece in [&long[..], end, "\n", "next\n"] {
+                heard.hear(output(1, piece), Instant::now()).unwrap();
+                assert!(heard.partial[&1].text.len() <= MAX_LINE);
+            }
+            assert!(heard.asked.contains_key(&1), "the turn goes on");
+            let whole = long + end;
+            let whole = whole.strip_prefix(THINK).unwrap_or(&whole);
+            let thought = start == THINK;
+            assert_eq!(
+                together(heard.events),
+                [(thought, whole.into(), true), (false, "next".into(), true)]
+            );
         }
-        assert!(heard.asked.contains_key(&1), "the turn goes on");
-        assert_eq!(heard.events.pop_back(), Some(line(1, "next")));
-        for event in heard.events {
-            let Event::Line { text, .. } = event else {
-                panic!("{event:?}")
-            };
-            assert!(text.len() <= MAX_LINE);
-            all += &text;
-        }
-        assert_eq!(all, long + end);
     }
 
-    /// A branch that ends in a turn ends it: nothing it was asked or half
-    /// said is left, and the others go on.
+    /// What was said, each line together: whether it is thinking, its text
+    /// and whether it ended.
+    fn together(events: VecDeque<Event>) -> Vec<(bool, String, bool)> {
+        let mut lines: Vec<(bool, String, bool)> = Vec::new();
+        for event in events {
+            let Event::Said {
+                thought, text, end, ..
+            } = event
+            else {
+                lines.push((false, format!("{event:?}"), true));
+                continue;
+            };
+            match lines.last_mut() {
+                Some(last) if !last.2 => {
+                    assert_eq!(last.0, thought, "a line is one thing");
+                    last.1 += &text;
+                    last.2 = end;
+                }
+                _ => lines.push((thought, text, end)),
+            }
+        }
+        lines
+    }
+
+    /// The first word of a line is told before its end, unless the line may
+    /// be another thing.
+    #[test]
+    fn words_are_told_as_they_come() {
+        let mut heard = Heard::default();
+        let mut tell = |data: &[u8]| {
+            let data = data.to_vec();
+            let output = Message::Output { cell: 1, data };
+            heard.hear(output, Instant::now()).unwrap();
+            Vec::from(std::mem::take(&mut heard.events))
+        };
+        assert_eq!(tell(b"Two"), [said(1, false, "Two", false)]);
+        assert_eq!(tell(b" w\xc3"), [said(1, false, " w", false)]);
+        assert_eq!(tell(b"\xb1\r"), [said(1, false, "ñ", false)]);
+        assert_eq!(tell(b"\n"), [line(1, "")]);
+        assert_eq!(tell(b"\x1ethi"), []);
+        assert_eq!(tell(b"nk so"), [said(1, true, "so", false)]);
+        assert_eq!(tell(b"\n  [tool]"), [said(1, true, "", true)]);
+        assert_eq!(tell(b" x\n"), [line(1, "  [tool] x")]);
+    }
+
+    proptest::proptest! {
+        /// Any bytes, cut anywhere, are the same lines as whole.
+        #[test]
+        fn any_cut_tells_the_same(
+            parts in proptest::collection::vec(proptest::sample::select(vec![
+                &b"a"[..], b" ", b"\n", b"\r", b"\x1e", b"\x1ethink ", b"\x1eready", b"think",
+                b"  [tool] x\n", b"\xc3", b"\xb1", b"\xf0\x9f\x8c\xb1", b"\xf0\x9f", b"\xff",
+            ]), 0..40),
+            cuts in proptest::collection::vec(1..9usize, 1..9),
+        ) {
+            let all = parts.concat();
+            let mut whole = Heard::default();
+            let now = Instant::now();
+            whole.hear(Message::Output { cell: 1, data: all.clone() }, now).unwrap();
+            let mut cut = Heard::default();
+            let mut rest = &all[..];
+            for size in cuts.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (data, later) = rest.split_at((*size).min(rest.len()));
+                cut.hear(Message::Output { cell: 1, data: data.to_vec() }, now).unwrap();
+                rest = later;
+            }
+            proptest::prop_assert_eq!(together(cut.events), together(whole.events));
+        }
+    }
+
+    /// A branch that ends in a turn ends it: nothing it was asked is left, what
+    /// it half said was told, and the others go on.
     #[test]
     fn a_branch_ends_in_its_turn() {
         let mut heard = Heard::default();
@@ -553,7 +852,8 @@ mod tests {
             .unwrap();
         assert!(heard.asked.is_empty() && !heard.partial.contains_key(&1));
         let events = Vec::from(heard.events);
-        assert_eq!(events[0], Event::Ended { cell: 1, state });
-        assert!(matches!(events[1], Event::Turn { cell: 2, .. }));
+        assert_eq!(events[0], said(1, false, "half", false));
+        assert_eq!(events[1], Event::Ended { cell: 1, state });
+        assert!(matches!(events[2], Event::Turn { cell: 2, .. }));
     }
 }

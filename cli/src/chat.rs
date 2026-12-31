@@ -13,12 +13,14 @@
 //! `fix-chat-tools`).
 
 pub mod session;
+pub mod tools;
 
 use crate::client::{Client, duration};
 use crate::{args, describe, screen};
 use rhizo_control::MAX_INPUT;
 use session::{Event, Session};
 pub use session::{PYTHON_MEMORY, PYTHON_SOCKETS};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -182,9 +184,81 @@ fn typed_lines(queue: Arc<Mutex<Queue>>) -> Receiver<Result<Option<String>, Stri
     rx
 }
 
+/// What the branches say, as it is written: the current one's words as they
+/// come, the lines of others whole.
+#[derive(Default)]
+struct Words {
+    terminal: bool,
+    /// The current branch is within a line.
+    within: bool,
+    /// The last it wrote was thinking.
+    thinking: bool,
+    /// Lines of other branches that go on.
+    lines: HashMap<u32, String>,
+}
+
+impl Words {
+    /// What to write for `text` of cell `cell`, the current branch if `own`.
+    fn of(&mut self, cell: u32, own: bool, thought: bool, text: &str, end: bool) -> String {
+        if !own {
+            if thought {
+                return String::new();
+            }
+            let line = self.lines.entry(cell).or_default();
+            line.push_str(text);
+            // One without an end is not held.
+            if !end && line.len() < session::MAX_LINE {
+                return String::new();
+            }
+            return self.held(cell);
+        }
+        // All of it would push the conversation away.
+        if thought {
+            return match std::mem::replace(&mut self.thinking, true) {
+                true => String::new(),
+                false => format!("{}\n", screen::tag("[thinking]", self.terminal)),
+            };
+        }
+        self.thinking = false;
+        // From when it was another's.
+        let before = self.lines.remove(&cell).unwrap_or_default();
+        let mut shown = screen::line(None, &(before + text), self.terminal);
+        self.within = !end && (self.within || !shown.is_empty());
+        if end {
+            shown.push('\n');
+        }
+        shown
+    }
+
+    /// The line of another branch, whole or not.
+    fn held(&mut self, cell: u32) -> String {
+        let line = self.lines.remove(&cell).unwrap_or_default();
+        let line = screen::line(Some(&format!("[cell {cell}]")), &line, self.terminal);
+        format!("{}{line}\n", self.fresh_line())
+    }
+
+    /// What to write before saying that `cell` ended: the line it was within
+    /// has no end.
+    fn ended(&mut self, cell: u32) -> String {
+        match self.lines.contains_key(&cell) {
+            true => self.held(cell),
+            false => self.fresh_line().into(),
+        }
+    }
+
+    /// What ends the line the current branch is within, for another's.
+    fn fresh_line(&mut self) -> &'static str {
+        match std::mem::take(&mut self.within) {
+            true => "\n",
+            false => "",
+        }
+    }
+}
+
 /// The conversation on the terminal.
 struct Chat<'a> {
     session: Session<'a>,
+    words: Words,
     /// The branch receiving input.
     current: u32,
 }
@@ -195,8 +269,9 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     match chat {
         args::Chat::New { llm, model, agent } => {
             let t0 = Instant::now();
-            let (current, _) = session.start(llm, model, *agent, say)?;
-            let mut chat = Chat { session, current };
+            let started = session.start(llm, model, *agent, say);
+            let (current, ..) = started.map_err(|e| e.words("End one with `rhizo kill N`"))?;
+            let mut chat = Chat::new(session, current);
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
                 return Err(format!(
                     "the agent in cell {current} ended before it was ready"
@@ -214,12 +289,24 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
             say(&format!(
                 "talking to cell {current}{resumed}; /help for commands"
             ));
-            Chat { session, current }.talk()
+            Chat::new(session, current).talk()
         }
     }
 }
 
-impl Chat<'_> {
+impl<'a> Chat<'a> {
+    fn new(session: Session<'a>, current: u32) -> Self {
+        let words = Words {
+            terminal: screen::stdout(),
+            ..Words::default()
+        };
+        Chat {
+            session,
+            words,
+            current,
+        }
+    }
+
     /// Shows what the branches do until the current one does what `done`
     /// looks for, which is returned; `None` if it ended first. Lines of
     /// other branches are shown with their cell.
@@ -228,18 +315,26 @@ impl Chat<'_> {
         loop {
             let event = self.session.next()?;
             match &event {
-                Event::Line { cell, text } => {
-                    let name = (*cell != self.current).then(|| format!("[cell {cell}]"));
-                    let line = screen::line(name.as_deref(), text, screen::stdout());
-                    let _ = writeln!(out, "{line}");
+                Event::Said {
+                    cell,
+                    thought,
+                    text,
+                    end,
+                } => {
+                    let own = *cell == self.current;
+                    let shown = self.words.of(*cell, own, *thought, text, *end);
+                    let _ = write!(out, "{shown}");
                     let _ = out.flush();
                 }
                 Event::Ended { cell, state } => {
+                    print!("{}", self.words.ended(*cell));
                     say(&format!("cell {cell} {}", describe(*state)));
                     if *cell == self.current {
                         return Ok(None);
                     }
                 }
+                // Only the page has a form for it.
+                Event::Proposed { .. } => {}
                 Event::Ready { cell } | Event::Turn { cell, .. } => {
                     if *cell == self.current && done(&event) {
                         return Ok(Some(event));
@@ -289,17 +384,20 @@ impl Chat<'_> {
                 Ok(Line::Fork(k)) => self.fork(k),
                 Ok(Line::Branches) => self.list(),
                 Ok(Line::Switch(id)) => self.switch(id),
-                Ok(Line::Suspend) => {
-                    let (bytes, reply) = self.session.suspend(self.current)?;
-                    say(&format!(
-                        "suspended cell {} ({} KiB snapshot) in {}; `rhizo chat {}` resumes it",
-                        self.current,
-                        bytes / 1024,
-                        reply.timing(),
-                        self.current
-                    ));
-                    return Ok(());
-                }
+                Ok(Line::Suspend) => match self.session.suspend(self.current) {
+                    Ok((bytes, reply)) => {
+                        say(&format!(
+                            "suspended cell {} ({} KiB snapshot) in {}; `rhizo chat {}` resumes it",
+                            self.current,
+                            bytes / 1024,
+                            reply.timing(),
+                            self.current
+                        ));
+                        return Ok(());
+                    }
+                    // The chat goes on.
+                    Err(e) => Err(e),
+                },
                 Ok(Line::Exit) => {
                     let reply = self.session.end(self.current)?;
                     say(&format!(
@@ -402,6 +500,42 @@ mod tests {
         assert!(parse_line("/teleport").is_err());
         assert!(parse_line(&"a".repeat(MAX_INPUT)).is_err());
         assert!(parse_line(&"a".repeat(MAX_INPUT - 1)).is_ok());
+    }
+
+    /// The words of the current branch come as they are, thinking is only
+    /// told of, and another branch's line breaks none.
+    #[test]
+    fn words_are_written_as_they_come() {
+        let mut words = Words::default();
+        for (cell, thought, text, end, shown) in [
+            (1, true, "Let", false, "[thinking]\n"),
+            (1, true, " me", true, ""),
+            (1, true, "see", true, ""),
+            (1, false, "Two", false, "Two"),
+            (2, false, "fo", false, ""),
+            (2, true, "hm", true, ""),
+            (2, false, "ur", true, "\n[cell 2] four\n"),
+            (1, false, " words", false, " words"),
+            (1, false, "", true, "\n"),
+            (1, false, "", true, "\n"),
+            (1, true, "again", true, "[thinking]\n"),
+        ] {
+            assert_eq!(
+                words.of(cell, cell == 1, thought, text, end),
+                shown,
+                "{text}"
+            );
+        }
+        assert_eq!(words.fresh_line(), "");
+        words.of(2, false, false, "half ", false);
+        assert_eq!(words.of(2, true, false, "a line", false), "half a line");
+        words.of(3, false, false, "cut", false);
+        assert_eq!(words.ended(3), "\n[cell 3] cut\n");
+        assert_eq!(words.ended(3), "");
+        words.of(2, true, false, "more", false);
+        assert_eq!(words.ended(4), "\n");
+        let without_end = words.of(3, false, false, &"x".repeat(70_000), false);
+        assert!(without_end.len() > 70_000 && words.lines.is_empty());
     }
 
     #[test]

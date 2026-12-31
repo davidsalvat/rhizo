@@ -4,7 +4,8 @@
 
 use super::book::{Book, Model};
 use super::lock;
-use super::model::{self, Failure};
+use super::model::{self, Answer, Failure};
+use super::pieces::{self, Thinking};
 use crate::accel::http::Timed;
 use crate::web::http::{Head, words};
 use serde::Deserialize;
@@ -44,6 +45,12 @@ const CONVERSATION: &str = "/v1/chat/completions";
 enum Command {
     /// A path to a model.
     Open(Model),
+    /// Another model for a path.
+    Model {
+        path: String,
+        #[serde(flatten)]
+        model: Model,
+    },
 }
 
 struct Server {
@@ -109,10 +116,10 @@ impl Drop for Visit<'_> {
     }
 }
 
-/// A reply: its status and its JSON.
+/// A reply: its status and what follows, JSON if it is whole.
 struct Reply<'a> {
     status: u16,
-    body: Vec<u8>,
+    body: Answer<'a>,
     /// The connection ends with it.
     last: bool,
     /// The request goes on until its reply is sent.
@@ -124,7 +131,7 @@ impl Reply<'_> {
     fn refuse(status: u16, why: &str) -> Self {
         Reply {
             status,
-            body: error(why),
+            body: Answer::Whole(error(why)),
             last: true,
             visit: None,
         }
@@ -219,6 +226,7 @@ impl Server {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
             let done = match serde_json::from_str(&line) {
                 Ok(Command::Open(model)) => lock(&self.book).open(model),
+                Ok(Command::Model { path, model }) => lock(&self.book).change(path, model),
                 Err(why) => Err(why.to_string()),
             };
             let reply = match done {
@@ -250,10 +258,10 @@ impl Server {
         // The time of a request begins with its first byte.
         while matches!(from.fill_buf(), Ok(more) if !more.is_empty()) {
             from.get_mut().until = Instant::now() + LIMIT;
-            let Some(reply) = self.request(&mut from, &place) else {
+            let Some(mut reply) = self.request(&mut from, &place) else {
                 return;
             };
-            if send(stream, &reply).is_err() {
+            if self.send(stream, &mut reply).is_err() {
                 return;
             }
             place.wait();
@@ -272,7 +280,11 @@ impl Server {
 
     /// The reply to the next request, `None` if there is nobody to give one
     /// to.
-    fn request(&self, from: &mut BufReader<Timed<'_>>, place: &Place<'_>) -> Option<Reply<'_>> {
+    fn request<'a>(
+        &'a self,
+        from: &mut BufReader<Timed<'_>>,
+        place: &Place<'a>,
+    ) -> Option<Reply<'a>> {
         let last = |status, why| Some(Reply::refuse(status, why));
         let Some(head) = Head::read(from).ok()? else {
             return last(431, "the request has too long a head");
@@ -295,7 +307,7 @@ impl Server {
         let Some(found) = found else {
             return last(404, "there is nothing here");
         };
-        let Some((visit, model)) = self.visit(found) else {
+        let Some((visit, model, thinking)) = self.visit(found) else {
             return last(503, "too many requests at once");
         };
         place.leave();
@@ -312,14 +324,17 @@ impl Server {
         from.read_exact(&mut body).ok()?;
         let request = {
             let _one = lock(&self.reading);
-            model::request(&model.model, &body)
+            model::request(&model.model, thinking, &body)
         };
         drop(body);
         let (status, body) = match request {
-            Err(why) => (400, error(&format!("not a conversation: {why}"))),
-            Ok(request) => match model::ask(&model, &request, place.stream) {
+            Err(why) => {
+                let why = format!("not a conversation: {why}");
+                (400, Answer::Whole(error(&why)))
+            }
+            Ok((request, pieces)) => match model::ask(&model, &request, pieces, place.stream) {
                 Ok(answer) => (200, answer),
-                Err(Failure::Server(why)) => (502, error(&why)),
+                Err(Failure::Server(why)) => (502, Answer::Whole(error(&why))),
                 Err(Failure::Gone) => return None,
             },
         };
@@ -332,30 +347,59 @@ impl Server {
     }
 
     /// Begins a request of the path `found`, if there is a place for it.
-    fn visit(&self, found: String) -> Option<(Visit<'_>, Model)> {
+    fn visit(&self, found: String) -> Option<(Visit<'_>, Model, Option<Thinking>)> {
         let mut places = lock(&self.places);
         if places.asking == MAX_ASKING {
             return None;
         }
-        let model = lock(&self.book).begin(&found)?;
+        let (model, thinking) = lock(&self.book).begin(&found)?;
         places.asking += 1;
         let server = self;
-        Some((Visit { server, found }, model))
+        Some((Visit { server, found }, model, thinking))
     }
-}
 
-fn send(stream: &TcpStream, reply: &Reply<'_>) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n",
-        reply.status,
-        words(reply.status),
-        reply.body.len(),
-        if reply.last {
-            "Connection: close\r\n"
-        } else {
-            ""
+    fn send(&self, stream: &TcpStream, reply: &mut Reply<'_>) -> io::Result<()> {
+        let write = |bytes: &[u8]| {
+            let until = Instant::now() + LIMIT;
+            Timed { stream, until }.write_all(bytes)
+        };
+        let (kind, length) = match &reply.body {
+            Answer::Whole(body) => (
+                "application/json",
+                format!("Content-Length: {}", body.len()),
+            ),
+            Answer::Pieces(_) => ("text/event-stream", "Transfer-Encoding: chunked".into()),
+        };
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {kind}\r\n{length}\r\n{}\r\n",
+            reply.status,
+            words(reply.status),
+            if reply.last {
+                "Connection: close\r\n"
+            } else {
+                ""
+            }
+        );
+        let answer = match &mut reply.body {
+            Answer::Whole(body) => return write(&[head.as_bytes(), body].concat()),
+            Answer::Pieces(answer) => answer,
+        };
+        write(head.as_bytes())?;
+        loop {
+            let (events, more) = match answer.next() {
+                Ok(Some(events)) => (events, true),
+                Ok(None) => return write(b"0\r\n\r\n"),
+                Err(Failure::Server(why)) => (pieces::failed(&why), false),
+                Err(Failure::Gone) => return Err(io::ErrorKind::BrokenPipe.into()),
+            };
+            // Before the agent can ask again.
+            if let (Some(name), Some(visit)) = (answer.thinking, &reply.visit) {
+                lock(&self.book).thinks(&visit.found, name);
+            }
+            write(format!("{:x}\r\n{events}\r\n", events.len()).as_bytes())?;
+            if !more {
+                return write(b"0\r\n\r\n");
+            }
         }
-    );
-    let until = Instant::now() + LIMIT;
-    Timed { stream, until }.write_all(&[head.as_bytes(), &reply.body].concat())
+    }
 }

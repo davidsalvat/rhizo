@@ -4,7 +4,9 @@
 export type Task = {
   id: number;
   name: string;
-  state: "working" | "idle" | "ended";
+  state: "working" | "idle" | "unstarted" | "suspended" | "ended";
+  /** Why its agent did not start, while none has. */
+  why?: string;
   /** How long it has worked on what it does, while it does. */
   busy_ms: number | null;
   /** The number of its last answer's end, 0 before there is one. */
@@ -13,26 +15,157 @@ export type Task = {
   cut: boolean;
   /** Its agent is known to have no tools. */
   bare: boolean;
+  /** It is a cell made from a sheet: it prints, and nothing is written to it. */
+  made?: boolean;
+  /** Its agent only proposes cells. */
+  designer?: boolean;
+  /** The group it proposes them for. */
+  group?: string | null;
+  /** Its model, if it began here. */
+  model?: string;
 };
+
+/** A model of the model server. All its text is a stranger's. */
+export type Model = {
+  name: string;
+  /** Its bytes on disk. */
+  size: number | null;
+  parameters: string;
+  quantization: string;
+  /** It does not run on the server's computer. */
+  hosted: boolean;
+  /** Whether it calls tools, if that is known. */
+  tools: boolean | null;
+  /** Whether it would fit in the graphics cards: an estimate. */
+  fits: "yes" | "beside" | "larger" | "unknown";
+  loaded: { size: number; card: number; context: number | null; until: string } | null;
+};
+
+/** What unloading a model takes from: the tasks, and whether each is known to
+ * use it. `confirm` works once, for a minute. */
+export type Affected = {
+  confirm: string;
+  tasks: { task: number; name: string; known: boolean }[];
+};
+
+export type Models = {
+  /** What the server tells: all, names alone, or nothing. */
+  kind: "ollama" | "names" | "none";
+  /** The model of a task for which none is chosen. */
+  given: string;
+  models: Model[];
+  /** It has more than these. */
+  cut: boolean;
+};
+
+/** What a cell is made from, as its form has it: empty is left out. */
+export type Sheet = {
+  name: string;
+  purpose: string;
+  program: string;
+  image: string;
+  args: string[];
+  memory: string;
+  cpus: string;
+  "cpu-time": string;
+  ends: string;
+  unused: string;
+  network: string;
+  files: { from: string; at: string }[];
+  skills: string[];
+};
+
+/** What of a sheet the rules of its group do not allow. */
+export type Beyond = { what: string; asks: string; allowed: string };
+
+/** What the server read in a sheet: all that its cell gets. */
+export type Card = {
+  name: string;
+  /** What an approval names. */
+  code: string;
+  rows: [string, string][];
+  outside: Beyond[];
+  asked: boolean;
+};
+
+export type Choices = {
+  images: string[];
+  skills: { name: string; description: string; asks: string }[];
+  groups: string[];
+};
+
+/** What a group's cells may have without asking, as its form has it. */
+export type Rules = {
+  name: string;
+  memory: string;
+  cpus: string;
+  "cpu-time": string;
+  cells: string;
+  network: string;
+  "each-memory": string;
+  "each-cpus": string;
+  programs: string[];
+  images: string[];
+  skills: string[];
+};
+
+export type Widening = { code: string; rows: [string, string, string][] };
+
+export type RulesCard = Pick<Card, "name" | "code" | "rows">;
+
+/** A group whose rules are kept: how many cells it has while it runs, and the
+ * most it may have. */
+export type Group = RulesCard & { cells: number | null; most: number };
 
 /** Something said in a task. Numbers go up in the order things were said. */
 export type Said = {
   task: number;
   n: number;
-  kind: "waiting" | "you" | "unsent" | "text" | "tool" | "args" | "result" | "turn" | "end";
+  kind:
+    | "waiting"
+    | "you"
+    | "unsent"
+    | "thought"
+    | "text"
+    | "tool"
+    | "args"
+    | "result"
+    | "sheet"
+    | "model"
+    | "turn"
+    | "end";
   text: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
-  /** Why a message was not sent. */
-  why?: string;
+  /** Why a message was not sent, or what of a sheet is wrong. */
+  why?: string | null;
+  /** What the form has of a cell that the agent proposes. */
+  sheet?: Sheet;
+  /** Of a sheet within the rules of its group: the task of its cell. */
+  made?: number;
+  /** Of a sheet that waits for its owner: what the rules do not allow. */
+  outside?: Beyond[];
+  /** What its owner said: the task of its cell, or no; or nobody in a day. */
+  answer?: number | "no" | "late";
   /** Of a turn: all its time, the model's, and the agent's with the model's. */
   total_ns?: number;
   model_ns?: number;
   agent_ns?: number;
+  /** How long after its message a thought came that begins the thinking, or
+   * what ends it. */
+  at_ms?: number;
 };
 
+/** What goes on line `n` of a task, after the first `at` of its text. */
+export type More = { task: number; n: number; at: number; text: string };
+
 /** A line of `GET /events`: how all stands, first, then each change. */
-export type Event = { tasks: Task[]; fresh: boolean } | { task: Task } | { said: Said };
+export type Event =
+  | { tasks: Task[]; fresh: boolean }
+  | { task: Task }
+  | { gone: number }
+  | { said: Said }
+  | { more: More };
 
 /** The server does not know this browser: a new link is needed. */
 export class Outside extends Error {}
@@ -70,19 +203,112 @@ export class Server {
     return reply;
   }
 
-  private async do<Answer>(command: object): Promise<Answer> {
-    const reply = await this.ask("/do", { method: "POST", body: JSON.stringify(command) });
+  private async do<Answer>(command: object, path = "/do"): Promise<Answer> {
+    const reply = await this.ask(path, { method: "POST", body: JSON.stringify(command) });
     return (await reply.json()) as Answer;
   }
 
-  /** Starts a task with its first message: its number. */
-  async start(text: string): Promise<number> {
-    return (await this.do<{ task: number }>({ do: "new", text })).task;
+  /** Starts a task with its first message, and with `model` if one was
+   * chosen: its number. */
+  async start(text: string, model?: string): Promise<number> {
+    const path = model === undefined ? "/do" : "/administer";
+    return (await this.do<{ task: number }>({ do: "new", text, model }, path)).task;
+  }
+
+  /** Has `model` answer in a task from its next question on. */
+  async change(task: number, model: string): Promise<void> {
+    await this.do({ do: "model", task, model }, "/administer");
+  }
+
+  /** Has the model server unload `model`. If tasks may use it, only with the
+   * number that the first request got, which names them. */
+  unload(model: string, confirm?: string): Promise<Partial<Affected>> {
+    return this.do({ do: "unload", model, confirm }, "/administer");
+  }
+
+  /** What there is to choose from, for who may. */
+  models(): Promise<Models> {
+    return this.do({ do: "models" }, "/administer");
   }
 
   /** Sends a message to a task: the message's number. */
   async say(task: number, text: string): Promise<number> {
     return (await this.do<{ n: number }>({ do: "say", task, text })).n;
+  }
+
+  /** What the form of a cell offers. */
+  choices(): Promise<Choices> {
+    return this.do({ do: "choices" });
+  }
+
+  /** Starts a task whose agent proposes the cell for `text`: its number. */
+  async design(text: string, group: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "design", text, group })).task;
+  }
+
+  /** Has the suspended cell of a task go on. */
+  async wake(task: number): Promise<void> {
+    await this.do({ do: "wake", task });
+  }
+
+  /** Answers the sheet in line `n` of a task. */
+  async answer(task: number, n: number, answer: "once" | "no"): Promise<void> {
+    await this.do({ do: "answer", task, n, answer });
+  }
+
+  /** What "always" would change of the rules, before and after. */
+  widening(task: number, n: number): Promise<Widening> {
+    return this.do({ do: "answer", task, n, answer: "always" });
+  }
+
+  /** Allows it always: the change seen, which has `code`. */
+  async widen(task: number, n: number, code: string): Promise<void> {
+    await this.do({ do: "answer", task, n, answer: "always", code });
+  }
+
+  /** The card of `sheet`: nothing is made. */
+  card(sheet: Sheet, group: string): Promise<Card> {
+    return this.do({ do: "sheet", sheet, group });
+  }
+
+  /** Makes the cell whose card has `code`: the number of its task. */
+  async make(sheet: Sheet, group: string, code: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
+  }
+
+  async groups(): Promise<Group[]> {
+    return (await this.do<{ groups: Group[] }>({ do: "groups" })).groups;
+  }
+
+  /** The card of `rules`: nothing is started. */
+  rules(rules: Rules): Promise<RulesCard> {
+    return this.do({ do: "rules", rules });
+  }
+
+  /** Starts the group of these rules, or of those kept by its name, whose card
+   * has `code`. */
+  async startGroup(of: { rules: Rules } | { group: string }, code: string): Promise<void> {
+    await this.do({ do: "start-group", ...of, code });
+  }
+
+  /** What a group did since it started, in rows. */
+  async summary(group: string): Promise<Card["rows"]> {
+    return (await this.do<{ rows: Card["rows"] }>({ do: "summary", group })).rows;
+  }
+
+  /** Ends a group and all its cells. */
+  async stopGroup(group: string): Promise<void> {
+    await this.do({ do: "stop-group", group });
+  }
+
+  /** Tries again to start the agent of a task. */
+  async startAgain(task: number): Promise<void> {
+    await this.do({ do: "start", task });
+  }
+
+  /** Ends the agent of a task, and forgets all that was said in it. */
+  async delete(task: number): Promise<void> {
+    await this.do({ do: "delete", task });
   }
 
   /** What was said in a task. */

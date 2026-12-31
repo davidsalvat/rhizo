@@ -8,16 +8,20 @@
 //! (design D2). A program or an image, files and skills for now; a model comes
 //! with the task that gives it.
 
-use crate::approvals::{bytes, count, foreign, row, time};
+use crate::approvals::{bytes, count, row, seen, time, wrapped};
 use crate::args::{FileValue, Run};
 use crate::state::Dir;
 use crate::{audit, image, module, tree};
-use rhizo_control::{Egress, OnDeadline};
+use rhizo_control::{Egress, OnDeadline, Proto, Rule};
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
-mod skill;
+pub mod group;
+pub mod skill;
+pub mod summary;
+pub mod unused;
 
 use skill::Skill;
 
@@ -50,6 +54,8 @@ pub struct Sheet {
     pub network: Egress,
     /// Time it may be live before it is ended.
     pub ends: u64,
+    /// Time without work before it is suspended, 0 for never.
+    pub unused: u64,
     pub files: Vec<File>,
     pub skills: Vec<Asked>,
 }
@@ -154,7 +160,7 @@ fn value(s: &str) -> Option<Value> {
 }
 
 /// `s` as [`text`] reads it.
-fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -185,6 +191,30 @@ fn is_label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(label)
 }
 
+/// Whether the network `wide` has all of `asked`. In doubt, no: a rule that
+/// only several of `wide` cover together is not within it.
+fn reaches(wide: &Egress, asked: &Egress) -> bool {
+    let within = |wide: &Rule, r: &Rule| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(wide.prefix.min(32)));
+        let net = |addr| u32::from_be_bytes(addr) & mask.unwrap_or(0);
+        (wide.proto == Proto::Any || wide.proto == r.proto)
+            && wide.prefix <= r.prefix
+            && net(wide.addr) == net(r.addr)
+            && wide.lo <= r.lo
+            && r.hi <= wide.hi
+            && (wide.opens || !r.opens)
+    };
+    match (wide, asked) {
+        (_, Egress::None) => true,
+        (Egress::Full, Egress::Rules(asked)) => asked.iter().all(|r| !r.opens),
+        (Egress::Rules(wide), Egress::Rules(asked)) => {
+            asked.iter().all(|r| wide.iter().any(|w| within(w, r)))
+        }
+        (wide, Egress::Full) => *wide == Egress::Full,
+        (Egress::None, _) => false,
+    }
+}
+
 /// A place in a cell's files that a sheet may put one at.
 fn is_place(at: &str) -> bool {
     let Some(path) = at.strip_prefix('/') else {
@@ -212,6 +242,7 @@ impl Sheet {
             sockets: 16,
             network: Egress::None,
             ends: 24 * 3_600_000_000_000,
+            unused: 3_600_000_000_000,
             files: Vec::new(),
             skills: Vec::new(),
         }
@@ -338,6 +369,8 @@ impl Sheet {
             }
             "cpu-time" => self.cpu_ns = long(value)?,
             "ends" => self.ends = long(value)?,
+            "unused" if value == Value::Text("never".into()) => self.unused = 0,
+            "unused" => self.unused = long(value)?,
             // The host cannot give a cell the right to make others yet.
             "children" if value == Value::Bare("0".into()) => {}
             "children" => return Err("a cell made from a sheet cannot have children yet".into()),
@@ -380,9 +413,6 @@ impl Sheet {
 
     /// What no single line shows.
     fn check(&self) -> Result<(), String> {
-        if !is_label(&self.name) {
-            return Err("`name` is 1 to 64 letters, digits, `.`, `_` or `-`".into());
-        }
         match &self.image {
             None if !is_label(&self.program) => {
                 return Err("`program` names one, such as \"python\", or `image` an image".into());
@@ -394,6 +424,9 @@ impl Sheet {
                 return Err("`image` is a file, or the name it was pulled by".into());
             }
             _ => {}
+        }
+        if !is_label(&self.name) {
+            return Err("`name` is 1 to 64 letters, digits, `.`, `_` or `-`".into());
         }
         if self.args.iter().any(|a| a.contains('\0')) {
             return Err("`args` holds a zero byte".into());
@@ -536,7 +569,8 @@ impl Resolved {
         };
         let mut out = format!(
             "rhizo-cell = 1\nname = {}\npurpose = {}\n{of}args = [{}]\nmemory = {}\n\
-             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n",
+             cpus = {}.{:03}\ncpu-time = {}\nsockets = {}\nnetwork = {}\nends = {}\n\
+             unused = {}\n",
             quoted(&s.name),
             quoted(&s.purpose),
             args.join(", "),
@@ -547,6 +581,10 @@ impl Resolved {
             s.sockets,
             quoted(&tree::show_egress(&s.network)),
             ms(s.ends),
+            match s.unused {
+                0 => "\"never\"".into(),
+                ns => ms(ns),
+            },
         );
         for f in &s.files {
             out += &format!(
@@ -569,6 +607,13 @@ impl Resolved {
         out
     }
 
+    /// Its skills, each as `NAME@DIGEST`.
+    pub fn skill_names(&self) -> Vec<String> {
+        (self.skills.iter())
+            .map(|s| format!("{}@{}", s.name, s.digest()))
+            .collect()
+    }
+
     /// What an approval names: half of the digest of [`text`](Self::text).
     pub fn code(&self) -> String {
         module::sha256(self.text().as_bytes())[..32].into()
@@ -577,62 +622,67 @@ impl Resolved {
     /// For people, a line to each thing the cell gets. Never the writer's
     /// words in the place of a figure.
     pub fn card(&self) -> String {
+        let rows = self.rows().into_iter();
+        let rows = rows.map(|(name, text)| match name {
+            // Its characters are known, and it is copied whole.
+            "  digest" => row(name, &text),
+            _ => row(name, &wrapped(&text)),
+        });
+        format!("cell {}\n{}", self.sheet.name, rows.collect::<String>())
+    }
+
+    /// The card's rows, each a name and lines safe to show.
+    pub fn rows(&self) -> Vec<(&'static str, String)> {
         let s = &self.sheet;
-        let mut out = format!("cell {}\n", s.name);
-        let mut field = |name: &str, text: &str| out += &row(name, text);
-        field("code", &self.code());
+        let mut rows = vec![("code", self.code())];
+        let mut field = |name, text: String| rows.push((name, text));
         match &s.image {
-            None => field("program", &s.program),
+            None => field("program", s.program.clone()),
             Some(image) => {
-                field("image", &foreign(image.name.as_bytes()));
-                field("  digest", image.pinned.as_deref().unwrap_or_default());
+                field("image", seen(image.name.as_bytes()));
+                field("  digest", image.pinned.clone().unwrap_or_default());
             }
         }
         for (i, a) in s.args.iter().enumerate() {
-            field(
-                if i == 0 { "arguments" } else { "" },
-                &foreign(a.as_bytes()),
-            );
+            let name = if i == 0 { "arguments" } else { "" };
+            field(name, seen(a.as_bytes()));
         }
-        field("memory", &bytes(s.memory));
-        field("CPUs", &format!("{}", f64::from(s.cpus) / 1000.0));
-        field("CPU time", &time(s.cpu_ns));
-        field("sockets", &count(s.sockets));
+        field("memory", bytes(s.memory));
+        field("CPUs", format!("{}", f64::from(s.cpus) / 1000.0));
+        field("CPU time", time(s.cpu_ns));
+        field("sockets", count(s.sockets));
+        field("network", tree::show_egress(&s.network).replace(',', "\n"));
+        field("ends after", time(s.ends));
         field(
-            "network",
-            &tree::show_egress(&s.network).replace(',', "\n               "),
+            "suspended",
+            match s.unused {
+                0 => "never".into(),
+                ns => format!("after {} without work", time(ns)),
+            },
         );
-        field("ends after", &time(s.ends));
         if s.files.is_empty() {
-            field("files", "none of yours");
+            field("files", "none of yours".into());
         }
         for (f, held) in s.files.iter().zip(&self.contents) {
-            field("file", &foreign(f.at.as_bytes()));
-            field("  a copy of", &foreign(f.from.as_bytes()));
-            field("  size", &format!("{} bytes", held.len()));
+            field("file", seen(f.at.as_bytes()));
+            field("  a copy of", seen(f.from.as_bytes()));
+            field("  size", format!("{} bytes", held.len()));
         }
         for (asked, skill) in s.skills.iter().zip(&self.skills) {
-            field("skill", &skill.name);
-            field(
-                "  from",
-                &asked
-                    .from
-                    .as_ref()
-                    .map_or("rhizo".into(), |f| foreign(f.as_bytes())),
-            );
-            field("  asks for", &skill.asks());
-            field("  it says", &foreign(skill.description.as_bytes()));
+            field("skill", skill.name.clone());
+            let from = asked.from.as_deref().unwrap_or("rhizo");
+            field("  from", seen(from.as_bytes()));
+            field("  asks for", skill.asks());
+            field("  it says", seen(skill.description.as_bytes()));
         }
         if s.network != Egress::None && !s.files.is_empty() {
-            field(
-                "CAREFUL",
-                "it has files of yours and network: they can leave this computer",
-            );
+            let why = "it has files of yours and network: they can leave this computer";
+            field("CAREFUL", why.into());
         }
         if !s.purpose.is_empty() {
-            field("it says", &foreign(s.purpose.as_bytes()));
+            field("it says", seen(s.purpose.as_bytes()));
         }
-        out
+        rows
     }
 
     /// The `run` that makes the cell, of what was read.
@@ -684,57 +734,144 @@ impl Resolved {
     }
 }
 
-/// `rhizo create FILE [CODE]`: the `run` of its cell, once the owner has seen
+/// A sheet somebody proposes, and what its group does not allow of it.
+pub struct Proposal {
+    pub sheet: Resolved,
+    pub group: Option<(group::Rules, u32)>,
+    /// Of a sheet for a group, what is asked: none, and it is made at once.
+    pub outside: Vec<group::Outside>,
+}
+
+impl Proposal {
+    /// Reads `source`, whose files are named from `folder`, for the group.
+    pub fn read(
+        dir: &Dir,
+        source: &str,
+        folder: &Path,
+        group: Option<&str>,
+    ) -> Result<Self, String> {
+        let sheet = Sheet::parse(source)?.resolve(folder, dir)?;
+        let group = group.map(|name| group::running(dir, name)).transpose()?;
+        let outside = (group.as_ref()).map_or(Vec::new(), |(rules, _)| rules.outside(&sheet));
+        Ok(Self {
+            sheet,
+            group,
+            outside,
+        })
+    }
+
+    /// Whether the owner is asked.
+    pub fn is_asked(&self) -> bool {
+        self.group.is_none() || !self.outside.is_empty()
+    }
+
+    /// Its cell, approved: that is in the audit log first.
+    pub fn approve(self, dir: &Dir) -> Result<Approved, String> {
+        let by = match self.is_asked() {
+            true => "the owner",
+            false => "the group's rules",
+        };
+        let sheet = self.sheet;
+        let mut record = json!({
+            "kind": "sheet-approved", "code": sheet.code(), "by": by, "sheet": sheet.text(),
+        });
+        let of = Duration::from_nanos;
+        let times = unused::Times {
+            unused: Some(sheet.sheet.unused).filter(|&ns| ns > 0).map(of),
+            ends: of(sheet.sheet.ends),
+        };
+        let mut run = sheet.run();
+        if let Some((rules, cell)) = self.group {
+            record["group"] = json!(rules.name);
+            run.place.parent = Some(cell);
+        }
+        audit::append_host(&audit::dir(&dir.0), &record)?;
+        Ok(Approved { run, times })
+    }
+}
+
+/// A cell that may be made.
+#[derive(Debug)]
+pub struct Approved {
+    run: Run,
+    times: unused::Times,
+}
+
+impl Approved {
+    /// Makes it, once: its number.
+    pub fn make(&self, dir: &Dir) -> Result<u32, String> {
+        let cell = crate::cmd_run(dir, &self.run)?;
+        unused::note(dir, cell, self.times)?;
+        Ok(cell)
+    }
+}
+
+/// `rhizo create FILE [CODE]`: its cell, once the owner has seen
 /// the sheet and said yes, or given the code of what they saw; `None` with
-/// `check`, which only shows it. The approval is in the audit log first.
+/// `check`, which only shows it. Of a sheet for a `group`, only what is
+/// outside its rules is asked.
 pub fn approved(
     dir: &Dir,
     file: &Path,
+    group: Option<&str>,
     given: Option<&str>,
     check: bool,
-) -> Result<Option<Run>, String> {
+) -> Result<Option<Approved>, String> {
     let at = |e: String| format!("{}: {e}", file.display());
     let mut source = String::new();
     (std::fs::File::open(file))
         .and_then(|f| f.take(SHEET_MAX as u64 + 1).read_to_string(&mut source))
         .map_err(|e| at(e.to_string()))?;
     let folder = file.parent().unwrap_or(Path::new(""));
-    let sheet = (Sheet::parse(&source).and_then(|s| s.resolve(folder, dir))).map_err(at)?;
-    let code = sheet.code();
+    let it = Proposal::read(dir, &source, folder, group).map_err(at)?;
+    let outside = group::said(&it.outside);
     if check {
-        print!("{}", sheet.card());
+        print!("{}{outside}", it.sheet.card());
         return Ok(None);
     }
+    if it.is_asked() {
+        let code = it.sheet.code();
+        let (card, command) = match &it.group {
+            None => (it.sheet.card(), "create".into()),
+            Some((rules, _)) => {
+                let code = row("code", &code);
+                let card = format!("cell {}\n{code}{outside}", it.sheet.sheet.name);
+                (card, format!("create --group {}", rules.name))
+            }
+        };
+        decide(&card, "Make it?", (given, &code), &command).map_err(at)?;
+    }
+    it.approve(dir).map(Some)
+}
+
+/// The owner's yes to `card`: the `code` it shows, `given` with the command,
+/// or an answer at the terminal.
+fn decide(
+    card: &str,
+    question: &str,
+    (given, code): (Option<&str>, &str),
+    command: &str,
+) -> Result<(), String> {
     match given {
-        Some(given) if given == code => {}
-        Some(_) => {
-            return Err(at(
-                "that is not the code of what it says now: `rhizo create FILE --check` shows it"
-                    .into(),
-            ));
-        }
+        Some(given) if given == code => Ok(()),
+        Some(_) => Err(format!(
+            "that is not the code of what it says now: `rhizo {command} FILE --check` shows it"
+        )),
         None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
-            print!("{}Make it? [y/N] ", sheet.card());
+            print!("{card}{question} [y/N] ");
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             (std::io::stdin().read_line(&mut line)).map_err(|e| format!("cannot read: {e}"))?;
-            if !matches!(line.trim(), "y" | "Y" | "yes") {
-                return Err("not approved: nothing was made".into());
+            match line.trim() {
+                "y" | "Y" | "yes" => Ok(()),
+                _ => Err("not approved: nothing was made".into()),
             }
         }
-        None => {
-            return Err(at(
-                "making it needs the code that `rhizo create FILE --check` prints with what it \
-                 gets: `rhizo create FILE CODE`"
-                    .into(),
-            ));
-        }
+        None => Err(format!(
+            "it needs the code that `rhizo {command} FILE --check` prints with what it gets: \
+             `rhizo {command} FILE CODE`"
+        )),
     }
-    audit::append_host(
-        &audit::dir(&dir.0),
-        &json!({ "kind": "sheet-approved", "code": code, "sheet": sheet.text() }),
-    )?;
-    Ok(Some(sheet.run()))
 }
 
 #[cfg(test)]
