@@ -93,7 +93,7 @@ fn every_round_has_each_task_once_for_each_side() {
     assert_eq!(order(&[4, 7], 1, 1), [(4, 0, 0), (7, 0, 0)]);
 }
 
-fn exchange(messages: Value, answer: &str, tokens: Option<(u64, u64)>) -> Exchange {
+fn exchange(messages: &Value, answer: &str, tokens: Option<(u64, u64)>) -> Exchange {
     Exchange {
         request: json!({"model": "m", "messages": messages}).to_string(),
         status: 200,
@@ -138,9 +138,9 @@ fn a_conversation_is_counted_from_what_the_relay_saw() {
     let refused = Exchange {
         status: 500,
         answer: "error parsing tool call".into(),
-        ..exchange(json!([]), "", Some((5, 0)))
+        ..exchange(&json!([]), "", Some((5, 0)))
     };
-    let last = exchange(said, &pieces(&["So\nANS", "WER: ", right]), Some((70, 7)));
+    let last = exchange(&said, &pieces(&["So\nANS", "WER: ", right]), Some((70, 7)));
     let seen = [refused, last];
     let of = |seen: &[Exchange], late| Counts::of((task, 1, 0), seen, [9.0, 7.0], late, |_| None);
     let c = of(&seen, false);
@@ -150,7 +150,7 @@ fn a_conversation_is_counted_from_what_the_relay_saw() {
     );
     assert_eq!((c.calls, c.repeated, c.failures), (5, 1, 5));
     assert_eq!(of(&seen, true).end, End::Late);
-    let ends = |text: &str| of(&[exchange(json!([]), text, None)], false);
+    let ends = |text: &str| of(&[exchange(&json!([]), text, None)], false);
     assert_eq!(ends(&pieces(&["ANSWER: 1"])).end, End::Wrong);
     assert_eq!(ends(&pieces(&["It is ", right])).end, End::Unsaid);
     assert_eq!(ends(&pieces(&["ANSWER: 1"])).tokens, None, "not told");
@@ -189,7 +189,7 @@ fn a_run_goes_on_after_the_last_conversation_that_ended() {
 #[test]
 fn a_conversation_that_was_not_right_can_be_read() {
     let path = std::env::temp_dir().join(format!("rhizo-kept-{}/02.txt", std::process::id()));
-    let seen = [exchange(json!([]), "data: x", None)];
+    let seen = [exchange(&json!([]), "data: x", None)];
     keep(&path, &all()[1], &seen).unwrap();
     let text = fs::read_to_string(&path).unwrap();
     for part in [
@@ -234,12 +234,12 @@ fn a_review_is_a_request_of_its_own_kind() {
         |text: &str| json!([{"role": "user", "content": "q"}, {"role": "user", "content": text}]);
     let seen = [
         exchange(
-            last("Stop for a moment and review this work as a senior colleague would."),
+            &last("Stop for a moment and review this work as a senior colleague would."),
             &pieces(&["ANSWER: no"]),
             None,
         ),
         exchange(
-            last("A review of your work so far, not from the user:\nlook"),
+            &last("A review of your work so far, not from the user:\nlook"),
             &pieces(&["ANSWER: 1"]),
             None,
         ),
