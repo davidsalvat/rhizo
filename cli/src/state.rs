@@ -69,6 +69,12 @@ impl Dir {
     pub fn gate_port(&self) -> PathBuf {
         self.0.join("gate.port")
     }
+    /// The VM's cells that are suspended when nobody uses them
+    /// (`crate::sheet::unused`).
+    pub fn sheets(&self) -> PathBuf {
+        self.0.join("sheets")
+    }
+
     /// The model gate's socket, for the commands that start agents: beside
     /// that of control, as a VM nobody asks for a model leaves no `gate/`.
     pub fn gate_socket(&self) -> PathBuf {
@@ -90,6 +96,7 @@ impl Dir {
             self.ports(),
             self.socket(),
             self.gate_socket(),
+            self.sheets(),
             self.kernel(),
             self.log(),
             self.broker_key(),
@@ -272,6 +279,7 @@ mod tests {
             dir.console(),
             dir.log(),
             dir.kernel(),
+            dir.sheets(),
         ] {
             fs::write(file, b"x").unwrap();
         }

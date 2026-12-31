@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { FIELD, Field, REST, reason, Rows } from "./maker.tsx";
-import type { Choices, Group, Rules, RulesCard } from "./server.ts";
+import type { Card, Choices, Group, Rules, RulesCard } from "./server.ts";
 import type { Store } from "./store.ts";
 
 /** How often the groups are asked for, in milliseconds: their cells end. */
@@ -37,6 +37,7 @@ function One({ store, group, again }: { store: Store; group: Group; again: () =>
   const [asks, setAsks] = useState(false);
   const [busy, setBusy] = useState(false);
   const [why, setWhy] = useState("");
+  const [did, setDid] = useState<Card["rows"]>();
   const runs = group.cells !== null;
   const does = async (what: Promise<void>) => {
     setBusy(true);
@@ -98,6 +99,18 @@ function One({ store, group, again }: { store: Store; group: Group; again: () =>
         </p>
       )}
       <Rows rows={group.rows} />
+      <button
+        className="button mt-2"
+        disabled={busy}
+        onClick={() => void does(store.server.summary(group.name).then(setDid))}
+      >
+        {did ? "Look again" : "What it did"}
+      </button>
+      {did && (
+        <section aria-label={`What ${group.name} did`}>
+          <Rows rows={did} />
+        </section>
+      )}
     </li>
   );
 }
