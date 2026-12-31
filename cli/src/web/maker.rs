@@ -179,7 +179,7 @@ impl Work {
             written => {
                 let python = self.python.get().copied().unwrap_or_default();
                 let (sheet, why) = proposal(&self.dir, python, written);
-                (self.board).with(|t| t.looked_at(id, sheet, why, Instant::now()))
+                (self.board).with(|t| t.looked_at(id, &sheet, why, Instant::now()))
             }
         };
         if let Some(told) = told {

@@ -262,7 +262,7 @@ impl Tasks {
     pub fn looked_at(
         &mut self,
         id: u32,
-        sheet: Value,
+        sheet: &Value,
         why: Option<String>,
         now: Instant,
     ) -> Option<String> {
@@ -807,7 +807,7 @@ mod tests {
         let sheet = json!({ "name": "a" });
         let looked = |tasks: &mut Tasks, why: Option<&str>| {
             let why = why.map(String::from);
-            tasks.looked_at(id, sheet.clone(), why, now).unwrap()
+            tasks.looked_at(id, &sheet, why, now).unwrap()
         };
         let sheets = |tasks: &Tasks| {
             let shown = shown(tasks, id).into_iter();
