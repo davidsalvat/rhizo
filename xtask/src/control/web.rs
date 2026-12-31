@@ -1083,7 +1083,8 @@ pub(super) fn a_copy_waits_for_no_files(
     let list = page.files(&ideas[0])?;
     let took = asked.elapsed();
     crate::report::text(&format!(
-        "[xtask] control: the 900 files of a cell of the page read in {took:?}"
+        "[xtask] control: the 900 files of a cell of the page read twice, to keep and to compare \
+         them, in {took:?}"
     ));
     let rows = list["files"].as_array().map_or(0, Vec::len);
     if rows < 900 || !list["why"].is_null() || list.to_string().contains("changed") {
