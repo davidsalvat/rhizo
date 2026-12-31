@@ -1,7 +1,15 @@
 /** What a figure of an answer shows, as a model writes it in a block (design
  * D5 of `draw-answers`). */
 
-export type Item = { name: string; text: string };
+import { named } from "./icons.tsx";
+
+export type Item = { name: string; text: string; icon?: string };
+/** What is where at one moment of a `play`, and what to look at. */
+export type Moment = {
+  text: string;
+  rows: { name: string; has: { name: string; icon?: string }[] }[];
+  on: string[];
+};
 export type Figure = { title: string } & (
   | { type: "steps"; items: (Item & { result: string })[] }
   | { type: "guide"; items: (Item & { run: string; check: string })[] }
@@ -9,6 +17,7 @@ export type Figure = { title: string } & (
   | { type: "change"; items: (Item & { before: string; after: string })[] }
   | { type: "time"; items: (Item & { from: number; to: number; when: string })[] }
   | { type: "parts"; items: (Item & { items: Item[] })[] }
+  | { type: "play"; items: Moment[] }
 );
 
 export const MOST_FIGURE = 16 << 10;
@@ -17,6 +26,10 @@ const MOST_OPTIONS = 6;
 const MOST_PARTS = 24;
 const MOST_NAME = 60;
 const MOST_TEXT = 200;
+const MOST_MOMENTS = 24;
+const MOST_ROWS = 6;
+/** What moves is short, as many are side by side. */
+const MOST_TILE = 24;
 /** What is to be written in a step of a guide. */
 const MOST_RUN = 1000;
 
@@ -43,9 +56,10 @@ function list(of: unknown, most: number): unknown[] {
 /** An item, of which a name alone may be written. */
 function item(of: unknown): { values: Values; said: Item } {
   const values = (typeof of === "object" && of !== null ? of : { name: of }) as Values;
-  const said = { name: text(values.name, MOST_NAME), text: text(values.text) };
-  if (!said.name) throw new None();
-  return { values, said };
+  const { text: name, icon } = named(text(values.name));
+  const its = icon ? { icon } : {};
+  if (!name || name.length > MOST_NAME) throw new None();
+  return { values, said: { name, text: text(values.text), ...its } };
 }
 
 const DATE = /^(\d{4})(-\d\d)?(-\d\d)?([T ]\d\d:\d\d)?(:\d\d)?Z?$/;
@@ -61,7 +75,44 @@ function moment(of: unknown): { at: number; date: boolean } {
   return { at, date: true };
 }
 
+/** The rows of a moment: an object of lists, or one list without a name. */
+function momentOf(of: unknown): Moment {
+  if (typeof of !== "object" || of === null) throw new None();
+  const v = of as Values;
+  const tile = (one: unknown) => {
+    const { text: name, icon } = named(text(one, MOST_TILE + 20));
+    if (!name || name.length > MOST_TILE) throw new None();
+    return { name, ...(icon && { icon }) };
+  };
+  const rows = Array.isArray(v.rows)
+    ? [["", v.rows] as const]
+    : typeof v.rows === "object" && v.rows !== null
+      ? Object.entries(v.rows)
+      : [];
+  if (!rows.length || rows.length > MOST_ROWS) throw new None();
+  return {
+    text: text(v.text ?? v.name),
+    rows: rows.map(([name, has]) => ({
+      name: text(name, MOST_NAME),
+      has: list(has, MOST_ITEMS).map(tile),
+    })),
+    on: list(v.on, MOST_ITEMS).map((one) => tile(one).name),
+  };
+}
+
+/** All moments have the rows of all, in the order they come. */
+function play(items: unknown): Moment[] {
+  const all = list(items, MOST_MOMENTS).map(momentOf);
+  const names = [...new Set(all.flatMap((m) => m.rows.map((r) => r.name)))];
+  if (all.length < 2 || names.length > MOST_ROWS) throw new None();
+  return all.map((m) => ({
+    ...m,
+    rows: names.map((name) => m.rows.find((r) => r.name === name) ?? { name, has: [] }),
+  }));
+}
+
 function read({ type, title, items }: Values): Figure {
+  if (type === "play") return { title: text(title), type, items: play(items) };
   const all = list(items, type === "options" ? MOST_OPTIONS : MOST_ITEMS).map(item);
   if (all.length === 0) throw new None();
   const named = { title: text(title) };
