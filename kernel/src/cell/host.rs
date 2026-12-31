@@ -71,6 +71,9 @@ pub(super) struct Suspended {
     pub(super) uncounted: Option<Box<rhizo_fs::Uncounted>>,
     /// The sockets it holds.
     pub(super) sockets: u32,
+    /// The records of its crew, of which it is the only one, if it may have
+    /// processes.
+    pub(super) crew: Option<alloc::sync::Arc<Crew>>,
     /// Its limits changed since: the snapshot has the old ones.
     pub(super) resized: bool,
 }
@@ -699,6 +702,14 @@ impl Host {
         if fs.limits() != limits {
             fs.set_limits(limits.0, limits.1);
         }
+        let tag = self.new_tag();
+        let frames = Meter::new(used, cell.quota.frames());
+        live_of(cell, tag, output, echo, CellFiles::One(fs), frames)
+    }
+
+    /// The tag of a new live cell, 0 if there is none for it.
+    #[inline(always)]
+    pub(super) fn new_tag(&self) -> u16 {
         let tag = if self.untagged {
             None
         } else {
@@ -707,32 +718,7 @@ impl Host {
         if tag.is_none() {
             prof::add(Count::Untagged, 1);
         }
-        let frames = Meter::new(used, cell.quota.frames());
-        Box::new(Live {
-            cell,
-            tag: tag.unwrap_or(0),
-            clean: 0,
-            cpus: 0,
-            shares: false,
-            shares_public: false,
-            abi: Abi::new(user::ABI),
-            output: output.then(Captured::default),
-            echo,
-            random: None,
-            demand: OnDemand::default(),
-            frames,
-            fs: CellFiles::One(fs),
-            deadlines: Vec::new(),
-            io_woken: false,
-            host_wake: false,
-            ready: Ready::default(),
-            last: 0,
-            peak: 1,
-            hold: false,
-            parked: None,
-            tries_at: Default::default(),
-            short: None,
-        })
+        tag.unwrap_or(0)
     }
 
     /// Creates a cell from the static executable `image` with `argv` and
@@ -1141,4 +1127,42 @@ impl Drop for Host {
         }
         self.drop_held();
     }
+}
+
+/// The record of the new live cell `cell`: its `tag`, nothing flushed yet, its
+/// files and its meter.
+#[inline(always)]
+pub(super) fn live_of(
+    cell: Cell,
+    tag: u16,
+    output: bool,
+    echo: bool,
+    fs: CellFiles,
+    frames: Meter,
+) -> Box<Live> {
+    Box::new(Live {
+        cell,
+        tag,
+        clean: 0,
+        cpus: 0,
+        shares: false,
+        shares_public: false,
+        abi: Abi::new(user::ABI),
+        output: output.then(Captured::default),
+        echo,
+        rare: Rare::default(),
+        demand: OnDemand::default(),
+        frames,
+        fs,
+        deadlines: Vec::new(),
+        io_woken: false,
+        host_wake: false,
+        ready: Ready::default(),
+        last: 0,
+        peak: 1,
+        hold: false,
+        parked: None,
+        tries_at: Default::default(),
+        short: None,
+    })
 }

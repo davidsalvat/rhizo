@@ -232,6 +232,7 @@ impl Host {
             queues,
             uncounted,
             sockets: live.fs.sole().sockets_held(),
+            crew: live.rare.crew.take(),
             resized: false,
         });
         // What its limit leaves stays set aside for it (design D4).

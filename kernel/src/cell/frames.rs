@@ -271,6 +271,12 @@ pub(super) fn is_kept(phys: u64) -> bool {
     SHARED.with(|s| s.is_kept((phys / FRAME_SIZE) as usize))
 }
 
+/// Whether `live` is of a crew, or may have processes: nothing copies it.
+#[inline(always)]
+pub(super) fn in_crew(live: &Live) -> bool {
+    live.frames.account().is_some() || live.rare.crew.is_some()
+}
+
 /// Has `live`, if it is the lead of a crew, count for itself again (design D5
 /// of `add-cell-processes`): what is parked or suspended is a cell like any
 /// other. `false`, changing nothing, if a process of its crew is left.

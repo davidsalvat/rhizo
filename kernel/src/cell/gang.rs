@@ -422,7 +422,7 @@ impl GangCell {
         let mut services = KernelServices {
             capture: live.output.as_mut(),
             echo: live.echo,
-            random: &mut live.random,
+            rare: &mut live.rare,
             fp_in_cpu: false,
             waited: false,
         };

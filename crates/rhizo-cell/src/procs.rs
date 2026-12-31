@@ -38,8 +38,11 @@ pub struct End {
 /// One process of a crew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Process {
-    /// Its cell's number in the domain.
+    /// Its number in the crew, all that a program sees (design D8): the
+    /// lead's is 1.
     pub id: u32,
+    /// Its cell, as the kernel knows it.
+    pub cell: u32,
     /// Its parent, live or the lead; 0 for the lead.
     pub parent: u32,
     pub group: u32,
@@ -55,7 +58,7 @@ pub struct Process {
 /// Why a call on the records fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// No place for one more process (`EAGAIN`).
+    /// No place for one more process, or no number (`EAGAIN`).
     Full,
     /// No memory for its record (`ENOMEM`).
     NoMemory,
@@ -98,79 +101,108 @@ pub enum Found {
     Ended(u32, End),
 }
 
+/// The number of a crew's lead (design D8).
+pub const LEAD: u32 = 1;
+
+/// The last number a process may have: a positive `pid_t`.
+const LAST: u32 = i32::MAX as u32;
+
 /// The records of a crew. The lead is the first; the others are in the
 /// order they were made.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Crew(Vec<Process>);
+pub struct Crew {
+    all: Vec<Process>,
+    /// The number of the next process: none is used again.
+    next: u32,
+}
 
 impl Crew {
-    /// The crew of `lead` alone, leader of a group and a session.
-    pub fn new(lead: u32) -> Result<Self, Refused> {
+    /// The crew of cell `cell` alone, leader of a group and a session.
+    pub fn new(cell: u32) -> Result<Self, Refused> {
         let mut all = Vec::new();
         all.try_reserve(1).map_err(|_| Refused::NoMemory)?;
         all.push(Process {
-            id: lead,
+            id: LEAD,
+            cell,
             parent: 0,
-            group: lead,
-            session: lead,
+            group: LEAD,
+            session: LEAD,
             exit_signal: 0,
             execed: false,
             end: None,
         });
-        Ok(Self(all))
+        Ok(Self {
+            all,
+            next: LEAD + 1,
+        })
     }
 
     pub fn lead(&self) -> u32 {
-        self.0[0].id
+        self.all[0].id
     }
 
     /// The processes beside the lead: the live ones, and those that ended
     /// and were not waited for.
     pub fn members(&self) -> usize {
-        self.0.len() - 1
+        self.all.len() - 1
     }
 
     /// Every process, the lead first.
     pub fn iter(&self) -> impl Iterator<Item = &Process> {
-        self.0.iter()
+        self.all.iter()
     }
 
     pub fn get(&self, id: u32) -> Option<&Process> {
-        self.0.iter().find(|p| p.id == id)
+        self.all.iter().find(|p| p.id == id)
+    }
+
+    /// The process that is cell `cell`.
+    pub fn of_cell(&self, cell: u32) -> Option<&Process> {
+        self.all.iter().find(|p| p.cell == cell)
     }
 
     fn get_mut(&mut self, id: u32) -> Result<&mut Process, Refused> {
-        (self.0.iter_mut().find(|p| p.id == id)).ok_or(Refused::NoProcess)
+        (self.all.iter_mut().find(|p| p.id == id)).ok_or(Refused::NoProcess)
     }
 
-    /// Live process `parent` gets child `id`, a number no process, group or
-    /// session has, in its own group and session. The crew then has `room`
-    /// members at most.
+    /// Live process `parent` gets a child, cell `cell`, in its own group and
+    /// session; returns its number. The crew then has `room` members at most.
     pub fn fork(
         &mut self,
         parent: u32,
-        id: u32,
+        cell: u32,
         exit_signal: u8,
         room: usize,
-    ) -> Result<(), Refused> {
+    ) -> Result<u32, Refused> {
         let live = self.get(parent).filter(|p| p.end.is_none());
         let from = *live.ok_or(Refused::NoProcess)?;
-        debug_assert!(
-            self.iter()
-                .all(|p| ![p.id, p.group, p.session].contains(&id))
-        );
-        if self.members() >= room {
+        if self.members() >= room || self.next > LAST {
             return Err(Refused::Full);
         }
-        self.0.try_reserve(1).map_err(|_| Refused::NoMemory)?;
-        self.0.push(Process {
+        self.all.try_reserve(1).map_err(|_| Refused::NoMemory)?;
+        let id = self.next;
+        self.next += 1;
+        self.all.push(Process {
             id,
+            cell,
             parent,
             exit_signal,
             execed: false,
             ..from
         });
-        Ok(())
+        Ok(id)
+    }
+
+    /// Process `id`, the last one made, could not be made after all. Its
+    /// number goes with it.
+    pub fn unmake(&mut self, id: u32) {
+        let last = self.all.pop();
+        debug_assert_eq!(last.map(|p| p.id), Some(id));
+    }
+
+    /// The lead is cell `cell` from now on: it was suspended, and resumed.
+    pub fn lead_is(&mut self, cell: u32) {
+        self.all[0].cell = cell;
     }
 
     /// Process `id` runs another program.
@@ -195,7 +227,7 @@ impl Crew {
             orphans: 0,
         };
         let gone = |p: &Process| p.exit_signal == SIGCHLD && no_wait(p.parent);
-        self.0.retain_mut(|p| {
+        self.all.retain_mut(|p| {
             let mut new = p.id == id;
             if p.parent == id {
                 // As on Linux: whatever its parent asked for, it now is a
@@ -213,7 +245,7 @@ impl Crew {
     /// record goes.
     pub fn wait(&mut self, parent: u32, which: Which) -> Found {
         let mut found = Found::None;
-        for (i, p) in self.0.iter().enumerate() {
+        for (i, p) in self.all.iter().enumerate() {
             let named = match which {
                 Which::Any => true,
                 Which::One(id) => p.id == id,
@@ -224,7 +256,7 @@ impl Crew {
             }
             if let Some(end) = p.end {
                 let id = p.id;
-                self.0.remove(i);
+                self.all.remove(i);
                 return Found::Ended(id, end);
             }
             found = Found::Live;
@@ -275,7 +307,8 @@ mod tests {
     use alloc::collections::BTreeMap;
     use proptest::prelude::*;
 
-    const LEAD: u32 = 7;
+    /// The lead's cell.
+    const CELL: u32 = 7;
     const ROOM: usize = 6;
     const DONE: End = End {
         how: How::Exited(3),
@@ -285,10 +318,10 @@ mod tests {
     /// A crew whose lead has the first of `chain` as its child, which has
     /// the second, and so on.
     fn crew(chain: &[u32]) -> Crew {
-        let mut crew = Crew::new(LEAD).unwrap();
+        let mut crew = Crew::new(CELL).unwrap();
         let mut parent = LEAD;
         for &id in chain {
-            crew.fork(parent, id, SIGCHLD, ROOM).unwrap();
+            assert_eq!(crew.fork(parent, 10 * id, SIGCHLD, ROOM), Ok(id));
             parent = id;
         }
         crew
@@ -310,11 +343,11 @@ mod tests {
 
     #[test]
     fn a_parent_waits_for_its_own_children() {
-        let mut c = crew(&[8, 9]);
-        c.fork(LEAD, 10, 0, ROOM).unwrap();
+        let mut c = crew(&[2, 3]);
+        c.fork(LEAD, 0, 0, ROOM).unwrap();
         assert_eq!(c.wait(LEAD, Which::Any), Found::Live);
-        assert_eq!(c.wait(9, Which::Any), Found::None);
-        assert_eq!(c.wait(LEAD, Which::One(9)), Found::None, "a grandchild");
+        assert_eq!(c.wait(3, Which::Any), Found::None);
+        assert_eq!(c.wait(LEAD, Which::One(3)), Found::None, "a grandchild");
         let told = |parent, signal, orphans| {
             Some(Told {
                 parent,
@@ -322,84 +355,100 @@ mod tests {
                 orphans,
             })
         };
-        assert_eq!(c.end(10, DONE, |_| false), told(LEAD, 0, 0));
-        assert_eq!(c.end(10, DONE, |_| false), None, "it had ended");
-        assert_eq!(c.fork(10, 12, 0, ROOM), Err(Refused::NoProcess));
-        assert_eq!(c.wait(LEAD, Which::One(8)), Found::Live);
+        assert_eq!(c.end(4, DONE, |_| false), told(LEAD, 0, 0));
+        assert_eq!(c.end(4, DONE, |_| false), None, "it had ended");
+        assert_eq!(c.fork(4, 0, 0, ROOM), Err(Refused::NoProcess));
+        assert_eq!(c.wait(LEAD, Which::One(2)), Found::Live);
         assert_eq!(c.members(), 3, "it keeps its place until waited for");
-        assert_eq!(c.wait(LEAD, Which::One(10)), Found::Ended(10, DONE));
-        assert_eq!(c.wait(LEAD, Which::One(10)), Found::None);
+        assert_eq!(c.wait(LEAD, Which::One(4)), Found::Ended(4, DONE));
+        assert_eq!(c.wait(LEAD, Which::One(4)), Found::None);
         // The lead takes over a child that ended before its parent, and one
         // that is live.
-        c.fork(8, 11, 0, ROOM).unwrap();
-        assert_eq!(c.end(9, DONE, |_| false), told(8, SIGCHLD, 0));
-        assert_eq!(c.end(8, DONE, |_| false), told(LEAD, SIGCHLD, 1));
-        assert_eq!(c.wait(LEAD, Which::One(9)), Found::Ended(9, DONE));
-        assert_eq!(c.wait(LEAD, Which::One(11)), Found::Live);
-        assert_eq!(c.end(11, DONE, |_| false), told(LEAD, SIGCHLD, 0));
+        c.fork(2, 0, 0, ROOM).unwrap();
+        assert_eq!(c.end(3, DONE, |_| false), told(2, SIGCHLD, 0));
+        assert_eq!(c.end(2, DONE, |_| false), told(LEAD, SIGCHLD, 1));
+        assert_eq!(c.wait(LEAD, Which::One(3)), Found::Ended(3, DONE));
+        assert_eq!(c.wait(LEAD, Which::One(5)), Found::Live);
+        assert_eq!(c.end(5, DONE, |_| false), told(LEAD, SIGCHLD, 0));
     }
 
     #[test]
     fn who_does_not_wait_keeps_no_ended_child() {
-        let mut c = crew(&[8, 9, 10]);
-        // Process 8 ignores `SIGCHLD`; it is told all the same.
-        let told = c.end(9, DONE, |p| p == 8).unwrap();
-        assert_eq!((told.parent, told.signal), (8, SIGCHLD));
-        assert_eq!(c.wait(8, Which::Any), Found::None);
-        assert_eq!(c.get(10).unwrap().parent, LEAD);
+        let mut c = crew(&[2, 3, 4]);
+        // Process 2 ignores `SIGCHLD`; it is told all the same.
+        let told = c.end(3, DONE, |p| p == 2).unwrap();
+        assert_eq!((told.parent, told.signal), (2, SIGCHLD));
+        assert_eq!(c.wait(2, Which::Any), Found::None);
+        assert_eq!(c.get(4).unwrap().parent, LEAD);
         // One with another exit signal stays; the lead's rule holds for the
         // ended children it takes over.
-        c.fork(8, 11, 0, ROOM).unwrap();
-        c.end(11, DONE, |p| p == 8);
-        assert_eq!(c.get(11).unwrap().end, Some(DONE));
-        let told = c.end(8, DONE, |p| p == LEAD).unwrap();
+        c.fork(2, 0, 0, ROOM).unwrap();
+        c.end(5, DONE, |p| p == 2);
+        assert_eq!(c.get(5).unwrap().end, Some(DONE));
+        let told = c.end(2, DONE, |p| p == LEAD).unwrap();
         assert_eq!((told.parent, told.orphans), (LEAD, 1));
-        assert!(c.iter().map(|p| p.id).eq([LEAD, 10]));
+        assert!(c.iter().map(|p| p.id).eq([LEAD, 4]));
     }
 
     #[test]
     fn a_full_crew_forks_again_once_a_child_is_waited_for() {
-        let mut c = crew(&[8, 9]);
-        assert_eq!(c.fork(LEAD, 10, SIGCHLD, 2), Err(Refused::Full));
-        c.end(9, DONE, |_| false);
-        assert_eq!(c.fork(LEAD, 10, SIGCHLD, 2), Err(Refused::Full));
-        assert_eq!(c.wait(8, Which::Any), Found::Ended(9, DONE));
-        assert_eq!(c.fork(LEAD, 10, SIGCHLD, 2), Ok(()));
+        let mut c = crew(&[2, 3]);
+        assert_eq!(c.fork(LEAD, 0, SIGCHLD, 2), Err(Refused::Full));
+        c.end(3, DONE, |_| false);
+        assert_eq!(c.fork(LEAD, 0, SIGCHLD, 2), Err(Refused::Full));
+        assert_eq!(c.wait(2, Which::Any), Found::Ended(3, DONE));
+        assert_eq!(c.fork(LEAD, 0, SIGCHLD, 2), Ok(4));
     }
 
     #[test]
     fn groups_and_sessions_follow_linux() {
         use Refused::*;
-        let mut c = crew(&[8, 9]);
+        let mut c = crew(&[2, 3]);
         let of = |c: &Crew, id| c.get(id).map(|p| (p.group, p.session)).unwrap();
-        assert_eq!(of(&c, 9), (LEAD, LEAD), "its parent's");
+        assert_eq!(of(&c, 3), (LEAD, LEAD), "its parent's");
         assert_eq!(c.set_group(LEAD, 0, 0), Err(NotAllowed), "a session leader");
-        assert_eq!(c.set_group(LEAD, 9, 0), Err(NoProcess), "a grandchild");
-        assert_eq!(c.set_group(9, 8, 0), Err(NoProcess), "its parent");
-        assert_eq!(c.set_group(8, 9, 8), Err(NotAllowed), "no such group");
-        assert_eq!(c.set_group(LEAD, 8, 0), Ok(()));
-        assert_eq!(c.set_group(8, 9, 8), Ok(()));
-        assert_eq!((of(&c, 8), of(&c, 9)), ((8, LEAD), (8, LEAD)));
-        c.end(9, DONE, |_| false);
-        assert_eq!(c.wait(8, Which::Group(LEAD)), Found::None);
-        assert_eq!(c.wait(8, Which::Group(8)), Found::Ended(9, DONE));
+        assert_eq!(c.set_group(LEAD, 3, 0), Err(NoProcess), "a grandchild");
+        assert_eq!(c.set_group(3, 2, 0), Err(NoProcess), "its parent");
+        assert_eq!(c.set_group(2, 3, 2), Err(NotAllowed), "no such group");
+        assert_eq!(c.set_group(LEAD, 2, 0), Ok(()));
+        assert_eq!(c.set_group(2, 3, 2), Ok(()));
+        assert_eq!((of(&c, 2), of(&c, 3)), ((2, LEAD), (2, LEAD)));
+        c.end(3, DONE, |_| false);
+        assert_eq!(c.wait(2, Which::Group(LEAD)), Found::None);
+        assert_eq!(c.wait(2, Which::Group(2)), Found::Ended(3, DONE));
 
-        assert_eq!(c.new_session(8), Err(NotAllowed), "a group's leader");
-        c.fork(8, 10, SIGCHLD, ROOM).unwrap();
-        assert_eq!(c.new_session(10), Ok(()));
-        assert_eq!(of(&c, 10), (10, 10));
-        assert_eq!(c.set_group(8, 10, 8), Err(NotAllowed), "another session");
-        c.fork(10, 11, SIGCHLD, ROOM).unwrap();
-        assert_eq!(c.set_group(11, 0, 8), Err(NotAllowed), "its group");
-        c.execed(11);
-        assert_eq!(c.set_group(10, 11, 0), Err(Execed));
-        assert_eq!(c.set_group(11, 0, 0), Ok(()), "it may itself");
+        assert_eq!(c.new_session(2), Err(NotAllowed), "a group's leader");
+        c.fork(2, 0, SIGCHLD, ROOM).unwrap();
+        assert_eq!(c.new_session(4), Ok(()));
+        assert_eq!(of(&c, 4), (4, 4));
+        assert_eq!(c.set_group(2, 4, 2), Err(NotAllowed), "another session");
+        c.fork(4, 0, SIGCHLD, ROOM).unwrap();
+        assert_eq!(c.set_group(5, 0, 2), Err(NotAllowed), "its group");
+        c.execed(5);
+        assert_eq!(c.set_group(4, 5, 0), Err(Execed));
+        assert_eq!(c.set_group(5, 0, 0), Ok(()), "it may itself");
         // A group outlives its leader, whose number stays taken.
-        c.set_group(LEAD, 8, LEAD).unwrap();
-        c.fork(10, 12, SIGCHLD, ROOM).unwrap();
-        c.set_group(12, 0, 11).unwrap();
-        c.end(11, DONE, |_| true);
-        assert_eq!(of(&c, 12), (11, 10));
+        c.set_group(LEAD, 2, LEAD).unwrap();
+        c.fork(4, 0, SIGCHLD, ROOM).unwrap();
+        c.set_group(6, 0, 5).unwrap();
+        c.end(5, DONE, |_| true);
+        assert_eq!(of(&c, 6), (5, 4));
+    }
+
+    /// Design D8 of `add-cell-processes`: the lead is 1, the others count up
+    /// from 2, and none is used again, also once there are no more.
+    #[test]
+    fn numbers_do_not_wrap() {
+        let mut c = crew(&[2, 3]);
+        assert_eq!((c.lead(), c.get(LEAD).unwrap().cell), (LEAD, CELL));
+        assert_eq!(c.of_cell(30).unwrap().id, 3);
+        c.end(3, DONE, |_| true);
+        assert_eq!(c.fork(2, 40, 0, ROOM), Ok(4));
+        c.next = LAST;
+        assert_eq!(c.fork(2, 50, SIGCHLD, ROOM), Ok(i32::MAX as u32));
+        c.end(LAST, DONE, |_| true);
+        assert_eq!(c.fork(2, 60, 0, ROOM), Err(Refused::Full));
+        assert_eq!(c.members(), 2);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -425,7 +474,7 @@ mod tests {
         /// and reported once, unless the parent does not wait.
         #[test]
         fn every_end_is_reported_once(ops in proptest::collection::vec(op(), 0..200)) {
-            let mut c = Crew::new(LEAD).unwrap();
+            let mut c = Crew::new(CELL).unwrap();
             let mut next = LEAD;
             let mut ignore = alloc::vec::Vec::new();
             // Ended processes, and whether they were reported.
@@ -435,10 +484,10 @@ mod tests {
                 let pick = |i: usize| live[i % live.len()];
                 match op {
                     Op::Fork(p, signal) => {
-                        next += 1;
                         let full = c.members() == ROOM;
-                        let made = c.fork(pick(p), next, signal, ROOM);
-                        prop_assert_eq!(made, if full { Err(Refused::Full) } else { Ok(()) });
+                        next += u32::from(!full);
+                        let made = c.fork(pick(p), 10 * next, signal, ROOM);
+                        prop_assert_eq!(made, if full { Err(Refused::Full) } else { Ok(next) });
                     }
                     Op::End(p) if pick(p) != LEAD => {
                         let id = pick(p);

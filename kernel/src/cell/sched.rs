@@ -529,8 +529,15 @@ fn wake_all(s: &mut Shared, cpu: usize, now: u64) {
 /// Wakes cell `id`, or nudges it: under the sockets' lock too.
 #[inline(always)]
 pub(super) fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
+    wake_and(s, cpu, now, id, |_| ());
+}
+
+/// [`wake_one`], and `then` on the cell if it waits.
+#[inline(always)]
+fn wake_and(s: &mut Shared, cpu: usize, now: u64, id: u32, then: impl Fn(&mut Live)) {
     let look = |live: &mut Box<Live>| {
         live.cell.threads.wake_io();
+        then(live);
         live.ready = live.ready.net_change(now);
         live.io_woken = prof::on();
     };
@@ -547,7 +554,8 @@ pub(super) fn wake_one(s: &mut Shared, cpu: usize, now: u64, id: u32) {
     s.nudged.insert(id);
 }
 
-/// [`wake_all`] of the cells that wait for a file lock. Out of line: a
+/// [`wake_all`] of the cells that wait for a file lock, or for other
+/// processes of their crew. Out of line: a
 /// socket's wake-up carries none of it.
 #[cold]
 #[inline(never)]
@@ -555,7 +563,7 @@ fn wake_freed(s: &mut Shared, cpu: usize, now: u64) {
     let freed = take_freed();
     NET.with(|_| {
         for id in freed {
-            wake_one(s, cpu, now, id);
+            wake_and(s, cpu, now, id, turn_ended);
         }
     });
 }
@@ -578,6 +586,7 @@ fn nudged(s: &mut Shared, live: &mut Live) {
         take_input(live);
         live.cell.threads.wake_io();
         disk_looked(live);
+        turn_ended(live);
     }
 }
 
@@ -784,7 +793,7 @@ pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
             Some(cpu) => s.sched.requeue(cpu, live),
             None => s.sched.place(live),
         };
-    } else if live.cell.threads.waits_on_io() {
+    } else if live.cell.threads.waits_on_io() || waits_for_turn(&live) {
         // Woken by a socket change or its earliest deadline.
         let wake = live.cell.threads.wake_at();
         if looks {
@@ -859,7 +868,10 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> Finished {
                 false => space::destroy(pt, &mut DirectMap, &mut KernelFrames),
             });
         }
-        let fs = live.fs.into_sole();
+        let fs = match live.fs {
+            CellFiles::One(fs) => fs,
+            CellFiles::Crew(_) => leave_crew(&mut live),
+        };
         release_sockets(&fs, live.cell.id, ending != Ending::Suspended);
         signals::forget_kept(live.cell.id);
         // Its queues go first: their part of the limit is then free to be

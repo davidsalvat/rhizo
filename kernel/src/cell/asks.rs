@@ -391,24 +391,45 @@ impl Host {
             late || served == SERVED_MAX
         };
         let mut full = false;
-        while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
-            // Ready cells do not wait for this work (change
-            // `pass-on-ready-cells`).
-            if self.others {
-                super::sched::wake_cpus(self.shared.with(super::sched::left_by_host));
+        while !full {
+            let asked = self.with_handles(|net, _, _| take(net));
+            if let Some(asked) = &asked {
+                self.pass_on();
+                self.settle();
+                #[cfg(feature = "ktest")]
+                LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
+                served += 1;
+                let ((), now) = self.costing(asked.cell, |h| h.serve(asked));
+                full = ends(served, now);
             }
-            self.settle();
-            #[cfg(feature = "ktest")]
-            LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
-            served += 1;
-            let ((), now) = self.costing(asked.cell, |h| h.serve(&asked));
-            full = ends(served, now);
+            // A process and a request in turn: neither waits for all of the
+            // other's.
+            if !full && procs::any_asked() {
+                self.pass_on();
+                self.settle();
+                if let Some(_cell) = self.serve_fork() {
+                    #[cfg(feature = "ktest")]
+                    LAST.with(|l| (l.cells[served], l.served) = (_cell, served + 1));
+                    served += 1;
+                    full = ends(served, now_ns());
+                }
+            } else if asked.is_none() {
+                break;
+            }
         }
         if full {
             ASKED.store(true, Ordering::Release);
         }
         if turns {
             self.serve_turns();
+        }
+    }
+
+    /// Ready cells do not wait for what the host does next for one (change
+    /// `pass-on-ready-cells`).
+    fn pass_on(&self) {
+        if self.others {
+            super::sched::wake_cpus(self.shared.with(super::sched::left_by_host));
         }
     }
 

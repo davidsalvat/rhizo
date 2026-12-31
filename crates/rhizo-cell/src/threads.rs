@@ -380,6 +380,7 @@ impl Threads {
     /// Adds a runnable thread with `regs`, after every other; returns its
     /// identifier, or `None` when identifiers are exhausted or memory does
     /// not hold a larger table.
+    #[inline(always)] // in every system call's code, as its one use
     pub fn spawn(&mut self, regs: Registers, clear_tid: u64) -> Option<u32> {
         let tid = self.next_tid;
         if tid > i32::MAX as u32 {

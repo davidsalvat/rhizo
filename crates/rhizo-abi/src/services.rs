@@ -69,11 +69,13 @@ pub trait Services: Console {
     fn makes_processes(&mut self) -> bool {
         false
     }
-    /// The calling cell's thread `tid` asks for a process, and waits until
-    /// the host answers ([`Abi::replied`]). Only where
-    /// [cells make them](Self::makes_processes).
-    fn fork(&mut self, tid: u32, fork: Fork) {
-        let _ = (tid, fork);
+    /// Thread `tid` of the calling cell, `cell`, asks for a process, and
+    /// waits until the host answers ([`Abi::replied`]); `false` without
+    /// memory to ask with. Only where [cells make
+    /// them](Self::makes_processes).
+    fn fork(&mut self, cell: u32, tid: u32, fork: Fork) -> bool {
+        let _ = (cell, tid, fork);
+        false
     }
     /// The frame of the AArch64 return page (design D5 of `add-signals`),
     /// with a reference for the mapping that takes it; `None` if there is

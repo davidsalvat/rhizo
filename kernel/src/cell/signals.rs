@@ -467,7 +467,7 @@ fn handled(delivered: Delivered, key: u64) -> Delivered {
 /// given to `f` with the cell's handler and the cell. Once `f` dropped a
 /// translation, every CPU flushes the cell's tag on its next entry (spec
 /// `multi-core`, TLB coherence across CPUs).
-fn with_cell<R>(
+pub(super) fn with_cell<R>(
     live: &mut Live,
     gang: Option<(&Gang, usize)>,
     key: u64,
@@ -494,7 +494,7 @@ fn with_cell<R>(
     let mut services = KernelServices {
         capture: live.output.as_mut(),
         echo: live.echo,
-        random: &mut live.random,
+        rare: &mut live.rare,
         fp_in_cpu: fp_owner() == key,
         waited: false,
     };
