@@ -10,6 +10,26 @@ answer with a short paragraph that gives its outcome and can be read alone.
 - **WHEN** a chat begins
 - **THEN** its first request asks for the outcome before the detail
 
+### Requirement: What the model cannot know
+An agent of `rhizo chat` SHALL be told to say when an answer may have changed
+since its model learned it and was not looked up, and to make up no figures.
+
+#### Scenario: The latest version of something
+- **WHEN** a user asks which version of a program is the latest, and the agent
+  has no network
+- **THEN** its instructions ask it to say until when it knows
+
+### Requirement: Language of an answer
+An agent of `rhizo chat` SHALL be told to answer in the language of the user's
+last message. On the page it SHALL be told so again after each message, for all
+of the answer: its titles, the names of its slides and the words in its
+drawings.
+
+#### Scenario: A question that is not in English
+- **WHEN** a user of the page asks something in Spanish
+- **THEN** the model reads after the message that all of the answer is to be in
+  that language, though its instructions and their examples are in English
+
 ### Requirement: Level of detail of a message
 A message to a chat agent SHALL carry a level: quick, normal or detailed. The
 agent SHALL tell the model what the level asks for with that message only, and
