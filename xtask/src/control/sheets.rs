@@ -22,7 +22,7 @@ pub(super) fn check(files: &Path, ok: &dyn Fn(&[&str]) -> Result<String>, run: R
         &sheet,
         "rhizo-cell = 1\nname = \"sheet\"\nprogram = \"spill\"\nargs = [\"1\", \"hold\"]\n\
          memory = \"8M\"\ncpus = 0.5\ncpu-time = \"30s\"\nsockets = 3\n\
-         network = \"tcp:1.2.3.4:443\"\n[[file]]\nfrom = \"data\"\nat = \"/spill\"\n",
+         network = \"tcp:1.2.3.4:443\"\n[[file]]\nfrom = \"data\"\nat = \"/spill\"\n[[skill]]\nname = \"csv\"\n",
     )?;
     let code = || -> Result<String> {
         let card = ok(&["create", &path, "--check"])?;

@@ -7,9 +7,9 @@ there is works.
 ## 1. The sheet and the skills
 
 - [x] 1.1 The sheet: reading, what is left out, resolving, its fixed form and digest (D2). Verify: host tests of each bound, of an unknown key and of each closed default; a property test that no bytes make it panic and that reading its fixed form gives the same digest; one file changed after resolving is refused.
-- [ ] 1.2 Skills: the format, the digest, the bounds and the four of ours (D6). Verify: host tests of a link, of a name that leaves the folder, of a permission the sheet does not give, and that one changed letter gives another digest.
+- [x] 1.2 Skills: the format, the digest, the bounds and the four of ours (D6). Verify: host tests of a link, of a name that leaves the folder, of a permission the sheet does not give, and that one changed letter gives another digest.
 - [x] 1.3 `rhizo create FILE`: shows the sheet, asks, and makes the cell (D3). Verify: the `control` step makes one and `rhizo ps --tree` and `stats` agree with each line of the sheet; without a terminal it needs the code; a sheet with `children` is refused, saying why.
-- [ ] 1.4 `read_skill` in the chat agent. Verify: host tests with the fake model; the size of the first message with four skills, in the pull request.
+- [x] 1.4 `read_skill` in the chat agent. Verify: host tests with the fake model; the size of the first message with four skills, in the pull request.
 
 ## 2. The card and the form
 

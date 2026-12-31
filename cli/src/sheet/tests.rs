@@ -1,14 +1,14 @@
 use super::*;
 use proptest::prelude::*;
 
-const LEAST: &str = "rhizo-cell = 1\nname = \"a\"\nprogram = \"python\"\n";
+pub(super) const LEAST: &str = "rhizo-cell = 1\nname = \"a\"\nprogram = \"python\"\n";
 
 fn why(more: &str) -> String {
     Sheet::parse(&format!("{LEAST}{more}")).unwrap_err()
 }
 
 /// A folder of this test's own.
-fn folder(name: &str) -> std::path::PathBuf {
+pub(super) fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rhizo-sheet-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -87,6 +87,8 @@ fn a_line_that_is_not_known_or_past_a_bound_is_refused() {
         "args = [\"a\"",
         "[[file]]",
         "[[file]] at = \"/x\"",
+        "[[file]]\nfrom = \"a\"\nat = \"/x\"\n[[volume]]",
+        "[[skill]]\nname = \"csv\"\n[[skills]]",
         "[[file]]\nfrom = \"a\"\nat = \"x\"",
         "[[file]]\nfrom = \"a\"\nat = \"/x/../y\"",
         "[[file]]\nfrom = \"a\"\nat = \"/run/rhizo/kernel\"",
@@ -210,6 +212,61 @@ fn files_that_could_leave_are_said() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Its skills go into the cell whole, the approval is of what they hold, and
+/// one that asks for more than the sheet gives is refused.
+#[test]
+fn a_sheet_brings_its_skills() {
+    let dir = folder("skills");
+    let mine = dir.join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    let about = |text: &str| format!("---\nname: mine\ndescription: Does it.\n---\n{text}\n");
+    let put = |text: &str, needs: &str| {
+        std::fs::write(mine.join("SKILL.md"), about(text)).unwrap();
+        std::fs::write(mine.join("rhizo.toml"), needs).unwrap();
+    };
+    put("Do it.", "memory = \"100M\"");
+    let sheet = format!("{LEAST}[[skill]]\nname = \"csv\"\n[[skill]]\nfrom = \"mine\"\n");
+    let read = |source: &str| Sheet::parse(source).unwrap().resolve(&dir);
+    let shown = read(&sheet).unwrap();
+    let (code, fixed, card) = (shown.code(), shown.text(), shown.card());
+    assert_eq!(read(&fixed).unwrap().text(), fixed);
+    assert!(
+        card.contains("memory 100 MiB") && card.contains("Does it."),
+        "{card}"
+    );
+    let files = shown.run().files;
+    let at = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, held)| held);
+    assert_eq!(files.len(), 4);
+    let held = FileValue::Read(about("Do it.").into_bytes());
+    assert_eq!(at("/skills/mine/SKILL.md"), Some(&held));
+    assert!(at("/skills/csv/SKILL.md").is_some());
+
+    put("Do it!", "memory = \"100M\"");
+    assert_ne!(read(&sheet).unwrap().code(), code);
+    assert!(
+        read(&fixed)
+            .unwrap_err()
+            .contains("not what the sheet says")
+    );
+    put("Do it.", "network = \"full\"");
+    let said = read(&sheet).unwrap_err();
+    assert!(said.contains("`mine` asks for network full"), "{said}");
+    put("Do it.", "");
+    let twice = format!("{sheet}[[skill]]\nname = \"csv\"\n");
+    assert!(read(&twice).unwrap_err().contains("twice"));
+    let other = format!("{LEAST}[[skill]]\nname = \"csv\"\nfrom = \"mine\"\n");
+    assert!(read(&other).unwrap_err().contains("is named `mine`"));
+    let there = "[[file]]\nfrom = \"mine/SKILL.md\"\nat = \"/skills/csv/SKILL.md\"\n";
+    assert!(
+        read(&format!("{sheet}{there}"))
+            .unwrap_err()
+            .contains("in its place")
+    );
+    let five = "[[skill]]\nname = \"csv\"\n".repeat(5);
+    assert!(why(&five).contains("more than 4 skills"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 proptest! {
     /// No bytes make it panic.
     #[test]
@@ -241,6 +298,7 @@ proptest! {
             network: if full { Egress::Full } else { Egress::None },
             ends: ms * 1_000_000,
             files: Vec::new(),
+            skills: Vec::new(),
         };
         let fixed = sheet.clone().resolve(Path::new("/")).unwrap();
         let back = Sheet::parse(&fixed.text());

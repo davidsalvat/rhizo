@@ -157,7 +157,9 @@ Commands:
                              is ended, by time running) and [[file]] tables
                              (from, at). What it leaves out is closed or low:
                              no network, 128M, one CPU, ten minutes of CPU
-                             time, one day. It shows all that and asks;
+                             time, one day. [[skill]] tables (name: csv, json,
+                             report or text; from: a folder of yours) go to
+                             /skills in the cell. It shows all that and asks;
                              without a terminal it needs the code that
                              --check, which makes nothing, prints
   run --image <file|name> [options] [-- args...]
