@@ -100,10 +100,16 @@ export type Written = { written: string[]; checks: string; program: string };
  * the message. */
 export type Notice = { notice: string; raw?: string; failed: boolean };
 
-export type Part = Work | { text: string[] } | Notice | { proposed: Said } | Written;
+/** What it said: `stopped`, if the agent gave it up and answered again. */
+export type Text = { text: string[]; stopped?: boolean };
+
+export type Part = Work | Text | Notice | { proposed: Said } | Written;
 
 /** What the agent prints when a model gave no answer, or not all of it. */
-const NOTICE = /^\[agent\] (?=the model failed: |stopped after |the answer reached )/;
+const NOTICE =
+  /^\[agent\] (?=the model failed: |stopped after |the answer reached |the answer repeated itself |the answer was too long )/;
+/** What it prints after an answer that it gives up. */
+const GIVEN_UP = /^\[agent\] the answer (repeated itself|was too long) /;
 
 /** What the agent printed of an answer, in words. */
 function notice(line: string): Notice {
@@ -187,6 +193,7 @@ export function blocks(lines: Said[]): Block[] {
       else if (line.kind === "checks") part.checks = line.text;
       else part.program = line.text;
     } else if (line.kind === "text" && NOTICE.test(line.text)) {
+      if (last && "text" in last && GIVEN_UP.test(line.text)) last.stopped = true;
       parts.push(notice(line.text));
     } else if (line.kind === "text") {
       if (last && "text" in last) last.text.push(line.text);

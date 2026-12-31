@@ -1445,3 +1445,67 @@ test("one comes in from a network with a name, talks, and administers nothing", 
     await site.stop(true);
   }
 });
+
+test("a reader in a hurry has the outcome, and the rest folded", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const level = page.getByLabel("Length of answers");
+  await level.selectOption("quick");
+  const say = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n, kind, text } });
+  const lines = (from: number) =>
+    Array.from({ length: 9 }, (_, i) => `Detail ${from + i} of all that was done.`);
+
+  pretend.tell({ task: { ...pretend.task(1), state: "working", busy_ms: 0 } });
+  say(900, "you", "Is it done?");
+  say(901, "text", "It is done.");
+  await log(page).getByText("It is done.").waitFor();
+  // Its detail begins folded: nothing that was read goes away.
+  say(902, "text", "");
+  say(903, "text", "Detail 0 comes first.");
+  await log(page).getByText("The rest is being written").waitFor();
+  expect(await log(page).getByText("Detail 0 comes first.").isVisible()).toBe(false);
+  lines(1).forEach((line, i) => say(904 + i, "text", line));
+  say(920, "text", "[agent] stopped after 30 steps");
+  say(921, "turn", "");
+  pretend.tell({ task: { ...pretend.task(1), state: "idle", busy_ms: null } });
+  const more = log(page).locator("summary", { hasText: "10 lines more" });
+  await more.waitFor();
+  expect(await log(page).getByText("It is done.").isVisible()).toBe(true);
+  // What the agent says itself is not folded.
+  expect(await log(page).getByText("Stopped after 30 steps.").isVisible()).toBe(true);
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await log(page).getByText("Detail 9 of all that was done.").waitFor();
+
+  // Others have it whole, and one's choice is kept.
+  await level.selectOption("normal");
+  await expect.poll(() => more.count()).toBe(0);
+  expect(await log(page).getByText("Detail 9 of all that was done.").isVisible()).toBe(true);
+  await level.selectOption("quick");
+  await page.reload();
+  await page.getByRole("button", { name: "New task" }).waitFor();
+  expect(await level.inputValue()).toBe("quick");
+});
+
+test("an answer that repeated itself is folded, and the one after it is not", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, "The checkout test").click();
+  const say = (n: number, kind: Said["kind"], text: string) =>
+    pretend.tell({ said: { task: 1, n, kind, text } });
+  say(900, "you", "What is 2 to the 100000?");
+  say(901, "text", "0".repeat(4096));
+  say(902, "text", "[agent] the answer repeated itself and was stopped");
+  say(903, "text", "A number of 30103 digits.");
+  say(904, "turn", "");
+  await log(page).getByText("A number of 30103 digits.").waitFor();
+  expect(await log(page).getByText("The answer repeated itself and was stopped.").isVisible()).toBe(
+    true,
+  );
+  const zeros = log(page).getByText("0".repeat(4096));
+  expect(await zeros.isVisible()).toBe(false);
+  await log(page).getByText("An answer that was stopped · 4,096 characters").click();
+  expect(await zeros.isVisible()).toBe(true);
+});

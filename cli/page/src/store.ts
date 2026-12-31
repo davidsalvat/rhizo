@@ -20,6 +20,8 @@ import { Talk } from "./talk.ts";
 export type Link = "waiting" | "inside" | "lost" | "outside";
 
 export type Mode = "comfortable" | "compact";
+/** How much of an answer one wants. */
+export type Level = "quick" | "normal" | "detailed";
 
 /** A message drawn before the server has said that it has it. */
 export type Mine = {
@@ -91,6 +93,8 @@ export class Store {
   name: string;
   current = NEW;
   mode: Mode;
+  /** How much of an answer this reader wants. */
+  level: Level;
   /** When the list was last told, for the time a task has worked. */
   private since = new Map<number, number>();
   private opens = new Map<number, Open>();
@@ -126,6 +130,8 @@ export class Store {
   ) {
     this.mode = kept.getItem("mode") === "compact" ? "compact" : "comfortable";
     this.model = kept.getItem("model") || undefined;
+    const level = kept.getItem("level");
+    this.level = level === "quick" || level === "detailed" ? level : "normal";
     this.name = kept.getItem("name") ?? "";
     this.seen = JSON.parse(kept.getItem("seen") ?? "{}") as Record<number, number>;
   }
@@ -393,6 +399,12 @@ export class Store {
   setMode(mode: Mode) {
     this.mode = mode;
     this.kept.setItem("mode", mode);
+    this.changed();
+  }
+
+  setLevel(level: Level) {
+    this.level = level;
+    this.kept.setItem("level", level);
     this.changed();
   }
 

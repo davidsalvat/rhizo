@@ -191,6 +191,22 @@ export function blocks(text: string): Block[] {
   return all;
 }
 
+/** Longest first paragraph that others are folded under, and longest rest that
+ * is not worth folding, in characters. */
+const FIRST = 400;
+const REST = 200;
+
+/** The first paragraph of an answer and what comes after its first blank line,
+ * if that can be folded: the paragraph is short text, and the rest is long, or
+ * may yet be while it is `written`. */
+export function outcome(text: string, written: boolean): [string, string] | undefined {
+  const [first, ...more] = text.split(/\n[^\S\n]*\n/);
+  const rest = more.join("\n\n").trim();
+  if (!rest || (rest.length <= REST && !written)) return undefined;
+  const all = first!.length <= FIRST ? blocks(first!) : [];
+  return all.length === 1 && all[0]!.kind === "text" ? [first!, rest] : undefined;
+}
+
 type Open = { mark: string; of: Inline[] };
 
 const TOKEN = /\\[!-/:-@[-`{-~]|`+|\*+|_+|\$+|!?\[|\]\(?|[^\\`*_$![\]]+|[^]/g;

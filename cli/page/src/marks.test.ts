@@ -1,0 +1,34 @@
+import { expect, test } from "bun:test";
+import { outcome } from "./marks.ts";
+
+const LONG = "More of it. ".repeat(30).trim();
+
+test("the outcome is a short first paragraph with much after it", () => {
+  expect(outcome(`Done.\nAll ten pass.\n \n${LONG}\n\n- one`, false)).toEqual([
+    "Done.\nAll ten pass.",
+    `${LONG}\n\n- one`,
+  ]);
+  expect(outcome(`${"a".repeat(400)}\n\n${LONG}`, false)).toBeDefined();
+});
+
+test("an answer without that form is whole", () => {
+  for (const text of [
+    "",
+    LONG,
+    `${LONG}\n${LONG}`,
+    `${"a".repeat(401)}\n\n${LONG}`,
+    `# Title\n\n${LONG}`,
+    `- one\n- two\n\n${LONG}`,
+    `It is:\n\`\`\`\na\n\n${LONG}\n\`\`\``,
+    `| a | b |\n|---|---|\n| 1 | 2 |\n\n${LONG}`,
+    "Done.\n\nThat is all.",
+    `Done.\n\n${"a".repeat(200)}`,
+  ])
+    expect(outcome(text, false)).toBeUndefined();
+});
+
+test("what is still written may yet be long", () => {
+  expect(outcome("Done.\n\nThat", true)).toEqual(["Done.", "That"]);
+  expect(outcome("Done.\n\n", true)).toBeUndefined();
+  expect(outcome("Done.", true)).toBeUndefined();
+});

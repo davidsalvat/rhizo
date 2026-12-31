@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
 import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
+import { outcome } from "./marks.ts";
 import type { Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
 import {
@@ -11,6 +12,7 @@ import {
   failed,
   type Notice,
   type Step,
+  type Text,
   type Review,
   type Thought,
   time,
@@ -475,6 +477,39 @@ function Live({ step, busy }: { step: string; busy: () => number }) {
   );
 }
 
+/** How much `text` is. */
+function amount(text: string): string {
+  const lines = text.split("\n").filter((l) => l.trim()).length;
+  return lines > 1 ? `${lines} lines` : `${text.length.toLocaleString("en")} characters`;
+}
+
+/** What it said. A `quick` reader has all but the first paragraph folded, from
+ * when it comes: nothing that was shown is taken away. */
+function Says({ of, quick, written }: { of: Text; quick: boolean; written: boolean }) {
+  const text = of.text.join("\n").trim();
+  if (of.stopped)
+    return (
+      <details className="group text-sm text-muted">
+        <Folded>An answer that was stopped · {amount(text)}</Folded>
+        <pre className={`${PRE} mt-1 max-h-80 overflow-y-auto`}>{text}</pre>
+      </details>
+    );
+  const parts = quick ? outcome(text, written) : undefined;
+  if (!parts) return <Formatted text={text} />;
+  const [first, rest] = parts;
+  return (
+    <>
+      <Formatted text={first} />
+      <details className="group text-sm text-muted">
+        <Folded>{written ? "The rest is being written" : `${amount(rest)} more`}</Folded>
+        <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
+          <Formatted text={rest} />
+        </div>
+      </details>
+    </>
+  );
+}
+
 /** What the agent said and did, in its order. `busy` is how long it has
  * worked, while it goes on. */
 function Agent({
@@ -510,7 +545,14 @@ function Agent({
           if ("notice" in part) return <Noticed key={i} of={part} again={end && again} />;
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
-          return <Formatted key={i} text={part.text.join("\n").trim()} />;
+          return (
+            <Says
+              key={i}
+              of={part}
+              quick={store.level === "quick"}
+              written={!!busy && part === last}
+            />
+          );
         })}
         {busy && !(last && "work" in last) && (
           <Live step={last && "text" in last ? "Writing" : "Thinking"} busy={busy} />

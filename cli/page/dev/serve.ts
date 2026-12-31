@@ -170,6 +170,10 @@ export class Pretend {
     this.tell({ task: { ...none, ...this.tasks.get(id), ...change } });
   }
 
+  task(id: number): Task {
+    return this.tasks.get(id)!;
+  }
+
   suspend(task: number): void {
     this.stands(task, { state: "suspended" });
   }
