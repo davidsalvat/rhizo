@@ -356,10 +356,23 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
   from right to left does not reorder it. Reading takes time in proportion to
   the text, whatever it is; lists and quotes go eight deep, and are text from
   there on. While an answer grows, only its last part is drawn again.
-  *Considered:* `marked` or `react-markdown` (both MIT): code for HTML, links
+- **Formulas** are drawn by KaTeX (MIT; its fonts OFL-1.1): `\[…\]`, `$$…$$`,
+  `\(…\)`, and `$…$` where it can be no money. Its HTML never enters the page:
+  the tree it makes is built again of the page's elements, from closed lists of
+  elements, attributes, styles and classes, and one thing that is in none shows
+  the whole formula as it was written. So are one that cannot be read or has not
+  ended, and one that defines, leads or loads. A formula has at most 4,000
+  characters, 1,000 expansions, 10,000 elements and lengths of 50 em, is cut at
+  its own box, and has the colours of the page. A text with more formulas than a
+  browser draws in a second or two (some 40,000 characters of them) has them as
+  written. Who listens to the page gets MathML. The fonts are files of the
+  server, fetched when a formula needs them. *Considered:* Temml (MIT), which
+  has MathML alone and no fonts: a third of the code, and what it draws is of
+  another quality in each browser.
+  *Considered for the rest:* `marked` or `react-markdown` (both MIT): code for HTML, links
   and extensions that would have to be turned off and kept so.
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
-  'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
+  'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types
   'none'`. With the last two the browser itself refuses `innerHTML`.
   React, Base UI's dialog and menu and Tailwind's one style sheet were tried

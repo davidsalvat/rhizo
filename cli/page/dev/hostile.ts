@@ -2,7 +2,7 @@
 // break it (design D7 of `add-web-chat`). Host test
 // `a_hostile_cell_only_shows_text` starts it with a link.
 
-import { chromium } from "playwright";
+import { chromium, type Page } from "playwright";
 import { MOST } from "../src/talk.ts";
 
 const link = process.argv[2]!;
@@ -17,6 +17,16 @@ page.on("popup", (p) => wrong.push(`a window: ${p.url()}`));
 page.on("console", (m) => wrong.push(`the console: ${m.text()}`));
 page.on("pageerror", (e) => wrong.push(`an error: ${e.message}`));
 page.on("request", (r) => r.url().startsWith(`${origin}/`) || wrong.push(`asked ${r.url()}`));
+let fonts = 0;
+const count = (p: Page) =>
+  p.on("requestfinished", (r) => void (fonts += Number(r.resourceType() === "font")));
+// The page before one enters has no formula, and asks for no font of theirs.
+const outside = count(await browser.newPage());
+await outside.goto(origin);
+await outside.locator("#page p").first().waitFor();
+await outside.close();
+if (fonts) wrong.push("a font with no formula to draw");
+count(page);
 page.on(
   "framenavigated",
   (f) => [link, `${origin}/`].includes(f.url()) || wrong.push(`went to ${f.url()}`),
@@ -42,6 +52,7 @@ await show("Cell 1");
 const plain = await elements();
 await show("Cell 2");
 const hostile = await elements();
+if (!fonts) wrong.push("no font of a formula");
 // As many lines of each kind, so nothing else may differ.
 if (JSON.stringify(plain) !== JSON.stringify(hostile))
   wrong.push(`other elements: ${hostile.filter((e) => !plain.includes(e)).join("; ")}`);
