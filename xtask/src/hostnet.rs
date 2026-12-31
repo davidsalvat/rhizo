@@ -707,7 +707,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
             let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
             format!(r#""content": {}"#, Value::from(answer))
         }
-        _ if asked("as a senior colleague") => format!(r#""content": "{REVIEWED}""#),
+        // It comes at the end of a tool's result.
+        _ if content.contains("as a senior colleague") => format!(r#""content": "{REVIEWED}""#),
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
             let n = said.iter().filter(|m| m["role"] == "user").count();
