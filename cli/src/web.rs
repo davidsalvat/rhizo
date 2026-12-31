@@ -6,6 +6,7 @@
 mod confirm;
 mod door;
 pub(crate) mod http;
+mod kept;
 mod maker;
 mod models;
 mod tasks;
@@ -397,6 +398,8 @@ impl Work {
                     (Some("choices"), _) => Ok(self.choices()),
                     (Some("sheet"), _) => maker::card(&self.dir, command),
                     (Some("make"), _) => self.make(command),
+                    (Some("keep"), _) => kept::keep(&self.dir, command),
+                    (Some("forget"), _) => kept::forget(&self.dir, command),
                     (Some("groups"), _) => maker::groups(&self.dir),
                     (Some("rules"), _) => maker::rules_card(&self.dir, command),
                     (Some("start-group"), _) => maker::start_group(&self.dir, command),

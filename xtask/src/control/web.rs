@@ -383,7 +383,20 @@ pub(super) fn a_page_has_a_program_written(rhizo: &Path, state: &Path, llm: &str
     {
         return Err(format!("the card does not say whose program it is: {card}"));
     }
-    (asked["do"], asked["code"]) = ("make".into(), card["code"].clone());
+    // Kept, and used again as it was: the same card.
+    (asked["do"], asked["code"]) = ("keep".into(), card["code"].clone());
+    page.does(&asked)?;
+    let kept = page.does(&json!({ "do": "choices" }))?["kept"].clone();
+    asked = json!({ "do": "sheet", "sheet": kept[0] });
+    let again = page.does(&asked)?;
+    let program = |card: &Value| {
+        card.to_string()
+            .contains("written by agents, and its checks passed")
+    };
+    if kept[0]["name"] != line["sheet"]["name"] || !program(&again) {
+        return Err(format!("not kept as it was: {kept}, {again}"));
+    }
+    (asked["do"], asked["code"]) = ("make".into(), again["code"].clone());
     let made = page.does(&asked)?["task"].clone();
 
     let text = format!("Greet {} {}", hostnet::PROGRAMMED, hostnet::HOPELESS);
@@ -394,6 +407,11 @@ pub(super) fn a_page_has_a_program_written(rhizo: &Path, state: &Path, llm: &str
         || said.iter().any(|s| s["kind"] == "program")
     {
         return Err(format!("not said that none passes: {never}, {said:?}"));
+    }
+    page.does(&json!({ "do": "forget", "name": kept[0]["name"] }))?;
+    let kept = page.does(&json!({ "do": "choices" }))?["kept"].clone();
+    if kept != json!([]) {
+        return Err(format!("still kept: {kept}"));
     }
     for task in [&line["task"], &made] {
         page.does(&json!({ "do": "delete", "task": task }))?;

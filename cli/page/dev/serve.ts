@@ -41,6 +41,7 @@ type Asked = {
   n?: number;
   answer?: string;
   rules?: Rules;
+  name?: string;
 };
 
 /** What Ollama may tell of a model, but for what `more` says. */
@@ -59,6 +60,7 @@ export class Pretend {
   private said: Said[] = [];
   private listeners = new Set<(event: Event) => void>();
   private n = 0;
+  private kept: Sheet[] = [];
   private groups: Group[] = [
     { name: "team", code: "c0de", rows: [["all", "256 MiB"]], cells: null, most: 4 },
   ];
@@ -233,6 +235,7 @@ export class Pretend {
         images: ["oven/bun:1.5.0-distroless"],
         skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
         groups: this.groups.map((g) => g.name),
+        kept: this.kept,
         models: (this.models?.models ?? []).map(({ name }) => ({ name, server: SERVER })),
       });
     if (asked.do === "sheet") {
@@ -241,6 +244,11 @@ export class Pretend {
       return Response.json(this.card(asked));
     }
     if (asked.do === "make") return this.make(asked);
+    if (asked.do === "keep" || asked.do === "forget") {
+      if (asked.do === "keep") this.kept.push(asked.sheet);
+      else this.kept = this.kept.filter((k) => k.name !== asked.name);
+      return Response.json({});
+    }
     if (asked.do === "answer") return this.answered(asked);
     if (asked.do === "wake") {
       this.stands(asked.task!, { state: "idle" });

@@ -136,7 +136,7 @@ pub struct File {
 pub struct Resolved {
     pub sheet: Sheet,
     /// Of each of its files, in order.
-    contents: Vec<Vec<u8>>,
+    pub contents: Vec<Vec<u8>>,
     /// Its skills, in order.
     skills: Vec<Skill>,
 }

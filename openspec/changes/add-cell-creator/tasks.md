@@ -38,7 +38,9 @@ there is works.
 
 ## 6. Keeping one
 
-- [ ] 6.1 Keeping a cell that works as a skill (D11), and `docs/security.md` with the whole of it. Verify: a known word of the conversation and of the data is not in what is kept.
+- [x] 6.1 Keeping a cell that works (D11), from the page. Verify: a host test that a known word of the conversation and of the data is not in what is kept, and that a program agents wrote outlives `rhizo down`; a browser test; the `control` step keeps one, uses it and forgets it.
+- [ ] 6.2 `docs/security.md` with the whole of it. Verify: read by the coordinator against the code.
+- [ ] 6.3 One kept as a skill of the owner, once an agent from a sheet has tools. Verify: an agent runs its program.
 
 ## 7. Skills of third parties
 

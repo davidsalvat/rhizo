@@ -3,7 +3,7 @@
 //! read. The page sends the card's code back with the sheet, so what is made
 //! is what its owner saw.
 
-use super::{Work, tasks};
+use super::{Work, kept, tasks};
 use crate::client::Client;
 use crate::sheet::{Proposal, Sheet, group, group::Rules, quoted, skill::Skill, summary, write};
 use crate::state::Dir;
@@ -70,6 +70,40 @@ fn unlined(why: String) -> String {
         Some((line, why)) if line.starts_with("line ") => why.into(),
         _ => why,
     }
+}
+
+/// The proposal in `asked`, if it still has the code that its owner saw.
+pub fn seen(dir: &Dir, asked: &Value) -> Result<Proposal, String> {
+    let it = read(dir, asked)?;
+    match asked["code"].as_str() == Some(&it.sheet.code()) {
+        true => Ok(it),
+        false => Err(CHANGED.into()),
+    }
+}
+
+/// What the form has of `fields`, and nothing else.
+pub fn form(fields: &Value) -> Value {
+    let text = |v: &Value| json!(v.as_str().unwrap_or_default());
+    let mut form: Value = (FIELDS.iter())
+        .map(|&key| (key.to_string(), text(&fields[key])))
+        .collect();
+    for key in ["args", "skills"] {
+        form[key] = fields[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect();
+    }
+    let files = fields["files"].as_array().into_iter().flatten();
+    form["files"] = files
+        .map(|f| json!({ "from": text(&f["from"]), "at": text(&f["at"]) }))
+        .collect();
+    let model = &fields["model"];
+    if model.is_object() {
+        form["model"] = json!({ "name": text(&model["name"]), "server": text(&model["server"]) });
+    }
+    form
 }
 
 /// The keys of a group's rules that the form has: with one text, and with
@@ -294,6 +328,7 @@ fn choices(dir: &Dir, models: &[Value]) -> Value {
         "images": image::pulled(dir),
         "skills": skills.collect::<Vec<_>>(),
         "groups": group::names(dir),
+        "kept": kept::all(dir),
         "models": models,
     })
 }
@@ -540,11 +575,7 @@ impl Work {
     /// Makes the cell of the sheet in `asked`, if it still has the code that
     /// its owner saw: a task of its own shows what it prints.
     pub(super) fn make(self: &Arc<Self>, asked: &Value) -> Result<Value, String> {
-        let it = read(&self.dir, asked)?;
-        if asked["code"].as_str() != Some(&it.sheet.code()) {
-            return Err(CHANGED.into());
-        }
-        Ok(json!({ "task": self.made(it)? }))
+        Ok(json!({ "task": self.made(seen(&self.dir, asked)?)? }))
     }
 
     /// Makes the cell of `it`, which was approved: its task.

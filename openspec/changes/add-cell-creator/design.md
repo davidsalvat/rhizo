@@ -319,9 +319,19 @@ after the same time as one suspended here.
 
 ## D11. Keeping one that works
 
-Keeps the sheet and the builder's files, as a skill of the owner with a version.
+Keeps what the form had and the programs that agents wrote for it, by a name.
 **Not the cell's memory**: a snapshot has the data, the conversation and what the
 gate gave it. A new cell from it starts clean.
+
+- **As built (6.1).** "Keep it", beside "Make it", keeps the sheet whose card one sees,
+  in `kept/` of the VM's state folder, which outlives the VM. A program that agents
+  wrote is copied there under its digest and stays none of the owner's files; of
+  those, only where they are is kept, and they are read and shown again each time.
+- One is used by filling the form in with it, so its card is seen, or its group's
+  rules are asked, as for any other. Two have not the same name: to change one is to
+  keep it under another name, or to forget the first.
+- As a skill for an agent, which this design wanted first, it waits until an agent
+  made from a sheet has tools that run a program: today none could use it.
 
 ## D12. Risks
 

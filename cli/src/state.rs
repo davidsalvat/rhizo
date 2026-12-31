@@ -81,6 +81,16 @@ impl Dir {
         self.0.join("programs")
     }
 
+    /// The cells that their owner kept (`crate::web::kept`).
+    pub fn kept(&self) -> PathBuf {
+        self.0.join("kept")
+    }
+
+    /// The programs that agents wrote for those.
+    pub fn kept_programs(&self) -> PathBuf {
+        self.kept().join("programs")
+    }
+
     /// The model gate's socket, for the commands that start agents: beside
     /// that of control, as a VM nobody asks for a model leaves no `gate/`.
     pub fn gate_socket(&self) -> PathBuf {

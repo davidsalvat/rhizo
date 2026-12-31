@@ -126,6 +126,20 @@ The agents that build and test SHALL NOT get the owner's data.
 - **WHEN** a tester says that a cell works and a check gives another text
 - **THEN** the cell has failed
 
+### Requirement: Keeping a cell that works
+The owner SHALL be able to keep a sheet they saw, with the programs that agents wrote
+for it, and make its cell again after the VM ended. What is kept SHALL have nothing
+that the cell held or did, nor what the owner's files hold. A cell made from it SHALL
+be approved as any other.
+
+#### Scenario: Kept and made again
+- **WHEN** a cell with a program that agents wrote is kept, the VM ends and another begins
+- **THEN** the form can be filled in with it, and its card says that the program is written by agents
+
+#### Scenario: A file of the owner
+- **WHEN** a sheet with a file of the owner is kept
+- **THEN** nothing that the file holds is in what is kept, and its card reads the file again
+
 ### Requirement: Cells nobody uses end
 A cell made from a sheet SHALL have an end that the kernel holds, and SHALL be
 suspended or ended when unused for the time its sheet says. The summary of a group

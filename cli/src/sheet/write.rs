@@ -130,9 +130,9 @@ fn given<T>(
 }
 
 /// Keeps `text` in a new file at `path`.
-fn keep(path: &Path, text: &str) -> Result<(), String> {
+fn keep(path: &Path, text: &[u8]) -> Result<(), String> {
     std::fs::File::create_new(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|mut f| f.write_all(text))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -243,9 +243,13 @@ impl Job<'_> {
 
 /// Keeps `program`, whose checks passed, for a cell of the page: where it is.
 pub fn keep_ours(dir: &Dir, program: &str) -> Result<PathBuf, String> {
-    let to = dir.programs();
-    std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-    let at = to.join(module::sha256(program.as_bytes()));
+    keep_in(&dir.programs(), program.as_bytes())
+}
+
+/// Keeps `program` in the folder `to`, by its digest: where it is.
+pub fn keep_in(to: &Path, program: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let at = to.join(module::sha256(program));
     match at.exists() {
         true => Ok(at),
         false => keep(&at, program).map(|()| at),
@@ -253,9 +257,10 @@ pub fn keep_ours(dir: &Dir, program: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether the file at `path`, whose digest is `hash`, is one of
-/// [`keep_ours`].
+/// [`keep_ours`], or of a cell that its owner kept.
 pub fn is_kept(dir: &Dir, path: &str, hash: &str) -> bool {
-    std::path::absolute(dir.programs().join(hash)).is_ok_and(|at| at == Path::new(path))
+    let is = |of: PathBuf| std::path::absolute(of.join(hash)).is_ok_and(|at| at == Path::new(path));
+    is(dir.programs()) || is(dir.kept_programs())
 }
 
 /// `rhizo write SHEET CHECKS`: the checks if there are none, and the program.
@@ -277,13 +282,13 @@ pub fn write(dir: &Dir, sheet: &Path, checks_at: &Path, of: (&str, &str)) -> Res
         say: &|line| println!("{line}"),
     };
     if !checks_at.exists() {
-        keep(checks_at, &job.checks()?)?;
+        keep(checks_at, job.checks()?.as_bytes())?;
         println!("the checks are in {}: read them", checks_at.display());
     }
     let its = source(checks_at)?;
     let on = Checks::parse(&its).and_then(|checks| job.on(&checks, ""));
     on.map_err(|e| at(checks_at, e))?;
-    keep(&folder.join(&name), &job.program(&its)?)?;
+    keep(&folder.join(&name), job.program(&its)?.as_bytes())?;
     println!(
         "{} passes them: `rhizo create {}` makes its cell",
         folder.join(&name).display(),
@@ -388,9 +393,9 @@ mod tests {
         let sheet = Sheet::parse(SHEET).unwrap();
         let program = ("/main.py".to_string(), "main.py".to_string());
         assert_eq!(missing(&sheet, &folder), Ok(program));
-        keep(&folder.join("main.py"), "mine").unwrap();
+        keep(&folder.join("main.py"), b"mine").unwrap();
         assert!(missing(&sheet, &folder).is_err());
-        assert!(keep(&folder.join("main.py"), "other").is_err());
+        assert!(keep(&folder.join("main.py"), b"other").is_err());
         assert_eq!(std::fs::read(folder.join("main.py")).unwrap(), b"mine");
         std::fs::remove_dir_all(&folder).unwrap();
     }
