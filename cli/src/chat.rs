@@ -289,7 +289,7 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
             steps,
         } => {
             let t0 = Instant::now();
-            let started = session.start(llm, model, (*agent, *steps), say);
+            let started = session.start(llm, model, (*agent, *steps, false), say);
             let (current, ..) = started.map_err(|e| e.words("End one with `rhizo kill N`"))?;
             let mut chat = Chat::new(session, current);
             if (chat.show(|e| matches!(e, Event::Ready { .. }))?).is_none() {
@@ -355,7 +355,7 @@ impl<'a> Chat<'a> {
                     }
                 }
                 // Only the page has a form for it.
-                Event::Proposed { .. } => {}
+                Event::Proposed { .. } | Event::Explain { .. } | Event::Reply { .. } => {}
                 Event::Lost { .. } => {} // the session sees to it
                 Event::Ready { cell } | Event::Turn { cell, .. } => {
                     if *cell == self.current && done(&event) {

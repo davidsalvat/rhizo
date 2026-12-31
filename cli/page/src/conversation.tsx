@@ -1,9 +1,9 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Unsent } from "./box.tsx";
-import { Formatted, Thoughts } from "./formatted.tsx";
+import { DRAWN, Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
-import { outcome, REST } from "./marks.ts";
+import { blocks as marked, outcome, REST } from "./marks.ts";
 import type { Level, Said, Task, Widening } from "./server.ts";
 import type { Store } from "./store.ts";
 import {
@@ -484,6 +484,18 @@ function amount(text: string): string {
   return lines > 1 ? `${lines} lines` : `${text.length.toLocaleString("en")} characters`;
 }
 
+/** What the fold of `rest` says that it has. */
+function more(rest: string): string {
+  const all = marked(rest);
+  const drawn = all.filter((b) => b.kind === "code" && DRAWN.includes(b.of));
+  if (!drawn.length) return `${amount(rest)} more`;
+  const words = all.filter((b) => !drawn.includes(b)).map((b) => b.source);
+  const drawing = drawn.length > 1 ? `${drawn.length} drawings` : "a drawing";
+  return words.length
+    ? `${amount(words.join("\n"))} more, with ${drawing}`
+    : `More, with ${drawing}`;
+}
+
 /** What it said. A `quick` reader has all but the first paragraph folded, from
  * when it comes: nothing that was shown is taken away. */
 function Says({ of, quick, written }: { of: Text; quick: boolean; written: boolean }) {
@@ -496,15 +508,15 @@ function Says({ of, quick, written }: { of: Text; quick: boolean; written: boole
       </details>
     );
   const parts = quick ? outcome(text, written) : undefined;
-  if (!parts) return <Formatted text={text} />;
+  if (!parts) return <Formatted text={text} going={written} />;
   const [first, rest] = parts;
   return (
     <>
       <Formatted text={first} />
       <details data-rest className="group text-sm text-muted">
-        <Folded>{written ? "The rest is being written" : `${amount(rest)} more`}</Folded>
+        <Folded>{written ? "The rest is being written" : more(rest)}</Folded>
         <div className="mt-2 text-[15px]/[1.6] text-text compact:leading-normal">
-          <Formatted text={rest} />
+          <Formatted text={rest} going={written} />
         </div>
       </details>
     </>

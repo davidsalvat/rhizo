@@ -1257,6 +1257,8 @@ impl Tasks {
                 }
                 Event::Lost { cell, channel } => self.at(id).lost = Some((cell, channel)),
                 // Any cell can print this line again: it says nothing then.
+                // The page has no place for them yet.
+                Event::Explain { .. } | Event::Reply { .. } => {}
                 Event::Ready { .. } => {
                     free |= std::mem::take(&mut self.at(id).starting);
                 }
