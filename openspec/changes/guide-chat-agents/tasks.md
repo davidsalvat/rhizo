@@ -14,6 +14,7 @@
 - [x] 3.2b `--steps N` for `rhizo chat` and `rhizo web`. Verify: the tests of the arguments, and `control`.
 - [ ] 3.2c The second form of the review, measured with the first in 4.1.
 - [x] 3.3 The review on the page and in the terminal. Verify: the page's tests, pictures in light and dark.
+- [x] 3.4 Answers that do not end, and reasoning apart from the answer (D7). Verify: the agent's tests: a short and a long piece, in the text and in the thinking, twice in a row, and answers with much alike that stay whole.
 
 ## 4. Comparison
 - [ ] 4.1 The tasks of `add-chat-tools`' comparison with the words of before and of now, with and without the review and in its two forms: right answers, requests, tokens and time. The table goes in the design, and what does not help goes out. On the owner's machine.
