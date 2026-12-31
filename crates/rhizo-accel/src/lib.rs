@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+pub mod cost;
 pub mod frame;
 pub mod greet;
 pub mod kv;
