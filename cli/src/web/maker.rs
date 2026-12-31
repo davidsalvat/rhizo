@@ -5,7 +5,7 @@
 
 use super::{Work, tasks};
 use crate::client::Client;
-use crate::sheet::{Proposal, group, quoted, skill::Skill};
+use crate::sheet::{Proposal, group, group::Rules, quoted, skill::Skill};
 use crate::state::Dir;
 use crate::{image, shown_lines};
 use rhizo_control::{Error, Request, Run};
@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+
+const CHANGED: &str = "something in it changed since this card: look at it again";
 
 /// The keys of a sheet that the form has, each with one text.
 const FIELDS: &[&str] = &[
@@ -46,15 +48,93 @@ fn written(fields: &Value) -> String {
     out
 }
 
-/// The proposal in `asked`. What is wrong is said without the line of a sheet
-/// that nobody sees.
+/// The proposal in `asked`.
 fn read(dir: &Dir, asked: &Value) -> Result<Proposal, String> {
     let group = asked["group"].as_str().filter(|g| !g.is_empty());
     let read = Proposal::read(dir, &written(&asked["sheet"]), Path::new("/"), group);
-    read.map_err(|why| match why.split_once(": ") {
+    read.map_err(unlined)
+}
+
+/// `why` without the line of a text that nobody sees.
+fn unlined(why: String) -> String {
+    match why.split_once(": ") {
         Some((line, why)) if line.starts_with("line ") => why.into(),
         _ => why,
-    })
+    }
+}
+
+/// The keys of a group's rules that the form has: with one text, and with
+/// several.
+const RULES: &[&str] = &[
+    "name",
+    "memory",
+    "cpus",
+    "cpu-time",
+    "cells",
+    "network",
+    "each-memory",
+    "each-cpus",
+];
+const LISTS: &[&str] = &["programs", "images", "skills"];
+
+/// The rules in `asked`: those kept of a group it names, or those of the form.
+fn rules(dir: &Dir, asked: &Value) -> Result<Rules, String> {
+    if let Some(name) = asked["group"].as_str() {
+        return group::kept(dir, name);
+    }
+    let fields = &asked["rules"];
+    let mut out = String::from("rhizo-rules = 1\n");
+    for key in RULES {
+        let value = fields[key].as_str().unwrap_or_default().trim();
+        if !value.is_empty() {
+            out += &format!("{key} = {}\n", quoted(value));
+        }
+    }
+    for key in LISTS {
+        let list = fields[key].as_array().into_iter().flatten();
+        let list = list.map(|v| v.as_str().unwrap_or_default().trim());
+        let list: Vec<_> = list.filter(|v| !v.is_empty()).map(quoted).collect();
+        out += &format!("{key} = [{}]\n", list.join(", "));
+    }
+    Rules::parse(&out)
+        .and_then(|rules| rules.resolve(dir))
+        .map_err(unlined)
+}
+
+/// The card of the rules in `asked`: nothing is started.
+pub fn rules_card(dir: &Dir, asked: &Value) -> Result<Value, String> {
+    let rules = rules(dir, asked)?;
+    Ok(json!({ "name": rules.name, "code": rules.code(), "rows": rules.rows() }))
+}
+
+/// Starts the group of the rules in `asked`, if they still have the code that
+/// their owner saw.
+pub fn start_group(dir: &Dir, asked: &Value) -> Result<Value, String> {
+    let rules = rules(dir, asked)?;
+    if asked["code"].as_str() != Some(&rules.code()) {
+        return Err(CHANGED.into());
+    }
+    group::begin(&mut Client::connect(dir)?, &rules)?;
+    Ok(json!({}))
+}
+
+/// Every group, and the cells of each that runs.
+pub fn groups(dir: &Dir) -> Result<Value, String> {
+    let groups = group::all(&mut Client::connect(dir)?)?.into_iter();
+    let groups = groups.map(|(rules, cells)| {
+        json!({
+            "name": rules.name, "code": rules.code(), "rows": rules.rows(),
+            "cells": cells, "most": rules.cells,
+        })
+    });
+    Ok(json!({ "groups": groups.collect::<Vec<_>>() }))
+}
+
+/// Ends the group that `asked` names, with all its cells.
+pub fn stop_group(dir: &Dir, asked: &Value) -> Result<Value, String> {
+    let name = asked["group"].as_str().unwrap_or_default();
+    group::end(&mut Client::connect(dir)?, name)?;
+    Ok(json!({}))
 }
 
 /// The programs a designer may propose. `hello` is no use, but every kernel
@@ -79,7 +159,7 @@ pub fn has_python(client: &mut Client) -> bool {
 
 /// What a designer is told that there is. No skills: they are for a cell with
 /// a model, which a sheet cannot give yet.
-pub fn there(dir: &Dir, python: bool) -> String {
+pub fn there(dir: &Dir, python: bool, group: Option<&str>) -> String {
     let programs = if python { PYTHON } else { "none" };
     let images = image::pulled(dir);
     let mut told = format!("Programs: {programs}\nImages: ");
@@ -90,6 +170,16 @@ pub fn there(dir: &Dir, python: bool) -> String {
     if !python && images.is_empty() {
         told += "\nSo nothing can be proposed yet. Say that the user first gets a program, for \
                  JavaScript with: rhizo image pull oven/bun:1.5.0-distroless";
+    }
+    let rules = group.and_then(|name| group::kept(dir, name).ok());
+    if let Some(rules) = rules {
+        told += "\nThe cell is for a group of the user's. One within these rules is made at once; \
+                 for anything else the user is asked, so stay within them if you can:";
+        for (name, text) in rules.rows() {
+            if matches!(name, "each" | "network" | "programs" | "images") {
+                told += &format!("\n{name}: {text}");
+            }
+        }
     }
     told
 }
@@ -142,19 +232,31 @@ pub fn choices(dir: &Dir) -> Value {
     })
 }
 
+/// What of `it` its group does not allow, for the page.
+fn outside(it: &Proposal) -> Value {
+    let seen = |text: &str| shown_lines(text.as_bytes());
+    (it.outside.iter())
+        .map(|o| json!({ "what": o.what, "asks": seen(&o.asks), "allowed": seen(&o.allowed) }))
+        .collect()
+}
+
+/// The rules of the group of `card`, and what they would be if its sheet were
+/// always allowed.
+fn widened(dir: &Dir, card: &tasks::Card) -> Result<(Rules, Rules), String> {
+    let it = read(dir, &json!({ "sheet": card.sheet, "group": card.group }))?;
+    let (rules, _) = it.group.as_ref().ok_or("it is for no group")?;
+    let to = rules.widened(&it.sheet)?;
+    Ok((rules.clone(), to))
+}
+
 /// The card of the sheet in `asked`: nothing is made.
 pub fn card(dir: &Dir, asked: &Value) -> Result<Value, String> {
     let it = read(dir, asked)?;
-    let seen = |text: &str| shown_lines(text.as_bytes());
-    let outside = it
-        .outside
-        .iter()
-        .map(|o| json!({ "what": o.what, "asks": seen(&o.asks), "allowed": seen(&o.allowed) }));
     Ok(json!({
         "name": it.sheet.sheet.name,
         "code": it.sheet.code(),
         "rows": it.sheet.rows(),
-        "outside": outside.collect::<Vec<_>>(),
+        "outside": outside(&it),
         "asked": it.is_asked(),
     }))
 }
@@ -162,15 +264,20 @@ pub fn card(dir: &Dir, asked: &Value) -> Result<Value, String> {
 impl Work {
     /// A task for what `text` says: its agent asks and proposes, and makes
     /// nothing.
-    pub(super) fn design(self: &Arc<Self>, text: &str) -> Result<Value, String> {
+    pub(super) fn design(self: &Arc<Self>, asked: &Value) -> Result<Value, String> {
         self.has_model()?;
-        let id = self.board.with(|t| t.design(text, Instant::now()))?;
+        let text = asked["text"].as_str().unwrap_or_default();
+        let group = asked["group"].as_str().filter(|g| !g.is_empty());
+        if let Some(group) = group {
+            group::running(&self.dir, group)?;
+        }
+        let id = (self.board).with(|t| t.design(text, group, Instant::now()))?;
         self.start(id);
         Ok(json!({ "task": id }))
     }
 
     /// Looks at what the agent of task `id` proposed, if it did, and tells it.
-    pub(super) fn look(&self, id: u32) {
+    pub(super) fn look(self: &Arc<Self>, id: u32) {
         let Some((cell, written)) = self.board.with(|t| t.proposed(id)) else {
             return;
         };
@@ -178,8 +285,7 @@ impl Work {
             "" => Some(tasks::NO_MORE.to_string()),
             written => {
                 let python = self.python.get().copied().unwrap_or_default();
-                let (sheet, why) = proposal(&self.dir, python, written);
-                (self.board).with(|t| t.looked_at(id, &sheet, why, Instant::now()))
+                self.place(id, proposal(&self.dir, python, written))
             }
         };
         if let Some(told) = told {
@@ -190,13 +296,109 @@ impl Work {
         }
     }
 
+    /// What becomes of a sheet that the agent of task `id` proposed, and of
+    /// which `why` is wrong: what the agent is told. One for a group is made
+    /// at once if it is within its rules.
+    fn place(self: &Arc<Self>, id: u32, (sheet, why): (Value, Option<String>)) -> Option<String> {
+        let now = Instant::now();
+        let group = self.board.with(|t| t.group(id));
+        let (Some(group), None) = (group, &why) else {
+            return self.board.with(|t| t.looked_at(id, &sheet, why, now));
+        };
+        let wrong = |why: String| {
+            let why = Some(crate::shown(why.as_bytes()));
+            self.board.with(|t| t.looked_at(id, &sheet, why, now))
+        };
+        let it = match read(&self.dir, &json!({ "sheet": sheet, "group": group })) {
+            Ok(it) => it,
+            Err(why) => return wrong(why),
+        };
+        if it.is_asked() {
+            let asks = (it.sheet.code(), outside(&it));
+            return self.board.with(|t| t.ask(id, sheet, asks, now));
+        }
+        match self.made(it) {
+            Ok(made) => self.board.with(|t| t.made(id, &sheet, made, now)),
+            Err(why) => wrong(why),
+        }
+    }
+
+    /// The owner's answer to the card in line `asked["n"]` of task `id`. With
+    /// "always" and no code, what would change of the rules.
+    pub(super) fn answer_card(self: &Arc<Self>, id: u32, asked: &Value) -> Result<Value, String> {
+        let n = asked["n"].as_u64().unwrap_or_default();
+        let card = self.board.with(|t| t.take_card(id, n));
+        let card = card.ok_or("it does not wait for an answer any more")?;
+        let done = match asked["answer"].as_str() {
+            Some("no") => Ok(Some(tasks::Said::No)),
+            Some(yes @ ("once" | "always")) => self.yes(&card, yes, asked["code"].as_str()),
+            _ => Err("not an answer".into()),
+        };
+        match done {
+            Ok(Some(said)) => {
+                (self.board).with(|t| t.answered(&card, said, Instant::now()));
+                Ok(match said {
+                    tasks::Said::Yes(task) => json!({ "task": task }),
+                    tasks::Said::No => json!({}),
+                })
+            }
+            Ok(None) => {
+                let changes = widened(&self.dir, &card).map(|(from, to)| {
+                    let rows = from.rows().into_iter().zip(to.rows());
+                    let rows = rows.filter(|((name, a), (_, b))| *name != "code" && a != b);
+                    let rows = rows.map(|((name, a), (_, b))| json!([name, a, b]));
+                    json!({ "code": to.code(), "rows": rows.collect::<Vec<_>>() })
+                });
+                self.board.with(|t| t.give_back(card));
+                changes
+            }
+            Err(why) => {
+                self.board.with(|t| t.give_back(card));
+                Err(why)
+            }
+        }
+    }
+
+    /// Makes the cell of `card`, once its rule is changed if "always"; `None`
+    /// if who asks has not seen that change yet.
+    fn yes(
+        self: &Arc<Self>,
+        card: &tasks::Card,
+        yes: &str,
+        code: Option<&str>,
+    ) -> Result<Option<tasks::Said>, String> {
+        if yes == "always" {
+            let Some(code) = code else {
+                return Ok(None);
+            };
+            let (_, to) = widened(&self.dir, card)?;
+            if code != to.code() {
+                return Err(CHANGED.into());
+            }
+            group::change(&self.dir, &to)?;
+        }
+        let it = read(
+            &self.dir,
+            &json!({ "sheet": card.sheet, "group": card.group }),
+        )?;
+        if it.sheet.code() != card.code {
+            return Err(CHANGED.into());
+        }
+        Ok(Some(tasks::Said::Yes(self.made(it)?)))
+    }
+
     /// Makes the cell of the sheet in `asked`, if it still has the code that
     /// its owner saw: a task of its own shows what it prints.
     pub(super) fn make(self: &Arc<Self>, asked: &Value) -> Result<Value, String> {
         let it = read(&self.dir, asked)?;
         if asked["code"].as_str() != Some(&it.sheet.code()) {
-            return Err("something in it changed since this card: look at it again".into());
+            return Err(CHANGED.into());
         }
+        Ok(json!({ "task": self.made(it)? }))
+    }
+
+    /// Makes the cell of `it`, which was approved: its task.
+    fn made(self: &Arc<Self>, it: Proposal) -> Result<u32, String> {
         let name = it.sheet.sheet.name.clone();
         let run = it.approve(&self.dir)?;
         let id = self.board.with(|t| t.make(&name, Instant::now()))?;
@@ -208,7 +410,7 @@ impl Work {
                 false => client.call(&Request::Kill(cell)).map(drop),
             }
         });
-        Ok(json!({ "task": id }))
+        Ok(id)
     }
 }
 

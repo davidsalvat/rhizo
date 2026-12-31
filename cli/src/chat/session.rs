@@ -6,6 +6,7 @@
 use super::tools;
 use crate::args::Agent;
 use crate::client::{Client, Reply};
+use crate::gate::Way;
 use crate::image::ask;
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
@@ -14,7 +15,6 @@ use rhizo_control::{Body, Egress, Error, Limits, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use xtask::control::{CHAT_READY, ChatTurn};
-use xtask::vmm::Vmm;
 
 /// What the `python` module the static agent adds needs at least, and
 /// the module budget `rhizo chat` gives the agent: room for one. A module
@@ -362,9 +362,6 @@ impl<'a> Session<'a> {
         agent: Agent,
         say: fn(&str),
     ) -> Result<(u32, Agent), Unstarted> {
-        let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
-        let url = format!("http://{endpoint}");
-        let placement = agent::agent_placement(self.client, &endpoint)?;
         let agent = match agent {
             Agent::Static if !python_module(self.client, say)? => {
                 say("no Python in this kernel: the agent has no tools (`--tools none`)");
@@ -382,6 +379,8 @@ impl<'a> Session<'a> {
             }
             _ => None,
         };
+        let Way { endpoint, url } = crate::gate::open(self.client, llm, model)?;
+        let placement = agent::agent_placement(self.client, &endpoint)?;
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
         let run = match agent {
             Agent::Python => Run {
@@ -450,7 +449,7 @@ impl<'a> Session<'a> {
             Agent::Bare => "the static agent without tools",
             Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
         };
-        let what = format!("{what}, model `{model}` at {url}");
+        let what = format!("{what}, model `{model}` at {llm}");
         let id = self.begin(run, warm, &what, say)?;
         Ok((id, agent))
     }
@@ -464,8 +463,7 @@ impl<'a> Session<'a> {
         there: &str,
         say: fn(&str),
     ) -> Result<u32, Unstarted> {
-        let endpoint = agent::guest_endpoint(llm, Vmm::parse(&self.client.info.vmm)?)?;
-        let url = format!("http://{endpoint}");
+        let Way { endpoint, url } = crate::gate::open(self.client, llm, model)?;
         let placement = agent::agent_placement(self.client, &endpoint)?;
         let argv = ["chat", &url, model, "design", there];
         let run = Run {
@@ -478,7 +476,7 @@ impl<'a> Session<'a> {
             },
             ..Run::default()
         };
-        let what = format!("the designer of cells, model `{model}` at {url}");
+        let what = format!("the designer of cells, model `{model}` at {llm}");
         self.begin(run, None, &what, say)
     }
 
@@ -505,7 +503,7 @@ impl<'a> Session<'a> {
             })?;
         }
         say(&format!(
-            "chat cell {id}: {what} as the guest sees it; started in {}",
+            "chat cell {id}: {what}; started in {}",
             reply.timing()
         ));
         self.branches.push(id);

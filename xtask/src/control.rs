@@ -493,6 +493,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
+    // A plain `rhizo up`, as a user's: its VMM alone on the host.
+    up_with(&[])?;
+    let started = server_starts(&state);
+    ok(&["down"])?;
+    must(
+        started.as_deref() == Ok("no listener, 1 child, nothing built"),
+        &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
+        "no listener, 1 child, nothing built",
+    )?;
+    // The audit log of the next one is read from its start.
+    std::fs::remove_dir_all(&state)
+        .map_err(|e| format!("cannot remove {}: {e}", state.display()))?;
     let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
@@ -2037,6 +2049,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .map_err(|e| fail(&e, "a cell made on the page"))?;
         web::a_page_has_a_cell_designed(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a cell designed on the page"))?;
+        web::a_page_has_a_group(rhizo, &state, &llm, &rhizo_run)
+            .map_err(|e| fail(&e, "a group on the page"))?;
         web::a_page_in_a_full_vm(rhizo, &state, &llm, &ok)
             .map_err(|e| fail(&e, "a page in a full VM"))?;
         // The agent, against the host's fake model.
@@ -2480,9 +2494,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .map(|l| format!("{l}\n"))
                 .collect();
             must(
-                transcript == expected::AGENT_TRANSCRIPT,
+                transcript == expected::AGENT_GATE_TRANSCRIPT,
                 "the agent through the control plane prints the recorded transcript",
-                expected::AGENT_TRANSCRIPT,
+                expected::AGENT_GATE_TRANSCRIPT,
             )?;
             must(
                 out.matches("[rhizo] suspended between turns").count() == expected::AGENT_TURNS
@@ -2491,6 +2505,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "the agent is suspended after every turn and forked at its decision point",
                 "one `suspended between turns` per turn, `forked the agent`, `rhizo-demo done`",
             )?;
+            chat::others_paths_say_nothing(&state, crate::hostnet::host_address(vmm), &ok)
+                .map_err(|e| fail(&e, "one answer to every path that is not the cell's"))?;
             // A conversation through `rhizo chat`, typed through a pipe.
             // In a VM as `rhizo up` leaves it: `/fork 2` needs 128 MiB that
             // nothing holds, and a default VM has little more, less still
@@ -2703,8 +2719,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             up()?;
             let template_path = path(&template_file);
             // A loaded file holds no authority (spec `snapshots`): the host
-            // gives it its egress, which opens the model endpoint for it.
-            let model_egress = ["--egress", "model", "--llm", llm.as_str()];
+            // gives it its egress, which opens the model gate for it.
+            let model_egress = ["--egress", "model", "--llm", "gate"];
             let mut words = vec!["load", &template_path, "--template"];
             words.extend(model_egress);
             let out = ok(&words)?;
@@ -2853,14 +2869,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
         &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
     )?;
-    // A plain `rhizo up`, as a user's: its VMM alone on the host.
+    // Agents from before find their model again: the gate comes back with a
+    // VM nobody talks in yet (design D1 of `add-web-models`).
     up_with(&[])?;
     let started = server_starts(&state);
     ok(&["down"])?;
     must(
-        started.as_deref() == Ok("no listener, 1 child, nothing built"),
-        &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
-        "no listener, 1 child, nothing built",
+        started.as_deref() == Ok("1 listeners, 2 children, nothing built"),
+        &format!(
+            "after conversations `rhizo up` starts its VMM and the model gate (it started: {started:?})"
+        ),
+        "1 listeners, 2 children, nothing built",
     )?;
     // Cells that print and an audit log stuck, and what is left for the
     // operator (issue #669).
@@ -2943,23 +2962,25 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     // the rules of groups, which start a group again (design D5 of
     // `add-cell-creator`), the lockfiles `module request` took (design D5), and the
     // package proxy's log and cache once `module build` ran it (design
-    // D5a): with CPython built.
-    let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &[
-            "audit",
-            "console.log",
-            "groups",
-            "images",
-            "proxy",
-            "requests",
-        ][..],
-        false => &["audit", "console.log", "groups", "images", "requests"][..],
-    };
+    // D5a): with CPython built. So does what the model gate gave to agents,
+    // for those saved and loaded later (design D1 of `add-web-models`).
+    let python = crate::cpython::root().join("usr/bin/python3").exists();
+    let mut kept = vec![
+        "audit",
+        "console.log",
+        "gate",
+        "gate.port",
+        "groups",
+        "images",
+        "proxy",
+        "requests",
+    ];
+    kept.retain(|&k| python || k != "proxy");
     must(
         left == kept,
         &format!(
-            "`rhizo down` leaves only the logs, the groups' rules, the answers, the lockfiles taken and the proxy's cache, \
-             not {left:?}"
+            "`rhizo down` leaves only the logs, the groups' rules, the answers, the lockfiles taken, \
+             the proxy's cache and what the model gate keeps, not {left:?}"
         ),
         &format!("{kept:?}"),
     )?;
