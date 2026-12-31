@@ -152,27 +152,29 @@ fn beats() {
     let part = |id: u32| crate::cell::PARTS[id as usize % 64].load(Relaxed);
     let mut dots = [6, 6];
     for round in 0..4 {
-        for both in [false, true] {
+        for kind in 0..3 {
             let mut took: Vec<u64> = Vec::new();
             let mut late: Vec<u64> = Vec::new();
             for _ in 0..30 {
                 Host::hold_accel_turns(true);
-                go(&mut host, one);
-                dots[0] += 1;
-                if both {
+                if kind < 2 {
+                    go(&mut host, one);
+                    dots[0] += 1;
+                }
+                if kind > 0 {
                     go(&mut host, two);
                     dots[1] += 1;
                 }
                 host.run_until(now_ns() + 3_000_000, |_| false);
-                let (was, from) = (part(one), now_ns());
+                let was = [part(one), part(two)];
                 Host::hold_accel_turns(false);
                 host.run(|h| {
                     h.output(one).is_some_and(|o| o.len() >= dots[0])
                         && h.output(two).is_some_and(|o| o.len() >= dots[1])
                 });
                 host.run_until(now_ns() + 2_000_000, |_| false);
-                took.push(part(one) - was);
-                late.push(crate::cell::AT[one as usize % 64].load(Relaxed) - from);
+                took.push(part(one) - was[0]);
+                late.push(part(two) - was[1]);
             }
             took.sort_unstable();
             late.sort_unstable();
@@ -180,7 +182,7 @@ fn beats() {
             let _ = writeln!(
                 console,
                 "\nWORK beat {round} {}: {:?} then {:?}",
-                u32::from(both),
+                kind,
                 [0, 7, 15, 22, 29].map(|n: usize| took[n]),
                 [0, 7, 15, 22, 29].map(|n: usize| late[n])
             );
