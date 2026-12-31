@@ -5,6 +5,7 @@ use crate::far::Far;
 use crate::http::{BODY, Failure, too_long};
 use crate::json::{self, Json};
 use crate::model::Model;
+use crate::repeats::{self, Repeats};
 use crate::skills::{READ_SKILL, Skills};
 use crate::tools::{self, Tool, Tools, as_text};
 use std::io::{self, BufRead, Write};
@@ -346,6 +347,7 @@ impl Agent {
         if let Err(why) = self.talk.add_said(true, text) {
             return Ok(Err(why));
         }
+        let mut repeats = Repeats::default();
         for left in (0..STEPS).rev() {
             let message = match self.ask(left > 0, out)? {
                 Ok(message) => message,
@@ -365,7 +367,7 @@ impl Agent {
                 return Ok(Ok(()));
             }
             for call in &message.calls {
-                if let Err(why) = self.call(call, left == 1, input, out)? {
+                if let Err(why) = self.call(call, left == 1, &mut repeats, input, out)? {
                     return Ok(Err(why));
                 }
             }
@@ -495,6 +497,7 @@ impl Agent {
         &mut self,
         call: &Json,
         last: bool,
+        repeats: &mut Repeats,
         input: &mut impl BufRead,
         out: &mut impl Write,
     ) -> io::Result<Result<(), Failure>> {
@@ -527,6 +530,14 @@ impl Agent {
             // It may take a while: what runs is seen meanwhile.
             out.flush()?;
         }
+        let digest = match &args {
+            Some(args) => repeats::digest(name, args),
+            None => {
+                let raw = function.get("arguments").cloned();
+                repeats::digest(name, &[(Vec::new(), raw.unwrap_or(Json::Null))])
+            }
+        };
+        let refused = repeats.refuses(digest);
         let mut result = match (
             &args,
             self.offered.iter().find(|t| t.name.as_bytes() == name),
@@ -539,10 +550,14 @@ impl Agent {
                 [b"error: no tool named '", inside, b"'"].concat()
             }
             (Some(args), Some(_)) if proposal => propose(args, input, out)?,
+            _ if refused => repeats::REFUSED.into(),
             (Some(args), Some(tool)) => self.tools.run(tool, args),
         };
         if proposal {
             return Ok(self.answer_call(call, &result));
+        }
+        if !refused {
+            repeats.note(digest, &mut result);
         }
         show(out, &[b"  [tool] ->"])?;
         indented(out, &result)?;

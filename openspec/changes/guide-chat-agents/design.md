@@ -48,8 +48,9 @@ The agent keeps, for the message it works on, a digest of each call (tool and ar
 
 - **Second equal call with an equal result**: the result says so: "the same call gave the same result before".
 - **Third**: it does not run. Its result says that it was not run and why, and the review of D4 comes at once.
-- The same call with another result is no repetition: a file may have changed, or a snippet counts.
-- **Three errors in a row whose first line is equal** count as a repetition, whatever the calls were.
+- The same call with another result is no repetition: a file may have changed, or a snippet counts. Nor is it after a call that is new or gave something new: that may have changed what it reads. Calls that take turns with each other bring nothing new, and are found.
+- What tells calls apart is a digest of 64 bits. Two that share one by chance would cost the model one call.
+- **Three errors in a row whose first line is equal** (the last one of a Python traceback) count as a repetition, whatever the calls were.
 
 OpenCode asks the user at three equal calls. Here the review comes first, and nobody has to be there.
 
