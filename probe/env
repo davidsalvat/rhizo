@@ -1,4 +1,4 @@
-KERNELS_RUN=53011616044
-MINUTES=35
+KERNELS_RUN=53018512001
+MINUTES=40
 ALWAYS_FREE=1
-PLAN=agent=c036d5d-base-r1,c036d5d-base-r2,c036d5d-base-r3,c036d5d-blank-r1,c036d5d-blank-r2,c036d5d-blank-r3 agent@fc=c036d5d-base-r1,c036d5d-base-r2,c036d5d-base-r3,c036d5d-blank-r1,c036d5d-blank-r2,c036d5d-blank-r3
+PLAN=agent=c036d5d-base-r1,c036d5d-base-r2,c036d5d-p2-r1,c036d5d-p2-r2,c036d5d-p4-r1,c036d5d-p4-r2,c036d5d-p8-r1,c036d5d-p8-r2 agent@fc=c036d5d-base-r1,c036d5d-base-r2,c036d5d-p2-r1,c036d5d-p2-r2,c036d5d-p4-r1,c036d5d-p4-r2,c036d5d-p8-r1,c036d5d-p8-r2

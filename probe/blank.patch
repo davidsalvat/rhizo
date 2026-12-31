@@ -228,7 +228,7 @@ index cb818d5..f058b21 100644
 +            None => at = pt.hole_end(mem, at).unwrap_or(at + FRAME_SIZE),
 +        }
 +    }
-+    if n < (PROMOTE - 1) * GRAIN as usize {
++    if n < PROMOTE.saturating_sub(1) * GRAIN as usize {
 +        return false;
 +    }
 +    let Some(large) = frames.alloc_large() else {
