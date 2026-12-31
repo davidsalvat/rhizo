@@ -61,16 +61,20 @@ The lines are guesses.
   its digest, the server, the model, the limit and what was used. A path itself
   is written nowhere. The port is in `gate.port`, which the background server
   writes, as it is the one that listens. So a limit holds after a
-  restart, and a cell saved and loaded in a later VM finds its model. If another
-  program has the port, the agents from before have none, and `rhizo up` says
+  restart, and a cell saved and loaded in a later VM finds its model, if it is
+  loaded with `--egress model --llm gate`: a file holds no permission, and that
+  gives it the gate's port and no other. If another
+  program has the port, the agents from before have none, and `server.log` says
   so. On another computer a saved agent has no model.
 - **A path ends** when its task is deleted. The gate does not know when a cell
   ends: at 1,024 paths, the one unused for longest goes.
 - **A background server from before this change** has no gate: the commands say
   to run `rhizo down` and `rhizo up`, and never go around it.
 - **Rights and records** (D2): `rhizo web` checks the session, as only it knows
-  sessions. The gate writes the record before it acts, whoever asks. Who can
-  open the socket can open the control socket too: they are the owner.
+  sessions, and writes the record before it asks the gate, which can write in
+  its own directory only. If the gate then refuses, a second record says that
+  the task kept its model. Who can open the socket can open the control socket
+  too: they are the owner.
 
 ### What it takes
 
@@ -148,7 +152,7 @@ cannot be written, nothing is done:
 
 | Action | What the record says |
 |---|---|
-| Model of a task, at its start or changed | the task, from which model to which |
+| Model of a task, chosen at its start or changed | the task, from which model to which |
 | Unload | the model, and the tasks that used it |
 | Key kept or removed | the provider's name and address, never the key |
 | Hosted model accepted for a task | the task, the provider, the limit |
@@ -167,13 +171,14 @@ For the server of `--llm`, asked while the list is open, at most every 5 s:
 | It answers | The page shows |
 |---|---|
 | Ollama: `/api/tags` and `/api/ps` | each model with its size on disk, parameters and quantization; the loaded ones with their size in memory, how much of it on the graphics card (`size_vram` of `size`), their context, and until when |
-| Only `/v1/models`, as `llama-server` | the names, and "this server does not say what is loaded nor its size". The model `llama-server` runs is the one it has: no choice is offered with one name. Its mode with several models has more, left for when somebody uses it |
+| Only `/v1/models`, as `llama-server` | the names, and "this server does not say what is loaded nor its size". The model `llama-server` runs is the one it has: no choice is offered with one name. Its mode with several models has more, left for when somebody uses it. It may answer `/api/tags` too, without sizes: it is Ollama only if `/api/ps` answers as well |
 | Nothing, or something else | "the model server does not answer", and the model of the arguments |
 
 **Some of Ollama's models are not on this computer.** Its cloud models are in
 the same list, with a `remote_host`. The page treats those as hosted: the
 warning and the limit of D9 and D10. One whose `remote_host` it does not
-understand counts as hosted too.
+understand counts as hosted too. Until there is a way to accept one (D9), they
+are shown and cannot be chosen.
 
 When Ollama says what a model can do (`capabilities`), those that do not chat
 are left out, and one without `tools` says so.
@@ -235,7 +240,11 @@ and the conversation stay. What it costs, said before accepting:
 - What the old one had computed is of no use to the new one.
 - If the new one's context is known and smaller than the conversation, the page
   says so.
-- It is changed for the copies of the task too (D1), which are named.
+- It is changed for the copies of the task too (D1). The page names them once it
+  makes copies (`add-web-chat`, 4.2).
+
+Only `rhizo web` that started the task knows its path. A task that it joined
+with `rhizo web N`, or found, says that its model cannot be changed.
 
 It is refused while the task, or a copy, is answering. A line in the
 conversation says from where another model answers. Whether models take each
@@ -268,6 +277,8 @@ them is answering: what Ollama does then is not documented. Their next question
 loads it again; nothing is lost but that time.
 
 Other programs may be using it, which the page cannot know, and says.
+A task that `rhizo web` joined may use it too: its model is not known here, so
+it is named as one that perhaps does, and asks for the second confirmation.
 
 ## D7. Downloading models: later
 

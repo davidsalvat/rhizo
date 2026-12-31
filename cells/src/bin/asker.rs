@@ -582,12 +582,27 @@ fn tells() -> i32 {
     }
 }
 
-/// Mode `told`: prints `told` for each word that comes on its channel `peer`.
+/// Mode `farewell`: once woken, runs for 20 ms, by when a CPU with nothing to
+/// do idles, sends a word on its channel `peer` and ends.
+fn farewell() -> i32 {
+    let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    let until = rhizo_cells::now_ns() + 20_000_000;
+    while rhizo_cells::now_ns() < until {}
+    check(write(peer, b"word") == 4, "send a word");
+    0
+}
+
+/// Mode `told`: prints `told` for each word that comes on its channel `peer`,
+/// and with `when` the time too.
 fn told() -> i32 {
     let peer = open_rhizo(b"/run/rhizo/chan/peer\0") as usize;
     let mut word = [0u8; 4];
     while syscall(nr::READ, [peer, word.as_mut_ptr() as usize, 4, 0, 0, 0]) == 4 {
-        print(b"told\n");
+        match arg(2) {
+            Some(b"when") => line(b"told", rhizo_cells::now_ns() as isize),
+            _ => print(b"told\n"),
+        }
     }
     0
 }
@@ -2091,6 +2106,7 @@ fn main() -> i32 {
         Some(b"each-wake") => each_wake(),
         Some(b"tells") => tells(),
         Some(b"told") => told(),
+        Some(b"farewell") => farewell(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),
         Some(b"retry") => retry(),

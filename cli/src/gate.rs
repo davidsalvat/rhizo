@@ -7,12 +7,15 @@
 //! server's, so whoever connects while there is no process waits for the next
 //! one.
 
+mod ask;
 mod book;
 mod child;
 mod model;
 mod pieces;
 
+pub use ask::{Way, change, endpoint, open, server};
 pub use child::main as serve;
+pub use model::Server;
 
 use crate::state::Dir;
 use std::io;

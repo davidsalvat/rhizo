@@ -7,6 +7,7 @@
 
 use crate::args;
 use crate::client::{Client, Reply, duration};
+use crate::gate::Way;
 use crate::screen::{self, say};
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run, State};
 use std::collections::HashMap;
@@ -75,10 +76,9 @@ fn asks_for_fork(line: &str, live: bool) -> bool {
 /// Runs the agent to the end of its branches.
 pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
     let started = Instant::now();
-    let vmm = Vmm::parse(&client.info.vmm)?;
     let model = run.model.clone().unwrap_or_default();
-    let endpoint = guest_endpoint(run.llm.as_deref().unwrap_or_default(), vmm)?;
-    let url = format!("http://{endpoint}");
+    let llm = run.llm.as_deref().unwrap_or_default();
+    let Way { endpoint, url, .. } = crate::gate::open(client, llm, &model)?;
     let live = !run.transcript;
     let mut argv: Vec<Vec<u8>> = [
         "/usr/bin/python3",
@@ -111,8 +111,7 @@ pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
     say(&format!(
-        "cell {agent}: CPython with `agent_loop.py`, model `{model}` at {url} as the guest sees \
-         it; started in {}",
+        "cell {agent}: CPython with `agent_loop.py`, model `{model}` at {llm}; started in {}",
         reply.timing()
     ));
     client.send(&Request::Output(agent))?;

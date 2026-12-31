@@ -168,7 +168,7 @@ fn main() -> ExitCode {
                 code,
                 check,
             } => match sheet::approved(&dir, &file, group.as_deref(), code.as_deref(), check)? {
-                Some(run) => cmd_run(&dir, &run).map(drop),
+                Some(cell) => cell.make(&dir).map(drop),
                 None => Ok(()),
             },
             Command::GroupStart { file, code, check } => {
@@ -815,13 +815,17 @@ fn template(run: &args::Run) -> Result<Run, String> {
 }
 
 /// The rule of the model endpoint `--egress model` names, as the guest
-/// reaches it: the one `--llm` gives, opened in the deny floor for the
-/// cell, else the one `rhizo up --model` gave.
+/// reaches it: the one `--llm` gives, or the gate if it says `gate`, opened
+/// in the deny floor for the cell, else the one `rhizo up --model` gave.
 fn model_rule(client: &Client, llm: Option<&str>) -> Result<Option<Rule>, String> {
     let Some(url) = llm else {
         return Ok(client.info.floor.as_ref().and_then(|f| f.model));
     };
-    let endpoint = agent::guest_endpoint(url, Vmm::parse(&client.info.vmm)?)?;
+    let vmm = Vmm::parse(&client.info.vmm)?;
+    let endpoint = match url {
+        "gate" => gate::endpoint(&client.dir, vmm)?,
+        url => agent::guest_endpoint(url, vmm)?,
+    };
     floor::opening(client, &endpoint).map(Some)
 }
 

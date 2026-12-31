@@ -38,7 +38,16 @@ impl Server {
         }
     }
 
-    /// Where it is, and the path of its conversations.
+    pub fn address(&self) -> SocketAddrV4 {
+        self.parts().expect("checked when it was made").0
+    }
+
+    /// The path of `what` there, beside its `/v1`.
+    pub fn path(&self, what: &str) -> String {
+        self.parts().expect("checked when it was made").1 + what
+    }
+
+    /// Where it is, and the path that its interfaces are under.
     fn parts(&self) -> Option<(SocketAddrV4, String)> {
         let rest = self.0.strip_prefix("http://")?;
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -54,12 +63,15 @@ impl Server {
         }
         // As the agents read it.
         let path = path.trim_matches('/');
-        let path = match path == "v1" || path.ends_with("/v1") {
-            true => format!("/{path}"),
-            false if path.is_empty() => "/v1".into(),
-            false => format!("/{path}/v1"),
+        let path = match path.strip_suffix("v1") {
+            Some(before) if before.is_empty() || before.ends_with('/') => before,
+            _ => path,
         };
-        Some((SocketAddrV4::new(ip, port), path + "/chat/completions"))
+        let path = match path.trim_end_matches('/') {
+            "" => String::new(),
+            path => format!("/{path}"),
+        };
+        Some((SocketAddrV4::new(ip, port), path))
     }
 }
 
@@ -318,7 +330,8 @@ pub fn ask<'a>(
     pieces: bool,
     agent: &'a TcpStream,
 ) -> Result<Answer<'a>, Failure> {
-    let (address, path) = model.server.parts().ok_or("no address".to_string())?;
+    let address = model.server.address();
+    let path = model.server.path("/v1/chat/completions");
     let server = TcpStream::connect_timeout(&address.into(), CONNECT).map_err(|e| silent(&e))?;
     let _ = server.set_nodelay(true);
     // HTTP/1.0: the connection ends with the answer.

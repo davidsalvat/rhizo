@@ -30,6 +30,11 @@ test("a last expression shows its value, and what is printed comes first", async
   expect(await js("undefined")).toBe("(no output)");
 });
 
+test("a promise at the end is waited for", async () => {
+  expect(await js("(async () => { await Bun.sleep(5); console.log('in'); return 3 })()")).toBe("in\n3\n");
+  expect(await js("Promise.reject(new Error('no'))")).toContain("no");
+});
+
 test("TypeScript, await and import work, and names stay", async () => {
   expect(await js("const n: number = 5; let s = 'a';")).toBe("'a'\n");
   expect(await js("const n: number = 6; n + s")).toBe("'6a'\n");
@@ -62,6 +67,7 @@ test("what a loop cannot be stopped in costs the variables, not the files", asyn
   for (const stuck of [
     "(async () => { for (;;) await 1 })(); await new Promise(() => {})",
     "await new Promise(() => {})",
+    "new Promise(() => {})",
     "setTimeout(() => { throw new Error('late') }, 1); await Bun.sleep(3000)",
     "process.exit(3)",
   ]) {

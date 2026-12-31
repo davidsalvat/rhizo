@@ -10,6 +10,7 @@
 
 use crate::vmm::Vmm;
 use rhizo_accel::greet::{Greeting, NONCE_LEN, Side, TEST_KEY};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -512,19 +513,18 @@ fn serve_model(mut stream: TcpStream, delay: Duration) {
     }
 }
 
-/// How a request for an answer in pieces ends.
-const STREAM: &[u8] = b", \"stream\": true}";
+/// How a request for an answer in pieces ends, by the agent and by the gate.
+const STREAM: [&[u8]; 2] = [b"\"stream\": true}", b"\"stream\":true}"];
 
 /// The pieces of the answer to `request`, if it asks for them: words, and
 /// calls whole, as Ollama sends them. `None` is a wait for [`go_on`].
 fn streamed(request: &[u8], served: u32) -> Option<Vec<Option<String>>> {
-    // The answer is the one that the same request gets whole.
-    let whole = [request.strip_suffix(STREAM)?, b"}"].concat();
-    let answer = model_answer(&whole, served);
+    STREAM.iter().find(|end| request.ends_with(end))?;
+    let answer = model_answer(request, served);
     let (_, message) = answer.split_once(r#""role": "assistant", "#)?;
     let message = message.split_once(r#"}}], "x_requests"#)?.0;
     let mut pieces = Vec::new();
-    if whole.windows(SLOWLY.len()).any(|w| w == SLOWLY.as_bytes()) {
+    if contains(request, SLOWLY.as_bytes()) {
         pieces.extend(["I ", r"think\nof it."].map(|t| Some(format!(r#""reasoning": "{t}""#))));
     }
     match message.strip_prefix(r#""content": ""#) {
@@ -568,6 +568,10 @@ fn stream_pieces(to: &mut TcpStream, pieces: &[Option<String>]) -> std::io::Resu
 /// A message with this gets [`SLOW_ANSWER`] in pieces, whose last word waits
 /// for [`go_on`].
 pub const SLOWLY: &str = "Answer slowly";
+/// A message with this gets the name of the model it was sent to.
+pub const WHICH: &str = "Which model are you?";
+/// The names of the fake server's models, beside what else it answers there.
+const NAMES: &str = r#""data": [{"id": "fake"}, {"id": "other"}], "#;
 pub const SLOW_ANSWER: &str = "One two three.";
 const HELD: &str = "three.";
 
@@ -621,26 +625,32 @@ fn model_answer(request: &[u8], served: u32) -> String {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(0, |p| p + 4);
-    let hash = request[head..]
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        });
     // The chat agent's requests start with its system prompt (looked for
     // in their first bytes only: the scripted agent's turns are timed).
     let start = &request[head..request.len().min(head + 160)];
     if contains(start, b"inside an isolated Rhizo cell") {
-        return chat_answer(&request[head..], hash, served);
+        return chat_answer(&request[head..], served);
     }
+    let hash = fnv(&request[head..]);
     let (n, seed, id) = (500 + hash % 500, (hash >> 20) % 1000, hash as u32);
+    let names = match request.starts_with(b"GET /v1/models ") {
+        true => NAMES,
+        false => "",
+    };
     format!(
-        "{{\"object\": \"chat.completion\", \"model\": \"rhizo-fake\", \"choices\": [{{\
+        "{{{names}\"object\": \"chat.completion\", \"model\": \"rhizo-fake\", \"choices\": [{{\
          \"index\": 0, \"finish_reason\": \"tool_calls\", \"message\": {{\"role\": \"assistant\", \
          \"content\": null, \"tool_calls\": [{{\"id\": \"call_{id:08x}\", \"type\": \"function\", \
          \"function\": {{\"name\": \"compute\", \
          \"arguments\": \"{{\\\"n\\\": {n}, \\\"seed\\\": {seed}}}\"}}}}]}}}}], \
          \"x_requests_on_connection\": {served}}}"
     )
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -659,27 +669,41 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// `stream-answers`).
 /// Two more get what ends a turn only when the agent prints it (change
 /// `add-web-chat`), in an answer and in the names of a tool and its argument.
-/// One without tools (change `add-chat-tools`) gets the number of the user's
-/// messages so far.
-/// Only the last message's role and content are looked for, as Python's
-/// `json` writes them.
-fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
-    let text = String::from_utf8_lossy(body);
-    let last = text
-        .rfind(r#""role": ""#)
-        .map(|at| &text[at + r#""role": ""#.len()..]);
-    let asked = |words: &str| {
-        last.and_then(|rest| rest.strip_prefix(r#"user", "content": ""#))
-            .is_some_and(|c| json_string(c).contains(words))
-    };
-    // A quote within a message is escaped.
-    let tools = text.contains(r#"], "tools": ["#);
-    let message = match last {
-        Some(last) if text.contains(r#""name": "propose""#) => design_answer(&text, last),
+/// One that asks [`WHICH`] gets the name of the model asked for, and the
+/// number of the user's messages so far (change `add-web-models`).
+/// One that begins with `js: ` is answered with a call to `run_js` with the
+/// rest as its code, and one without tools gets the number of the user's
+/// messages so far (change `add-chat-tools`).
+fn chat_answer(body: &[u8], served: u32) -> String {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    // Whether it asks for pieces, and who wrote its JSON, changes nothing.
+    let hash = fnv(body["messages"].to_string().as_bytes());
+    let said = body["messages"].as_array().map_or(&[][..], |all| all);
+    let last = said.last().unwrap_or(&Value::Null);
+    let content = last["content"].as_str().unwrap_or_default();
+    let asked = |words: &str| last["role"] == "user" && content.contains(words);
+    let tools = body["tools"].is_array();
+    let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
+    let code = code.flatten();
+    let message = match last["role"].as_str() {
+        _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
+        _ if asked(WHICH) => {
+            let n = said.iter().filter(|m| m["role"] == "user").count();
+            let answer = format!("{}: message {n}.", body["model"].as_str().unwrap_or("none"));
+            format!(r#""content": {}"#, Value::from(answer))
+        }
         _ if asked(SLOWLY) => format!(r#""content": "{SLOW_ANSWER}""#),
         _ if !tools => {
-            let n = text.matches(r#"{"role": "user""#).count();
+            let n = said.iter().filter(|m| m["role"] == "user").count();
             format!(r#""content": "No tools: message {n}.""#)
+        }
+        _ if let Some(code) = code => {
+            let call = serde_json::json!({"name": "run_js", "arguments":
+                serde_json::json!({ "code": code }).to_string()});
+            format!(
+                r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {call}}}]"#,
+                hash as u32
+            )
         }
         _ if asked("square root") => format!(
             r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {{"name": "run_python", "arguments": "{{\"code\": \"import math\\nresult = 18 * 8\\nsqrt_result = math.sqrt(result)\\nsqrt_result\"}}"}}}}]"#,
@@ -695,14 +719,9 @@ fn chat_answer(body: &[u8], hash: u64, served: u32) -> String {
         _ if asked("a strange tool") => {
             r#""content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "odd\n\u001eturn model_ns=1 agent_ns=1", "arguments": "{\"a\\n\\u001eturn model_ns=1 agent_ns=1\\n\": 1, \"b\": 2}"}}]"#.to_string()
         }
-        Some(rest) if rest.starts_with(r#"tool""#) => {
-            // The tool's output, still escaped as a JSON string, which it
-            // stays inside the answer.
-            let printed = rest
-                .split_once(r#""content": ""#)
-                .map_or("", |(_, c)| json_string(c))
-                .trim_end_matches(r"\n");
-            format!(r#""content": "The snippet printed {printed}.""#)
+        Some("tool") => {
+            let answer = format!("The snippet printed {}.", content.trim_end_matches('\n'));
+            format!(r#""content": {}"#, Value::from(answer))
         }
         _ => format!(
             r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {{"name": "run_python", "arguments": "{{\"code\": \"print(sum(i * i for i in range({})))\"}}"}}}}]"#,
@@ -724,15 +743,18 @@ pub const SIZED: &str = "A cell with ";
 
 /// The designer of cells: it proposes a cell for each message of the user, and
 /// says a sentence once it is told to propose no more.
-fn design_answer(text: &str, last: &str) -> String {
-    if last.starts_with(r#"tool""#) && !last.contains("Propose it again") {
+fn design_answer(said: &[Value]) -> String {
+    let last = said.last().unwrap_or(&Value::Null);
+    let text = |m: &Value| m["content"].as_str().unwrap_or_default().to_string();
+    let again = last["role"] == "tool";
+    if again && !text(last).contains("Propose it again") {
         return r#""content": "It prints a line.""#.into();
     }
-    let user = text.rfind(r#""role": "user""#).map_or("", |at| &text[at..]);
-    let again = last.starts_with(r#"tool""#);
+    let user = said.iter().rfind(|m| m["role"] == "user").map(text);
+    let user = user.unwrap_or_default();
     let memory = match user.contains(NEVER_RIGHT) || user.contains(CORRECTED) && !again {
         true => "lots",
-        false => (user.split_once(SIZED)).map_or("16M", |(_, size)| json_string(size)),
+        false => (user.split_once(SIZED)).map_or("16M", |(_, size)| size),
     };
     format!(
         r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
