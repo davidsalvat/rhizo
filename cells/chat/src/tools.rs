@@ -25,7 +25,7 @@ pub struct Tool {
 }
 
 /// All of them, as `agent_chat.py` tells the model of them.
-pub const TOOLS: [Tool; 4] = [
+pub const TOOLS: &[Tool] = &[
     Tool {
         name: "run_python",
         params: &["code"],

@@ -100,7 +100,9 @@ build and runs its tests (step `ktest-node`, a kernel of its own in a
 which compiles the same script (step `ktest-bun`, in 2 GiB; `cargo xtask bench
 --workload bun`); with `RHIZO_CPYTHON_SRC` set it also downloads
 pinned wheels from PyPI (numpy, requests) for step `ktest-packages` and
-the numpy benchmark. With `RHIZO_LLAMA` set, the host tests download
+the numpy benchmark. With `RHIZO_BROWSER` set, the host tests open the page of
+`rhizo web` in Chromium (it needs Bun 1.5.0, and `bun install` and
+`bunx playwright install chromium` in `cli/page`). With `RHIZO_LLAMA` set, the host tests download
 the pinned llama.cpp CPU build and run the accelerator broker against
 `llama-server` on the tiny model in `cli/testdata`. With `RHIZO_DOCKER`
 naming a file, the `control` step runs it with `rhizo run --image`: a pinned

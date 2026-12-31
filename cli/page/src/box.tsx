@@ -54,8 +54,9 @@ export function Box({ store, task }: { store: Store; task?: Task }) {
         <textarea
           ref={text}
           id="message"
-          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none px-2.5 py-1.5 outline-none placeholder:text-muted compact:min-h-6.5 compact:px-2 compact:py-0.5"
+          className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none px-2.5 py-1.5 outline-none placeholder:text-muted max-md:text-base compact:min-h-6.5 compact:px-2 compact:py-0.5"
           rows={1}
+          enterKeyHint="send"
           aria-label="Message"
           placeholder="Message"
           value={open.draft}

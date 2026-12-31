@@ -3,8 +3,20 @@
 
 import type { Said } from "./server.ts";
 
-/** What was said in a task, by number. */
+/** Most of what was said in a task that the page keeps: less than the server
+ * (1 MiB), as a browser takes long to draw so much again at each line. */
+export const MOST = 256 << 10;
+
+/** What a line takes besides its text. */
+const LINE = 64;
+
+const size = (line: Said) => line.text.length + LINE;
+
+/** The last that was said in a task, by number. */
 export class Talk {
+  /** Whether what was said first is not here any more. */
+  cut = false;
+  private size = 0;
   private said = new Map<number, Said>();
   /** What took the place of a message that waited, by the message's number. */
   private instead = new Map<number, number>();
@@ -15,11 +27,30 @@ export class Talk {
     if (line.was !== undefined) {
       const before = this.instead.get(line.was);
       if (before !== undefined && before > line.n) return;
-      if (before !== undefined) this.said.delete(before);
+      if (before !== undefined) this.drop(before);
       this.instead.set(line.was, line.n);
-      this.said.delete(line.was);
+      this.drop(line.was);
     }
+    this.drop(line.n);
     this.said.set(line.n, line);
+    this.size += size(line);
+    if (this.size > MOST) this.shrink();
+  }
+
+  private drop(n: number) {
+    const line = this.said.get(n);
+    if (!line) return;
+    this.size -= size(line);
+    this.said.delete(n);
+  }
+
+  /** Drops the first lines, more than needed: not for each line again. */
+  private shrink() {
+    this.cut = true;
+    for (const { n } of this.lines()) {
+      if (this.size <= (MOST / 4) * 3) return;
+      this.drop(n);
+    }
   }
 
   /** Whether message `n` came, waiting or not. */

@@ -66,7 +66,8 @@ and the page SHALL say so.
 ### Requirement: What the user does shows at once
 A message SHALL be shown before the server has it, and marked with a way to
 send it again if it does not arrive. A draft SHALL stay with its task while
-the page is open. The page SHALL show the agent's step only as the agent
+the page is open; what is written or sent while a new task begins SHALL be
+that task's. The page SHALL show the agent's step only as the agent
 printed it. It SHALL have a comfortable and a compact mode, with the same
 functions, and be usable by keyboard alone; single-key shortcuts SHALL do
 nothing while one types.
@@ -78,6 +79,26 @@ nothing while one types.
 #### Scenario: A draft
 - **WHEN** a message is half written in one task and an answer comes in another, which is opened and left
 - **THEN** the half message is still there
+
+#### Scenario: Typing on while a task begins
+- **WHEN** a first message is sent, and a second is sent and a third half written before its task has begun
+- **THEN** both sent show at once, one task has them in that order, and the third is in its box, where typing goes on
+
+#### Scenario: Another task while one begins
+- **WHEN** a first message is sent, and another task is opened before its task has begun
+- **THEN** the page stays at the one opened, and the new one gets its messages and its draft
+
+### Requirement: A page for any screen
+All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
+a contrast of at least 4.5, in light and in dark.
+
+#### Scenario: A phone
+- **WHEN** the page is 320 pixels wide and an answer comes in a task that is not shown
+- **THEN** it says so without the list being open, and the list opens over the conversation
+
+#### Scenario: Keyboard alone
+- **WHEN** somebody with no pointer opens a task, unfolds a step and sends a message
+- **THEN** each is reached by Tab, arrows and Enter, and what has the focus can be seen
 
 ### Requirement: Built files that anybody can check
 The page's built files SHALL be in the repository, and CI SHALL build them
@@ -196,7 +217,12 @@ SHALL be shown as text: it SHALL add no element to the page, run nothing and
 cause no request. Control characters and those that reorder text SHALL be
 written out. The page SHALL load nothing from elsewhere, be shown inside no
 other page, and have a content policy that refuses inline script and markup
-made from strings.
+made from strings. It SHALL hold the last 256 KiB of a task at most, and say
+so when there was more.
+
+#### Scenario: A cell that prints without end
+- **WHEN** a cell prints as fast as it can and a message is written to it
+- **THEN** the page takes and sends the message, and says that what was said first is not kept
 
 #### Scenario: A hostile cell
 - **WHEN** a cell prints tags, scripts, event handlers and links, and names its files so, with the page open in a real browser

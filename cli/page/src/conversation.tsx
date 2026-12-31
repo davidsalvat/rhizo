@@ -54,7 +54,7 @@ function Steps({ answer }: { answer: Answer }) {
   const did = steps.length ? `${steps.length} ${steps.length === 1 ? "step" : "steps"}` : "";
   return (
     <details className="mb-1 text-sm text-muted compact:mb-0 compact:text-xs">
-      <summary className="w-fit cursor-pointer hover:text-text">
+      <summary className="-mx-1 w-fit cursor-pointer px-1 hover:text-text">
         {[end && `Worked ${time(total)}`, did].filter(Boolean).join(" · ")}
       </summary>
       {steps.map((step, i) => (
@@ -105,7 +105,7 @@ function Shape() {
 export function Conversation({ store, task }: { store: Store; task: Task }) {
   const { talk, asked, mine } = store.open(task.id);
   const lines = talk.lines();
-  if (asked !== "yes" && !lines.length)
+  if (asked !== "yes" && !lines.length && !mine.length)
     return (
       <div className="flex-1">
         <Shape />
@@ -151,8 +151,10 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
       role="log"
       aria-label="Conversation"
     >
-      <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 compact:max-w-none compact:px-3 compact:py-1">
-        {task.cut && <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>}
+      <div className="mx-auto mb-auto w-full max-w-3xl px-6 py-3 max-md:px-4 compact:max-w-none compact:px-3 compact:py-1">
+        {(task.cut || talk.cut) && (
+          <p className="mb-6 text-sm text-muted">What was said first is not kept.</p>
+        )}
         {all.filter((b) => !waiting.includes(b)).map(show)}
         {task.state === "working" && begun && (
           <Turn who="Agent">

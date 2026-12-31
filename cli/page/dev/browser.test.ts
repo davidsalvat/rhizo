@@ -2,7 +2,7 @@
 // `add-web-chat`).
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { type Browser, chromium, type Page } from "playwright";
+import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright";
 import { Pretend, recording } from "./serve.ts";
 
 let browser: Browser;
@@ -12,12 +12,12 @@ beforeAll(async () => {
 afterAll(() => browser.close());
 
 /** A page that entered, on a server that has played recording `name`. */
-async function open(name: string) {
+async function open(name: string, options?: BrowserContextOptions) {
   const pretend = new Pretend();
   pretend.slow = 0;
   await pretend.play((await recording(name)).map((step) => ({ ...step, after: 0 })));
   const site = pretend.serve(0);
-  const context = await browser.newContext();
+  const context = await browser.newContext(options);
   const page = await context.newPage();
   page.setDefaultTimeout(4000);
   const errors: string[] = [];
@@ -70,6 +70,95 @@ test("a new task is a box, and its answer comes", async () => {
   await log(page).getByText("This is a pretend answer").waitFor();
   expect(await log(page).getByText("the docs").count()).toBe(1);
   expect(await box(page).inputValue()).toBe("");
+});
+
+test("what is written while a task begins is for that task", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByText("What should we do?").waitFor();
+  const tasks = await page.getByRole("navigation").getByRole("listitem").count();
+  const begins = Promise.withResolvers<void>();
+  pretend.begins = begins.promise;
+  await send(page, "Look at the docs");
+  await page.keyboard.type("And the tests");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Then the");
+  // Both show before the server has a task.
+  await log(page).getByText("Look at the docs").waitFor();
+  await log(page).getByText("And the tests").waitFor();
+  await log(page).getByText("Starting").waitFor();
+  begins.resolve();
+  // Once, when its number is known.
+  await expect.poll(() => log(page).getByText("And the tests").count()).toBe(1);
+  // The box is still the one that is typed in.
+  await page.keyboard.type(" code");
+  expect(await box(page).inputValue()).toBe("Then the code");
+  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
+  expect(await log(page).innerText()).toMatch(/^[^]*Look at the docs[^]*And the tests[^]*$/);
+  expect(await page.getByRole("navigation").getByRole("listitem").count()).toBe(tasks + 1);
+});
+
+test("another task can be opened while one begins", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByText("What should we do?").waitFor();
+  const begins = Promise.withResolvers<void>();
+  pretend.begins = begins.promise;
+  await send(page, "Look at the docs");
+  await send(page, "And the tests");
+  await box(page).fill("Then the code");
+  // A new one is empty, and so is what is written in it.
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByText("What should we do?").waitFor();
+  expect(await page.getByText("Look at the docs").count()).toBe(0);
+  expect(await box(page).inputValue()).toBe("");
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  await box(page).fill("half a mess");
+  begins.resolve();
+  await row(page, /Look at the docs.*, new answer/).waitFor();
+  expect(await log(page).getByText("Ten of ten pass.").count()).toBe(1);
+  expect(await box(page).inputValue()).toBe("half a mess");
+  await row(page, "Look at the docs").click();
+  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
+  expect(await log(page).innerText()).toMatch(/^[^]*Look at the docs[^]*And the tests[^]*$/);
+  expect(await box(page).inputValue()).toBe("Then the code");
+});
+
+test("what is refused once a task has begun says so in it", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByText("What should we do?").waitFor();
+  const begins = Promise.withResolvers<void>();
+  pretend.begins = begins.promise;
+  await send(page, "Look at the docs");
+  await send(page, "And the tests");
+  await page.route("**/do", (route) => route.abort());
+  begins.resolve();
+  await log(page).getByText("Not sent: it may not have arrived.").waitFor();
+  expect(await log(page).getByText("And the tests").count()).toBe(1);
+  await page.unroute("**/do");
+  await log(page).getByRole("button", { name: "Send again" }).click();
+  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
+});
+
+test("what is written while a task fails to begin stays in the box", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByText("What should we do?").waitFor();
+  const begins = Promise.withResolvers<void>();
+  pretend.begins = begins.promise;
+  await send(page, "Look at the docs");
+  await page.keyboard.type("And the tests");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("And the build");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Then the code");
+  begins.reject(new Error("no room"));
+  await page.getByText("Not sent: it may").waitFor();
+  await expect
+    .poll(() => box(page).inputValue())
+    .toBe("And the tests\nAnd the build\nThen the code");
 });
 
 test("a slow conversation has a shape, and what is sent shows at once", async () => {
@@ -190,3 +279,99 @@ test("single keys work in the compact mode alone, and never while one types", as
   await page.reload();
   await page.getByText("leave the box").waitFor();
 });
+
+test("a phone shows the tasks or one of them, and nothing is wider than it", async () => {
+  await using at = await open("twenty-tasks", {
+    viewport: { width: 320, height: 640 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  const { page } = at;
+  const tasks = page.getByRole("button", { name: /^Tasks/ });
+  const list = page.getByRole("navigation");
+  const fits = async () =>
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  for (const mode of ["Comfortable", "Compact"]) {
+    await tasks.tap();
+    await page.getByRole("button", { name: mode }).tap();
+    expect(await box(page).isVisible()).toBe(false);
+    await fits();
+    await row(page, "Fix the failing test").tap();
+    await log(page).waitFor();
+    expect(await list.isVisible()).toBe(false);
+    await fits();
+    await send(page, `${"word ".repeat(40)}${"long".repeat(60)}`);
+    await log(page).getByText("longlong").last().waitFor();
+    await fits();
+  }
+  // An answer elsewhere can be seen without the list.
+  await page.getByRole("button", { name: "Tasks , new answer" }).waitFor();
+  await page.getByRole("button", { name: "New task" }).tap();
+  await page.getByText("What should we do?").waitFor();
+  await fits();
+});
+
+test("an answer behind the list of a phone is news", async () => {
+  await using at = await open("conversation", { viewport: { width: 360, height: 640 } });
+  const { page, pretend } = at;
+  const tasks = page.getByRole("button", { name: /^Tasks/ });
+  await tasks.click();
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  pretend.slow = 300;
+  await send(page, "How long?");
+  await log(page).getByText("Thinking").waitFor();
+  await tasks.click();
+  await row(page, /checkout test.*, new answer/).waitFor();
+  // With room for both it is seen.
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await log(page).getByText("This is a pretend answer").waitFor();
+  await expect.poll(() => row(page, /checkout test.*, new answer/).count()).toBe(0);
+});
+
+for (const width of [360, 1280])
+  test(`all is reached by keyboard alone, ${width} wide`, async () => {
+    await using at = await open("twenty-tasks", { viewport: { width, height: 700 } });
+    const { page, pretend } = at;
+    for (const { event } of (await recording("conversation")).slice(1)) pretend.tell(event);
+    if (width < 768) await page.getByRole("button", { name: "Tasks , new answer" }).waitFor();
+    else await row(page, "The checkout test").waitFor();
+    const keys = page.keyboard;
+    const has = () =>
+      page.evaluate(() => {
+        const at = document.querySelector<HTMLElement>(":focus");
+        return at?.getAttribute("aria-label") ?? at?.innerText ?? "";
+      });
+    /** Tab until `name` has the focus, which can be seen. */
+    const reach = async (name: string) => {
+      for (let i = 0; i < 12; i++) {
+        if ((await has()).includes(name)) {
+          const outline = page.locator(":focus").evaluate((e) => getComputedStyle(e).outlineStyle);
+          return expect(await outline).toBe(name === "Message" ? "none" : "solid");
+        }
+        await keys.press("Tab");
+      }
+      throw new Error(`Tab does not reach ${name}`);
+    };
+    await expect.poll(has).toBe("Message");
+    await keys.press("Escape");
+    if (width < 768) {
+      await reach("Tasks");
+      await keys.press("Enter");
+    }
+    await reach("The checkout test");
+    await keys.press("ArrowDown");
+    await reach("Look for a race");
+    await keys.press("ArrowUp");
+    await reach("The checkout test");
+    await keys.press("Enter");
+    await log(page).getByText("Ten of ten pass.").waitFor();
+    await reach("Conversation");
+    await reach("Worked 3.5 s");
+    await keys.press("Enter");
+    await log(page).getByText("wrote 61 bytes").waitFor();
+    await reach("Message");
+    await keys.type("Go on");
+    await keys.press("Enter");
+    await log(page).getByText("This is a pretend answer").waitFor();
+  });
