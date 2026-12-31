@@ -2,8 +2,8 @@
 
 ## 1. The agent
 
-- [ ] 1.1 Outcome first in the instructions, and the sentence of each level with its message (D1, D2). Verify: the agent's tests: what the model reads at each level, that the talk before it is the same bytes, and that an unknown level is refused.
-- [ ] 1.2 The line of a correction (D4). Verify: the agent's tests: a first line that comes in pieces, one in the middle of an answer that stays text, one that is too long, and one with control characters.
+- [x] 1.1 Outcome first in the instructions, and the sentence of each level with its message (D1, D2). Verify: the agent's tests: what the model reads at each level, that the talk before it is the same bytes, and that an unknown level is refused.
+- [x] 1.2 The line of a correction (D4). Verify: the agent's tests: a first line that comes in pieces, one in the middle of an answer that stays text, one that is too long, and one with control characters.
 
 ## 2. The page
 
@@ -14,7 +14,7 @@
 
 ## 3. The terminal
 
-- [ ] 3.1 `rhizo chat --level quick|normal|detailed`, and the correction as a line of its own. Verify: the `control` step.
+- [ ] 3.1 `/level quick|normal|detailed` in `rhizo chat`, for what is typed after it, and the correction as a line of its own. Verify: the `control` step.
 
 ## 4. Whether it helps
 
