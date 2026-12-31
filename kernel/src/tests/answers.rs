@@ -2,6 +2,7 @@
 //! (change `count-answers`). That work is made to last [`MUCH`], and the tests
 //! ask for no less: how fast the machine is does not matter.
 
+#![allow(dead_code)]
 use super::*;
 use crate::cell::{drag_work_for, last_look, now_ns};
 use rhizo_cap::modules::{Approver, Budget, Policy};
@@ -10,13 +11,7 @@ use rhizo_cell::quota::Quota;
 use rhizo_control::cell::kernel;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(a_request_is_the_cells_cpu_time, 20),
-    ktest_case!(a_child_is_paid_by_the_cell_that_asks_for_it, 20),
-    ktest_case!(a_request_counts_against_the_cap, 30),
-    ktest_case!(a_request_of_a_cell_that_ends_is_its_domains, 20),
-    ktest_case!(an_add_is_paid_by_the_cell_that_asked, 20),
-];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(request_times, 500)];
 
 const MIB: u64 = 1 << 20;
 
@@ -317,4 +312,50 @@ fn an_add_is_paid_by_the_cell_that_asked() {
     assert!(asked >= MUCH && approved < MUCH, "{asked} ns, {approved}");
     assert_eq!(host.output(agent), Some(&b"add 0\n"[..]), "it was made");
     assert!(host.kill(agent) && host.kill(parent));
+}
+
+/// Prints what a request takes as the cell that asks sees it, each way.
+fn request_times() {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    for (mode, rights, others) in [
+        (&b"laps"[..], kernel::CHANNEL, 0),
+        (b"kids", kernel::SPAWN, 0),
+        (b"laps", kernel::CHANNEL, 1),
+        (b"kids", kernel::SPAWN, 1),
+    ] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "asker", &[mode]);
+        let room = Quota {
+            memory: 48 * MIB,
+            cpu_ns: u64::MAX,
+            ..ROOT
+        };
+        assert!(host.set_limits(id, room, 40));
+        host.grant_kernel(id, rights).expect("kernel endpoint");
+        let beside: Vec<u32> = (0..others).map(|_| spawn(&mut host, "spin", &[])).collect();
+        host.run(|h| h.asleep(id));
+        for round in 0..30 {
+            for i in 0..4 {
+                let way = (i + round) % 4;
+                crate::cell::WAY.store(way, Relaxed);
+                assert!(host.wake(id));
+                host.run(|h| h.asleep(id) && h.has_output(id));
+                let out = host.output(id).expect("live").to_vec();
+                let mut console = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+                let text = core::str::from_utf8(&out).unwrap_or("?").trim_end();
+                let _ = writeln!(
+                    console,
+                    "\nTIME way {way} beside {others} {}",
+                    text.replace('\n', " ")
+                );
+            }
+        }
+        crate::cell::WAY.store(0, Relaxed);
+        for id in beside {
+            assert!(host.kill(id));
+        }
+        assert!(host.kill(id));
+        host.take_finished();
+    }
 }

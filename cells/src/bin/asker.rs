@@ -548,6 +548,35 @@ fn flood() -> i32 {
     }
 }
 
+/// Modes `laps` and `kids`: each time it is woken, requests one after
+/// another, each waited for, and what one took on average: refused ones, or
+/// copies of itself that end at once.
+fn laps(kids: bool) -> i32 {
+    let k = kernel_now();
+    let n = if kids { 20 } else { 200 };
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let from = rhizo_cells::now_ns();
+        let mut refused = 0;
+        for i in 0..n {
+            let mut p = Payload::new();
+            p.u8(0);
+            child(&mut p, &[b'a' + i as u8 % 20], 1, 0, false, false, false);
+            send(k, SPAWN, p.get(), &[]);
+            let (got, buf, _, _) = reply_frame(k);
+            if got <= 0 {
+                return 0;
+            }
+            refused += isize::from(errno_of(&buf) != 0);
+        }
+        let each = (rhizo_cells::now_ns() - from) / n as u64;
+        line(if kids { b"kids" } else { b"laps" }, each as isize);
+        if kids && refused != 0 {
+            line(b"refused", refused);
+        }
+    }
+}
+
 /// Mode `goes`: asks for a channel and ends once the answer is there.
 fn goes() -> i32 {
     let k = open_kernel();
@@ -2063,6 +2092,8 @@ fn main() -> i32 {
         Some(b"denied") => denied(),
         Some(b"flood") => flood(),
         Some(b"goes") => goes(),
+        Some(b"laps") => laps(false),
+        Some(b"kids") => laps(true),
         Some(b"each-wake") => each_wake(),
         Some(b"spawn") => spawn(),
         Some(b"full") => full(),

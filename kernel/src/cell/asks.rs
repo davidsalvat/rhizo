@@ -85,6 +85,10 @@ impl Look {
 #[cfg(feature = "ktest")]
 static LAST: crate::sync::Global<Look> = crate::sync::Global::new(Look::NONE);
 
+/// Which way the next requests are served.
+#[cfg(feature = "ktest")]
+pub static WAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The last look at requests, if there was one since the last call.
 #[cfg(feature = "ktest")]
 pub fn last_look() -> Look {
@@ -390,6 +394,26 @@ impl Host {
             #[cfg(feature = "ktest")]
             LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
             served += 1;
+            #[cfg(feature = "ktest")]
+            if self.others {
+                let way = WAY.load(Ordering::Relaxed);
+                let wake = match way {
+                    1 => self.shared.with(super::sched::left_by_host),
+                    2 => self.shared.with(|s| {
+                        let own = s
+                            .sched
+                            .find_mut(asked.cell)
+                            .is_some_and(|l| l.cell.threads.current().wait.is_ready());
+                        match s.sched.runnable() > usize::from(own) {
+                            true => super::sched::left_by_host(s),
+                            false => 0,
+                        }
+                    }),
+                    3 if served > 1 => self.shared.with(super::sched::left_by_host),
+                    _ => 0,
+                };
+                super::sched::wake_cpus(wake);
+            }
             let ((), now) = self.costing(asked.cell, |h| h.serve(&asked));
             full = ends(served, now);
         }
