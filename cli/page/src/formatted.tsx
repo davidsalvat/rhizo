@@ -3,6 +3,8 @@ import { Charted, Drawing } from "./chart.tsx";
 import { Diagrammed } from "./diagram.tsx";
 import { Figured } from "./figure.tsx";
 import { Drawn, Formula } from "./formula.tsx";
+import * as ties from "./ties.tsx";
+import { DRAWN } from "./tied.ts";
 import { type Block, blocks, fewFormulas, inline, type Inline } from "./marks.ts";
 
 /** How deep lists and quotes go, one in the other. What is deeper is shown as
@@ -11,7 +13,7 @@ const DEEP = 8;
 
 function show(parts: Inline[]): ReactNode[] {
   return parts.map((part, i) => {
-    if (typeof part === "string") return part;
+    if (typeof part === "string") return <ties.Plain key={i} text={part} />;
     if (part.kind === "strong") return <strong key={i}>{show(part.of)}</strong>;
     if (part.kind === "em") return <em key={i}>{show(part.of)}</em>;
     if (part.kind === "code")
@@ -33,9 +35,6 @@ function show(parts: Inline[]): ReactNode[] {
     );
   });
 }
-
-/** The blocks that are drawn. */
-const DRAWN = ["chart", "figure", "mermaid"];
 
 const say = (text: string) => show(inline(text));
 
@@ -75,9 +74,13 @@ function Part({ block, deep, going }: Shown) {
       const code = <pre className={CODE}>{block.text}</pre>;
       if (!DRAWN.includes(block.of)) return code;
       if (block.open && going) return <Drawing />;
-      if (block.of === "chart") return <Charted text={block.text} otherwise={code} />;
-      if (block.of === "figure") return <Figured text={block.text} otherwise={code} say={say} />;
-      return <Diagrammed text={block.text} otherwise={code} />;
+      return (
+        <ties.Drawn>
+          {block.of === "chart" && <Charted text={block.text} otherwise={code} />}
+          {block.of === "figure" && <Figured text={block.text} otherwise={code} say={say} />}
+          {block.of === "mermaid" && <Diagrammed text={block.text} otherwise={code} />}
+        </ties.Drawn>
+      );
     }
     case "math":
       return <Formula tex={block.tex} display source={block.source} />;
@@ -158,12 +161,16 @@ export const Formatted = memo(function Formatted({
   going?: boolean;
 }) {
   if (deep > DEEP) return <p className="whitespace-pre-wrap">{text}</p>;
-  const parts = (
-    <div className={`wrap-anywhere ${deep ? "space-y-1" : "space-y-3 compact:space-y-2"}`}>
-      {blocks(text).map((block, i, all) => (
-        <Same key={i} block={block} deep={deep} going={going && i === all.length - 1} />
-      ))}
-    </div>
+  const all = blocks(text);
+  const parts = all.map((block, i) => (
+    <Same key={i} block={block} deep={deep} going={going && i === all.length - 1} />
+  ));
+  if (deep) return <div className="space-y-1 wrap-anywhere">{parts}</div>;
+  return (
+    <Drawn value={fewFormulas(text)}>
+      <ties.Tied blocks={all} className="space-y-3 wrap-anywhere compact:space-y-2">
+        {parts}
+      </ties.Tied>
+    </Drawn>
   );
-  return deep ? parts : <Drawn value={fewFormulas(text)}>{parts}</Drawn>;
 });

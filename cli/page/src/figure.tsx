@@ -3,6 +3,7 @@ import { figure, type Figure, type Item, spans } from "./figure.ts";
 import { Icon } from "./icons.tsx";
 import { holdOf, tilesAt } from "./play.ts";
 import { Played } from "./player.tsx";
+import { tieOf } from "./tied.ts";
 
 type Say = (text: string) => ReactNode;
 type Of<T extends Figure["type"]> = { of: Extract<Figure, { type: T }>; say: Say };
@@ -55,7 +56,11 @@ function Steps({ of, say }: Of<"steps">) {
   return (
     <ol>
       {of.items.map((step, i) => (
-        <li key={i} className="group relative flex gap-3 pb-4 last:pb-0">
+        <li
+          key={i}
+          data-tied={tieOf(step.name)}
+          className="group relative flex gap-3 pb-4 last:pb-0"
+        >
           <Line />
           <span className="flex size-6 shrink-0 items-center justify-center rounded border border-line text-[13px] text-muted">
             {i + 1}
@@ -97,6 +102,7 @@ function Guide({ of, say }: Of<"guide">) {
         return (
           <li
             key={i}
+            data-tied={tieOf(step.name)}
             aria-current={now ? "step" : undefined}
             className="group relative flex gap-3 pb-4 last:pb-0"
           >
@@ -183,6 +189,7 @@ function Options({ of, say }: Of<"options">) {
       {of.items.map((option, i) => (
         <li
           key={i}
+          data-tied={tieOf(option.name)}
           className={`rounded border px-3 py-2.5 ${option.best ? "border-accent ring-1 ring-accent" : "border-line"}`}
         >
           <div className="flex items-baseline justify-between gap-2">
@@ -211,7 +218,11 @@ function Change({ of, say }: Of<"change">) {
   return (
     <ul className="divide-y divide-line">
       {of.items.map(({ before, after, ...item }, i) => (
-        <li key={i} className="py-2 first:pt-0 last:pb-0 @lg:flex @lg:gap-6">
+        <li
+          key={i}
+          data-tied={tieOf(item.name)}
+          className="py-2 first:pt-0 last:pb-0 @lg:flex @lg:gap-6"
+        >
           <div className="@lg:w-1/3 @lg:shrink-0">
             <div className="font-semibold">
               <Name of={item} say={say} />
@@ -251,7 +262,7 @@ function Time({ of, say }: Of<"time">) {
   return (
     <ul className="space-y-3">
       {of.items.map(({ from, to, when, ...item }, i) => (
-        <li key={i}>
+        <li key={i} data-tied={tieOf(item.name)}>
           <div className="flex flex-wrap items-baseline justify-between gap-x-4">
             <span className="font-semibold">
               <Name of={item} say={say} />
@@ -342,6 +353,7 @@ function Play({ of: { items }, say }: Of<"play">) {
                 {tilesAt(items, stage, part).map((tile) => (
                   <div
                     key={tile.key}
+                    data-tied={tieOf(tile.name)}
                     className={`absolute top-0 left-0 flex h-9 items-center justify-center gap-1.5 rounded border font-semibold ${tile.on ? "border-accent bg-accent text-on-accent" : "border-edge bg-panel"}`}
                     style={{
                       width: `${wide}ch`,
@@ -366,7 +378,7 @@ function Parts({ of, say }: Of<"parts">) {
   return (
     <ul className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,190px),1fr))] gap-3 rounded border border-edge p-3">
       {of.items.map((part, i) => (
-        <li key={i} className="rounded bg-panel px-3 py-2.5">
+        <li key={i} data-tied={tieOf(part.name)} className="rounded bg-panel px-3 py-2.5">
           <div className="font-semibold">
             <Name of={part} say={say} />
           </div>
@@ -374,7 +386,11 @@ function Parts({ of, say }: Of<"parts">) {
           {part.items.length > 0 && (
             <ul className="mt-2 space-y-1.5">
               {part.items.map((one, i) => (
-                <li key={i} className="rounded border border-line bg-bg px-2.5 py-1">
+                <li
+                  key={i}
+                  data-tied={tieOf(one.name)}
+                  className="rounded border border-line bg-bg px-2.5 py-1"
+                >
                   <Name of={one} say={say} />
                   <Text text={one.text} say={say} />
                 </li>

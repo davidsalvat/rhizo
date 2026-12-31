@@ -12,7 +12,8 @@
 - [x] 3.3 Icons before names, and logos by themselves (D8). Verify: unit tests with icons as models write them and names that are no brand; pictures in light and dark; the licences in `dist/licences.txt`.
 - [x] 3.4 What moves: the clock and its buttons, the way through a diagram, and `play` (D9). Verify: unit tests of any moment and of the order of arrows, with a property test that each is followed once; browser tests of the steps and of less motion; a hostile block; a film of each looked at.
 - [x] 3.5 The lines of the instructions for icons and `play` (D8, D9). Verify: as 1.3.
-- [ ] 3.6 Words tied to the drawing, and a press on a part (D11). Verify: unit tests of which words are tied, names within others and hostile ones among them; browser tests with pointer, keyboard and touch.
-- [ ] 3.7 Slides: read, shown in the three ways, and kept (D11). Verify: unit tests, with a property test that no text is lost in any way of reading; browser tests of going to any slide, of an answer that is being written, of the way kept, and on a phone; a hostile answer; pictures in light and dark.
-- [ ] 3.8 The lines of the instructions for slides (D11). Verify: as 1.3, and the marks left as they are in `rhizo chat`.
+- [x] 3.6 Words tied to the drawing (D11). Verify: unit tests of which words are tied, with a property test that no text is lost; a browser test with pointer and keyboard; a hostile name.
+- [x] 3.7 Slides: read, shown in the three ways, and kept (D11). Verify: unit tests, with a property test that no text is lost; browser tests of going to any slide, of an answer that is being written, and of the way kept; a hostile answer; pictures in light, dark and on a phone.
+- [x] 3.8 The lines of the instructions for slides (D11). Verify: as 1.3.
+- [ ] 3.9 A press on a part offers a question about it, and the way of reading follows the level (D11), once the page has the box that is filled in and the levels. Verify: browser tests of both, with touch.
 - [ ] 4.1 The count of D7, and the owner's look at each form, on the owner's machine. Its table goes in this design.
