@@ -85,6 +85,7 @@ fn only_the_card_that_was_seen_is_made() {
         board: Arc::new(Board::default()),
         agent: None,
         starting: Mutex::default(),
+        sweeping: Mutex::default(),
         confirm: Default::default(),
         python: std::sync::OnceLock::new(),
     });
@@ -121,7 +122,11 @@ fn a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host() {
     let dir = folder("proposal");
     let file = dir.0.join("secret");
     std::fs::write(&file, "seen").unwrap();
-    let of = |asked: Value| proposal(&dir, true, &asked.to_string());
+    let asked = |asked: Value| proposal(&dir, true, &asked.to_string());
+    let of = |a: Value| {
+        let it = asked(a);
+        (it.sheet, it.why)
+    };
     // Numbers are taken, and what it is not told of is left out.
     let (sheet, why) = of(json!({
         "name": "a", "program": "python", "args": ["-c", " x", 1], "cpus": 0.5,
@@ -157,12 +162,47 @@ fn a_proposal_is_read_as_the_form_and_asks_nothing_of_the_host() {
         let why = of(asked).1.unwrap();
         assert!(why.contains(wrong) && !why.contains('\n'), "{why}");
     }
-    let none = proposal(&dir, false, r#"{"program": "python"}"#).1;
+    let none = proposal(&dir, false, r#"{"program": "python"}"#).why;
     assert!(none.unwrap().contains("no python"));
     assert!(
         super::there(&dir, true, None).contains("python")
             && !super::there(&dir, false, None).contains("python")
     );
+    std::fs::remove_dir_all(&dir.0).unwrap();
+}
+
+/// Spec `cell-creator`, "Agents propose and do not make": what a program is
+/// written for says what it does and runs it, and is small.
+#[test]
+fn a_program_is_written_for_a_cell_that_runs_it() {
+    let dir = folder("to-write");
+    let sheet = |change: Value| {
+        let mut asked = json!({
+            "name": "sums", "purpose": "Adds", "program": "python", "args": ["/main.py"],
+            "write": "/main.py",
+        });
+        for (key, value) in change.as_object().unwrap() {
+            asked[key] = value.clone();
+        }
+        let it = proposal(&dir, true, &asked.to_string());
+        assert_eq!(it.why, None);
+        to_write(&dir, &it.sheet, None, &it.write.unwrap())
+    };
+    let wanted = sheet(json!({})).unwrap();
+    assert_eq!(wanted.files[0].at, "/main.py");
+    for (change, wrong) in [
+        (json!({"purpose": ""}), "`purpose` has to"),
+        (json!({"args": ["-c", "1"]}), "`args` has to have /main.py"),
+        (json!({"memory": "1G"}), "at most 512M"),
+        (json!({"cpus": 4}), "2 cpus"),
+        (
+            json!({"write": "main.py", "args": ["main.py"]}),
+            "`write` has to",
+        ),
+    ] {
+        let why = sheet(change.clone()).unwrap_err();
+        assert!(why.contains(wrong), "{change}: {why}");
+    }
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 

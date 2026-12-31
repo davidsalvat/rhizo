@@ -3,9 +3,9 @@
 //! read. The page sends the card's code back with the sheet, so what is made
 //! is what its owner saw.
 
-use super::{Work, tasks};
+use super::{Work, kept, tasks};
 use crate::client::Client;
-use crate::sheet::{Proposal, group, group::Rules, quoted, skill::Skill, summary};
+use crate::sheet::{Proposal, Sheet, group, group::Rules, quoted, skill::Skill, summary, write};
 use crate::state::Dir;
 use crate::{audit, image, shown_lines};
 use rhizo_control::{Error, Request, Run};
@@ -70,6 +70,40 @@ fn unlined(why: String) -> String {
         Some((line, why)) if line.starts_with("line ") => why.into(),
         _ => why,
     }
+}
+
+/// The proposal in `asked`, if it still has the code that its owner saw.
+pub fn seen(dir: &Dir, asked: &Value) -> Result<Proposal, String> {
+    let it = read(dir, asked)?;
+    match asked["code"].as_str() == Some(&it.sheet.code()) {
+        true => Ok(it),
+        false => Err(CHANGED.into()),
+    }
+}
+
+/// What the form has of `fields`, and nothing else.
+pub fn form(fields: &Value) -> Value {
+    let text = |v: &Value| json!(v.as_str().unwrap_or_default());
+    let mut form: Value = (FIELDS.iter())
+        .map(|&key| (key.to_string(), text(&fields[key])))
+        .collect();
+    for key in ["args", "skills"] {
+        form[key] = fields[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect();
+    }
+    let files = fields["files"].as_array().into_iter().flatten();
+    form["files"] = files
+        .map(|f| json!({ "from": text(&f["from"]), "at": text(&f["at"]) }))
+        .collect();
+    let model = &fields["model"];
+    if model.is_object() {
+        form["model"] = json!({ "name": text(&model["name"]), "server": text(&model["server"]) });
+    }
+    form
 }
 
 /// The keys of a group's rules that the form has: with one text, and with
@@ -199,10 +233,62 @@ pub fn there(dir: &Dir, python: bool, group: Option<&str>) -> String {
     told
 }
 
+/// Most that a cell may have for whose program agents are asked to write one:
+/// it is tried before its owner has said yes to anything.
+const TRIED_MEMORY: u64 = 512 << 20;
+const TRIED_CPUS: u32 = 2000;
+
+/// What an agent proposed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Asked {
+    /// As the form has it.
+    pub sheet: Value,
+    /// What of it is wrong.
+    pub why: Option<String>,
+    /// Where in the cell the program goes that is still to be written.
+    pub write: Option<String>,
+}
+
+/// `sheet` with the file `from`, its program, at `at` in the cell.
+fn with_program(sheet: &Value, from: &str, at: &str) -> Value {
+    let mut sheet = sheet.clone();
+    sheet["files"] = json!([{ "from": from, "at": at }]);
+    sheet
+}
+
+/// The sheet of which agents write the program at `at`, or why they do not.
+fn to_write(dir: &Dir, sheet: &Value, group: Option<&str>, at: &str) -> Result<Sheet, String> {
+    if !at.starts_with('/') {
+        return Err("`write` has to be a whole path in the cell, as /main.py".into());
+    }
+    let asked = json!({ "sheet": sheet, "group": group });
+    let it = read(dir, &asked)?;
+    if let Some(outside) = it.outside.first() {
+        return Err(format!(
+            "its {} is outside the rules of the group, and a program is written only for a cell \
+             within them: allowed is {}",
+            outside.what, outside.allowed
+        ));
+    }
+    let its = &it.sheet.sheet;
+    if its.memory > TRIED_MEMORY || its.cpus > TRIED_CPUS {
+        return Err(
+            "a cell whose program is still to be written has at most 512M and 2 cpus".into(),
+        );
+    }
+    if its.purpose.is_empty() {
+        return Err("`purpose` has to say what the program does".into());
+    }
+    if !its.args.iter().any(|a| a == at) {
+        return Err(format!("`args` has to have {at}, the program to run"));
+    }
+    Sheet::parse(&written(&with_program(sheet, "/program", at))).map_err(unlined)
+}
+
 /// What the form has of the sheet that an agent wrote, and what of it is
 /// wrong. Nothing on this computer is looked at by a name it gives: it could
 /// ask so what there is.
-pub fn proposal(dir: &Dir, python: bool, written: &str) -> (Value, Option<String>) {
+pub fn proposal(dir: &Dir, python: bool, written: &str) -> Asked {
     let asked: Value = serde_json::from_str(written).unwrap_or_default();
     let text = |v: &Value| match v {
         Value::String(text) => text.trim().to_string(),
@@ -233,7 +319,8 @@ pub fn proposal(dir: &Dir, python: bool, written: &str) -> (Value, Option<String
     let why = why.or_else(|| read(dir, &json!({ "sheet": sheet })).err());
     // It goes to the agent in one line.
     let why = why.map(|w| crate::shown(w.as_bytes()));
-    (sheet, why)
+    let write = Some(text(&asked["write"])).filter(|at| !at.is_empty());
+    Asked { sheet, why, write }
 }
 
 /// What the form offers, `models` among it.
@@ -244,6 +331,7 @@ fn choices(dir: &Dir, models: &[Value]) -> Value {
         "images": image::pulled(dir),
         "skills": skills.collect::<Vec<_>>(),
         "groups": group::names(dir),
+        "kept": kept::all(dir),
         "models": models,
     })
 }
@@ -311,7 +399,7 @@ impl Work {
             return;
         };
         let told = match &written[..] {
-            "" => Some(tasks::NO_MORE.to_string()),
+            "" => Some(self.board.with(|t| t.not_now(id)).to_string()),
             written => {
                 let python = self.python.get().copied().unwrap_or_default();
                 self.place(id, proposal(&self.dir, python, written))
@@ -328,15 +416,30 @@ impl Work {
     /// What becomes of a sheet that the agent of task `id` proposed, and of
     /// which `why` is wrong: what the agent is told. One for a group is made
     /// at once if it is within its rules.
-    fn place(self: &Arc<Self>, id: u32, (sheet, why): (Value, Option<String>)) -> Option<String> {
+    fn place(self: &Arc<Self>, id: u32, Asked { sheet, why, write }: Asked) -> Option<String> {
         let now = Instant::now();
         let group = self.board.with(|t| t.group(id));
+        if let (None, Some(at)) = (&why, write) {
+            let wanted = to_write(&self.dir, &sheet, group.as_deref(), &at);
+            return match wanted {
+                Ok(wanted) => {
+                    let told = self.board.with(|t| t.writing(id, now))?;
+                    let work = Arc::clone(self);
+                    std::thread::spawn(move || work.write(id, &sheet, &wanted, &at));
+                    Some(told)
+                }
+                Err(why) => {
+                    let why = crate::shown(why.as_bytes());
+                    (self.board).with(|t| t.looked_at(id, &sheet, Some(&why), now))
+                }
+            };
+        }
         let (Some(group), None) = (group, &why) else {
-            return self.board.with(|t| t.looked_at(id, &sheet, why, now));
+            return (self.board).with(|t| t.looked_at(id, &sheet, why.as_deref(), now));
         };
         let wrong = |why: String| {
-            let why = Some(crate::shown(why.as_bytes()));
-            self.board.with(|t| t.looked_at(id, &sheet, why, now))
+            let why = crate::shown(why.as_bytes());
+            (self.board).with(|t| t.looked_at(id, &sheet, Some(&why), now))
         };
         let it = match read(&self.dir, &json!({ "sheet": sheet, "group": group })) {
             Ok(it) => it,
@@ -350,6 +453,57 @@ impl Work {
             Ok(made) => self.board.with(|t| t.made(id, &sheet, made, now)),
             Err(why) => wrong(why),
         }
+    }
+
+    /// Has agents write the program of `sheet`, which goes at `at`, and shows
+    /// how it goes in task `id`; then places the sheet with it.
+    fn write(self: &Arc<Self>, id: u32, sheet: &Value, wanted: &Sheet, at: &str) {
+        let done = self.wrote(id, wanted, at);
+        if !self.board.with(|t| t.wrote(id, Instant::now())) {
+            return;
+        }
+        match done {
+            Ok(from) => {
+                let sheet = with_program(sheet, &from, at);
+                let placed = Asked {
+                    sheet,
+                    ..Asked::default()
+                };
+                // Its agent was told already that others go on.
+                self.place(id, placed);
+            }
+            Err(why) => (self.board).with(|t| t.show(id, sheet, Some(&why), Instant::now())),
+        }
+    }
+
+    /// The program at `at` of `wanted`, for task `id`: where it is kept.
+    fn wrote(&self, id: u32, wanted: &Sheet, at: &str) -> Result<String, String> {
+        let models = &self.has_model()?.0;
+        let (model, group) =
+            (self.board).with(|t| (t.model(id, &models.given, Instant::now()), t.group(id)));
+        let within = group.as_ref().map(|name| group::running(&self.dir, name));
+        let within = within.transpose()?;
+        let tell =
+            |kind, text: &str| (self.board).with(|t| t.writes(id, kind, text, Instant::now()));
+        let job = write::Job {
+            dir: &self.dir,
+            sheet: wanted,
+            place: at,
+            folder: Path::new("/"),
+            of: (&models.llm, &model),
+            group: within
+                .as_ref()
+                .map(|(rules, cell)| (&rules.name[..], *cell)),
+            say: &|line| tell("writing", line),
+        };
+        tell("writing", "an agent writes its checks")?;
+        let checks = job.checks()?;
+        tell("checks", &checks)?;
+        tell("writing", "another writes the program")?;
+        let program = job.program(&checks)?;
+        tell("program", &program)?;
+        let kept = write::keep_ours(&self.dir, &program)?;
+        Ok(kept.display().to_string())
     }
 
     /// The owner's answer to the card in line `asked["n"]` of task `id`. With
@@ -424,11 +578,7 @@ impl Work {
     /// Makes the cell of the sheet in `asked`, if it still has the code that
     /// its owner saw: a task of its own shows what it prints.
     pub(super) fn make(self: &Arc<Self>, asked: &Value) -> Result<Value, String> {
-        let it = read(&self.dir, asked)?;
-        if asked["code"].as_str() != Some(&it.sheet.code()) {
-            return Err(CHANGED.into());
-        }
-        Ok(json!({ "task": self.made(it)? }))
+        Ok(json!({ "task": self.made(seen(&self.dir, asked)?)? }))
     }
 
     /// Makes the cell of `it`, which was approved: its task.

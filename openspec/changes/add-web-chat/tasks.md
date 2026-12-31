@@ -26,7 +26,7 @@ top of the one before.
 ## 4. Ideas and Stop
 
 - [ ] 4.1 Several ideas, use and bring back (D2). Verify: the `control` step does each through HTTP and `rhizo ps` agrees; a cell of no task is refused; a task ended or suspended from a terminal shows so, and a message wakes the second; the seventeenth set aside ends the first; a task deleted ends those set aside from it.
-- [ ] 4.2 Stop (D2). First the time and memory of the copy before a message, for a branch with a module child and for one with 40 MiB touched, to the coordinator: past some tens of milliseconds, whether every message gets a copy is decided again. Verify: the `control` step stops a turn whose model never answers, and the task goes on with the files and the conversation from before it; no copy is left after a turn ends; those figures in the pull request; with no room for it the message is sent and the page says so.
+- [x] 4.2 Stop (D2). First the time and memory of the copy before a message, for a branch with a module child and for one with 40 MiB touched, to the coordinator: past some tens of milliseconds, whether every message gets a copy is decided again. Verify: the `control` step stops a turn whose model never answers, and the task goes on with the files and the conversation from before it; no copy is left after a turn ends; those figures in the pull request; with no room for it the message is sent and the page says so.
 
 ## 5. The local network
 
@@ -35,7 +35,7 @@ top of the one before.
 
 ## 6. The files
 
-- [ ] 6.1 The two requests (D8), protocol version 21. Tell the coordinator before starting: `rhizo-fs` is getting a lock for cells of several processes, and the reads go through what is there then. Verify: decoding tests; in-kernel tests with links, a pipe, a device, a file that shrinks between parts, 16,384 names, names made and removed between parts, and memory short for a part; a scope without `--save` is refused, and one with it reads nothing through a view of a cell outside it, a volume or `/run/rhizo`; the audit log has them.
+- [x] 6.1 The two requests (D8), protocol version 20. Verify: decoding tests; in-kernel tests with links, a pipe, a device, a file that shrinks between parts, 16,384 names, names made and removed between parts, and memory short for a part; a scope without `--save` is refused, and one with it reads nothing through a view of a cell outside it, a volume or `/run/rhizo`; the audit log has them.
 - [ ] 6.2 The files on the page, and what changed since the fork (D8). Verify: the `control` step writes a file, forks, changes it in the copy and sees it changed there and not in the origin; a copy answers while the origin's files are read, and the origin's next message waits for them; the time that takes, for a usual conversation and at the bounds, in the pull request; host tests of the bounds; the browser test with hostile names and contents.
 - [ ] 6.3 Notes on lines, sent as one message (D8). Verify: a Playwright test with notes in two files; the message the agent gets has each path, line and note.
 

@@ -14,10 +14,10 @@ In this order, each in its own pull request:
 
 `rhizo web` takes the same options.
 
-This text specifies A and B. C gets its design and requirements here before its code.
+This text specifies all three.
 
 ## Impact
 
 - Specs: `control-plane` (the chat's options), `workloads` (the static agent without tools).
 - Code: `cells/chat`, `cli/src/chat`, `cli/src/args.rs`, `cli/src/web.rs`; the fake model of the tests.
-- No kernel change in A or B.
+- No kernel change.

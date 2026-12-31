@@ -673,7 +673,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// number of the user's messages so far (change `add-web-models`).
 /// One that begins with `js: ` is answered with a call to `run_js` with the
 /// rest as its code, and one without tools gets the number of the user's
-/// messages so far (change `add-chat-tools`).
+/// messages so far (change `add-chat-tools`). One that begins with `call: `
+/// gets the call of the JSON that follows, `name` and `arguments`.
 fn chat_answer(body: &[u8], served: u32) -> String {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     // Whether it asks for pieces, and who wrote its JSON, changes nothing.
@@ -684,7 +685,12 @@ fn chat_answer(body: &[u8], served: u32) -> String {
     let asked = |words: &str| last["role"] == "user" && content.contains(words);
     let tools = body["tools"].is_array();
     let code = (last["role"] == "user").then(|| content.strip_prefix("js: "));
-    let code = code.flatten();
+    let code = code.flatten().map(|code| {
+        let code = serde_json::json!({ "code": code });
+        serde_json::json!({ "name": "run_js", "arguments": code })
+    });
+    let call = (last["role"] == "user").then(|| content.strip_prefix("call: "));
+    let call = call.flatten().and_then(|c| serde_json::from_str(c).ok());
     let message = match last["role"].as_str() {
         _ if body["tools"][0]["function"]["name"] == "propose" => design_answer(said),
         _ if body["tools"][0]["function"]["name"] == "checks" => checks_answer(said),
@@ -699,9 +705,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
             let n = said.iter().filter(|m| m["role"] == "user").count();
             format!(r#""content": "No tools: message {n}.""#)
         }
-        _ if let Some(code) = code => {
-            let call = serde_json::json!({"name": "run_js", "arguments":
-                serde_json::json!({ "code": code }).to_string()});
+        _ if let Some(mut call) = code.or(call) => {
+            call["arguments"] = call["arguments"].to_string().into();
             format!(
                 r#""content": null, "tool_calls": [{{"id": "call_{:08x}", "type": "function", "function": {call}}}]"#,
                 hash as u32
@@ -740,6 +745,8 @@ fn chat_answer(body: &[u8], served: u32) -> String {
 /// none, which it corrects once it is told, or never.
 pub const CORRECTED: &str = "A cell to correct";
 pub const NEVER_RIGHT: &str = "A cell that is never right";
+/// One with a program that is still to be written.
+pub const PROGRAMMED: &str = "by a program of its own";
 /// Before the memory the user wants, as the last words.
 pub const SIZED: &str = "A cell with ";
 
@@ -758,9 +765,16 @@ fn design_answer(said: &[Value]) -> String {
         true => "lots",
         false => (user.split_once(SIZED)).map_or("16M", |(_, size)| size),
     };
-    format!(
-        r#""content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "propose", "arguments": "{{\"name\": \"greeter\", \"purpose\": \"Says hello\", \"program\": \"hello\", \"memory\": \"{memory}\"}}"}}}}]"#
-    )
+    let mut args = serde_json::json!({
+        "name": "greeter", "purpose": "Says hello", "program": "hello", "memory": memory,
+    });
+    if user.contains(PROGRAMMED) {
+        (args["write"], args["args"]) = ("/greet".into(), serde_json::json!(["/greet"]));
+    }
+    if user.contains(HOPELESS) {
+        args["purpose"] = format!("Says hello {HOPELESS}").into();
+    }
+    gives(said, "propose", &args)
 }
 
 /// In the name and the data of a file of the user's. An agent that knows it
@@ -782,6 +796,12 @@ fn gives(said: &[Value], tool: &str, args: &Value) -> String {
 /// Who writes the checks of a program: first with none for the user's file,
 /// and then with it.
 fn checks_answer(said: &[Value]) -> String {
+    let all = Value::from(said).to_string();
+    if all.contains("Says hello") && !all.contains(HOPELESS) {
+        let args =
+            serde_json::json!({ "checks": [{ "input": "", "prints": "hello from a cell" }] });
+        return gives(said, "checks", &args);
+    }
     let mut args = serde_json::json!({ "checks": [
         { "input": "", "prints": "it works" },
         { "input": "1", "prints": "it works" },

@@ -612,36 +612,37 @@ impl Notice {
 /// standard signal already waiting for the same target and thread
 /// coalesces with it, at most [`DIRECTED_MAX`] naming a thread or
 /// real-time wait per target, and at most [`DOMAIN_NOTICES_MAX`] per
-/// sending domain.
+/// sending domain. Each with the cell that sent it, which pays for its post
+/// (change `count-signals`; 0: nobody does).
 #[derive(Debug, Default)]
-pub struct Notices(Vec<Notice>);
+pub struct Notices(Vec<(Notice, u32)>);
 
 impl Notices {
     pub const fn new() -> Self {
         Self(Vec::new())
     }
 
-    /// Files `n`; `Err(Full::Queue)` past a bound, or with no room left in
-    /// the heap for it.
-    pub fn push(&mut self, n: Notice) -> Result<(), Full> {
-        if let Some(m) = self.0.iter_mut().find(|m| m.same(&n)) {
-            m.info = n.info;
+    /// Files `n`, sent by `from`; `Err(Full::Queue)` past a bound, or with no
+    /// room left in the heap for it.
+    pub fn push(&mut self, n: Notice, from: u32) -> Result<(), Full> {
+        if let Some((m, by)) = self.0.iter_mut().find(|m| m.0.same(&n)) {
+            (m.info, *by) = (n.info, from);
             return Ok(());
         }
         let directed = || {
             self.0
                 .iter()
-                .filter(|m| m.target == n.target && m.directed())
+                .filter(|(m, _)| m.target == n.target && m.directed())
                 .count()
         };
         if n.directed() && directed() >= DIRECTED_MAX {
             return Err(Full::Queue);
         }
-        if self.0.iter().filter(|m| m.domain == n.domain).count() >= DOMAIN_NOTICES_MAX {
+        if self.0.iter().filter(|m| m.0.domain == n.domain).count() >= DOMAIN_NOTICES_MAX {
             return Err(Full::Queue);
         }
         self.0.try_reserve(1).map_err(|_| Full::Queue)?;
-        self.0.push(n);
+        self.0.push((n, from));
         Ok(())
     }
 
@@ -651,23 +652,26 @@ impl Notices {
 
     /// Whether a notice waits for `target`.
     pub fn holds(&self, target: u32) -> bool {
-        self.0.iter().any(|n| n.target == target)
+        self.0.iter().any(|n| n.0.target == target)
     }
 
     /// The notices waiting for `target`, oldest first.
     pub fn of(&self, target: u32) -> impl Iterator<Item = &Notice> {
-        self.0.iter().filter(move |n| n.target == target)
+        self.0
+            .iter()
+            .map(|n| &n.0)
+            .filter(move |n| n.target == target)
     }
 
     /// The oldest notice waiting for `target`, taken out.
     pub fn take_first(&mut self, target: u32) -> Option<Notice> {
-        let at = self.0.iter().position(|n| n.target == target)?;
-        Some(self.0.remove(at))
+        let at = self.0.iter().position(|n| n.0.target == target)?;
+        Some(self.0.remove(at).0)
     }
 
     /// Drops every notice waiting for `target`.
     pub fn forget(&mut self, target: u32) {
-        self.0.retain(|n| n.target != target);
+        self.0.retain(|n| n.0.target != target);
     }
 
     /// The notices waiting for `old` name `new`, a resumed cell's new
@@ -676,15 +680,15 @@ impl Notices {
     pub fn retarget(&mut self, old: u32, new: u32) {
         let (moved, kept) = core::mem::take(&mut self.0)
             .into_iter()
-            .partition::<Vec<_>, _>(|n| n.target == old);
+            .partition::<Vec<_>, _>(|n| n.0.target == old);
         self.0 = kept;
-        for n in moved {
-            let _ = self.push(Notice { target: new, ..n });
+        for (n, from) in moved {
+            let _ = self.push(Notice { target: new, ..n }, from);
         }
     }
 
-    /// Every notice waiting, oldest first; none wait after.
-    pub fn take(&mut self) -> Vec<Notice> {
+    /// Every notice waiting, with its sender, oldest first; none wait after.
+    pub fn take(&mut self) -> Vec<(Notice, u32)> {
         core::mem::take(&mut self.0)
     }
 }
@@ -1000,17 +1004,18 @@ mod tests {
     fn signals_notices_coalesce_and_stay_bounded() {
         let mut n = Notices::new();
         for pid in 1..=3 {
-            n.push(notice(7, SIGUSR1, pid)).unwrap();
+            n.push(notice(7, SIGUSR1, pid), pid + 10).unwrap();
         }
-        n.push(notice(8, SIGUSR1, 1)).unwrap();
+        n.push(notice(8, SIGUSR1, 1), 5).unwrap();
         for _ in 0..RT_QUEUED_MAX {
-            n.push(notice(7, SIGRTMIN, 1)).unwrap();
+            n.push(notice(7, SIGRTMIN, 1), 5).unwrap();
         }
-        assert_eq!(n.push(notice(7, SIGRTMIN + 1, 1)), Err(Full::Queue));
-        n.push(notice(8, SIGRTMIN, 1)).unwrap();
+        assert_eq!(n.push(notice(7, SIGRTMIN + 1, 1), 5), Err(Full::Queue));
+        n.push(notice(8, SIGRTMIN, 1), 5).unwrap();
         let all = n.take();
         assert_eq!(all.len(), 2 + RT_QUEUED_MAX + 1);
-        assert_eq!(all[0], notice(7, SIGUSR1, 3), "the newest information");
+        let newest = (notice(7, SIGUSR1, 3), 13);
+        assert_eq!(all[0], newest, "the newest information and sender");
         assert!(n.take().is_empty());
         // Threads named by the sender: bounded per target as real-time
         // ones are, one thread's standard signal coalescing.
@@ -1019,11 +1024,11 @@ mod tests {
             ..notice(7, SIGTERM, 1)
         };
         for tid in 1..=DIRECTED_MAX as u32 {
-            n.push(to(tid)).unwrap();
+            n.push(to(tid), 5).unwrap();
         }
-        n.push(to(1)).unwrap();
-        assert_eq!(n.push(to(10_000)), Err(Full::Queue));
-        n.push(notice(7, SIGTERM, 1)).unwrap();
+        n.push(to(1), 5).unwrap();
+        assert_eq!(n.push(to(10_000), 5), Err(Full::Queue));
+        n.push(notice(7, SIGTERM, 1), 5).unwrap();
         assert_eq!(n.take().len(), DIRECTED_MAX + 1);
     }
 
@@ -1031,10 +1036,10 @@ mod tests {
     fn signals_notices_taken_one_target_at_a_time() {
         let mut n = Notices::new();
         assert!(n.is_empty() && !n.holds(7));
-        n.push(notice(7, SIGUSR1, 1)).unwrap();
-        n.push(notice(8, SIGUSR1, 1)).unwrap();
-        n.push(notice(7, SIGRTMIN, 1)).unwrap();
-        n.push(notice(8, SIGTERM, 1)).unwrap();
+        n.push(notice(7, SIGUSR1, 1), 5).unwrap();
+        n.push(notice(8, SIGUSR1, 1), 5).unwrap();
+        n.push(notice(7, SIGRTMIN, 1), 5).unwrap();
+        n.push(notice(8, SIGTERM, 1), 5).unwrap();
         assert!(n.holds(7) && n.holds(8) && !n.holds(9));
         assert_eq!(n.take_first(7), Some(notice(7, SIGUSR1, 1)), "oldest first");
         assert_eq!(n.take_first(7), Some(notice(7, SIGRTMIN, 1)));
@@ -1051,22 +1056,22 @@ mod tests {
             tid,
             ..notice(target, SIGTERM, 1)
         };
-        n.push(notice(7, SIGUSR1, 1)).unwrap();
-        n.push(notice(9, SIGUSR1, 2)).unwrap();
-        n.push(notice(8, SIGUSR2, 1)).unwrap();
+        n.push(notice(7, SIGUSR1, 1), 5).unwrap();
+        n.push(notice(9, SIGUSR1, 2), 5).unwrap();
+        n.push(notice(8, SIGUSR2, 1), 5).unwrap();
         for tid in 1..=DIRECTED_MAX as u32 {
-            n.push(to(7, tid)).unwrap();
-            n.push(to(9, tid + 1000)).unwrap();
+            n.push(to(7, tid), 5).unwrap();
+            n.push(to(9, tid + 1000), 5).unwrap();
         }
         n.retarget(7, 9);
         let all = n.take();
         assert_eq!(
-            all.iter().filter(|m| m.target == 7).count(),
+            all.iter().filter(|m| m.0.target == 7).count(),
             0,
             "none left for the old identifier"
         );
-        assert!(all.contains(&notice(8, SIGUSR2, 1)), "the others stay");
-        let moved: Vec<_> = all.iter().filter(|m| m.target == 9).collect();
+        assert!(all.contains(&(notice(8, SIGUSR2, 1), 5)), "the others stay");
+        let moved: Vec<_> = all.iter().map(|m| m.0).filter(|m| m.target == 9).collect();
         assert_eq!(
             moved.iter().filter(|m| m.tid != 0).count(),
             DIRECTED_MAX,
@@ -1083,15 +1088,15 @@ mod tests {
     fn signals_a_full_domain_leaves_the_others_room() {
         let mut n = Notices::new();
         for t in 0..DOMAIN_NOTICES_MAX as u32 {
-            n.push(notice(t, SIGTERM, 1)).unwrap();
+            n.push(notice(t, SIGTERM, 1), 5).unwrap();
         }
-        assert_eq!(n.push(notice(u32::MAX, SIGTERM, 1)), Err(Full::Queue));
+        assert_eq!(n.push(notice(u32::MAX, SIGTERM, 1), 5), Err(Full::Queue));
         let other = Notice {
             domain: 2,
             ..notice(u32::MAX, SIGTERM, 1)
         };
-        assert_eq!(n.push(other), Ok(()), "another domain's kill");
-        n.push(notice(0, SIGTERM, 2)).unwrap();
+        assert_eq!(n.push(other, 5), Ok(()), "another domain's kill");
+        n.push(notice(0, SIGTERM, 2), 5).unwrap();
     }
 
     #[test]

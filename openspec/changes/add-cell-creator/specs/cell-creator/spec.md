@@ -93,6 +93,10 @@ to the group, a charged or remote model, a volume that exists, a published port,
 an image to fetch, or deleting what the group did not make. A sheet with files of
 the owner and network SHALL always be asked.
 
+#### Scenario: A program that agents wrote
+- **WHEN** a sheet within the rules has a program that agents wrote and whose checks passed
+- **THEN** it is made without asking, and with one byte changed it is a file of the owner's, which is asked
+
 #### Scenario: Files and network
 - **WHEN** a group's rules allow a file and an address, and a sheet has both
 - **THEN** there is a card, which says that the file could leave the computer
@@ -110,6 +114,10 @@ The agents that build and test SHALL NOT get the owner's data.
 - **WHEN** an agent writes the checks of a program and another agent writes the program
 - **THEN** the checks are kept before the program is begun, the program only once it passes them, and neither agent gets the name or the data of a file of the owner
 
+#### Scenario: From words to a tested program
+- **WHEN** the owner asks on the page for a cell that needs a program of its own
+- **THEN** agents write its checks and it, the owner sees both with the sheet, and a program that never passes is not kept
+
 #### Scenario: A check without end
 - **WHEN** a program does not end within the time of its check
 - **THEN** the kernel ends its cell, and the check has failed
@@ -117,6 +125,20 @@ The agents that build and test SHALL NOT get the owner's data.
 #### Scenario: An opinion
 - **WHEN** a tester says that a cell works and a check gives another text
 - **THEN** the cell has failed
+
+### Requirement: Keeping a cell that works
+The owner SHALL be able to keep a sheet they saw, with the programs that agents wrote
+for it, and make its cell again after the VM ended. What is kept SHALL have nothing
+that the cell held or did, nor what the owner's files hold. A cell made from it SHALL
+be approved as any other.
+
+#### Scenario: Kept and made again
+- **WHEN** a cell with a program that agents wrote is kept, the VM ends and another begins
+- **THEN** the form can be filled in with it, and its card says that the program is written by agents
+
+#### Scenario: A file of the owner
+- **WHEN** a sheet with a file of the owner is kept
+- **THEN** nothing that the file holds is in what is kept, and its card reads the file again
 
 ### Requirement: Cells nobody uses end
 A cell made from a sheet SHALL have an end that the kernel holds, and SHALL be

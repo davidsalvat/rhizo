@@ -75,6 +75,22 @@ impl Dir {
         self.0.join("sheets")
     }
 
+    /// The programs that agents wrote for cells of the page, each by its digest
+    /// and kept once its checks passed (`crate::sheet::write`).
+    pub fn programs(&self) -> PathBuf {
+        self.0.join("programs")
+    }
+
+    /// The cells that their owner kept (`crate::web::kept`).
+    pub fn kept(&self) -> PathBuf {
+        self.0.join("kept")
+    }
+
+    /// The programs that agents wrote for those.
+    pub fn kept_programs(&self) -> PathBuf {
+        self.kept().join("programs")
+    }
+
     /// The model gate's socket, for the commands that start agents: beside
     /// that of control, as a VM nobody asks for a model leaves no `gate/`.
     pub fn gate_socket(&self) -> PathBuf {
@@ -108,6 +124,7 @@ impl Dir {
         for locks in ["tools-warm", "tools"] {
             let _ = fs::remove_dir_all(self.0.join(locks));
         }
+        let _ = fs::remove_dir_all(self.programs());
     }
 }
 
@@ -294,6 +311,8 @@ mod tests {
             fs::create_dir(dir.0.join(locks)).unwrap();
             fs::write(dir.0.join(locks).join("lock"), b"").unwrap();
         }
+        fs::create_dir(dir.programs()).unwrap();
+        fs::write(dir.programs().join("0"), b"").unwrap();
         dir.clean();
         let mut left: Vec<_> = fs::read_dir(&dir.0)
             .unwrap()

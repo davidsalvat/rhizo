@@ -12,8 +12,9 @@ all the same SHALL be answered with an error.
 - **THEN** nothing runs, the model reads that no such tool exists, and the conversation goes on
 
 ### Requirement: Static chat agent with a tools' cell
-With a tools' cell, the static chat agent SHALL offer `run_js`, `read_file`,
-`write_file` and `list_dir`, all done in that cell. It SHALL take nothing
+With a tools' cell, the static chat agent SHALL offer `run_js` or
+`run_python`, by the language of that cell, and `read_file`, `write_file`
+and `list_dir`, all done in that cell. It SHALL take nothing
 from that cell on trust: messages of any size, order and number SHALL
 neither stop the agent nor pass as the answer to another call. A call without
 an answer in 20 s SHALL be answered as an error, and the cell given up.
@@ -37,4 +38,23 @@ SHALL be stopped after 10 s, and the model told what was lost.
 
 #### Scenario: Random numbers of copies
 - **WHEN** two chats, or two branches of a fork, draw random numbers and identifiers
+- **THEN** they differ
+
+### Requirement: Snippets of Python in a tools' cell
+The tools' cell SHALL run a Python snippet in the state the last one left and
+answer with what it printed and the value of its last expression. A snippet
+that does not end SHALL be stopped after 10 s with the state kept, or, where
+it cannot be interrupted, with its cell after 20 s; the
+model SHALL be told what was lost.
+
+#### Scenario: An endless loop in Python
+- **WHEN** a snippet runs `while True: pass`, or the same inside a `try` that catches `Exception`
+- **THEN** it is stopped, and the next one reads the variables and files from before
+
+#### Scenario: A snippet that cannot be interrupted
+- **WHEN** a snippet stays in one call into C, or catches every exception and goes on
+- **THEN** its cell is replaced, the model reads that variables and files are lost, and the next snippet answers
+
+#### Scenario: Random numbers of copies in Python
+- **WHEN** two chats, or two branches of a fork, draw from `random`, `secrets`, `uuid` and `ssl`
 - **THEN** they differ
