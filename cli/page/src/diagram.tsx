@@ -1,9 +1,12 @@
 import { Fragment, memo, type ReactNode, useLayoutEffect, useRef, useState } from "react";
-import { diagram, type Diagram, type Flow, type Sequence } from "./diagram.ts";
+import { diagram, type Diagram, type Edge, type Flow, type Sequence } from "./diagram.ts";
+import { Icon } from "./icons.tsx";
 import {
+  BEFORE,
   type Box,
   type Drawn,
   flowAt,
+  ICON,
   LINE,
   type Lines,
   type Measure,
@@ -11,9 +14,15 @@ import {
   sequenceAt,
 } from "./layout.ts";
 
+import { along, eased, followed, holdAt, pointAt, type Stage } from "./play.ts";
+import { Played } from "./player.tsx";
+import { tieOf } from "./tied.ts";
+
 /** No text is smaller than this part of its size; what is wider is moved. */
 const LEAST = 0.8;
 const TEXT = 14;
+/** Room around a drawing for the frame of what is at its edge. */
+const EDGE = 5;
 
 /** What `text` says as a diagram, or `otherwise` if it is none. */
 export const Diagrammed = memo(
@@ -40,21 +49,35 @@ function Whole({ of }: { of: Diagram }) {
     let last = 0;
     const draw = () => {
       const room = box.current!.clientWidth;
-      if (room === last) return;
+      // One in a slide that is not seen has no room.
+      if (!room || room === last) return;
       last = room;
       const measure = measured(box.current!);
       if (of.type === "sequence") {
         // In narrower lines if there is less room.
         const widths = [170, 120, 80].map((most) => sequenceAt(of, measure, most));
         const at = widths.find((at) => at.w * LEAST <= room) ?? widths.at(-1)!;
-        setDrawn(<Plane {...at} room={room} name={sequenceSaid(of)} children={<Rows of={at} />} />);
+        const way = asked(at);
+        setDrawn(
+          <Moved {...at} way={way} room={room} name={sequenceSaid(of)} under={<Rows of={at} />} />,
+        );
         return;
       }
-      const asked = flowAt(of, of.across, measure);
+      const first = flowAt(of, of.across, measure);
       // What does not fit from left to right may from the top down.
-      const across = of.across && asked.w * LEAST <= room;
-      const at = across === of.across ? asked : flowAt(of, across, measure);
-      setDrawn(<Plane {...at} room={room} name={flowSaid(of)} children={<Boxes of={at} />} />);
+      const across = of.across && first.w * LEAST <= room;
+      const at = across === of.across ? first : flowAt(of, across, measure);
+      const way = wayOf(at, followed(of));
+      setDrawn(
+        <Moved
+          {...at}
+          way={way}
+          room={room}
+          name={flowSaid(of)}
+          under={<Arrows of={at} />}
+          over={<Boxes of={at} />}
+        />,
+      );
     };
     draw();
     const watch = new ResizeObserver(draw);
@@ -103,8 +126,7 @@ function Plane({
   name,
   children,
 }: Pick<Drawn, "w" | "h"> & { room: number; name: string; children: ReactNode }) {
-  // The lines at its ends are whole.
-  const [wide, high] = [w + 2, h + 2];
+  const [wide, high] = [w + 2 * EDGE, h + 2 * EDGE];
   const size = Math.min(1, Math.max(LEAST, room / wide));
   return (
     <svg
@@ -112,12 +134,104 @@ function Plane({
       aria-label={name}
       width={wide * size}
       height={high * size}
-      viewBox={`-1 -1 ${wide} ${high}`}
+      viewBox={`${-EDGE} ${-EDGE} ${wide} ${high}`}
       fontSize={TEXT}
       className="mx-auto block"
     >
       {children}
     </svg>
+  );
+}
+
+/** What moves at once: along `points` to the box `to`. */
+type Way = { points: Point[]; to?: Box }[];
+type Ways = { stages: Stage[]; goes: Way[] };
+
+function wayOf(at: Drawn, waves: Edge[][]): Ways {
+  const texts = new Map(at.nodes.map(({ node, lines }) => [node.id, lines]));
+  const boxes = new Map<string, Box>(at.nodes.map((n) => [n.node.id, n]));
+  const drawn = new Map(at.edges.map((e) => [e.edge, e]));
+  const goes = waves.map((wave) =>
+    wave.map((edge) => ({ ...drawn.get(edge)!, to: boxes.get(edge.to) })),
+  );
+  const stages = goes.map((way) => ({
+    move: Math.max(...way.map((w) => along(w.points))),
+    hold: holdAt(way.flatMap((w) => [...(w.label?.lines ?? []), ...(texts.get(w.edge.to) ?? [])])),
+  }));
+  return { stages, goes };
+}
+
+function asked(at: Lines): Ways {
+  const goes = at.rows.flatMap((row) => {
+    if (row.kind !== "message") return [];
+    const { from, to, y, text } = row;
+    const own: Point[] = [
+      [from, y - 16],
+      [from + 20, y - 16],
+      [from + 20, y],
+      [to, y],
+    ];
+    const points: Point[] =
+      from === to
+        ? own
+        : [
+            [from, y],
+            [to, y],
+          ];
+    return { points, lines: text.lines, to: at.who.find((w) => w.at === to) };
+  });
+  const stages = goes.map(({ points, lines }) => ({ move: along(points), hold: holdAt(lines) }));
+  return { stages, goes: goes.map((g) => [g]) };
+}
+
+/** A drawing whose arrows are followed one after another, all of it seen
+ * meanwhile, `over` over what moves. With one arrow there is nothing to follow. */
+function Moved({
+  way: { stages, goes },
+  under,
+  over,
+  ...plane
+}: Omit<Parameters<typeof Plane>[0], "children"> & {
+  way: Ways;
+  under: ReactNode;
+  over?: ReactNode;
+}) {
+  if (stages.length < 2)
+    return (
+      <Plane {...plane}>
+        {under}
+        {over}
+      </Plane>
+    );
+  return (
+    <Played stages={stages} rests>
+      {(stage, part) => (
+        <Plane {...plane}>
+          {under}
+          {stage !== undefined &&
+            goes[stage]!.map(({ points, to }, i) => {
+              const [x, y] = pointAt(points, eased(part));
+              return (
+                <g key={i} className="stroke-accent" fill="none" strokeWidth="2.5">
+                  <path
+                    d={`M${points.map((p) => p.join(" ")).join("L")}`}
+                    pathLength="1"
+                    strokeDasharray={`${eased(part)} 2`}
+                  />
+                  {part < 1 ? (
+                    <circle cx={x} cy={y} r="5" className="fill-accent" />
+                  ) : (
+                    to && (
+                      <rect x={to.x - 3} y={to.y - 3} width={to.w + 6} height={to.h + 6} rx="5" />
+                    )
+                  )}
+                </g>
+              );
+            })}
+          {over}
+        </Plane>
+      )}
+    </Played>
   );
 }
 
@@ -132,6 +246,39 @@ function Words({ box, lines, className }: { box: Box; lines: string[]; className
         </tspan>
       ))}
     </text>
+  );
+}
+
+/** The colour of an icon beside words of each. */
+const INK: Record<string, string> = {
+  "fill-text": "text-text",
+  "fill-bg": "text-bg",
+  "fill-on-accent": "text-on-accent",
+};
+
+/** A name in the middle of `box`, after its icon. Its words are wider
+ * than measured if they are bold. */
+function Name({
+  box,
+  lines,
+  long,
+  icon,
+  className,
+}: Parameters<typeof Words>[0] & { long: number; icon?: string }) {
+  if (!icon) return <Words box={box} lines={lines} className={className} />;
+  const wide = className.includes("bold") ? long * 1.05 : long;
+  return (
+    <>
+      <g className={INK[className.split(" ")[0]!]}>
+        <Icon
+          name={icon}
+          size={ICON}
+          x={box.x + (box.w - wide - BEFORE) / 2}
+          y={box.y + (box.h - ICON) / 2}
+        />
+      </g>
+      <Words box={{ ...box, x: box.x + BEFORE / 2 }} lines={lines} className={className} />
+    </>
   );
 }
 
@@ -182,24 +329,11 @@ function Shape({ at, weight }: { at: Drawn["nodes"][number]; weight: Weight }) {
   );
 }
 
-function Boxes({ of }: { of: Drawn }) {
-  const out = new Set(of.edges.map(({ edge }) => edge.from));
-  const into = new Set(of.edges.map(({ edge }) => edge.to));
-  const choices = new Set(of.nodes.filter((n) => n.node.shape === "choice").map((n) => n.node.id));
-  // More of them would stand out from nothing.
-  const ends = of.nodes.filter(
-    ({ node: { id, shape } }) => into.has(id) && !out.has(id) && shape !== "store",
-  );
-  const weight = ({ node }: Drawn["nodes"][number]): Weight =>
-    choices.has(node.id)
-      ? "choice"
-      : ends.length <= 2 && of.nodes.length > 2 && ends.some((e) => e.node === node)
-        ? "end"
-        : undefined;
+function Arrows({ of }: { of: Drawn }) {
   // What goes back is behind what goes on.
   const edges = of.edges.toSorted((a, b) => Number(b.back) - Number(a.back));
   return (
-    <>
+    <g data-way>
       {of.groups.map((g, i) => (
         <rect
           key={i}
@@ -223,7 +357,27 @@ function Boxes({ of }: { of: Drawn }) {
           {edge.head && <Head from={points.at(-2)!} to={points.at(-1)!} faint={back} />}
         </Fragment>
       ))}
-      {edges.map(
+    </g>
+  );
+}
+
+function Boxes({ of }: { of: Drawn }) {
+  const out = new Set(of.edges.map(({ edge }) => edge.from));
+  const into = new Set(of.edges.map(({ edge }) => edge.to));
+  const choices = new Set(of.nodes.filter((n) => n.node.shape === "choice").map((n) => n.node.id));
+  // More of them would stand out from nothing.
+  const ends = of.nodes.filter(
+    ({ node: { id, shape } }) => into.has(id) && !out.has(id) && shape !== "store",
+  );
+  const weight = ({ node }: Drawn["nodes"][number]): Weight =>
+    choices.has(node.id)
+      ? "choice"
+      : ends.length <= 2 && of.nodes.length > 2 && ends.some((e) => e.node === node)
+        ? "end"
+        : undefined;
+  return (
+    <>
+      {of.edges.map(
         ({ label, edge }, i) =>
           label && (
             <Fragment key={i}>
@@ -240,9 +394,11 @@ function Boxes({ of }: { of: Drawn }) {
         <Titled key={i} of={g} />
       ))}
       {of.nodes.map((at) => (
-        <Fragment key={at.node.id}>
+        <g key={at.node.id} data-box data-tied={tieOf(at.node.text)}>
           <Shape at={at} weight={weight(at)} />
-          <Words
+          <Name
+            long={at.long}
+            icon={at.node.icon}
             box={at.node.shape === "store" ? { ...at, y: at.y + 6 } : at}
             lines={at.lines}
             className={
@@ -253,7 +409,7 @@ function Boxes({ of }: { of: Drawn }) {
               }[weight(at) ?? ""]
             }
           />
-        </Fragment>
+        </g>
       ))}
     </>
   );
@@ -359,10 +515,16 @@ function Rows({ of }: { of: Lines }) {
         );
       })}
       {of.who.map((who, i) => (
-        <Fragment key={i}>
+        <g key={i} data-box data-tied={tieOf(who.lines.join(" "))}>
           <rect x={who.x} y={who.y} width={who.w} height={who.h} rx="3" className="fill-text" />
-          <Words box={who} lines={who.lines} className="fill-bg font-semibold" />
-        </Fragment>
+          <Name
+            box={who}
+            lines={who.lines}
+            long={who.long}
+            icon={who.icon}
+            className="fill-bg font-semibold"
+          />
+        </g>
       ))}
     </>
   );

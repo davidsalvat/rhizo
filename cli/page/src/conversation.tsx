@@ -4,6 +4,7 @@ import { Unsent } from "./box.tsx";
 import { Formatted, Thoughts } from "./formatted.tsx";
 import { Beyonds, reason } from "./maker.tsx";
 import type { Said, Task, Widening } from "./server.ts";
+import { Slided } from "./slides.tsx";
 import type { Store } from "./store.ts";
 import {
   type Answer,
@@ -511,7 +512,7 @@ function Agent({
           if ("proposed" in part) return <Proposed key={i} of={part.proposed} store={store} />;
           if ("written" in part) return <Writes key={i} of={part} />;
           return (
-            <Formatted
+            <Slided
               key={i}
               text={part.text.join("\n").trim()}
               going={busy !== undefined && part === last}
