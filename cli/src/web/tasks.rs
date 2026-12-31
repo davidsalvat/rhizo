@@ -396,7 +396,10 @@ impl Task {
         match point {
             Some(point) => (line.kind == "turn").then(|| point.asks()),
             None => (line.kind == "explain").then(|| {
-                let text = format!("Of what you answered, explain this: {}", line.text);
+                let text = format!(
+                    "Of what you answered, explain this, in the language you answered in: {}",
+                    line.text
+                );
                 (line.text.clone(), text)
             }),
         }
@@ -692,8 +695,9 @@ impl Tasks {
     }
 
     /// Whether what line `n` of task `id` offers, or `point` of the answer that
-    /// ends there, can be explained now in a copy of it: its cell. The task works until it [`goes_on`](Self::goes_on), so
-    /// what is written to it waits.
+    /// ends there, can be explained now in a copy of it: its cell. The task
+    /// works until it [`goes_on`](Self::goes_on), so what is written to it
+    /// waits.
     pub fn try_explain(
         &mut self,
         id: u32,
@@ -799,6 +803,14 @@ impl Tasks {
     /// The explanations pinned to task `id`, for its message `n`: `room` bytes
     /// of them at most.
     fn pinned(&mut self, id: u32, n: u64, room: usize, now: Instant) -> String {
+        let start = "\n\n[not from the user: they read these explanations of yours, which you gave \
+                     apart from this conversation.";
+        let cut = " The end is cut.]";
+        // Without room for one byte of them they wait for a later message.
+        let room = room.min(MAX_PINNED).saturating_sub(start.len() + cut.len());
+        if room == 0 {
+            return String::new();
+        }
         let mut all = String::new();
         let mut given = Vec::new();
         for task in &mut self.tasks {
@@ -821,10 +833,6 @@ impl Tasks {
         for explains in given {
             self.tell(explains, now);
         }
-        let start = "\n\n[not from the user: they read these explanations of yours, which you gave \
-                     apart from this conversation.";
-        let cut = " The end is cut.]";
-        let room = room.min(MAX_PINNED).saturating_sub(start.len() + cut.len());
         match all.len() > room {
             true => {
                 all.truncate(all.floor_char_boundary(room));
@@ -2157,7 +2165,8 @@ mod tests {
         let copy = tasks.explained(id, n, None, 8, now).unwrap();
         assert!(tasks.goes_on(id, now).is_none());
         let give = tasks.heard(copy, now).unwrap();
-        assert_eq!(give.line(), "Of what you answered, explain this: How\n");
+        let asked = "Of what you answered, explain this, in the language you answered in: How\n";
+        assert_eq!(give.line(), asked);
         tasks.hear(copy, output(8, &format!("{said}\n{TURN}")), now);
         copy
     }
@@ -2327,6 +2336,21 @@ mod tests {
         assert!(give.line().contains("I added"));
         tasks.hear(id, output(9, &format!("So.\n{TURN}")), now);
         assert_eq!(given(tasks.say(id, "Ok", now).unwrap().1).line(), "Ok\n");
+    }
+
+    /// A message that leaves no room goes as it is, and the next has them.
+    #[test]
+    fn a_pinned_explanation_waits_for_room() {
+        let (mut tasks, id, now) = joined();
+        let n = offered(&mut tasks, id, now);
+        let copy = explained(&mut tasks, id, n, "I added both.", now);
+        tasks.pin(copy, true, now).unwrap();
+        let long = "a".repeat(MAX_INPUT - 9);
+        let give = given(tasks.say(id, &*long, now).unwrap().1);
+        assert_eq!(give.line(), format!("{long}\n"));
+        tasks.hear(id, output(7, &format!("9\n{TURN}")), now);
+        let give = given(tasks.say(id, "Why?", now).unwrap().1);
+        assert!(give.line().contains("I added both."));
     }
 
     #[test]

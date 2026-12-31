@@ -1,5 +1,6 @@
 import { memo, useId, useLayoutEffect, useRef, useState } from "react";
 import { Formatted } from "./formatted.tsx";
+import { Album } from "./picture.tsx";
 import { headed, type Slides, slidesOf, undrawn } from "./slides.ts";
 
 /** How one reads an answer in slides: one at a time, one under another, or
@@ -20,10 +21,14 @@ type Said = { text: string; going: boolean; within: string };
  * is `going`. */
 export const Slided = memo(function Slided({ text, going, within }: Said) {
   const slides = slidesOf(text, going);
-  return slides ? (
-    <Shown of={slides} going={going} within={within} />
-  ) : (
-    <Formatted text={headed(text)} going={going} within={within} />
+  return (
+    <Album>
+      {slides ? (
+        <Shown of={slides} going={going} within={within} />
+      ) : (
+        <Formatted text={headed(text)} going={going} within={within} />
+      )}
+    </Album>
   );
 });
 
@@ -111,7 +116,7 @@ function OneByOne({
       <div
         ref={names}
         role="tablist"
-        className="relative flex gap-1 overflow-x-auto border-b border-line text-[13px]"
+        className="relative flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line text-[13px] [scrollbar-width:none]"
         onKeyDown={(e) => {
           const to = {
             ArrowLeft: at - 1,
@@ -134,8 +139,9 @@ function OneByOne({
             aria-controls={`${id}s${i}`}
             aria-selected={i === at}
             tabIndex={i === at ? 0 : -1}
+            title={name}
             onClick={() => go(i)}
-            className={`shrink-0 cursor-pointer border-b-2 px-2.5 py-1.5 whitespace-nowrap ${i === at ? "border-accent font-semibold" : "border-line text-muted hover:text-text"}`}
+            className={`cursor-pointer truncate border-b-2 px-2.5 py-1.5 ${i === at ? "shrink-0 border-accent font-semibold" : "min-w-16 border-line text-muted hover:text-text"}`}
           >
             {i + 1} {name}
           </button>

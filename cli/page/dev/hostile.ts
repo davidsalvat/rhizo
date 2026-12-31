@@ -8,7 +8,8 @@ import { MOST } from "../src/talk.ts";
 const link = process.argv[2]!;
 const { origin } = new URL(link);
 const browser = await chromium.launch();
-const page = await browser.newPage();
+// What moves by itself would be at another moment in one task than in the other.
+const page = await browser.newPage({ reducedMotion: "reduce" });
 page.setDefaultTimeout(30_000);
 
 const wrong: string[] = [];
@@ -16,7 +17,11 @@ page.on("dialog", (d) => (wrong.push(`a dialog: ${d.message()}`), void d.dismiss
 page.on("popup", (p) => wrong.push(`a window: ${p.url()}`));
 page.on("console", (m) => wrong.push(`the console: ${m.text()}`));
 page.on("pageerror", (e) => wrong.push(`an error: ${e.message}`));
-page.on("request", (r) => r.url().startsWith(`${origin}/`) || wrong.push(`asked ${r.url()}`));
+// `blob:` is what the page holds in its own memory.
+const own = [`${origin}/`, `blob:${origin}/`];
+page.on("request", (r) => {
+  if (!own.some((o) => r.url().startsWith(o))) wrong.push(`asked ${r.url()}`);
+});
 let fonts = 0;
 const count = (p: Page) =>
   p.on("requestfinished", (r) => void (fonts += Number(r.resourceType() === "font")));
@@ -37,12 +42,29 @@ const elements = () =>
   page.evaluate(() =>
     [...document.querySelectorAll("*")].map((e) => `${e.tagName} ${e.getAttributeNames().join()}`),
   );
+/** Where the page with the hostile cell is no longer as with the other. */
+const same = (plain: string[], hostile: string[], where: string) => {
+  const at = hostile.findIndex((e, i) => e !== plain[i]);
+  const from = Math.max(at - 2, 0);
+  if (at >= 0 || plain.length !== hostile.length)
+    wrong.push(
+      `other elements in ${where}: ${hostile.slice(from, at + 3).join("; ")}` +
+        ` in place of ${plain.slice(from, at + 3).join("; ")}`,
+    );
+};
 const log = page.getByRole("log");
+/** One of the task's own, from the memory of the page. */
+const PICTURE = 'img[src^="blob:"]';
 const show = async (task: string) => {
   await page.getByRole("navigation").getByRole("button", { name: task }).click();
   // It is in the last of the slides, which are all seen this way.
   await log.getByRole("button", { name: "All", exact: true }).click();
   await log.getByText("the last line").waitFor();
+  await log.locator(PICTURE).first().waitFor();
+  // Until all are, and none is its words any more.
+  await page.waitForFunction(
+    () => ![...document.querySelectorAll("bdi")].some((e) => e.textContent === "(/a.png)"),
+  );
   for (const line of await log.locator("summary").all()) await line.click();
   await log.getByText("the last thought").waitFor();
 };
@@ -56,11 +78,10 @@ await show("Cell 2");
 const hostile = await elements();
 if (!fonts) wrong.push("no font of a formula");
 // As many lines of each kind, so nothing else may differ.
-if (JSON.stringify(plain) !== JSON.stringify(hostile))
-  wrong.push(`other elements: ${hostile.filter((e) => !plain.includes(e)).join("; ")}`);
+same(plain, hostile, "what is said");
 // Nor may the two have any of these alike.
-if (await log.locator("a, img, iframe, script, style, [href], [src]").count())
-  wrong.push("an element that loads or leads somewhere");
+const leads = log.locator(`:is(a, img, iframe, script, style, [href], [src]):not(${PICTURE})`);
+if (await leads.count()) wrong.push("an element that loads or leads somewhere");
 const shown = await log.innerText();
 for (const text of JSON.parse(process.argv[3]!) as string[])
   if (!shown.includes(text)) wrong.push(`not shown: ${text}`);
@@ -75,10 +96,7 @@ const slides = async (task: string) => {
 };
 const plainSlides = await slides("Cell 1");
 const hostileSlides = await slides("Cell 2");
-if (JSON.stringify(plainSlides) !== JSON.stringify(hostileSlides))
-  wrong.push(
-    `other elements in slides: ${hostileSlides.filter((e) => !plainSlides.includes(e)).join("; ")}`,
-  );
+same(plainSlides, hostileSlides, "slides");
 
 // What a copy explains of it, under what one pointed at.
 const explain = async (task: string) => {
@@ -115,10 +133,7 @@ await open("Cell 1");
 const plainFiles = await elements();
 await open("Cell 2");
 const hostileFiles = await elements();
-if (JSON.stringify(plainFiles) !== JSON.stringify(hostileFiles))
-  wrong.push(
-    `other elements in files: ${hostileFiles.filter((e) => !plainFiles.includes(e)).join("; ")}`,
-  );
+same(plainFiles, hostileFiles, "files");
 if (await files.locator("a, img, iframe, script, style, [href], [src]").count())
   wrong.push("an element in files that loads or leads somewhere");
 const inFiles = await files.innerText();

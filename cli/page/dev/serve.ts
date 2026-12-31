@@ -119,6 +119,8 @@ export class Pretend {
     more: false,
   };
   /** What is in them. */
+  /** Pictures of its files, by their paths as the page asks for them. */
+  readonly pictures: Record<string, Uint8Array<ArrayBuffer>> = {};
   readonly contents: Record<string, Both> = {
     "/tmp/notes.md": {
       is: { text: "# The ship\nIts name is Ada.\n" },
@@ -249,7 +251,11 @@ export class Pretend {
     const name = of.text ? `${of.text} (${of.words})` : (of.words ?? this.line(n));
     const explains = { task: id, n, pinned: false, given: false, place: of.place };
     this.stands(copy, { name, explains, family: id, state: "working", busy_ms: 0 });
-    const waits = this.says(copy, "waiting", `Of what you answered, explain this: ${name}`);
+    const waits = this.says(
+      copy,
+      "waiting",
+      `Of what you answered, explain this, in the language you answered in: ${name}`,
+    );
     const ends = () => this.stands(copy, { state: "ended" });
     this.turns.set(copy, this.answer(copy, name, waits).then(ends));
     return Response.json({ task: copy });
@@ -554,6 +560,11 @@ export class Pretend {
             await this.held;
             const id = Number(new URL(request.url).searchParams.get("id"));
             return Response.json({ said: this.said.filter((s) => s.task === id) });
+          }),
+        "/picture": (request) =>
+          mine(request, () => {
+            const of = this.pictures[new URL(request.url).searchParams.get("at")!];
+            return of ? new Response(of) : Response.json({ why: "there is none" }, { status: 409 });
           }),
         "/files": (request) =>
           mine(request, () => {

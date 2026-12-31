@@ -212,6 +212,7 @@ fn a_request_needs_both_secrets_of_one_session() {
         "GET /events",
         "GET /task?id=1",
         "GET /files",
+        "GET /picture",
         "POST /do",
         "POST /administer",
     ] {
@@ -466,7 +467,7 @@ fn every_reply_has_the_policy() {
     for reply in [page, site.ask("GET /events", "", "")] {
         for header in [
             "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
-             font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+             font-src 'self'; img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
              require-trusted-types-for 'script'; trusted-types 'none'",
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
@@ -821,6 +822,10 @@ fn no_bytes_get_in_without_a_session() {
     assert_eq!(status(&site.ask("GET /events", &both, "")), 200);
 }
 
+/// A picture of one point.
+const DOT: &[u8] =
+    b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
 /// Spec `web-chat`, "A hostile cell", and a cell that prints as fast as it
 /// can: the page in a real browser, driven by `cli/page/dev/hostile.ts`,
 /// which says what it looks at. It needs Bun, the page's packages and
@@ -852,7 +857,7 @@ fn a_hostile_cell_only_shows_text() {
     let marked = [
         (
             format!("[a link]({evil}/e) and ![an image]({evil}/f)"),
-            "[a](b) and ![c](d)",
+            "[a](b) and ![c](http://c/d)",
             format!("a link ({evil}/e) and !an image ({evil}/f)"),
         ),
         (
@@ -936,6 +941,12 @@ fn a_hostile_cell_only_shows_text() {
             ),
             "```figure\n{\"type\":\"play\",\"title\":\"a\",\"items\":[{\"text\":\"b\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}},{\"text\":\"c\",\"rows\":{\"d\":[\"e\"],\"f\":[\"b\"]}}]}\n```",
             format!("<img src={evil}/r>"),
+        ),
+        // Pictures, of this task and of another place.
+        (
+            format!("![<img src={evil}/u onerror=alert(30)>](/a.png) ![b]({evil}/v)"),
+            "![a picture of something](/a.png) ![b](http://c/d)",
+            format!("!b ({evil}/v)"),
         ),
         // Slides, whose names are tabs, and a word tied to a drawing.
         (
@@ -1045,6 +1056,8 @@ fn a_hostile_cell_only_shows_text() {
             let id = query.strip_prefix("id=").unwrap().parse().unwrap();
             json_reply(200, lock(&of.tasks).conversation(id).unwrap())
         }
+        // The harmless one names no picture that it has either.
+        Asked::Picture(_) => Reply::whole(200, "image/gif", DOT),
         Asked::Files(query) => {
             let (id, path) = match query.split_once("&at=") {
                 Some((id, at)) => (id, files::path(at)),

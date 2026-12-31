@@ -7,6 +7,7 @@ import {
   type Drawn,
   flowAt,
   ICON,
+  isChain,
   LINE,
   type Lines,
   type Measure,
@@ -63,10 +64,11 @@ function Whole({ of }: { of: Diagram }) {
         );
         return;
       }
-      const first = flowAt(of, of.across, measure);
-      // What does not fit from left to right may from the top down.
-      const across = of.across && first.w * LEAST <= room;
-      const at = across === of.across ? first : flowAt(of, across, measure);
+      // What does not fit from left to right may from the top down; a chain
+      // is in one row wherever it has room, so the text stays near.
+      const row = of.across || isChain(of) ? flowAt(of, true, measure) : undefined;
+      const fits = row && row.w * (of.across ? LEAST : 1) + 2 * EDGE <= room;
+      const at = fits ? row : flowAt(of, false, measure);
       const way = wayOf(at, followed(of));
       setDrawn(
         <Moved

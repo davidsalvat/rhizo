@@ -409,9 +409,9 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
   *Considered for the rest:* `marked` or `react-markdown` (both MIT): code for HTML, links
   and extensions that would have to be turned off and kept so.
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
-  'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
-  frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types
-  'none'`. With the last two the browser itself refuses `innerHTML`.
+  'self'; font-src 'self'; img-src blob:; connect-src 'self'; base-uri 'none';
+  form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script';
+  trusted-types 'none'` (`img-src`: design D3 of `draw-answers`). With the last two the browser itself refuses `innerHTML`.
   React, Base UI's dialog and menu and Tailwind's one style sheet were tried
   under this policy in Chromium: no refusal. Also
   `nosniff`, `no-referrer`, `no-store`, and same-origin for resources and
