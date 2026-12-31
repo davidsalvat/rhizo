@@ -60,7 +60,7 @@ OpenCode asks the user at three equal calls. Here the review comes first, and no
 
 A round counts 1, and 2 if its call failed or was repeated. So a long task that goes well has room, and one that is stuck is reviewed early.
 
-**What.** One request, which is not part of the conversation: all that was said and done so far, and at its end the request for a review. It asks, in 120 words at most and without calling tools:
+**What.** One request, which is not part of the conversation and is not made when no call could follow it: all that was said and done so far, and at its end the request for a review. It asks, in 120 words at most and without calling tools:
 
 - what was asked, and whether the work still goes there;
 - what the attempts have in common;
@@ -83,7 +83,9 @@ A second form is measured with it: a request with its own instructions and only 
 
 30 comes only once an answer with Bun's tools can be stopped from the page: until then nobody could end a long one.
 
-What a conversation may hold does not grow. When a request would pass its bound, or the model's server says that it does not fit, the agent goes to its last request at once.
+Of the 30, 7 at most ask again as a call could not be read (`add-chat-tools`): the last of them is the message's last request.
+
+What a conversation may hold does not grow. When a round of calls would pass its bound, that round is left out and the agent goes to its last request at once, which says so. A model whose own window is full is not seen by this: Ollama cuts the start of the conversation without a word.
 
 ## D6. Risks
 

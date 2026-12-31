@@ -9,9 +9,11 @@
 - [x] 2.1 D3, without the review, which is 3.1. Verify: the agent's tests: a second and a third equal call, an equal call after something new, three equal errors.
 
 ## 3. Limits
-- [ ] 3.1 The soft limit and the review. Verify: the agent's tests: with and without `calls_left`, a number out of bounds, failed rounds, two reviews at most, a review that fails or calls a tool; the bytes before the review's question are those of the request before.
-- [ ] 3.2 30 requests, `--steps`, the last one at the bound of the conversation. After Stop with Bun's tools. Verify: the agent's tests, and `control`.
-- [ ] 3.3 The review on the page and in the terminal. Verify: the page's tests, pictures in light and dark.
+- [x] 3.1 The soft limit and the review. Verify: the agent's tests: with and without `calls_left`, a number out of bounds, failed rounds, two reviews at most, a review that fails or calls a tool; the bytes before the review's question are those of the request before.
+- [x] 3.2 30 requests, the last one at the bound of the conversation. After Stop with Bun's tools. Verify: the agent's tests.
+- [ ] 3.2b `--steps N` for `rhizo chat` and `rhizo web`. Verify: the tests of the arguments, and `control`.
+- [ ] 3.2c The second form of the review, measured with the first in 4.1.
+- [x] 3.3 The review on the page and in the terminal. Verify: the page's tests, pictures in light and dark.
 
 ## 4. Comparison
 - [ ] 4.1 The tasks of `add-chat-tools`' comparison with the words of before and of now, with and without the review and in its two forms: right answers, requests, tokens and time. The table goes in the design, and what does not help goes out. On the owner's machine.

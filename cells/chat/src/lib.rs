@@ -16,6 +16,9 @@
 //! It tells the model of calls that repeat, and runs none a third time
 //! ([`repeats`]).
 //!
+//! A model that works long on a message, or is stuck, is asked to review its
+//! way ([`review`]).
+//!
 //! With skills in `/skills` it also tells the model of them ([`skills`]),
 //! which `agent_chat.py` does not.
 //!
@@ -32,5 +35,6 @@ pub mod http;
 pub mod json;
 pub mod model;
 mod repeats;
+mod review;
 pub mod skills;
 pub mod tools;

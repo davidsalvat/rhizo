@@ -20,7 +20,9 @@ function part(p: Part): string {
       .map((w) =>
         "tool" in w
           ? `${w.tool}(${w.args.length}) ${w.result.join()}`
-          : `thought ${w.thought.length}`,
+          : "review" in w
+            ? `review ${w.review.length}`
+            : `thought ${w.thought.length}`,
       )
       .join();
   if ("notice" in p) return `notice ${p.notice}`;
@@ -133,6 +135,20 @@ test("an answer is in the order it came", () => {
     },
   });
   expect(shown(lines)).toEqual(["answer: thought 2 | 1 | a(0) a,a(0) ,thought 1"]);
+});
+
+test("a review is one, apart from the thoughts about it", () => {
+  const kinds: Said["kind"][] = ["tool", "result", "review", "review", "thought", "tool"];
+  const lines = kinds.map((kind, i): Said => ({ task: 1, n: i + 1, kind, text: `${i}` }));
+  expect(blocks(lines)).toMatchObject([
+    {
+      answer: {
+        parts: [
+          { work: [{ tool: "0" }, { review: ["2", "3"] }, { thought: ["4"] }, { tool: "5" }] },
+        ],
+      },
+    },
+  ]);
 });
 
 test("only what the agent itself says is a notice", () => {

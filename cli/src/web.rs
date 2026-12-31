@@ -15,6 +15,7 @@ use crate::chat::session::{Role, Session, Unstarted};
 use crate::chat::tools;
 use crate::client::Client;
 use crate::floor::Floor;
+use crate::image::ask;
 use crate::proxy::Until;
 use crate::sheet::unused;
 use crate::state::Dir;
@@ -22,14 +23,14 @@ use crate::{args, screen};
 use door::{Door, Visit};
 use http::{Head, Reply, body};
 use models::Models;
-use rhizo_control::{Body, Error, Message, Request, State};
+use rhizo_control::{Body, CellInfo, Error, Message, Request, State};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use tasks::{Give, Tasks, Then};
+use tasks::{Give, Tasks, Then, Tools};
 use xtask::vmm::Vmm;
 
 /// How long a request may take to come, and each part of its reply to go.
@@ -43,6 +44,17 @@ const MAX_GUESTS: usize = 64;
 
 /// A file of the page: its path, its type and what it holds.
 type File = (&'static str, &'static str, &'static [u8]);
+
+/// A font of formulas.
+macro_rules! font {
+    ($name:literal) => {
+        (
+            concat!("/KaTeX_", $name, ".woff2"),
+            "font/woff2",
+            include_bytes!(concat!("../page/dist/KaTeX_", $name, ".woff2")),
+        )
+    };
+}
 
 /// The page, as `cli/page/build.ts` built it.
 const PAGE: &[File] = &[
@@ -66,6 +78,26 @@ const PAGE: &[File] = &[
         "text/plain; charset=utf-8",
         include_bytes!("../page/dist/licences.txt"),
     ),
+    font!("AMS-Regular"),
+    font!("Caligraphic-Bold"),
+    font!("Caligraphic-Regular"),
+    font!("Fraktur-Bold"),
+    font!("Fraktur-Regular"),
+    font!("Main-Bold"),
+    font!("Main-BoldItalic"),
+    font!("Main-Italic"),
+    font!("Main-Regular"),
+    font!("Math-BoldItalic"),
+    font!("Math-Italic"),
+    font!("SansSerif-Bold"),
+    font!("SansSerif-Italic"),
+    font!("SansSerif-Regular"),
+    font!("Script-Regular"),
+    font!("Size1-Regular"),
+    font!("Size2-Regular"),
+    font!("Size3-Regular"),
+    font!("Size4-Regular"),
+    font!("Typewriter-Regular"),
 ];
 
 /// What a request that proved its session asks. Only [`Asked::Do`] may
@@ -559,8 +591,13 @@ impl Work {
             });
             drop(one);
             let (cell, agent, way) = started.map_err(|e| e.words(tasks::DELETE))?;
-            let bare = agent == args::Agent::Bare;
-            let there = (work.board).with(|t| t.started(id, cell, &way.path, bare, Instant::now()));
+            let tools = match agent {
+                args::Agent::Bare => Tools::None,
+                args::Agent::Bun { .. } => Tools::Copied,
+                _ => Tools::Afresh,
+            };
+            let there =
+                (work.board).with(|t| t.started(id, cell, &way.path, tools, Instant::now()));
             match there {
                 true => Ok(()),
                 // It was deleted meanwhile.
@@ -646,7 +683,11 @@ impl Work {
         }
         noted?;
         copies.map_err(|why| match is_full(&why) {
-            true => "the VM has no memory for so many: try fewer, or delete a task".into(),
+            true => {
+                "the VM has no memory for so many: try fewer, delete a task, or start a larger \
+                     VM (`rhizo up --memory`)"
+                    .into()
+            }
             false => why,
         })?;
         let ideas: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
@@ -694,11 +735,22 @@ impl Work {
     fn sweep(&self) {
         let _held = lock(&self.sweeping);
         let over = std::mem::take(&mut lock(&self.board.tasks).over);
+        if over.is_empty() {
+            return;
+        }
+        // The cells under them, which end with them. One that ended has no
+        // parent any more.
+        let there = Client::connect(&self.dir).and_then(|mut c| tools::cells(&mut c));
+        let there = there.unwrap_or_default();
         for cell in over {
+            let under = |c: &&CellInfo| c.tree.as_ref().is_some_and(|t| t.parent == cell);
             match self.kill(cell) {
                 // Again, so that `rhizo ps` does not list one for each
                 // message. Without that it is only listed.
-                Ok(()) => _ = self.kill(cell),
+                Ok(()) => {
+                    let under = there.iter().filter(under).map(|c| c.id);
+                    let _ = under.chain([cell]).try_for_each(|cell| self.kill(cell));
+                }
                 Err(_) => lock(&self.board.tasks).over.push(cell),
             }
         }
@@ -716,12 +768,9 @@ impl Work {
     /// Makes `n` copies of `cell`.
     fn copies(&self, cell: u32, n: u32) -> Result<Vec<u32>, String> {
         let mut client = Client::connect(&self.dir)?;
-        if tools::are_apart(&mut client, cell)? {
-            return Err("its tools run in a cell of their own".into());
-        }
-        match client.call(&Request::fork(cell, n))?.body {
-            Body::Cells(copies) if copies.len() == n as usize => Ok(copies),
-            other => Err(format!("unexpected reply {other:?}")),
+        match Session::new(&mut client).fork(cell, n)?.0 {
+            copies if copies.len() == n as usize => Ok(copies),
+            other => Err(format!("unexpected copies {other:?}")),
         }
     }
 
@@ -862,9 +911,6 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
     let floor = client.info.floor.as_ref();
     let floor = floor.ok_or("the VM's server does not say which of its ports cells reach")?;
     unreached(floor, Vmm::parse(&client.info.vmm)?, web.port)?;
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
-    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
-
     let board = Arc::new(Board::default());
     let mut work = Work {
         dir: dir.clone(),
@@ -880,13 +926,10 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         args::Chat::New { llm, model, agent } => {
             let server = crate::gate::server(&client, &llm)?;
             if let args::Agent::Bun { size, yes } = agent {
-                // Refused here, where it is read.
-                let asked = |q: &str| {
-                    if yes {
-                        Ok(Some(true))
-                    } else {
-                        tools::unasked(q)
-                    }
+                // Asked before anything is served.
+                let asked = |question: &str| match yes {
+                    true => Ok(Some(true)),
+                    false => ask::at_terminal(question),
                 };
                 tools::template(&mut client, size.memory, asked, screen::say)?;
             }
@@ -900,6 +943,9 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         }
     }
     drop(client);
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, web.port);
+    let listener = TcpListener::bind(at).map_err(|e| format!("cannot serve on {at}: {e}"))?;
+
     let work = Arc::new(work);
     if let Some((id, cell)) = joined {
         work.listen(id, move |_, client| {

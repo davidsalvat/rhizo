@@ -2,7 +2,13 @@
 // `add-web-chat`).
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright";
+import {
+  type Browser,
+  type BrowserContextOptions,
+  chromium,
+  type Locator,
+  type Page,
+} from "playwright";
 import type { Said } from "../src/server.ts";
 import { model, Pretend, recording } from "./serve.ts";
 
@@ -215,6 +221,10 @@ test("eight rounds of an agent are one line", async () => {
   expect(await log(page).getByText("A sieve will do.").count()).toBe(0);
   await line.click();
   await log(page).getByRole("listitem").nth(15).waitFor();
+  // One reads from there on, however many there are.
+  const top = async (of: Locator) => (await of.boundingBox())!.y;
+  // Moved by whole pixels, it may be off by less than one.
+  expect(await top(line)).toBeGreaterThan((await top(log(page))) - 1);
   // What it thought and did, in its order, and which one failed.
   const text = await log(page).getByRole("listitem").allInnerTexts();
   expect(text.length).toBe(16);
@@ -248,6 +258,21 @@ test("eight rounds of an agent are one line", async () => {
     .getByText(/^Using add \d+ s · 2 steps$/)
     .waitFor();
   expect(await log(page).locator("summary").count()).toBe(3);
+
+  // It is asked to doubt its own work, and that is told apart.
+  says(5, "review", "It guessed a file's name.");
+  const reviewing = log(page).getByText(/^Reviewing its work \d+ s · 2 steps$/);
+  await reviewing.waitFor();
+  await reviewing.click();
+  says(6, "review", "Look at <b>what is there</b>.");
+  says(7, "thought", "So I look.");
+  const review = log(page).getByRole("listitem").filter({ hasText: "Review of its own work" });
+  await review.getByText("Look at <b>what is there</b>.").waitFor();
+  expect(await review.innerText()).toContain("It guessed a file's name.");
+  expect(await review.innerText()).not.toContain("So I look.");
+  await log(page)
+    .getByText(/^Thinking \d+ s · 2 steps$/)
+    .waitFor();
 });
 
 test("a model that failed is said in words, and is asked again", async () => {
@@ -297,6 +322,58 @@ test("a step's long lines are seen whole", async () => {
   await all.nth(1).waitFor();
   for (const pre of await all.all())
     expect(await pre.evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+});
+
+test("a formula is drawn once it has ended", async () => {
+  await using at = await open("conversation", { viewport: { width: 320, height: 700 } });
+  const { page, pretend } = at;
+  await page.getByRole("button", { name: "Tasks" }).click();
+  await row(page, "The checkout test").click();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  const text = (text: string) => pretend.tell({ said: { task: 1, n: 1001, kind: "text", text } });
+  const begun = "The sum is \\(\\frac{1}{2";
+  text(begun);
+  await log(page).getByText(begun).waitFor();
+  text(`${begun}}\\).`);
+  const formula = log(page).locator("math");
+  await formula.waitFor();
+  expect(await log(page).getByText(begun).count()).toBe(0);
+  // Drawn as a fraction: one number over the other, in its own letters.
+  const drawn = log(page).locator("[aria-hidden=true]");
+  const top = async (text: string) => (await drawn.getByText(text).boundingBox())!.y;
+  expect(await top("1")).toBeLessThan(await top("2"));
+  const loaded = () => page.evaluate(() => document.fonts.check("1em KaTeX_Main"));
+  await expect.poll(loaded).toBe(true);
+  // A wide one moves by itself, and nothing else is wider for it.
+  const wide = Array.from({ length: 40 }, (_, i) => `x_{${i}}`).join(" + ");
+  pretend.tell({ said: { task: 1, n: 1002, kind: "text", text: `\\[${wide}\\]` } });
+  const all = log(page).locator("math[display=block]");
+  await all.waitFor();
+  const view = await all.evaluate((e) => {
+    const { scrollWidth, clientWidth } = e.closest(".block")!;
+    return scrollWidth > clientWidth;
+  });
+  expect(view).toBe(true);
+  text(`${begun}}\\). Within a line, $${wide}$ too.`);
+  await expect.poll(() => log(page).locator("math:not([display])").count()).toBe(2);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+  // One that goes back draws nothing over the words before it.
+  pretend.tell({
+    said: { task: 1, n: 1003, kind: "text", text: "- before $\\hspace{-9em}\\rule{9em}{1em}x$" },
+  });
+  const line = log(page).locator("li").last();
+  await line.locator(".katex-rule").waitFor();
+  const over = await line.evaluate((e) => {
+    const { left, top } = e.getBoundingClientRect();
+    return document.elementFromPoint(left + 20, top + 12)!.className;
+  });
+  expect(over).not.toContain("katex");
+  // A very large one is as large as the page lets it, and moves by itself.
+  pretend.tell({ said: { task: 1, n: 1004, kind: "text", text: "\n$\\rule{900em}{900em}$" } });
+  const large = log(page).locator(".katex-rule").last();
+  await expect.poll(async () => (await large.boundingBox())!.height).toBeGreaterThan(300);
+  expect((await large.boundingBox())!.height).toBeLessThan(1000);
+  expect(await log(page).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
 });
 
 test("who reads above stays there while an answer comes", async () => {
@@ -451,6 +528,23 @@ test("an answer is stopped, and its message is in the box again", async () => {
   await send(page, "Another");
   await log(page).getByText(`cannot be stopped: ${pretend.noStop}.`).waitFor();
   expect(await stop.count()).toBe(0);
+});
+
+test("what snippets kept is said to be gone only where it is", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  const task = { state: "idle", busy_ms: null, answer: 0, cut: false, bare: false } as const;
+  for (const [id, keeps] of [[90, true] as const, [91, undefined] as const]) {
+    const name = `Task ${id}`;
+    pretend.tell({ task: { ...task, id, name, keeps } });
+    pretend.tell({ said: { task: id, n: 5000 + id, kind: "stopped", text: "" } });
+    await row(page, name).click();
+    const stopped = log(page).getByText("Stopped. The conversation and its files are");
+    await stopped.waitFor();
+    await page.getByRole("button", { name: "Try several ideas" }).click();
+    await page.getByText("Each idea is tried in a copy").waitFor();
+    expect(await page.getByText("What snippets kept").count()).toBe(keeps ? 0 : 2);
+  }
 });
 
 test("several ideas are tried, one is used and another comes back", async () => {
