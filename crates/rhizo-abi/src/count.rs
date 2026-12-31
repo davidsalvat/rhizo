@@ -203,16 +203,17 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// The volumes the cell owns count too, and no call takes one from it:
     /// only the host does, between calls.
     pub(super) fn held(&mut self) -> Held {
+        let sums = self.fs.sums();
         // Most cells have none: looked at before the limit.
-        let kept = match self.fs.look(|t| t.kept()) {
+        let kept = match sums.kept {
             0 => 0,
             _ if self.reserved() && !self.frames.shares_files() => 0,
             kept => kept,
         };
-        let (all, queues) = self.fs.look(|t| (files_hold(t), queues_hold(t)));
+        let queues = queues_of(sums.sockets, sums.pipes);
         Held {
             kept,
-            all: all + kept,
+            all: sums.charged + queues + kept,
             queues,
         }
     }
@@ -256,7 +257,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
             return None;
         }
         self.services.make_room();
-        let copied = self.fs.look(|t| t.copied());
+        let copied = self.fs.copied();
         let room = loop {
             match self.frames.start_file_copy() {
                 Ok(()) => break Room::Pot,
@@ -273,7 +274,7 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     /// The change `copy` was for is done, or failed.
     pub(super) fn end_copy(&mut self, copy: Option<Copying>) {
         let Some(copy) = copy else { return };
-        let made = self.fs.look(|t| t.copied()) != copy.copied;
+        let made = self.fs.copied() != copy.copied;
         match copy.room {
             Room::Pot => self.frames.end_file_copy(made),
             Room::Counted if !made => self.frames.credit(files::FILE_BLOCK),
@@ -371,7 +372,8 @@ impl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>
     pub(super) fn give_copies(&mut self) -> Option<u64> {
         let copies = self.fs.look(|t| t.copies());
         let (lent, list) = self.take_copy(copies)?;
-        self.fs.on(|t| t.grant());
+        let counted = self.fs.on(|t| t.grant());
+        self.frames.credit(counted);
         self.fs.lend(lent);
         Some(list)
     }
@@ -418,7 +420,12 @@ pub fn files_hold(fs: &rhizo_fs::Tables) -> u64 {
 /// fill.
 #[inline(always)]
 pub fn queues_hold(fs: &rhizo_fs::Tables) -> u64 {
-    u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES + u64::from(fs.pipe_count()) * PIPE_BYTES
+    queues_of(fs.socket_count().into(), fs.pipe_count().into())
+}
+
+#[inline(always)]
+pub(super) fn queues_of(sockets: u64, pipes: u64) -> u64 {
+    sockets * rhizo_net::SOCKET_BYTES + pipes * PIPE_BYTES
 }
 
 /// A copy of a file block about to be made ([`Context::start_copy`]).
