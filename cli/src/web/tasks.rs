@@ -8,7 +8,7 @@ use crate::{describe, shown, shown_lines};
 use rhizo_control::{MAX_INPUT, Message};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Most tasks, those that ended included.
 const MAX_TASKS: usize = 256;
@@ -128,6 +128,8 @@ struct Task {
     made: bool,
     /// Its agent only proposes cells.
     designer: Option<Designer>,
+    /// The group its agent proposes them for, if any.
+    group: Option<String>,
     /// Its agent does not read its input yet.
     starting: bool,
     /// Since when it works on a message, or starts.
@@ -168,6 +170,36 @@ const TRIES: usize = 3;
 pub const NO_MORE: &str =
     "Propose nothing more now: say in one or two sentences what you proposed.";
 
+/// Most sheets that wait for an answer in a group, how long each does, and how
+/// long a no is remembered.
+const MAX_CARDS: usize = 8;
+const DAY: Duration = Duration::from_secs(24 * 3600);
+/// Most noes remembered.
+const MAX_NOES: usize = 256;
+
+/// A sheet for a group that is outside its rules, and waits for the owner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    /// Its line, in the conversation of its task.
+    pub task: u32,
+    pub n: u64,
+    pub group: String,
+    /// As the form has it, and the code of what was read in it.
+    pub sheet: Value,
+    pub code: String,
+    /// What is outside, in one text: a no is to this, not to a name.
+    pub asks: String,
+    since: Instant,
+}
+
+/// What the owner said to a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// Yes: the cell is that of this task.
+    Yes(u32),
+    No,
+}
+
 impl Task {
     /// What the list of tasks shows of it.
     fn summary(&self, now: Instant) -> Value {
@@ -189,6 +221,7 @@ impl Task {
         });
         if self.designer.is_some() {
             summary["designer"] = json!(true);
+            summary["group"] = json!(self.group);
         }
         if self.made {
             summary["made"] = json!(true);
@@ -220,6 +253,9 @@ pub struct Tasks {
     changes: VecDeque<String>,
     changes_size: usize,
     before: u64,
+    cards: Vec<Card>,
+    /// What was asked of a group and answered no, and when.
+    noes: VecDeque<(String, String, Instant)>,
 }
 
 impl Tasks {
@@ -233,10 +269,12 @@ impl Tasks {
         Ok(id)
     }
 
-    /// As [`new_task`](Self::new_task), for the agent that only proposes cells.
-    pub fn design(&mut self, text: &str, now: Instant) -> Result<u32, String> {
+    /// As [`new_task`](Self::new_task), for the agent that only proposes cells,
+    /// for `group` if there is one.
+    pub fn design(&mut self, text: &str, group: Option<&str>, now: Instant) -> Result<u32, String> {
         let id = self.new_task(text, now)?;
         self.at(id).designer = Some(Designer::default());
+        self.at(id).group = group.map(String::from);
         self.tell(id, now);
         Ok(id)
     }
@@ -244,6 +282,11 @@ impl Tasks {
     /// Whether the agent of task `id` only proposes cells.
     pub fn designs(&mut self, id: u32) -> bool {
         self.find(id).is_some_and(|t| t.designer.is_some())
+    }
+
+    /// The group that the agent of task `id` proposes cells for.
+    pub fn group(&mut self, id: u32) -> Option<String> {
+        self.find(id)?.group.clone()
     }
 
     /// The sheet that the agent of task `id` proposed and nobody looked at,
@@ -277,18 +320,117 @@ impl Tasks {
             Some(why) => format!("error: {why}. The user goes on in a form. {NO_MORE}"),
             None => format!("The user sees what it gets, and decides. {NO_MORE}"),
         };
-        designer.shown = true;
-        let name = sheet["name"].as_str().unwrap_or_default().to_string();
         let why = why.map(|w| shown_lines(w.as_bytes()));
-        self.at(id).going = None;
-        self.add(
-            id,
-            "sheet",
-            &name,
-            json!({ "sheet": sheet, "why": why }),
-            now,
-        );
+        self.sheet(id, json!({ "sheet": sheet, "why": why }), now);
         Some(told)
+    }
+
+    /// Shows a sheet in task `id`, `more` with what there is to say of it: the
+    /// number of its line.
+    fn sheet(&mut self, id: u32, more: Value, now: Instant) -> u64 {
+        let name = (more["sheet"]["name"].as_str().unwrap_or_default()).to_string();
+        let task = self.at(id);
+        task.going = None;
+        if let Some(designer) = &mut task.designer {
+            designer.shown = true;
+        }
+        self.add(id, "sheet", &name, more, now)
+    }
+
+    /// The cell of `sheet`, within the rules of the group of task `id`, is
+    /// being made in task `made`: what the agent is told.
+    pub fn made(&mut self, id: u32, sheet: &Value, made: u32, now: Instant) -> Option<String> {
+        self.find(id)?;
+        self.sheet(id, json!({ "sheet": sheet, "made": made }), now);
+        Some(format!(
+            "The cell is made: it is within the rules of the group. {NO_MORE}"
+        ))
+    }
+
+    /// The agent of task `id` proposed `sheet` for its group, with the code
+    /// `code`, and `outside` is not within the rules: it waits for the owner,
+    /// unless they said no to the same or too many wait. What the agent is
+    /// told.
+    pub fn ask(
+        &mut self,
+        id: u32,
+        sheet: Value,
+        (code, outside): (String, Value),
+        now: Instant,
+    ) -> Option<String> {
+        let group = self.find(id)?.group.clone()?;
+        let old = |since: Instant| now.duration_since(since) >= DAY;
+        while let Some(card) = self.cards.iter().find(|c| old(c.since)).cloned() {
+            self.close(&card, json!("late"));
+        }
+        self.noes.retain(|(_, _, since)| !old(*since));
+        let asks = outside.to_string();
+        let no = (self.noes.iter()).any(|(of, what, _)| (of, what) == (&group, &asks));
+        let why = if no {
+            "the user said no to this today: stay within the rules of the group"
+        } else if self.cards.iter().filter(|c| c.group == group).count() == MAX_CARDS {
+            "too many proposals wait for the user: stay within the rules of the group"
+        } else {
+            let more = json!({ "sheet": sheet, "outside": outside });
+            let n = self.sheet(id, more, now);
+            self.cards.push(Card {
+                task: id,
+                n,
+                group,
+                sheet,
+                code,
+                asks,
+                since: now,
+            });
+            return Some(format!(
+                "It is outside the rules of the group: the user is asked. {NO_MORE}"
+            ));
+        };
+        self.looked_at(id, &sheet, Some(why.into()), now)
+    }
+
+    /// The card in line `n` of task `id`, if it waits still. Who takes it
+    /// answers it, or gives it back.
+    pub fn take_card(&mut self, id: u32, n: u64) -> Option<Card> {
+        let at = (self.cards.iter()).position(|c| (c.task, c.n) == (id, n))?;
+        Some(self.cards.remove(at))
+    }
+
+    pub fn give_back(&mut self, card: Card) {
+        if self.find(card.task).is_some() {
+            self.cards.push(card);
+        }
+    }
+
+    /// The owner said `said` to `card`.
+    pub fn answered(&mut self, card: &Card, said: Said, now: Instant) {
+        if said == Said::No {
+            if self.noes.len() == MAX_NOES {
+                self.noes.pop_front();
+            }
+            let no = (card.group.clone(), card.asks.clone(), now);
+            self.noes.push_back(no);
+        }
+        self.close(
+            card,
+            match said {
+                Said::Yes(task) => json!(task),
+                Said::No => json!("no"),
+            },
+        );
+    }
+
+    /// Nobody can answer `card` any more, and its line says so.
+    fn close(&mut self, card: &Card, answer: Value) {
+        self.cards.retain(|c| c.n != card.n);
+        let Some(task) = self.find(card.task) else {
+            return;
+        };
+        if let Some(line) = task.said.iter_mut().find(|l| l.n == card.n) {
+            line.more["answer"] = answer;
+            let told = line.told(card.task);
+            self.change(&json!({ "said": told }));
+        }
     }
 
     /// A task on the agent in `cell`, which is there already.
@@ -328,6 +470,7 @@ impl Tasks {
             bare: false,
             made: false,
             designer: None,
+            group: None,
             starting: cell.is_none(),
             busy: cell.is_none().then_some(now),
             unstarted: None,
@@ -388,6 +531,7 @@ impl Tasks {
             return;
         };
         self.size -= self.tasks.remove(at).size;
+        self.cards.retain(|c| c.task != id);
         self.change(&json!({ "gone": id }));
     }
 
@@ -797,7 +941,7 @@ mod tests {
     fn a_designer_has_three_tries() {
         let now = Instant::now();
         let mut tasks = Tasks::default();
-        let id = tasks.design("a cell", now).unwrap();
+        let id = tasks.design("a cell", None, now).unwrap();
         tasks.started(id, 7, true, now);
         tasks.hear(id, output(7, READY), now).unwrap();
         let propose = |tasks: &mut Tasks| {
@@ -836,6 +980,66 @@ mod tests {
         let (mut tasks, id, now) = joined();
         tasks.hear(id, output(7, "\x1epropose {}\n"), now);
         assert_eq!((tasks.proposed(id), shown(&tasks, id).len()), (None, 0));
+    }
+
+    /// Spec `cell-creator`, "Rules once, then exceptions": what is outside
+    /// waits, eight at most and a day each, a no is remembered for a day, and
+    /// what is within goes on meanwhile.
+    #[test]
+    fn a_card_waits_and_a_no_is_remembered() {
+        let mut now = Instant::now();
+        let mut tasks = Tasks::default();
+        let design = |tasks: &mut Tasks, now| {
+            let id = tasks.design("a cell", Some("team"), now).unwrap();
+            tasks.started(id, 100 + id, true, now);
+            tasks.hear(id, output(100 + id, READY), now).unwrap();
+            id
+        };
+        let sheet = json!({ "name": "a" });
+        let ask = |tasks: &mut Tasks, id, what: &str, now| {
+            let asks = ("c0de".to_string(), json!([{ "what": what }]));
+            tasks.ask(id, sheet.clone(), asks, now).unwrap()
+        };
+        let line = |tasks: &Tasks, id: u32, n: u64| -> Value {
+            let said: Value = serde_json::from_str(&tasks.conversation(id).unwrap()).unwrap();
+            let lines = said["said"].as_array().unwrap();
+            lines.iter().find(|l| l["n"] == n).unwrap().clone()
+        };
+        let waiting = |tasks: &Tasks| tasks.cards.clone();
+
+        let id = design(&mut tasks, now);
+        assert!(ask(&mut tasks, id, "memory", now).contains("is asked"));
+        let card = waiting(&tasks)[0].clone();
+        assert_eq!(line(&tasks, id, card.n)["outside"][0]["what"], "memory");
+        // Taken by one answer, it is not there for another.
+        assert_eq!(tasks.take_card(id, card.n), Some(card.clone()));
+        assert_eq!(tasks.take_card(id, card.n), None);
+        tasks.answered(&card, Said::No, now);
+        assert_eq!(line(&tasks, id, card.n)["answer"], "no");
+        assert!(ask(&mut tasks, id, "memory", now).contains("said no to this today"));
+        // To that only, and in that group.
+        assert!(ask(&mut tasks, id, "network", now).contains("is asked"));
+        let card = waiting(&tasks)[0].clone();
+        let taken = tasks.take_card(id, card.n).unwrap();
+        tasks.answered(&taken, Said::Yes(9), now);
+        assert_eq!(line(&tasks, id, card.n)["answer"], 9);
+
+        for i in 0..MAX_CARDS {
+            assert!(ask(&mut tasks, id, &format!("w{i}"), now).contains("is asked"));
+        }
+        assert!(ask(&mut tasks, id, "ninth", now).contains("too many"));
+        let made = tasks.made(id, &sheet, 5, now).unwrap();
+        assert!(made.contains("is made"));
+        let other = design(&mut tasks, now);
+        tasks.delete(id);
+        assert!(waiting(&tasks).is_empty());
+
+        assert!(ask(&mut tasks, other, "late", now).contains("is asked"));
+        let late = waiting(&tasks)[0].clone();
+        now += DAY;
+        assert!(ask(&mut tasks, other, "memory", now).contains("is asked"));
+        assert_eq!(line(&tasks, other, late.n)["answer"], "late");
+        assert_eq!(tasks.take_card(other, late.n), None);
     }
 
     /// The first message waits for the agent, those written in a turn for
