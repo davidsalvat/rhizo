@@ -60,6 +60,8 @@ pub struct Look {
     /// The cells whose requests were answered, in order.
     cells: [u32; SERVED_MAX],
     served: usize,
+    /// How many of them were refused.
+    pub refused: usize,
     /// How many of them were done past the look's time, or more in a look
     /// since this was last read: a run's last comes after its last stop
     /// check.
@@ -71,6 +73,7 @@ impl Look {
     const NONE: Self = Self {
         cells: [0; SERVED_MAX],
         served: 0,
+        refused: 0,
         late: 0,
     };
 
@@ -337,6 +340,7 @@ impl Host {
     /// error number that refused it, and the endpoints it gives. Past
     /// [`SERVED_MAX`] or [`SERVE_NS`] the rest wait for the next look, which
     /// goes on with the next asker's.
+    /// Each is the asker's CPU time (design D1 of `count-answers`).
     #[cold]
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
@@ -371,8 +375,8 @@ impl Host {
         let mut past = 0;
         // After each request: whether the look ends with it.
         #[cfg_attr(not(feature = "ktest"), allow(unused_mut))]
-        let mut ends = |served: usize| {
-            let late = now_ns() >= until;
+        let mut ends = |served: usize, now: u64| {
+            let late = now >= until;
             #[cfg(feature = "ktest")]
             {
                 past += usize::from(late);
@@ -386,55 +390,8 @@ impl Host {
             #[cfg(feature = "ktest")]
             LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
             served += 1;
-            let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
-                Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
-                Err((id, _)) => (id, Err(EBADMSG), Vec::new()),
-                Ok((id, request)) => match self.answer(&asked, id, &request) {
-                    Ok((value, give)) => (id, Ok(value), give),
-                    Err(WAITS) => {
-                        self.with_handles(|net, _, _| {
-                            asked.handles.iter().for_each(|&h| net.release(h));
-                        });
-                        full = ends(served);
-                        continue;
-                    }
-                    Err(e) => {
-                        // An add its policy refuses has its own record, which
-                        // names the module.
-                        let told = matches!(request, CellRequest::Add(_))
-                            && asked.rights & request.right() != 0;
-                        let why = match (e, &request) {
-                            (EACCES, _) if !told => Some("EACCES"),
-                            // What it was to narrow is as wide as before
-                            // (design D1 of `share-narrowed-policies`).
-                            (
-                                ENOMEM,
-                                CellRequest::Narrow { .. }
-                                | CellRequest::Reparent { .. }
-                                | CellRequest::Promote { .. },
-                            ) => Some("ENOMEM"),
-                            _ => None,
-                        };
-                        if let Some(why) = why {
-                            let detail = alloc::format!("{} refused: {why}", request.name());
-                            let kind = crate::audit::Kind::Tree;
-                            crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
-                        }
-                        (id, Err(e), Vec::new())
-                    }
-                },
-            };
-            let frame = match reply {
-                Ok(value) => CellReply::Done(value),
-                Err(e) => CellReply::Failed(e),
-            }
-            .encode(id);
-            self.with_handles(|net, _, _| {
-                asked.handles.iter().for_each(|&h| net.release(h));
-                // A cell that reads no answers loses those past its queue.
-                let _ = net.answer(asked.cell, &frame, &give);
-            });
-            full = ends(served);
+            let ((), now) = self.costing(asked.cell, |h| h.serve(&asked));
+            full = ends(served, now);
         }
         if full {
             ASKED.store(true, Ordering::Release);
@@ -442,6 +399,59 @@ impl Host {
         if turns {
             self.serve_turns();
         }
+    }
+
+    /// Answers `asked`, or leaves it waiting.
+    fn serve(&mut self, asked: &rhizo_net::Request) {
+        let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
+            Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
+            Err((id, _)) => (id, Err(EBADMSG), Vec::new()),
+            Ok((id, request)) => match self.answer(asked, id, &request) {
+                Ok((value, give)) => (id, Ok(value), give),
+                Err(WAITS) => {
+                    self.with_handles(|net, _, _| {
+                        asked.handles.iter().for_each(|&h| net.release(h));
+                    });
+                    return;
+                }
+                Err(e) => {
+                    // An add its policy refuses has its own record, which
+                    // names the module.
+                    let told = matches!(request, CellRequest::Add(_))
+                        && asked.rights & request.right() != 0;
+                    let why = match (e, &request) {
+                        (EACCES, _) if !told => Some("EACCES"),
+                        // What it was to narrow is as wide as before
+                        // (design D1 of `share-narrowed-policies`).
+                        (
+                            ENOMEM,
+                            CellRequest::Narrow { .. }
+                            | CellRequest::Reparent { .. }
+                            | CellRequest::Promote { .. },
+                        ) => Some("ENOMEM"),
+                        _ => None,
+                    };
+                    if let Some(why) = why {
+                        let detail = alloc::format!("{} refused: {why}", request.name());
+                        let kind = crate::audit::Kind::Tree;
+                        crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
+                    }
+                    (id, Err(e), Vec::new())
+                }
+            },
+        };
+        #[cfg(feature = "ktest")]
+        LAST.with(|l| l.refused += usize::from(reply.is_err()));
+        let frame = match reply {
+            Ok(value) => CellReply::Done(value),
+            Err(e) => CellReply::Failed(e),
+        }
+        .encode(id);
+        self.with_handles(|net, _, _| {
+            asked.handles.iter().for_each(|&h| net.release(h));
+            // A cell that reads no answers loses those past its queue.
+            let _ = net.answer(asked.cell, &frame, &give);
+        });
     }
 
     /// What `request` `id` from `asked.cell` gives: a value and endpoint
