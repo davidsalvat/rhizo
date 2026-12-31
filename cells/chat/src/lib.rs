@@ -13,6 +13,9 @@
 //!
 //! With `--tools bun` its tools run in another cell ([`far`]).
 //!
+//! It tells the model of calls that repeat, and runs none a third time
+//! ([`repeats`]).
+//!
 //! With skills in `/skills` it also tells the model of them ([`skills`]),
 //! which `agent_chat.py` does not.
 //!
@@ -28,5 +31,6 @@ pub mod far;
 pub mod http;
 pub mod json;
 pub mod model;
+mod repeats;
 pub mod skills;
 pub mod tools;

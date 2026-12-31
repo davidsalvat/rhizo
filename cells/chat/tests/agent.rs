@@ -879,6 +879,71 @@ fn told(request: &[u8]) -> (String, Vec<String>) {
     )
 }
 
+/// The same call with the same result is said to be one, and not run a third
+/// time until something new was done.
+#[test]
+fn a_call_that_repeats_is_told_and_then_not_run() {
+    let file = std::env::temp_dir().join(format!("rhizo-repeats-{}", std::process::id()));
+    std::fs::write(&file, "one").expect("written");
+    let path = file.display();
+    let read = || call(r#""read_file""#, &format!(r#""{{\"path\": \"{path}\"}}""#));
+    // The arguments are the same in another order.
+    let write = |text: &str, turned: bool| {
+        let (path, text) = (
+            format!(r#"\"path\": \"{path}\""#),
+            format!(r#"\"content\": \"{text}\""#),
+        );
+        let args = match turned {
+            false => format!(r#""{{{path}, {text}}}""#),
+            true => format!(r#""{{{text}, {path}}}""#),
+        };
+        call(r#""write_file""#, &args)
+    };
+    let done = || say(r#""done""#);
+    let first = vec![read(), read(), read(), write("two", false), read(), done()];
+    // Another message begins anew.
+    let second = vec![read(), write("x", false), write("x", true), done()];
+    let (out, seen) = talk_raw("a\nb\n", TOOLS, vec![[first, second].concat()]);
+    let _ = std::fs::remove_file(&file);
+    let results = results(&out);
+    let told: Vec<_> = (results.iter())
+        .map(|r| (r.contains("the same call gave"), r.contains("not run")))
+        .collect();
+    let (new, again, refused) = ((false, false), (true, false), (false, true));
+    assert_eq!(
+        told,
+        [new, again, refused, new, new, new, new, again],
+        "{out}"
+    );
+    assert!(
+        results[1].contains("one") && results[4].contains("two"),
+        "{out}"
+    );
+    let next = String::from_utf8_lossy(&seen[0][3]);
+    assert!(next.contains("not run"), "the model is told: {next}");
+}
+
+/// Three errors that say the same are told, whatever the calls were, and one
+/// between them that says another thing begins the count again.
+#[test]
+fn errors_that_stay_the_same_are_told() {
+    let bad = |name: &str, n: u32| call(name, &format!(r#""{{\"n\": {n}}}""#));
+    let calls = [
+        (r#""a""#, 1),
+        (r#""a""#, 2),
+        (r#""b""#, 3),
+        (r#""a""#, 4),
+        (r#""a""#, 5),
+    ];
+    let mut script: Vec<_> = calls.iter().map(|(name, n)| bad(name, *n)).collect();
+    script.extend([bad(r#""a""#, 6), say(r#""done""#)]);
+    let (out, _) = talk_raw("a\n", TOOLS, vec![script]);
+    let told: Vec<_> = (results(&out).iter())
+        .map(|r| r.contains("three calls in a row failed"))
+        .collect();
+    assert_eq!(told, [false, false, false, false, false, true], "{out}");
+}
+
 /// A model with a tools' cell is told how to work in the words for its kind,
 /// then where its tools are, and no more than a small context holds.
 #[test]
