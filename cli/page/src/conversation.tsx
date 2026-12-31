@@ -535,6 +535,7 @@ export function Shape() {
 
 export function Conversation({ store, task }: { store: Store; task: Task }) {
   const { talk, asked, mine } = store.open(task.id);
+  const own = mine.filter((m) => !m.told);
   const view = useRef<HTMLDivElement>(null);
   // What is sent is seen, wherever one was reading. An answer moves nobody.
   useEffect(() => void view.current?.scrollTo(0, 0), [store.sent]);
@@ -631,7 +632,7 @@ export function Conversation({ store, task }: { store: Store; task: Task }) {
           </p>
         )}
         {waiting.map(show)}
-        {mine.map((m) => (
+        {own.map((m) => (
           <You key={`mine ${m.key}`} text={m.text}>
             <Unsent why={m.failed} again={() => store.say(task.id, m.text, m)} />
           </You>
