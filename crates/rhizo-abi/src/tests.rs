@@ -270,7 +270,7 @@ impl World {
 
     /// The disk of the cell's volumes answered (see [`Abi::disk_answered`]).
     pub(crate) fn disk_answered(&mut self) -> bool {
-        self.abi.disk_answered(&mut self.cell, &self.fs)
+        self.abi.disk_answered(&mut self.cell, &mut self.fs)
     }
 
     /// The deadline the current thread sleeps until, if it sleeps; it is

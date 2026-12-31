@@ -2,7 +2,9 @@
 // it and call it; they keep nothing of a conversation themselves.
 
 import {
+  type Affected,
   type Event,
+  type Models,
   type More,
   Outside,
   Refused,
@@ -88,6 +90,10 @@ export class Store {
   view: "task" | "cell" | "groups" = "task";
   /** The form of a new cell. */
   maker = { sheet: BLANK, group: "" };
+  /** What models there are, once this browser asked and may choose. */
+  models?: Models;
+  /** The model chosen for new tasks, if not that of the arguments. */
+  model?: string;
   private version = 0;
   private listeners = new Set<() => void>();
   private soon?: Timer;
@@ -101,6 +107,7 @@ export class Store {
     private visible: () => boolean = () => true,
   ) {
     this.mode = kept.getItem("mode") === "compact" ? "compact" : "comfortable";
+    this.model = kept.getItem("model") || undefined;
     this.seen = JSON.parse(kept.getItem("seen") ?? "{}") as Record<number, number>;
   }
 
@@ -266,6 +273,46 @@ export class Store {
     this.setList(false);
   }
 
+  /** Asks what models there are, for who may choose one. */
+  async askModels(): Promise<void> {
+    const models = await this.server.models().catch(() => undefined);
+    if (!models) return;
+    this.models = models;
+    // The one chosen before is not there any more.
+    const there = models.models.some((m) => m.name === this.model && !m.hosted);
+    if (this.model && models.kind !== "none" && !there) this.setModel(undefined);
+    this.changed();
+  }
+
+  /** The model of new tasks from now on, `undefined` for that of the
+   * arguments. */
+  setModel(model?: string) {
+    this.model = model;
+    this.kept.setItem("model", model ?? "");
+    this.changed();
+  }
+
+  /** Has `model` answer in task `id` from now on: why not, if so. */
+  async change(id: number, model: string): Promise<string | undefined> {
+    return this.server.change(id, model).then(
+      () => undefined,
+      (e) => why(e),
+    );
+  }
+
+  /** Has the model server unload `model`: whom it affects, if that is to be
+   * confirmed with its number, or why not. */
+  async unload(model: string, confirm?: string): Promise<Affected | string | undefined> {
+    try {
+      const { confirm: number, tasks } = await this.server.unload(model, confirm);
+      if (number && tasks) return { confirm: number, tasks };
+    } catch (e) {
+      return why(e);
+    } finally {
+      await this.askModels();
+    }
+  }
+
   /** Has an agent propose the cell for `text`, and goes to it. */
   async design(text: string, group: string): Promise<void> {
     this.go(await this.server.design(text, group));
@@ -385,7 +432,7 @@ export class Store {
       if (this.current === id) this.current = to;
     };
     try {
-      const task = await this.server.start(text);
+      const task = await this.server.start(text, this.model);
       // Its first message is in what the server has of it.
       await this.ask(task);
       const later = open.mine.slice(1);

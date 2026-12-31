@@ -21,6 +21,7 @@ const EMPTY: Rules = {
   programs: [],
   images: [],
   skills: [],
+  models: [],
 };
 
 /** The rules with one text, and what is left out of each. */
@@ -244,6 +245,12 @@ function Form({ store, choices, again }: { store: Store; choices?: Choices; agai
           all={choices?.skills.map((s) => s.name) ?? []}
           chosen={rules.skills}
           set={(skills) => set({ skills })}
+        />
+        <Ticks
+          name="Models, for agents"
+          all={choices?.models.map((m) => `${m.name} ${m.server}`) ?? []}
+          chosen={rules.models}
+          set={(models) => set({ models })}
         />
       </div>
       <div>
