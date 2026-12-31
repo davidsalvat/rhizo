@@ -24,6 +24,7 @@ pub mod hostnet;
 mod packages;
 mod parts;
 mod profile;
+pub mod questions;
 mod refguest;
 pub mod report;
 pub mod tools;
