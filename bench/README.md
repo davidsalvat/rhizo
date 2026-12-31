@@ -884,7 +884,8 @@ gh workflow run pairs.yml -f base=<commit> -f head=<commit>
 
 runs the whole benchmark of two commits in turns, three rounds on each of
 four machines, then the cells' figures of both on `microvm` with every
-function on a line of 64 bytes: about two hours. Compare within a round, then
+function on a line of 64 bytes: about two hours. Both kernels are built first,
+plain and with cells, and a job ends there if one does not build. Compare within a round, then
 across the machines: the artifacts are `pairs-N`.
 
 Where the linker puts the functions moves `cell.run_us`, `cell.run_kpti_us`,
@@ -900,6 +901,10 @@ aligned functions read 0.4 % apart there and 0.8 % on a 7763 (run
   side by side, so the pair as built is never left out. Seen on two classes,
   both EPYC; on a Xeon 6973P-C `cell.switch_untagged_ns` still read 4 % apart
   with aligned functions, and 2.5 % the other way as built (run 52553454344).
+
+A figure of `laptop` can move by the host's backing of a new 2 MiB when the
+kernel's image changes size. Count first uses of memory before looking for
+another cause.
 
 "Place" excuses no loss without the aligned pair of that very change. When the
 gate on main is red on one of the four, the aligned pair of the merges in its

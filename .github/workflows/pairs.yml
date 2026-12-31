@@ -57,6 +57,15 @@ jobs:
             git worktree add --quiet --detach "../$t" "$c"
             mkdir "../$t/target"; cp -R target/cpython target/tools "../$t/target/" 2>/dev/null || true
           done
+          # Two hours of timing are lost on a kernel that does not build.
+          for t in base head; do
+            (
+              cd "../$t"
+              cargo xtask --arch x86_64 build --release
+              RHIZO_CELLS_DIR="$PWD/target/cells/x86_64-unknown-none/release" cargo build -p rhizo-kernel \
+                --target x86_64-unknown-none --release --features bench-cell
+            )
+          done
           failed=0
           run() { # TREE ROUND OPTION...
             echo "::group::$1, round $2"
