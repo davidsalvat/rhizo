@@ -23,8 +23,8 @@ cell.
 - **THEN** `rhizo` refuses it with a message
 
 ### Requirement: Tools in a cell from an image
-`rhizo chat` and `rhizo web` SHALL take `--tools bun`, which gives the agent
-a tools' cell: a child of the agent's cell, started from an image named by a
+`rhizo chat` and `rhizo web` SHALL take `--tools bun` and `--tools python`,
+which give the agent a tools' cell: a child of the agent's cell, started from an image named by a
 digest that `rhizo` holds, with no network and no descendants.
 `rhizo` SHALL fetch nothing without the person's yes, and SHALL say before
 it fetches when the VM has too little memory, with the command that starts
@@ -38,8 +38,16 @@ one large enough. It SHALL publish no image that a user names.
 - **WHEN** a snippet connects to the model's server, or to any other address
 - **THEN** the connection is refused
 
+#### Scenario: Python with nothing compiled
+- **WHEN** `rhizo chat --tools python` runs on a kernel built without CPython
+- **THEN** a Python snippet answers
+
+#### Scenario: Both languages in one VM
+- **WHEN** a chat with Bun's tools and one with Python's run in one VM, and each loses its tools' cell
+- **THEN** each gets a new one of its own language
+
 #### Scenario: Too little memory
-- **WHEN** `--tools bun` runs in a VM too small for it
+- **WHEN** either runs in a VM too small for it
 - **THEN** nothing is fetched, and the message holds the whole `rhizo up` line to use
 
 ### Requirement: Forking and suspending a chat with tools

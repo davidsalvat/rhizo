@@ -497,7 +497,12 @@ fn rhizo_args(vmm: Vmm, kvm: bool, opts: &RunOptions) -> String {
     } else {
         ""
     };
-    args + if opts.leave_free { " leave-free" } else { "" } + clear
+    // Tests and benchmarks start at the same time in every run.
+    let time = opts.control.then(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        format!(" time={}", now.map_or(0, |d| d.as_millis()))
+    });
+    args + if opts.leave_free { " leave-free" } else { "" } + clear + &time.unwrap_or_default()
 }
 
 /// The `shard=I/N` and `selfcheck=NAME` options for a Rhizo command line,

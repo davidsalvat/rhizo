@@ -172,8 +172,8 @@ impl Sockets for Noting<'_> {
     fn output(&mut self, cell: u32, bytes: &[u8]) {
         self.0.tell(cell, bytes);
     }
-    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
-        self.4.push(notice).is_ok()
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice, from: u32) -> bool {
+        self.4.push(notice, from).is_ok()
     }
 }
 

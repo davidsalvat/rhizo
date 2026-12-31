@@ -683,8 +683,10 @@ impl Server {
         }
         match checked {
             Ok(None) => {
-                // A load asked again at its end records only a refusal.
-                if self.arrived.is_none() {
+                // A load asked again at its end records only a refusal; a
+                // read of files has a record of its own, which folds.
+                let reads = matches!(request, Request::Files { .. } | Request::ReadFile { .. });
+                if self.arrived.is_none() && !reads {
                     audit::record(
                         Kind::Scoped,
                         top,
@@ -876,7 +878,9 @@ impl Server {
             // files: a new one belongs here.
             Request::Save { cell, .. }
             | Request::SaveTree { cell, .. }
-            | Request::SaveViews { cell, .. } => {
+            | Request::SaveViews { cell, .. }
+            | Request::Files { cell, .. }
+            | Request::ReadFile { cell, .. } => {
                 if !inside(self, *cell) {
                     return out(&format!("cell {cell}"));
                 }
