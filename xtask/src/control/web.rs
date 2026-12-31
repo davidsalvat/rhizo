@@ -347,7 +347,8 @@ pub(super) fn a_page_has_a_group(rhizo: &Path, state: &Path, llm: &str, run: Run
     let design = json!({ "do": "design", "text": "A cell that greets", "group": "paged" });
     let task = page.does(&design)?["task"].clone();
     let sheet = |said: &[Value]| -> Result<Value> {
-        let line = said.iter().find(|s| s["kind"] == "sheet");
+        // The last: one before it is told again once it is answered.
+        let line = said.iter().rfind(|s| s["kind"] == "sheet");
         line.cloned().ok_or_else(|| format!("no sheet: {said:?}"))
     };
     let ask = |page: &mut Page, size: &str| {
