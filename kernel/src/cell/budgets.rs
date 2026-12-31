@@ -57,7 +57,7 @@ pub(super) fn timed<T>(at: usize, f: impl FnOnce() -> T) -> T {
     #[cfg(feature = "ktest")]
     {
         WORK[at][0].fetch_add(now_ns() - from, Ordering::Relaxed);
-        WORK[at][1].fetch_add(1, Ordering::Relaxed);
+        WORK[at][1].fetch_max(now_ns() - from, Ordering::Relaxed);
     }
     let _ = at;
     done

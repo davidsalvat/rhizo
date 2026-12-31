@@ -1,7 +1,7 @@
 name: work-times
 on:
   push:
-    branches: [probe-work-times]
+    branches: [probe-end-times]
 permissions:
   contents: read
 jobs:

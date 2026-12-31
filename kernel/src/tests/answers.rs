@@ -11,7 +11,7 @@ use rhizo_cell::quota::Quota;
 use rhizo_control::cell::kernel;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[ktest_case!(work_times, 900)];
+pub(super) const ALL: &[TestCase] = &[ktest_case!(end_times, 900)];
 
 const MIB: u64 = 1 << 20;
 
@@ -478,6 +478,94 @@ fn work_times() {
                 }
                 host.kill(capped);
             }
+        }
+    }
+}
+
+/// Prints the longest work at one end, in microseconds.
+fn end_times() {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    let clear = || {
+        crate::cell::WORK
+            .iter()
+            .for_each(|w| w[1].store(0, Relaxed))
+    };
+    let say = |text: &str| {
+        let ends = crate::cell::WORK[4][1].load(Relaxed) / 1000;
+        let freed = crate::cell::WORK[5][1].load(Relaxed) / 1000;
+        let mut console = rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole);
+        let _ = writeln!(console, "\nWORK {text}: ends {ends} freed {freed}");
+    };
+    for round in 0..3 {
+        for (weigh, n) in [(false, 40u32), (false, 160), (true, 40), (true, 160)] {
+            let mut host = Host::new();
+            let capped = if weigh {
+                Some(keep_weights(&mut host))
+            } else {
+                None
+            };
+            let top = spawn(&mut host, "exit3", &[]);
+            let room = Quota {
+                memory: 80 * MIB,
+                cpu_ns: u64::MAX,
+                ..ROOT
+            };
+            let small = Spec {
+                limits: Limits {
+                    memory: 80 * MIB / u64::from(n + 4),
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: 0,
+                },
+                on_parent_end: rhizo_cap::OnParentEnd::Promote,
+                ..Spec::default()
+            };
+            assert!(host.set_limits(top, room, n));
+            let mut placed = 0;
+            for _ in 0..n {
+                let id = spawn(&mut host, "idle", &[]);
+                match host.adopt(id, top, small.clone(), Actor::Host) {
+                    Ok(_) => placed += 1,
+                    Err(_) => {
+                        host.kill(id);
+                        break;
+                    }
+                }
+            }
+            clear();
+            host.run_until(now_ns() + 3_000_000_000, |h| h.finished(top).is_some());
+            say(&alloc::format!(
+                "kept {placed} weights {weigh} round {round}"
+            ));
+            let ids: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+            for id in ids {
+                host.kill(id);
+            }
+            let _ = capped;
+        }
+        for (how, kib) in [
+            ("pages", 16384u32),
+            ("pages", 65536),
+            ("keeps", 16384),
+            ("keeps", 65536),
+        ] {
+            let mut host = Host::new();
+            let arg = alloc::format!("{how}:{kib}");
+            let id = spawn(&mut host, "asks", &[arg.as_bytes()]);
+            let room = Quota {
+                memory: 80 * MIB,
+                cpu_ns: u64::MAX,
+                ..ROOT
+            };
+            assert!(host.set_limits(id, room, 0));
+            host.run(|h| h.asleep(id));
+            host.wake(id);
+            host.run(|h| h.asleep(id) && h.output(id).is_some_and(|o| o.ends_with(b"done\n")));
+            clear();
+            host.wake(id);
+            host.run(|h| h.finished(id).is_some());
+            say(&alloc::format!("memory {how} {kib} KiB round {round}"));
         }
     }
 }

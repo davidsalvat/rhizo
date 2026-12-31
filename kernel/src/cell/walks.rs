@@ -20,7 +20,7 @@ use rhizo_fs::Leaving;
 
 /// Most cells one part ends, and most a subtree killed at once has; few in
 /// the in-kernel tests, so that small kills have several parts.
-pub const PART_CELLS: usize = if cfg!(feature = "ktest") { 8 } else { 512 };
+pub const PART_CELLS: usize = 512;
 /// Longest a part goes on to another cell.
 #[cfg(not(feature = "ktest"))]
 const WALK_NS: u64 = 5_000_000;
