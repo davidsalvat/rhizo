@@ -384,9 +384,11 @@ impl Work {
         let id = self.board.with(|t| t.new_task(text, Instant::now()))?;
         self.listen(id, move |work, client| {
             let one = lock(&work.starting);
-            let cell = Session::new(client).start(&llm, &model, agent, screen::say)?;
+            let (cell, agent) = Session::new(client).start(&llm, &model, agent, screen::say)?;
             drop(one);
-            work.board.with(|t| t.started(id, cell));
+            let bare = agent == args::Agent::Bare;
+            work.board
+                .with(|t| t.started(id, cell, bare, Instant::now()));
             Ok(())
         });
         Ok(json!({ "task": id }))

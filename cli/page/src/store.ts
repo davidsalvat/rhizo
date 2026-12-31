@@ -255,7 +255,15 @@ export class Store {
     const box = this.open(NEW);
     const id = Math.min(NEW, ...this.begins.keys()) - 1;
     const name = text.split("\n")[0]!;
-    this.begins.set(id, { id, name, state: "working", busy_ms: 0, answer: 0, cut: false });
+    this.begins.set(id, {
+      id,
+      name,
+      state: "working",
+      busy_ms: 0,
+      answer: 0,
+      cut: false,
+      bare: false,
+    });
     this.since.set(id, Date.now());
     const first: Mine = { key: again?.key ?? ++this.keys, text };
     const open = this.open(id);

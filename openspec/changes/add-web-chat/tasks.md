@@ -19,7 +19,7 @@ top of the one before.
 - [x] 3.3 The page with its tasks and conversation, in both modes (D2, D7). Verify: Playwright tests against the pretend server for a slow answer, a message that does not arrive, a draft kept and the shortcuts, which do nothing while one types; more open pages than a browser has connections for one server (6) still send messages.
 - [x] 3.4 The browser test with a hostile cell (D7), run in CI. Verify: it fails when the page writes a cell's line as markup and the policy is off, each tried once by hand and said in the pull request. The page keeps at most 256 KiB of a task, and says so with the server's words; with a cell that prints as fast as it can, the browser test sees the page within that bound and its box still takes a message, which shows and arrives.
 - [x] 3.5 The width of a phone, light and dark, keyboard only. Verify: images of each in the pull request; contrast of 4.5 for all text. What is sent while a task begins shows at once too. Verify: a Playwright test of each, and of another task opened while one begins.
-- [ ] 3.6 The page says when an agent has no tools, once `add-chat-tools` lets a chat start one. Verify: a Playwright test, and the `control` step for a kernel without Python.
+- [x] 3.6 The page says when an agent has no tools (`add-chat-tools`). Verify: a Playwright test, and the `control` step with `--tools none` and for a kernel without Python.
 
 ## 4. Ideas and Stop
 
