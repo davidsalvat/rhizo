@@ -8,7 +8,8 @@ import { MOST } from "../src/talk.ts";
 const link = process.argv[2]!;
 const { origin } = new URL(link);
 const browser = await chromium.launch();
-const page = await browser.newPage();
+// What moves by itself would be at another moment in one task than in the other.
+const page = await browser.newPage({ reducedMotion: "reduce" });
 page.setDefaultTimeout(30_000);
 
 const wrong: string[] = [];

@@ -152,6 +152,8 @@ impl Page {
             "stop",
             "wake",
             "ideas",
+            "explain",
+            "pin",
             "use",
             "bring-back",
             "delete",
@@ -350,7 +352,39 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         if said.iter().filter(corrects).count() != 1 || !printed(&said).contains("It is 5.") {
             return Err(format!("no correction at the quick level: {said:?}"));
         }
+        explains(&mut page, &task, &said)?;
         page.deletes(&task)?;
+    }
+    Ok(())
+}
+
+/// What the last answer of `task`, which `said` so, offers.
+fn offer(task: &Value, said: &[Value]) -> Result<Value> {
+    let offer = said.iter().find(|s| s["kind"] == "explain");
+    let offer = offer.ok_or_else(|| format!("nothing to explain in {said:?}"))?;
+    Ok(json!({ "do": "explain", "task": task, "n": offer["n"] }))
+}
+
+/// Spec `fitted-answers`, "What to explain": a copy explains beside `task`,
+/// which answers meanwhile, and ends with its answer. The task's agent counts
+/// its own messages alone.
+fn explains(page: &mut Page, task: &Value, said: &[Value]) -> Result {
+    let copy = page.does(&offer(task, said)?)?["task"].clone();
+    page.does(&json!({ "do": "say", "task": task, "text": "Three" }))?;
+    let (mut ended, mut all) = (false, Vec::new());
+    while !ended || all.iter().filter(|s: &&Value| s["kind"] == "turn").count() < 2 {
+        let event = page.event().map_err(|e| format!("{e} after {all:?}"))?;
+        ended |= event["task"]["id"] == copy && event["task"]["state"] == "ended";
+        grow(&mut all, &event["more"])?;
+        if !event["said"].is_null() {
+            all.push(event["said"].clone());
+        }
+    }
+    for of in [task, &copy] {
+        let its: Vec<Value> = all.iter().filter(|s| s["task"] == *of).cloned().collect();
+        if !printed(&its).contains("No tools: message 3.") {
+            return Err(format!("not beside each other: {all:?}"));
+        }
     }
     Ok(())
 }
@@ -1395,6 +1429,25 @@ pub(super) fn a_page_in_a_full_vm(
     for task in [slow, third] {
         page.deletes(&task)?;
     }
+    ok(&["kill", &rest])?;
+
+    // Without room for a copy that explains the page says so, and the task
+    // goes on.
+    let rest = fill(1)?;
+    let task = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
+    page.said(1)?;
+    page.does(&json!({ "do": "say", "task": task, "text": hostnet::WRONG, "level": "quick" }))?;
+    let said = page.said(1)?;
+    let (status, why) = page.command(&offer(&task, &said)?)?;
+    if status != 409 || !why.contains("no memory for a copy that explains") {
+        return Err(format!("explained without room: {status} {why}"));
+    }
+    page.does(&json!({ "do": "say", "task": task, "text": "Three" }))?;
+    let got = printed(&page.said(1)?);
+    if !got.contains("No tools: message 3.") {
+        return Err(format!("the task does not go on: {got}"));
+    }
+    page.deletes(&task)?;
     ok(&["kill", &rest])?;
 
     // Spec `web-chat`, "An idea makes room": what was set aside first goes.

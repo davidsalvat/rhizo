@@ -44,6 +44,7 @@ type Asked = {
   group: string;
   code: string;
   n?: number;
+  on?: boolean;
   answer?: string;
   rules?: Rules;
   name?: string;
@@ -184,6 +185,8 @@ export class Pretend {
     const stops = this.stops.get(task);
     const stopped = () => this.stops.get(task) !== stops;
     this.says(task, "you", text, { was, by });
+    for (const { id, explains: of } of this.tasks.values())
+      if (of?.task === task && of.pinned) this.stands(id, { explains: { ...of, given: true } });
     const { noStop } = this;
     this.stands(task, { state: "working", busy_ms: 0, stop: !noStop, no_stop: noStop });
     await Bun.sleep(this.slow);
@@ -229,6 +232,27 @@ export class Pretend {
         if (t.id === of || t.of === of) this.stands(t.id, { of: id, aside: true });
     } else this.stands(id, { of: undefined, aside: undefined });
     return Response.json({});
+  }
+
+  private explains({ do: does, task: id = 0, n = 0, on = false }: Asked): Response {
+    const task = this.tasks.get(id)!;
+    if (does === "pin") {
+      this.stands(id, { explains: { ...task.explains!, pinned: on } });
+      return Response.json({});
+    }
+    if (this.full) return Response.json({ why: "the VM has no memory" }, { status: 409 });
+    const copy = Math.max(...this.tasks.keys()) + 1;
+    const name = this.said.find((s) => s.n === n)!.text;
+    const explains = { task: id, n, pinned: false, given: false };
+    this.stands(copy, { name, explains, family: id, state: "working", busy_ms: 0 });
+    const waits = this.says(
+      copy,
+      "waiting",
+      `Of what you answered, explain this, in the language you answered in: ${name}`,
+    );
+    const ends = () => this.stands(copy, { state: "ended" });
+    this.turns.set(copy, this.answer(copy, name, waits).then(ends));
+    return Response.json({ task: copy });
   }
 
   private stop(task: number): Response {
@@ -367,6 +391,7 @@ export class Pretend {
     if (/group|rules/.test(asked.do)) return this.ofGroups(asked);
     let id = asked.task ?? 0;
     if (["ideas", "use", "bring-back"].includes(asked.do)) return this.ofIdeas(asked);
+    if (["explain", "pin"].includes(asked.do)) return this.explains(asked);
     if (asked.do === "delete") {
       this.tell({ gone: id });
       return Response.json({});

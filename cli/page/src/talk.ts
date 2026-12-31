@@ -95,6 +95,8 @@ export type Answer = {
   parts: Part[];
   asked?: Said;
   end?: Said;
+  /** What of it can be explained, by line. */
+  explains?: Said[];
   /** What its owner may say next, as the model has it. */
   reply?: string;
   /** The line of a later answer that corrects something said up to here. */
@@ -210,7 +212,7 @@ export function blocks(lines: Said[]): Block[] {
       const before = all.findLast((b) => "answer" in b && b.answer !== answer);
       if (before && "answer" in before) before.answer.corrected ??= line.n;
     } else if (line.kind === "explain") {
-      // The page has no place for it yet.
+      (answer.explains ??= []).push(line);
     } else if (line.kind === "reply") {
       answer.reply = line.text;
     } else if (line.kind === "text" && NOTICE.test(line.text)) {

@@ -626,6 +626,17 @@ impl Work {
                         self.sweep();
                         done.map(|()| json!({}))
                     }
+                    (Some("explain"), Some(id)) => match command["n"].as_u64() {
+                        Some(n) => self.explain(id, n),
+                        None => return Reply::status(400),
+                    },
+                    (Some("pin"), Some(id)) => match command["on"].as_bool() {
+                        Some(on) => {
+                            let done = self.board.with(|t| t.pin(id, on, Instant::now()));
+                            done.map(|()| json!({}))
+                        }
+                        None => return Reply::status(400),
+                    },
                     (Some("bring-back"), Some(id)) => {
                         let done = self.board.with(|t| t.bring_back(id, Instant::now()));
                         done.map(|()| json!({}))
@@ -634,7 +645,7 @@ impl Work {
                     (
                         Some(
                             "say" | "start" | "delete" | "answer" | "wake" | "stop" | "ideas"
-                            | "use" | "bring-back" | "model",
+                            | "use" | "bring-back" | "model" | "explain" | "pin",
                         ),
                         None,
                     ) => return Reply::status(404),
@@ -868,30 +879,14 @@ impl Work {
         let cell = self
             .board
             .with(|t| t.try_ideas(id, texts, Instant::now()))?;
-        let copies = self.in_room(
-            |e: &String, limit| is_full(e).then(|| limit(cell).saturating_mul(texts.len() as u64)),
-            || self.copies(cell, texts.len() as u32),
-        );
-        // Those of a cell from a sheet are suspended and ended as it is.
-        let noted = copies.as_ref().map_or(Ok(()), |copies| {
-            (copies.iter()).try_for_each(|&copy| unused::goes_on(&self.dir, cell, copy))
-        });
+        let copies = self.beside(cell, texts.len() as u32);
         let ideas = self.board.with(|t| {
-            let mut there = copies.clone().unwrap_or_default();
-            if noted.is_err() {
-                t.over.append(&mut there);
-            }
+            let there = copies.clone().unwrap_or_default();
             t.tried(id, texts, there, Instant::now())
         });
         self.sweep();
         for &(idea, copy) in &ideas {
-            self.listen(idea, move |work, client| {
-                Session::new(client).join(copy)?;
-                if let Some(give) = work.board.with(|t| t.heard(idea, Instant::now())) {
-                    work.give(give);
-                }
-                Ok(())
-            });
+            self.hear_copy(idea, copy);
         }
         let work = Arc::clone(self);
         let made: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
@@ -905,7 +900,6 @@ impl Work {
                 work.give(give);
             }
         });
-        noted?;
         copies.map_err(|why| match is_full(&why) {
             true => {
                 "the VM has no memory for so many: try fewer, delete a task, or start a larger \
@@ -916,6 +910,63 @@ impl Work {
         })?;
         let ideas: Vec<u32> = ideas.iter().map(|&(idea, _)| idea).collect();
         Ok(json!({ "tasks": ideas }))
+    }
+
+    /// Makes `n` copies of `cell` that show something beside its task.
+    fn beside(&self, cell: u32, n: u32) -> Result<Vec<u32>, String> {
+        let copies = self.in_room(
+            |e: &String, limit| is_full(e).then(|| limit(cell).saturating_mul(n.into())),
+            || self.copies(cell, n),
+        )?;
+        // Those of a cell from a sheet are suspended and ended as it is.
+        let noted = (copies.iter()).try_for_each(|&copy| unused::goes_on(&self.dir, cell, copy));
+        match noted {
+            Ok(()) => Ok(copies),
+            Err(why) => {
+                self.board.with(|t| t.over.extend(copies));
+                Err(why)
+            }
+        }
+    }
+
+    /// Hears `copy`, whose task `id` has a message for it.
+    fn hear_copy(self: &Arc<Self>, id: u32, copy: u32) {
+        self.listen(id, move |work, client| {
+            Session::new(client).join(copy)?;
+            if let Some(give) = work.board.with(|t| t.heard(id, Instant::now())) {
+                work.give(give);
+            }
+            Ok(())
+        });
+    }
+
+    /// Explains what line `n` of task `id` offers in a copy of it, which goes
+    /// on by itself (design D8 of `fit-answers-to-the-reader`).
+    fn explain(self: &Arc<Self>, id: u32, n: u64) -> Result<Value, String> {
+        if self.board.with(|t| t.is_suspended(id)) {
+            self.wake(id)?;
+        }
+        let cell = (self.board).with(|t| t.try_explain(id, n, Instant::now()))?;
+        let copy = self.beside(cell, 1).map(|copies| copies[0]);
+        let made = copy.map(|copy| {
+            let task = (self.board).with(|t| t.explained(id, n, copy, Instant::now()));
+            task.map(|task| (task, copy))
+        });
+        self.sweep();
+        if let Ok(Some((task, copy))) = made {
+            self.hear_copy(task, copy);
+        }
+        if let Some(give) = self.board.with(|t| t.goes_on(id, Instant::now())) {
+            self.give(give);
+        }
+        match made {
+            Ok(Some((task, _))) => Ok(json!({ "task": task })),
+            Ok(None) => Err("it was deleted".into()),
+            Err(why) if is_full(&why) => {
+                Err("the VM has no memory for a copy that explains".into())
+            }
+            Err(why) => Err(why),
+        }
     }
 
     /// The files of `cell` now.
@@ -1103,14 +1154,15 @@ impl Work {
         while let Some(give) = next {
             // The room of the last copy may be that of this one.
             self.sweep();
-            let copy = self.copy(give.cell);
+            // What explains is a copy itself: who does not want it deletes it.
+            let copy = match self.board.with(|t| t.explains(give.task)) {
+                true => Err("it is a copy already".into()),
+                false => self.copy(give.cell),
+            };
             (self.board).with(|t| t.copied(&give, copy, Instant::now()));
             let input = Request::Input {
                 cell: give.cell,
-                // The agent reads a message up to its first newline.
-                data: (give.level)
-                    .line(&give.text.replace('\n', "\r"))
-                    .into_bytes(),
+                data: give.line().into_bytes(),
             };
             let asked = Client::connect(&self.dir).and_then(|mut c| c.call(&input));
             next = match asked {

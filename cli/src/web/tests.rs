@@ -991,7 +991,8 @@ fn a_hostile_cell_only_shows_text() {
         }
         // Both long, as the page offers a shorter one of those only.
         hear(id, &"as long as the other. ".repeat(20));
-        hear(id, "the last line\n\u{1e}turn model_ns=1 agent_ns=1\n");
+        hear(id, &format!("the last line\n\u{1e}explain {}\n", lines[3]));
+        hear(id, "\u{1e}turn model_ns=1 agent_ns=1\n");
     }
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
