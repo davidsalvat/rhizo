@@ -182,6 +182,8 @@ So a snippet cannot start another Python with `subprocess`; it would have found 
 
 **Snippets run in one namespace**, so variables stay. The value of a last expression is shown, as today. `print`, `sys.stdout` and `sys.stderr` give the output, cut at 4,000 characters. `input()` finds the end of the file.
 
+A small model often ends a snippet with `return`, which Python refuses outside a function. The server takes it as Bun's does: it shows the value and ends the snippet, by an exception in its place, so names stay where they are. An `except:` without a name around it catches that exception, and the snippet goes on after the value is shown.
+
 ## D12. A snippet that does not end, in Python (C)
 
 | After | What is done | What is left |
