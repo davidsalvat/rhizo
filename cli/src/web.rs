@@ -361,6 +361,8 @@ struct Work {
     agent: Option<(Models, args::Agent)>,
     /// Held while an agent starts: the first one loads module `python`.
     starting: Mutex<()>,
+    /// Held while cells that are over end: who needs their room waits for it.
+    sweeping: Mutex<()>,
     confirm: confirm::Confirm,
     /// Whether the VM has Python, once a designer was told.
     python: OnceLock<bool>,
@@ -601,6 +603,7 @@ impl Work {
 
     /// Ends the cells that are of no task any more.
     fn sweep(&self) {
+        let _held = lock(&self.sweeping);
         let over = std::mem::take(&mut lock(&self.board.tasks).over);
         for cell in over {
             match self.kill(cell) {
@@ -749,6 +752,7 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         board: Arc::clone(&board),
         agent: None,
         starting: Mutex::default(),
+        sweeping: Mutex::default(),
         confirm: confirm::Confirm::default(),
         python: OnceLock::new(),
     };

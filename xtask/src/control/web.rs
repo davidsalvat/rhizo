@@ -158,6 +158,9 @@ impl Page {
             if event["task"]["stop"] == true {
                 task = event["task"]["id"].clone();
             }
+            if let Some(why) = event["task"]["no_stop"].as_str() {
+                return Err(format!("it cannot be stopped: {why}"));
+            }
         }
         let back = self.does(&json!({ "do": "stop", "task": task }))?;
         Ok(back["text"].as_str().unwrap_or_default().into())
@@ -1049,6 +1052,8 @@ pub(super) fn a_page_talks_to_an_agent(
     let mut page = Page::open(rhizo, state, &[cell])?;
     page.does(&json!({ "do": "say", "task": 1, "text": messages[0] }))?;
     page.said(1)?;
+    // Killed before the turn's copy ended, it would leave it (design D2).
+    agents(1)?;
     drop(page);
     let words = ["--llm", llm, "--model", "fake", "--agent", "python"];
     let mut page = Page::open(rhizo, state, &words)?;
