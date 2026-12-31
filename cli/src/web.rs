@@ -32,7 +32,6 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tasks::{Give, Tasks, Then, Tools, Words};
@@ -136,12 +135,10 @@ struct Network {
     password: lan::Password,
     /// Writes down what strangers do, and who comes in.
     record: Box<Record>,
-    /// Connections from outside the network, closed, since that was written.
-    outside: AtomicU64,
 }
 type Record = dyn Fn(&Value) -> Result<(), String> + Send + Sync;
 
-/// How often it is written down that there were some.
+/// How often connections from outside the network are written down.
 const OUTSIDE: Duration = Duration::from_secs(60);
 
 struct Server<F> {
@@ -265,7 +262,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
 
     /// Serves who connects to `listener`, each in a thread.
     fn serve(self: &Arc<Self>, listener: &TcpListener) {
-        let mut told: Option<Instant> = None;
+        let mut outside = Outside::default();
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 // No descriptor left, most likely: some close within `limit`.
@@ -281,7 +278,7 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
                 && !(network.has)(from)
             {
                 drop(stream);
-                network.closed(&mut told, Instant::now());
+                outside.one_more(Instant::now(), &network.record);
                 continue;
             }
             let stream = Arc::new(stream);
@@ -330,8 +327,9 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
     }
 
     /// The reply to the request that comes by `from`, a connection of
-    /// `address`, `None` if it did not come whole. What refuses it is looked at in this order, and
-    /// nothing after it: `Host`, `Origin`, the session, the command.
+    /// `address`, `None` if it did not come whole. What refuses it is looked
+    /// at in this order, and nothing after it: `Host`, `Origin`, the session,
+    /// the command.
     fn answer<'a>(
         &'a self,
         from: &mut impl BufRead,
@@ -479,15 +477,24 @@ impl Network {
             status => Err(status),
         }
     }
+}
 
-    /// Counts a connection from outside, and writes down how many there were
-    /// if that was not done for a while.
-    fn closed(&self, told: &mut Option<Instant>, now: Instant) {
-        self.outside.fetch_add(1, Ordering::Relaxed);
-        if told.is_none_or(|at| now.duration_since(at) >= OUTSIDE) {
-            *told = Some(now);
-            let many = self.outside.swap(0, Ordering::Relaxed);
-            let _ = (self.record)(&json!({ "kind": "web-outside", "connections": many }));
+/// Connections from outside a network, which were closed.
+#[derive(Default)]
+struct Outside {
+    /// How many since they were last written down, and when that was.
+    many: u64,
+    told: Option<Instant>,
+}
+
+impl Outside {
+    /// Counts one, and has `record` write down how many there were if that
+    /// was not done for a while.
+    fn one_more(&mut self, now: Instant, record: &Record) {
+        self.many += 1;
+        if self.told.is_none_or(|at| now.duration_since(at) >= OUTSIDE) {
+            let _ = record(&json!({ "kind": "web-outside", "connections": self.many }));
+            (self.many, self.told) = (0, Some(now));
         }
     }
 }
@@ -1171,7 +1178,6 @@ fn network(dir: &Dir, at: SocketAddrV4) -> Result<(SocketAddrV4, Network, String
             });
             crate::audit::append_host(&log, of)
         }),
-        outside: AtomicU64::new(0),
     };
     Ok((at, network, words))
 }

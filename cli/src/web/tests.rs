@@ -63,7 +63,6 @@ fn network_of(has: fn(Ipv4Addr) -> bool) -> (Network, (Receiver<Value>, String))
         tls: wire::tests::config(),
         password,
         record: Box::new(move |of| write.send(of.clone()).map_err(|e| e.to_string())),
-        outside: AtomicU64::new(0),
     };
     (network, (written, shown))
 }
@@ -1202,4 +1201,14 @@ fn nobody_from_outside_is_answered() {
     let outside = json!({ "kind": "web-outside", "connections": 1 });
     assert_eq!(written.recv().unwrap(), outside);
     assert!(written.try_recv().is_err());
+
+    // Those that come while it is not written are counted the next time.
+    let (write, written) = channel();
+    let record = move |of: &Value| write.send(of.clone()).map_err(|e| e.to_string());
+    let (mut outside, start) = (Outside::default(), Instant::now());
+    for after in [0, 1, 59, 60, 61] {
+        outside.one_more(start + Duration::from_secs(after), &record);
+    }
+    let counts = written.try_iter().map(|of| of["connections"].as_u64());
+    assert_eq!(counts.collect::<Vec<_>>(), [Some(1), Some(3)]);
 }
