@@ -15,7 +15,8 @@ all the same SHALL be answered with an error.
 The static chat agent SHALL send the model 8 requests at most for a message.
 The last one SHALL offer no tools and tell the model to answer with what it
 has. When the model's server cannot read a call that the model wrote, the
-agent SHALL tell the model so and ask again, within those 8.
+agent SHALL tell the model so and ask again, within those 8. A call SHALL be
+shown before it runs.
 
 #### Scenario: A call that its server cannot read
 - **WHEN** the server answers "error parsing tool call", with a status or in the middle of an answer

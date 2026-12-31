@@ -55,7 +55,8 @@ test("errors are told", async () => {
   const own = await js("function f() { null.x }\nf()");
   expect(own).toContain("at f ");
   expect(own).not.toContain("tools.js");
-  expect(await js("throw 3")).toBe("3\n");
+  expect(await js("throw 3")).toBe("error: 3\n");
+  expect(await js("console.log(7); null.x")).toMatch(/^error: [^]*TypeError[^]*\nPrinted before that:\n7\n$/);
   expect(await js("Bun.sleepSync(5000)")).toContain("Bun.sleep(ms)");
   expect(await js("let let let")).not.toBe("(no output)");
 });
