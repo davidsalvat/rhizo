@@ -31,20 +31,30 @@ pub(super) fn syscall(
     let outcome = sharing(live.shares, || {
         let _call = cost::syscall(&live.cell);
         let mut sockets = CallNet::default();
-        let mut cx: Context<_, _, _, _, (_, _, _, _, _)> = Context {
-            pt,
-            mem: &mut DirectMap,
-            tlb: &mut tlb,
-            frames: &mut cell_frames(&live.frames),
-            services: &mut services,
-            fs: &mut live.fs,
-            net: &mut sockets,
-            deadline,
-            pager: &mut CellPager(&mut live.demand, &mut pager_tlb, &live.frames),
-            pages: &mut KernelPages,
+        // Compiled for each kind of files, so that nothing in it asks which.
+        macro_rules! call_on {
+            ($files:expr) => {{
+                let mut cx: Context<_, _, _, _, (_, _, _, _, _)> = Context {
+                    pt,
+                    mem: &mut DirectMap,
+                    tlb: &mut tlb,
+                    frames: &mut cell_frames(&live.frames),
+                    services: &mut services,
+                    fs: $files,
+                    net: &mut sockets,
+                    deadline,
+                    pager: &mut CellPager(&mut live.demand, &mut pager_tlb, &live.frames),
+                    pages: &mut KernelPages,
+                };
+                let outcome = live.abi.handle(&mut live.cell, &mut cx);
+                deadline = cx.deadline;
+                outcome
+            }};
+        }
+        let outcome = match &mut live.fs {
+            CellFiles::One(fs) => call_on!(fs),
+            CellFiles::Crew(process) => apart(|| call_on!(&mut **process)),
         };
-        let outcome = live.abi.handle(&mut live.cell, &mut cx);
-        deadline = cx.deadline;
         let waits = |cell: &Cell| matches!(cell.threads.current().wait, Wait::Io { .. });
         if let Some(state) = sockets.0.as_mut() {
             let (net, changes) = state;
@@ -84,6 +94,13 @@ pub(super) fn syscall(
         }
     }
     (outcome, tlb.shrank || pager_tlb.shrank)
+}
+
+/// `f`, out of the way of calls that have nothing to do with it.
+#[cold]
+#[inline(never)]
+fn apart<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// Goes on with the call of `live` cut half way, in place of its thread

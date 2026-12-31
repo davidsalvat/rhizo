@@ -416,6 +416,11 @@ pub fn files_hold(fs: &rhizo_fs::Tables) -> u64 {
     fs.charged() + queues_hold(fs)
 }
 
+/// [`files_hold`] by the files' `sums`.
+pub fn sums_hold(sums: rhizo_fs::Sums) -> u64 {
+    sums.charged + queues_of(sums.sockets, sums.pipes)
+}
+
 /// The part of [`files_hold`] that is for queues, which take it only as they
 /// fill.
 #[inline(always)]

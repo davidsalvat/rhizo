@@ -60,7 +60,9 @@ fn for_each_piece<F: EntryFormat, M: PhysicalMemory>(
 
 /// Copies `out.len()` bytes, more than none and at most a page, from cell
 /// address `addr`, looking at both pages before it copies from the first: a
-/// fault leaves `out` as it was.
+/// fault leaves `out` as it was. Inlined, as it is part of each piece of a
+/// write.
+#[inline(always)]
 pub fn copy_whole<F: EntryFormat>(
     pt: &PageTable<F>,
     mem: &impl PhysicalMemory,

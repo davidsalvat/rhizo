@@ -22,15 +22,25 @@ pub(super) const ALL: &[TestCase] = &[
 /// Runs test cell `name` and checks its output and ending against
 /// `cells/expected.rs`; returns everything it printed.
 pub(crate) fn run_expected(name: &str) -> alloc::string::String {
+    let (got, out) = crate::cell::run(crate::cell::test_image(name), &[name.as_bytes()])
+        .unwrap_or_else(|e| {
+            panic!("cannot spawn {name}: {e:?} (cells are built by `cargo xtask`)")
+        });
+    ended_as_expected(name, got, out)
+}
+
+/// Test cell `name` ended as `got`, having printed `out`: as
+/// `cells/expected.rs` says; returns what it printed.
+pub(super) fn ended_as_expected(
+    name: &str,
+    got: crate::cell::Ending,
+    out: Vec<u8>,
+) -> alloc::string::String {
     let &(_, stdout, ending) = expected::PROGRAMS
         .iter()
         .chain(expected::KERNEL_ONLY)
         .find(|p| p.0 == name)
         .unwrap_or_else(|| panic!("{name} is not in cells/expected.rs"));
-    let (got, out) = crate::cell::run(crate::cell::test_image(name), &[name.as_bytes()])
-        .unwrap_or_else(|e| {
-            panic!("cannot spawn {name}: {e:?} (cells are built by `cargo xtask`)")
-        });
     let text = alloc::string::String::from_utf8(out).expect("cell output is UTF-8");
     match ending {
         expected::Ending::Exit(status) => {

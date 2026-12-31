@@ -479,7 +479,7 @@ fn with_cell<R>(
                 CallNet,
                 CellPager<'_, '_>,
                 KernelPages,
-                Fs,
+                CellFiles,
             ),
         >,
     ) -> R,
