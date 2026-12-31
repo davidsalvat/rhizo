@@ -14,6 +14,20 @@ is not known SHALL be refused, naming the line.
 - **WHEN** a sheet has a line that `rhizo` does not know
 - **THEN** no cell is made and the line is named
 
+### Requirement: An agent from a sheet
+A sheet with a model SHALL make an agent that one can talk to, with its skills.
+Its cell SHALL reach the model named and nothing else. The card SHALL say when the
+model's server is on another computer, and no group's rules SHALL allow such a model
+without asking.
+
+#### Scenario: A model of the group
+- **WHEN** the rules of a group list a model of this computer and a sheet asks for it
+- **THEN** the agent is made without asking, answers with that model, and connects to nothing but the model gate
+
+#### Scenario: What it could not use
+- **WHEN** a sheet has a model and also a program, a network or a file
+- **THEN** no cell is made, and it is said why
+
 ### Requirement: What is approved is what is made
 A sheet SHALL be shown with its names resolved to digests and what it left out
 filled in. An approval SHALL be of the digest of that, and the cell SHALL be made

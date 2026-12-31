@@ -50,6 +50,8 @@ export function model(name: string, more?: Partial<Model>): Model {
   return { name, hosted: false, loaded: null, ...known, ...more };
 }
 
+const SERVER = "http://127.0.0.1:11434";
+
 export class Pretend {
   readonly token = "pretend";
   private secret = "pretend";
@@ -150,7 +152,8 @@ export class Pretend {
     const outside = group ? [{ what: "memory", asks: sheet.memory, allowed: "64 MiB" }] : [];
     const rows: Card["rows"] = [
       ["code", "c0de"],
-      ["program", sheet.program || sheet.image],
+      ...(sheet.model ? [["model", sheet.model.name] as [string, string]] : []),
+      ["program", sheet.model ? "an agent to talk to" : sheet.program || sheet.image],
       ["memory", sheet.memory || "128 MiB"],
       ["network", sheet.network || "none"],
       ...sheet.files.map((f): [string, string] => ["  a copy of", f.from]),
@@ -170,6 +173,7 @@ export class Pretend {
         ["code", code],
         ["all", rules.memory || "512 MiB"],
         ["programs", rules.programs.join("\n") || "none"],
+        ["models", rules.models.join("\n") || "none"],
       ];
       const card = { name: rules.name, code, rows };
       if (asked.do === "rules") return Response.json(card);
@@ -187,6 +191,11 @@ export class Pretend {
     if (asked.code !== this.card(asked).code)
       return Response.json({ why: "something in it changed" }, { status: 409 });
     const id = this.tasks.size + 1;
+    const { model } = asked.sheet;
+    if (model) {
+      this.stands(id, { name: this.card(asked).name, model: model.name });
+      return Response.json({ task: id });
+    }
     this.stands(id, { name: this.card(asked).name, made: true });
     this.says(id, "text", "This is what a pretend cell prints.");
     return Response.json({ task: id });
@@ -212,6 +221,7 @@ export class Pretend {
         images: ["oven/bun:1.5.0-distroless"],
         skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
         groups: this.groups.map((g) => g.name),
+        models: (this.models?.models ?? []).map(({ name }) => ({ name, server: SERVER })),
       });
     if (asked.do === "sheet") {
       if (asked.sheet.memory === "lots")
