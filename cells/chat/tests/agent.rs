@@ -670,6 +670,26 @@ fn a_model_that_only_calls_is_stopped() {
 }
 
 #[test]
+fn the_last_request_is_for_the_answer() {
+    let again = call(r#""list_dir""#, r#"{"path": "/none"}"#);
+    let mut script = vec![again; 7];
+    script.push(say("about 3"));
+    let (out, asked) = talk("go\n", vec![script]);
+    assert!(out.ends_with("\nabout 3"), "{out}");
+    let asked: Vec<_> = asked[0]
+        .iter()
+        .map(|r| String::from_utf8_lossy(r))
+        .collect();
+    assert_eq!(asked.len(), 8);
+    let told = |r: &str| r.contains("no more tool calls for this message");
+    for (i, request) in asked.iter().enumerate() {
+        assert_eq!(request.contains(r#""tools": ["#), i < 7, "request {i}");
+        assert_eq!(told(request), i == 7, "request {i}");
+    }
+    assert!(!told(&out), "it is for the model: {out}");
+}
+
+#[test]
 fn a_model_has_an_address_and_no_name() {
     for url in [
         "http://localhost:1",

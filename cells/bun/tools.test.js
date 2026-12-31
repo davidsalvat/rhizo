@@ -30,6 +30,14 @@ test("a last expression shows its value, and what is printed comes first", async
   expect(await js("undefined")).toBe("(no output)");
 });
 
+test("a snippet may return its value as a function does", async () => {
+  expect(await js("return Math.sqrt(16)")).toBe("4\n");
+  expect(await js("const root = 5;\nreturn { root }")).toBe("{ root: 5 }\n");
+  expect(await js("return 0")).toBe("0\n");
+  expect(await js("return")).toBe("(no output)");
+  expect(await js("root")).toBe("5\n");
+});
+
 test("a promise at the end is waited for", async () => {
   expect(await js("(async () => { await Bun.sleep(5); console.log('in'); return 3 })()")).toBe("in\n3\n");
   expect(await js("Promise.reject(new Error('no'))")).toContain("no");
