@@ -212,6 +212,7 @@ fn a_request_needs_both_secrets_of_one_session() {
         "GET /events",
         "GET /task?id=1",
         "GET /files",
+        "GET /picture",
         "POST /do",
         "POST /administer",
     ] {
@@ -940,11 +941,7 @@ fn a_hostile_cell_only_shows_text() {
         // Pictures, of this task and of another place.
         (
             format!("![<img src={evil}/u onerror=alert(30)>](/a.png) ![b]({evil}/v)"),
-            format!(
-                "![{}](/a.png) ![b]({}/v)",
-                "a".repeat(evil.len() + 32),
-                "c".repeat(evil.len())
-            ),
+            "![a picture of something](/a.png) ![b](c)",
             format!("<img src={evil}/u onerror=alert(30)>"),
         ),
         // Slides, whose names are tabs, and a word tied to a drawing.

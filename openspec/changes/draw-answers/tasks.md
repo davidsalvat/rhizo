@@ -6,7 +6,7 @@
 - [x] 1.4 Figures: reading the block and its bounds (D5). Verify: unit tests with 20 blocks as models write them, and a property test that any JSON is a figure within the bounds or none.
 - [x] 1.5 Figures: the five drawn (D5). Verify: browser tests, a hostile block, pictures in light, dark and on a phone.
 - [x] 1.6 The lines of the instructions for figures (D6). Verify: as 1.3.
-- [ ] 2.1 Pictures of a task's files (D3). Verify: host tests of types by their bytes, of sizes, and of a guest and another task's file; a browser test that an address outside is not asked for.
+- [x] 2.1 Pictures of a task's files (D3). Verify: host tests of types by their bytes, of sizes, and of a guest and another task's file; a browser test that an address outside is not asked for.
 - [x] 3.1 Diagrams: reading the part of Mermaid (D4). Verify: unit tests with 20 diagrams as models write them, and a property test that nothing makes it throw or go on without end.
 - [x] 3.2 Diagrams: laid out and drawn (D4). Verify: tests that no two boxes overlap; pictures in light, dark and on a phone.
 - [x] 3.3 Icons before names, and logos by themselves (D8). Verify: unit tests with icons as models write them and names that are no brand; pictures in light and dark; the licences in `dist/licences.txt`.

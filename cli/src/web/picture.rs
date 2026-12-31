@@ -154,7 +154,7 @@ pub mod tests {
     /// The tools' cell is asked first, then the agent's.
     #[test]
     fn the_first_cell_that_has_it_gives_it() {
-        let mut tools = kernel(&[("/a", &png(1, 1))]);
+        let mut tools = kernel(&[("/a", &png(1, 1)), ("/c", &png(4, 4))]);
         let mut agent = kernel(&[("/a", &png(2, 2)), ("/b", &png(3, 3))]);
         let ask = &mut |r: &_| match r {
             rhizo_control::Request::ReadFile { cell: 8, .. } => tools(r),
@@ -162,5 +162,7 @@ pub mod tests {
         };
         assert_eq!(read(ask, &[8, 7], b"/a").unwrap().1, png(1, 1));
         assert_eq!(read(ask, &[8, 7], b"/b").unwrap().1, png(3, 3));
+        // Nor is any other cell's shown.
+        assert!(read(ask, &[7], b"/c").is_err());
     }
 }
