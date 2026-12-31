@@ -142,6 +142,7 @@ impl Page {
         let mut said: Vec<Value> = Vec::new();
         while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
             let event = self.event().map_err(|e| format!("{e} after {said:?}"))?;
+            grow(&mut said, &event["more"])?;
             self.bare |= event["task"]["bare"] == true;
             if event["said"]["kind"] == "end" {
                 return Err(format!("the agent ended: {event}"));
@@ -153,6 +154,19 @@ impl Page {
         }
         Ok(said)
     }
+}
+
+/// Takes `more` of a line that is in `said`.
+fn grow(said: &mut [Value], more: &Value) -> Result {
+    let Some(line) = said.iter_mut().rfind(|l| l["n"] == more["n"]) else {
+        return Ok(());
+    };
+    let text = line["text"].as_str().unwrap_or_default();
+    if more["at"] != text.encode_utf16().count() {
+        return Err(format!("{more} does not go on {line}"));
+    }
+    line["text"] = (text.to_string() + more["text"].as_str().unwrap_or_default()).into();
+    Ok(())
 }
 
 /// The JSON after a reply's head.
