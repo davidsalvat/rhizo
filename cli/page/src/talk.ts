@@ -85,7 +85,10 @@ export type Thought = { thought: string[]; from?: number; to?: number };
 /** What an agent said and did after a message, in the order it came. */
 export type Answer = { n: number; parts: Part[]; end?: Said };
 
-export type Part = Thought | { text: string[] } | { steps: Step[] } | { proposed: Said };
+/** How a program is written: line by line, and in the end its checks and it. */
+export type Written = { written: string[]; checks: string; program: string };
+
+export type Part = Thought | { text: string[] } | { steps: Step[] } | { proposed: Said } | Written;
 
 export type Block = { line: Said } | { answer: Answer };
 
@@ -121,7 +124,14 @@ export function blocks(lines: Said[]): Block[] {
     } else if (line.kind === "args") step?.args.push(line.text);
     else if (line.kind === "result") step?.result.push(line.text);
     else if (line.kind === "sheet") parts.push({ proposed: line });
-    else if (line.kind === "text") {
+    else if (["writing", "checks", "program"].includes(line.kind)) {
+      // The agent that asked for it may say something meanwhile.
+      let part = parts.find((p) => "written" in p);
+      if (!part) parts.push((part = { written: [], checks: "", program: "" }));
+      if (line.kind === "writing") part.written.push(line.text);
+      else if (line.kind === "checks") part.checks = line.text;
+      else part.program = line.text;
+    } else if (line.kind === "text") {
       if (last && "text" in last) last.text.push(line.text);
       else parts.push({ text: [line.text] });
     } else {

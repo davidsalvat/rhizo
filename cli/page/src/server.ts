@@ -19,6 +19,8 @@ export type Task = {
   made?: boolean;
   /** Its agent only proposes cells. */
   designer?: boolean;
+  /** Others are writing the program of one it proposed. */
+  writing?: boolean;
   /** The group it proposes them for. */
   group?: string | null;
   /** Its model, if it began here. */
@@ -98,6 +100,8 @@ export type Choices = {
   skills: { name: string; description: string; asks: string }[];
   groups: string[];
   models: Reached[];
+  /** Those kept to be made again. */
+  kept: Sheet[];
 };
 
 /** What a group's cells may have without asking, as its form has it. */
@@ -139,6 +143,9 @@ export type Said = {
     | "args"
     | "result"
     | "sheet"
+    | "writing"
+    | "checks"
+    | "program"
     | "model"
     | "turn"
     | "end";
@@ -282,6 +289,15 @@ export class Server {
   /** Makes the cell whose card has `code`: the number of its task. */
   async make(sheet: Sheet, group: string, code: string): Promise<number> {
     return (await this.do<{ task: number }>({ do: "make", sheet, group, code })).task;
+  }
+
+  /** Keeps `sheet`, of which one saw the card with `code`. */
+  async keep(sheet: Sheet, group: string, code: string): Promise<void> {
+    await this.do({ do: "keep", sheet, group, code });
+  }
+
+  async forget(name: string): Promise<void> {
+    await this.do({ do: "forget", name });
   }
 
   async groups(): Promise<Group[]> {
