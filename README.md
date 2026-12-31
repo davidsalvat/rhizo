@@ -137,7 +137,7 @@ minutes; later ones take under a second.
 
 ```bash
 git clone https://github.com/davidsalvat/rhizo && cd rhizo
-sudo apt-get install qemu-system-x86 gcc libc6-dev zlib1g-dev
+sudo apt-get install qemu-system-x86 gcc libc6-dev make zlib1g-dev
 curl -LO https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tar.xz
 export RHIZO_CPYTHON_SRC=$PWD/Python-3.13.18.tar.xz
 cargo build -p rhizo-cli && alias rhizo=$PWD/target/debug/rhizo
