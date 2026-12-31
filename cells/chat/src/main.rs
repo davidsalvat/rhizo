@@ -1,4 +1,5 @@
-//! `chat URL MODEL [no-tools|bun]`: the agent on its standard input and output.
+//! `chat URL MODEL [no-tools|bun|design THERE]`: the agent on its standard input
+//! and output.
 //! It ends at the end of its input.
 
 #![forbid(unsafe_code)]
@@ -16,8 +17,12 @@ fn main() -> ExitCode {
         [url, name] => (url, name, TOOLS, None),
         [url, name, none] if none == "no-tools" => (url, name, &[][..], None),
         [url, name, bun] if bun == "bun" => (url, name, BUN, Some(Far::default())),
+        [url, name, design, _] if design == "design" => (url, name, &[][..], None),
         _ => {
-            let _ = writeln!(io::stderr(), "usage: chat URL MODEL [no-tools|bun]");
+            let _ = writeln!(
+                io::stderr(),
+                "usage: chat URL MODEL [no-tools|bun|design THERE]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -27,6 +32,17 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     // Whoever read the output is gone when it cannot be written.
+    if let [_, _, _, there] = &args[..] {
+        let input = io::stdin().lock();
+        let _ = agent::design(
+            model,
+            name.as_bytes(),
+            there.as_bytes(),
+            input,
+            io::stdout(),
+        );
+        return ExitCode::SUCCESS;
+    }
     let _ = agent::run(
         model,
         name.as_bytes(),

@@ -17,6 +17,8 @@ export type Task = {
   bare: boolean;
   /** It is a cell made from a sheet: it prints, and nothing is written to it. */
   made?: boolean;
+  /** Its agent only proposes cells. */
+  designer?: boolean;
 };
 
 /** What a cell is made from, as its form has it: empty is left out. */
@@ -56,12 +58,24 @@ export type Said = {
   task: number;
   n: number;
   kind:
-    "waiting" | "you" | "unsent" | "thought" | "text" | "tool" | "args" | "result" | "turn" | "end";
+    | "waiting"
+    | "you"
+    | "unsent"
+    | "thought"
+    | "text"
+    | "tool"
+    | "args"
+    | "result"
+    | "sheet"
+    | "turn"
+    | "end";
   text: string;
   /** The message that waited, which this takes the place of. */
   was?: number;
-  /** Why a message was not sent. */
-  why?: string;
+  /** Why a message was not sent, or what of a sheet is wrong. */
+  why?: string | null;
+  /** What the form has of a cell that the agent proposes. */
+  sheet?: Sheet;
   /** Of a turn: all its time, the model's, and the agent's with the model's. */
   total_ns?: number;
   model_ns?: number;
@@ -136,6 +150,11 @@ export class Server {
   /** What the form of a cell offers. */
   choices(): Promise<Choices> {
     return this.do({ do: "choices" });
+  }
+
+  /** Starts a task whose agent proposes the cell for `text`: its number. */
+  async design(text: string): Promise<number> {
+    return (await this.do<{ task: number }>({ do: "design", text })).task;
   }
 
   /** The card of `sheet`: nothing is made. */
