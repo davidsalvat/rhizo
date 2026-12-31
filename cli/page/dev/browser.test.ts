@@ -199,6 +199,60 @@ test("a message that does not arrive says so and can be sent again", async () =>
   await row(page, "The checkout test").waitFor();
 });
 
+test("a message waits for an agent that did not start", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await row(page, /Look for a race.*, not started/).click();
+  await log(page).getByText("the VM has no memory for one more agent").waitFor();
+  await log(page).getByText("rhizo down", { exact: true }).waitFor();
+  const again = log(page).getByRole("button", { name: "Try again" });
+  pretend.down = true;
+  await again.click();
+  await log(page).getByText("Not tried: it may not have arrived.").waitFor();
+  pretend.down = false;
+  pretend.full = true;
+  await again.click();
+  await send(page, "And the tests");
+  await log(page).getByText("And the tests").waitFor();
+  expect(await log(page).getByText("This is a pretend answer").count()).toBe(0);
+  pretend.full = false;
+  await again.click();
+  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
+  expect(await log(page).innerText()).toMatch(/Look for a race[^]*answer[^]*And the tests/);
+  expect(await again.count()).toBe(0);
+});
+
+test("a task is deleted once one says so, and in every page", async () => {
+  await using at = await open("conversation");
+  const { page, pretend, context, url } = at;
+  const other = await context.newPage();
+  await other.goto(`${url}`);
+  for (const one of [page, other]) await row(one, "The checkout test").click();
+  const button = page.getByRole("button", { name: "Delete task" });
+  await button.click();
+  await page.keyboard.press("Enter");
+  // The first is to keep it, and one is where one was.
+  await expect.poll(() => button.evaluate((b) => b === document.activeElement)).toBe(true);
+  await button.click();
+  await page.keyboard.press("Escape");
+  await button.click();
+  pretend.down = true;
+  const sure = page.getByRole("button", { name: "Delete", exact: true });
+  await sure.click();
+  await page.getByText("Not deleted: it may not have arrived.").waitFor();
+  await log(page).getByText("Ten of ten pass.").waitFor();
+  pretend.down = false;
+  await button.click();
+  await sure.click();
+  for (const one of [page, other]) {
+    await one.getByText("What should we do?").waitFor();
+    expect(await row(one, "The checkout test").count()).toBe(0);
+  }
+  await expect.poll(() => box(page).evaluate((b) => b === document.activeElement)).toBe(true);
+  await send(page, "Another");
+  await log(page).getByText("This is a pretend answer").waitFor();
+});
+
 test("a task says when its agent has no tools", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;
@@ -439,4 +493,59 @@ test("both modes can be read", async () => {
     // About 100 characters, on a screen for 260.
     expect((await answer.boundingBox())!.width).toBeLessThan(760);
   }
+});
+
+test("a cell is made from its form once its card was seen", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  const make = page.getByRole("button", { name: "Make it" });
+  const card = page.getByRole("region", { name: "Card" });
+  await page.getByRole("button", { name: "New cell" }).click();
+  expect(await make.isDisabled()).toBe(true);
+  await page.getByLabel(/^Program/).fill("python");
+  await card.getByText("128 MiB").waitFor();
+  // One or the other.
+  expect(await page.getByLabel(/^Or image/).isDisabled()).toBe(true);
+  await page.getByLabel(/^Memory/).fill("lots");
+  await card.getByText("is a size such as 256M").waitFor();
+  expect(await make.isDisabled()).toBe(true);
+  await page.getByLabel(/^Memory/).fill("256M");
+  await page.getByLabel(/^Name/).fill("reader");
+  await page.getByLabel(/csv/).check();
+  await page.getByRole("button", { name: "Add a copy of a file" }).click();
+  await page.getByLabel("File 1, on this computer").fill("/home/me/data.csv");
+  await card.getByText("/home/me/data.csv").waitFor();
+  await card.getByRole("heading", { name: "What reader gets" }).waitFor();
+  await page.getByLabel(/^Group/).selectOption("team");
+  await card.getByText("Outside the group's rules: memory.").waitFor();
+  await make.click();
+  await log(page).getByText("This is what a pretend cell prints.").waitFor();
+  await page.getByRole("heading", { name: "reader" }).waitFor();
+  expect(await box(page).count()).toBe(0);
+  // The form is empty again.
+  await page.getByRole("button", { name: "New cell" }).click();
+  expect(await page.getByLabel(/^Program/).inputValue()).toBe("");
+});
+
+test("what a sheet says of itself does not look like a figure", async () => {
+  await using at = await open("conversation");
+  const { page } = at;
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Program/).fill("python");
+  await page.getByLabel(/^What it is for/).fill("</dd><b id=x>memory 1 MiB</b> **bold**");
+  const card = page.getByRole("region", { name: "Card" });
+  await card.getByText("</dd><b id=x>memory 1 MiB</b> **bold**", { exact: true }).waitFor();
+  expect(await page.locator("#x").count()).toBe(0);
+  expect(await card.getByRole("term").filter({ hasText: "memory" }).count()).toBe(1);
+});
+
+test("the form fits a phone", async () => {
+  await using at = await open("conversation", { viewport: { width: 375, height: 700 } });
+  const { page } = at;
+  await page.getByRole("button", { name: "Tasks" }).click();
+  await page.getByRole("button", { name: "New cell" }).click();
+  await page.getByLabel(/^Program/).fill("python");
+  await page.getByText("128 MiB").waitFor();
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(wide).toBeLessThanOrEqual(375);
 });

@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
 /// A `rhizo web`, and a browser that entered by its link.
 struct Page {
@@ -116,21 +117,31 @@ impl Page {
         }
     }
 
-    /// What is said in the task until `turns` answers ended, as the events
-    /// tell it.
-    fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
+    /// The next thing that happens.
+    fn event(&mut self) -> Result<Value> {
         let events = self.events.as_mut().expect("opened with them");
-        let mut said: Vec<Value> = Vec::new();
-        while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
+        let asked = Instant::now();
+        // A quiet stream has empty lines, so the socket's own limit is no end.
+        while asked.elapsed() < CHAT_STEP {
             let mut line = String::new();
             match events.read_line(&mut line) {
                 Ok(n) if n > 0 => {}
-                other => return Err(format!("no more events: {other:?} after {said:?}")),
+                other => return Err(format!("no more events: {other:?}")),
             }
-            // The reply's head, and the empty lines of a quiet stream.
-            let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
+            // Not the reply's head, nor the empty lines of a quiet stream.
+            if let Ok(event) = serde_json::from_str(&line) {
+                return Ok(event);
+            }
+        }
+        Err(format!("nothing happened in {CHAT_STEP:?}"))
+    }
+
+    /// What is said in the task until `turns` answers ended, as the events
+    /// tell it.
+    fn said(&mut self, turns: usize) -> Result<Vec<Value>> {
+        let mut said: Vec<Value> = Vec::new();
+        while said.iter().filter(|s| s["kind"] == "turn").count() < turns {
+            let event = self.event().map_err(|e| format!("{e} after {said:?}"))?;
             self.bare |= event["task"]["bare"] == true;
             if event["said"]["kind"] == "end" {
                 return Err(format!("the agent ended: {event}"));
@@ -201,6 +212,113 @@ pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Res
         }
     }
     Ok(())
+}
+
+/// Spec `cell-creator`, "What is approved is what is made": a cell made from
+/// the page's form shows what it prints, and one whose sheet is not the one
+/// of the card is not made.
+pub(super) fn a_page_makes_a_cell(rhizo: &Path, state: &Path, llm: &str) -> Result {
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let mut asked = json!({ "sheet": { "program": "hello", "memory": "16M" } });
+    asked["do"] = "sheet".into();
+    let card = page.does(&asked)?;
+    let has = |name: &str, text: &str| {
+        let mut rows = card["rows"].as_array().into_iter().flatten();
+        rows.any(|r| r[0] == name && r[1] == text)
+    };
+    if !has("memory", "16 MiB") || !has("network", "none") || !has("sockets", "16") {
+        return Err(format!("the card is not of the sheet: {card}"));
+    }
+    asked["do"] = "make".into();
+    asked["code"] = card["code"].clone();
+    asked["sheet"]["memory"] = "17M".into();
+    let (status, reply) = page.ask("POST", "/do", &asked)?;
+    if status != 409 {
+        return Err(format!("made another sheet than the card's: {reply}"));
+    }
+    asked["sheet"]["memory"] = "16M".into();
+    let task = page.does(&asked)?["task"].clone();
+    let mut said = String::new();
+    loop {
+        let event = page.event()?;
+        if event["said"]["task"] == task {
+            said += event["said"]["text"].as_str().unwrap_or_default();
+            said += "\n";
+        }
+        if event["task"]["id"] == task && event["task"]["state"] == "ended" {
+            break;
+        }
+    }
+    match said.contains("hello from a cell") && said.contains("exited 0") {
+        true => Ok(()),
+        false => Err(format!("not what the cell printed: {said}")),
+    }
+}
+
+/// Spec `web-chat`, "A task waits for room": in a VM with room for one agent,
+/// a second task says why it has none and keeps its message, `rhizo chat`
+/// says the same, and once the first is deleted the message is answered.
+pub(super) fn a_page_in_a_full_vm(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    const AGENT: u64 = 32;
+    let stats: Value = serde_json::from_str(ok(&["stats", "--json"])?.lines().next().unwrap_or(""))
+        .map_err(|e| format!("no JSON: {e}"))?;
+    let free = stats["memory_free_bytes"].as_u64().unwrap_or_default() >> 20;
+    let most = format!("{}M", free.saturating_sub(AGENT + AGENT / 2));
+    let rest = ok(&["run", "idle", "--detach", "--mem", &most])?;
+    let mut words = rest.split_whitespace().skip_while(|w| *w != "cell");
+    let rest = words.nth(1).ok_or("`rhizo run` names no cell")?;
+
+    let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
+    let mut page = Page::open(rhizo, state, &words)?;
+    let first = page.does(&json!({ "do": "new", "text": "One" }))?["task"].clone();
+    page.said(1)?;
+    let second = page.does(&json!({ "do": "new", "text": "Two" }))?["task"].clone();
+    let why = loop {
+        let event = page.event()?;
+        if event["task"]["state"] == "unstarted" {
+            break event["task"]["why"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+        }
+    };
+    let said = "the VM has no memory for one more agent: each takes 32 MiB";
+    if !why.starts_with(said)
+        || !why.contains("Delete a task")
+        || !why.contains("rhizo up --memory ")
+    {
+        return Err(format!("not said why there is no agent: {why}"));
+    }
+    let chat = Command::new(rhizo)
+        .arg("--state")
+        .arg(state)
+        .arg("chat")
+        .args(words)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run `rhizo chat`: {e}"))?;
+    let chat_said = String::from_utf8_lossy(&chat.stderr);
+    if chat.status.success() || !chat_said.contains(said) || !chat_said.contains("rhizo kill N") {
+        return Err(format!("`rhizo chat` does not say why: {chat_said}"));
+    }
+    page.does(&json!({ "do": "delete", "task": first }))?;
+    page.does(&json!({ "do": "start", "task": second }))?;
+    let got = printed(&page.said(1)?);
+    if !got.starts_with("> Two\n") || !got.contains("No tools: message 1.") {
+        return Err(format!("the message was not kept: {got}"));
+    }
+    let (status, _) = page.ask("GET", &format!("/task?id={first}"), &Value::Null)?;
+    if status != 404 {
+        return Err(format!("a deleted task is still there: {status}"));
+    }
+    page.does(&json!({ "do": "delete", "task": second }))?;
+    ok(&["kill", rest]).map(|_| ())
 }
 
 /// A conversation through the page's server (spec `web-chat`, "A page for

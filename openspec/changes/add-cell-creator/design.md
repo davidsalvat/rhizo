@@ -137,12 +137,16 @@ memory = "2G"
 cpus = 2
 cells = 8
 network = "none"
-each = { memory = "512M", cpu-time = "30m", ends = "24h" }
-programs = ["python", "bun"]
-images = []
-skills = ["csv@sha256:...", "report@sha256:..."]
-model = { name = "qwen2.5:7b", tokens = 1000000 }
+each-memory = "512M"           # and each-cpus, each-cpu-time, each-sockets, each-ends
+programs = ["python"]
+images = ["oven/bun:1.5.0-distroless"]
+skills = ["csv", "report"]
 ```
+
+What is left out is a sheet's own default for each, and 512 MiB, 1 CPU, 24 hours
+of CPU, 4 cells, no network, program, image or skill for all. The names of images and
+skills become digests before the owner sees the rules, so another version of one is
+outside them. A line for the model comes with `[model]` (2.1).
 
 A resolved sheet is **within** the rules when each of its lines is. Then the cell
 is made, with a record in the audit log. If not, there is a card with only the

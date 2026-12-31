@@ -190,8 +190,21 @@ fn policy(m: &Modules, field: &mut dyn FnMut(&str, &str)) {
 /// Text a cell or a module chose, in rows of [`ROW`] characters under
 /// one another. A tab is a character that moves the cursor here.
 pub(crate) fn foreign(text: &[u8]) -> String {
-    let text: Vec<char> = shown(text).replace('\t', "\\u{9}").chars().collect();
-    let rows: Vec<String> = text.chunks(ROW).map(|r| r.iter().collect()).collect();
+    wrapped(&seen(text))
+}
+
+/// The same in one row.
+pub(crate) fn seen(text: &[u8]) -> String {
+    shown(text).replace('\t', "\\u{9}")
+}
+
+/// Each line of `text`, already safe to show, in such rows.
+pub(crate) fn wrapped(text: &str) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let line: Vec<char> = line.chars().collect();
+        rows.extend(line.chunks(ROW).map(|r| r.iter().collect()));
+    }
     rows.join(&format!("\n{:INDENT$}", ""))
 }
 

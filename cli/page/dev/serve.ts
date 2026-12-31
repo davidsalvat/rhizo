@@ -4,7 +4,7 @@
 // `rhizo`.
 
 import page from "../index.html";
-import type { Event, Said, Task } from "../src/server.ts";
+import type { Card, Event, Said, Sheet, Task } from "../src/server.ts";
 
 /** A line of a recording: an event, and how long after the one before. */
 type Step = { after: number; event: Event };
@@ -17,7 +17,14 @@ export async function recording(name: string): Promise<Step[]> {
     .map((line) => JSON.parse(line) as Step);
 }
 
-type Asked = { do: string; task?: number; text: string };
+type Asked = {
+  do: string;
+  task?: number;
+  text: string;
+  sheet: Sheet;
+  group: string;
+  code: string;
+};
 
 export class Pretend {
   readonly token = "pretend";
@@ -34,12 +41,15 @@ export class Pretend {
   held?: Promise<void>;
   /** What a new task waits for, and fails with. */
   begins?: Promise<void>;
+  /** Whether there is no room for an agent that did not start. */
+  full = false;
   /** Whether every request fails. */
   down = false;
 
   /** Something happens. */
   tell(event: Event) {
     if ("tasks" in event) this.tasks = new Map(event.tasks.map((t) => [t.id, t]));
+    else if ("gone" in event) this.tasks.delete(event.gone);
     else if ("task" in event) this.tasks.set(event.task.id, event.task);
     else {
       const { said } = event;
@@ -85,13 +95,65 @@ export class Pretend {
     this.stands(task, { state: "idle", busy_ms: null, answer });
   }
 
+  /** Its card: what the real server reads in a sheet is not here. */
+  private card(asked: Asked): Card {
+    const { sheet, group } = asked;
+    const outside = group ? [{ what: "memory", asks: sheet.memory, allowed: "64 MiB" }] : [];
+    const rows: Card["rows"] = [
+      ["code", "c0de"],
+      ["program", sheet.program || sheet.image],
+      ["memory", sheet.memory || "128 MiB"],
+      ["network", sheet.network || "none"],
+      ...sheet.files.map((f): [string, string] => ["  a copy of", f.from]),
+      ["it says", sheet.purpose],
+    ];
+    const code = Bun.hash(JSON.stringify([sheet, group])).toString(16);
+    return { name: sheet.name || "cell", code, rows, outside, asked: true };
+  }
+
+  private make(asked: Asked): Response {
+    if (asked.code !== this.card(asked).code)
+      return Response.json({ why: "something in it changed" }, { status: 409 });
+    const id = this.tasks.size + 1;
+    this.stands(id, { name: this.card(asked).name, made: true });
+    this.says(id, "text", "This is what a pretend cell prints.");
+    return Response.json({ task: id });
+  }
+
   private command(asked: Asked): Response {
+    if (asked.do === "choices")
+      return Response.json({
+        images: ["oven/bun:1.5.0-distroless"],
+        skills: [{ name: "csv", description: "Reads CSV files.", asks: "nothing" }],
+        groups: ["team"],
+      });
+    if (asked.do === "sheet") {
+      if (asked.sheet.memory === "lots")
+        return Response.json({ why: "`memory` is a size such as 256M" }, { status: 409 });
+      return Response.json(this.card(asked));
+    }
+    if (asked.do === "make") return this.make(asked);
     let id = asked.task ?? 0;
+    if (asked.do === "delete") {
+      this.tell({ gone: id });
+      return Response.json({});
+    }
+    if (this.tasks.get(id)?.state === "unstarted" && !this.full) {
+      this.stands(id, { state: "working", busy_ms: 0, why: undefined });
+      const waits = this.said.filter((s) => s.task === id && s.kind === "waiting");
+      const all = waits.reduce(
+        (before, { text, n }) => before.then(() => this.answer(id, text, n)),
+        Promise.resolve(),
+      );
+      this.turns.set(id, all);
+    }
+    if (asked.do === "start") return Response.json({});
     if (asked.do === "new") {
-      id = this.tasks.size + 1;
+      id = Math.max(0, ...this.tasks.keys()) + 1;
       this.stands(id, { name: asked.text.split("\n")[0]!, state: "working", busy_ms: 0 });
     }
     const n = this.says(id, "waiting", asked.text);
+    if (this.tasks.get(id)?.state === "unstarted") return Response.json({ n });
     const before = this.turns.get(id) ?? Promise.resolve();
     this.turns.set(
       id,
