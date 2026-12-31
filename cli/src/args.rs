@@ -152,10 +152,11 @@ Commands:
                              authenticates what they send
   create <file> [<code> | --check]
                              Make a cell from its sheet, a TOML file that
-                             says all it gets: name, program, args, memory,
-                             cpus, cpu-time, sockets, network, ends (when it
-                             is ended, by time running) and [[file]] tables
-                             (from, at). What it leaves out is closed or low:
+                             says all it gets: name, program or image (a
+                             file, or a name `image pull` fetched), args,
+                             memory, cpus, cpu-time, sockets, network, ends
+                             (when it is ended, by time running) and [[file]]
+                             tables (from, at). What it leaves out is closed or low:
                              no network, 128M, one CPU, ten minutes of CPU
                              time, one day. [[skill]] tables (name: csv, json,
                              report or text; from: a folder of yours) go to
