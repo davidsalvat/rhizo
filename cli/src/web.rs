@@ -75,10 +75,9 @@ enum Asked {
 }
 
 struct Server<F> {
-    /// The address served, as `Host` has it.
-    host: String,
-    /// The page's origin.
-    origin: String,
+    /// The address served, and the same by name, as `Host` has them. Nobody
+    /// else can have that name: browsers ask no name server for it.
+    hosts: [String; 2],
     /// The cookie's name. Cookies do not look at the port, so it is in it.
     cookie: String,
     limit: Duration,
@@ -148,12 +147,26 @@ fn unreached(floor: &Floor, vmm: Vmm, port: u16) -> Result<(), String> {
     }
 }
 
+/// `at` by name.
+fn by_name(at: SocketAddrV4) -> String {
+    format!("localhost:{}", at.port())
+}
+
+/// How the link has `at` on a kernel of this `release`: by name in WSL2, as
+/// that is how Windows says a browser there reaches a server in it.
+fn shown(at: SocketAddrV4, release: &str) -> String {
+    if release.to_lowercase().contains("microsoft") {
+        by_name(at)
+    } else {
+        at.to_string()
+    }
+}
+
 impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
     /// The server of the page made of `files`, reached at `at`.
     fn new(at: SocketAddrV4, files: &'static [File], limit: Duration, inside: F) -> Self {
         Server {
-            host: at.to_string(),
-            origin: format!("http://{at}"),
+            hosts: [at.to_string(), by_name(at)],
             cookie: format!("rhizo-{}", at.port()),
             limit,
             door: Door::default(),
@@ -217,7 +230,8 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             Some(head) => head,
             None => return Some(Reply::status(431)),
         };
-        if head.header("host") != Some(&self.host) {
+        let host = head.header("host").unwrap_or_default();
+        if !self.hosts.iter().any(|h| h == host) {
             return Some(Reply::status(403));
         }
         let Some((method, path, query)) = head.request() else {
@@ -227,19 +241,23 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
             if let Some(&(_, kind, bytes)) = self.files.iter().find(|(at, ..)| *at == path) {
                 return Some(Reply::whole(200, kind, bytes));
             }
-        } else if head.header("origin") != Some(&self.origin) {
+        } else if head
+            .header("origin")
+            .and_then(|o| o.strip_prefix("http://"))
+            != Some(host)
+        {
             return Some(Reply::status(403));
         }
         if (method, path) == ("POST", "/enter") {
             return match body(&head, from).ok()? {
-                Ok(asked) => Some(self.enter(asked["secret"].as_str().unwrap_or_default())),
+                Ok(asked) => Some(self.enter(host, asked["secret"].as_str().unwrap_or_default())),
                 Err(status) => Some(Reply::status(status)),
             };
         }
         let cookies = head.header("cookie").unwrap_or_default();
         let token = head.header("x-rhizo-token").unwrap_or_default();
         let now = Instant::now();
-        let Some(visit) = self.door.visit(&self.cookie, cookies, token, now) else {
+        let Some(visit) = self.door.visit(host, &self.cookie, cookies, token, now) else {
             return Some(Reply::status(403));
         };
         if !place.enter(visit) {
@@ -259,9 +277,9 @@ impl<F: Fn(Asked) -> Reply + Send + Sync + 'static> Server<F> {
         Some((self.inside)(asked))
     }
 
-    /// Lets in who has the link's `secret`.
-    fn enter(&self, secret: &str) -> Reply {
-        match self.door.enter(secret, Instant::now()) {
+    /// Lets in, by the name `host`, who has the link's `secret`.
+    fn enter(&self, host: &str, secret: &str) -> Reply {
+        match self.door.enter(host, secret, Instant::now()) {
             Ok(Some(keys)) => {
                 let token = json!({ "token": keys.token }).to_string();
                 let cookie = format!(
@@ -477,11 +495,13 @@ pub fn run(dir: &Dir, web: args::Web) -> Result<(), String> {
         work.answer(&asked)
     }));
 
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let host = shown(at, &release);
     let link = {
         let server = Arc::clone(&server);
         move || match server.door.link() {
             Ok(secret) => screen::say(&format!(
-                "open http://{at}/#{secret} (it works once; Enter for another, Ctrl-C to end)"
+                "open http://{host}/#{secret} (it works once; Enter for another, Ctrl-C to end)"
             )),
             Err(e) => screen::fail(&e),
         }

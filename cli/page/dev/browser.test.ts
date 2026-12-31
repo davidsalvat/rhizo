@@ -72,6 +72,47 @@ test("a new task is a box, and its answer comes", async () => {
   expect(await box(page).inputValue()).toBe("");
 });
 
+test("what is written while a task begins is for that task", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByText("What should we do?").waitFor();
+  const tasks = await page.getByRole("navigation").getByRole("listitem").count();
+  const begins = Promise.withResolvers<void>();
+  pretend.begins = begins.promise;
+  await send(page, "Look at the docs");
+  await page.keyboard.type("And the tests");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Then the");
+  begins.resolve();
+  // Once, when its number is known.
+  await expect.poll(() => log(page).getByText("And the tests").count()).toBe(1);
+  // The box is still the one that is typed in.
+  await page.keyboard.type(" code");
+  expect(await box(page).inputValue()).toBe("Then the code");
+  await log(page).getByText("This is a pretend answer").nth(1).waitFor();
+  expect(await log(page).innerText()).toMatch(/^[^]*Look at the docs[^]*And the tests[^]*$/);
+  expect(await page.getByRole("navigation").getByRole("listitem").count()).toBe(tasks + 1);
+});
+
+test("what is written while a task fails to begin stays in the box", async () => {
+  await using at = await open("conversation");
+  const { page, pretend } = at;
+  await page.getByText("What should we do?").waitFor();
+  const begins = Promise.withResolvers<void>();
+  pretend.begins = begins.promise;
+  await send(page, "Look at the docs");
+  await page.keyboard.type("And the tests");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("And the build");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Then the code");
+  begins.reject(new Error("no room"));
+  await page.getByText("Not sent: it may").waitFor();
+  await expect
+    .poll(() => box(page).inputValue())
+    .toBe("And the tests\nAnd the build\nThen the code");
+});
+
 test("a slow conversation has a shape, and what is sent shows at once", async () => {
   await using at = await open("conversation");
   const { page, pretend } = at;

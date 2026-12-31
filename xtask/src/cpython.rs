@@ -10,7 +10,7 @@ use crate::Result;
 use crate::report::{self, Failure};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// The pinned release (PSF License 2.0, permissive).
 pub const VERSION: &str = "3.13.18";
@@ -213,10 +213,13 @@ pub(crate) fn check_sha256(tarball: &Path) -> Result {
     )
 }
 
-/// Runs `cmd` with its output in `log`; on failure, reports the log's end.
+/// Runs `cmd` with its output in `log` and no input: a script packed with
+/// the standard library may read its own, and a terminal's never ends. On
+/// failure, reports the log's end.
 pub(crate) fn run(cmd: &mut Command, what: &str, log: &Path) -> Result {
     let file = std::fs::File::create(log).map_err(|e| e.to_string())?;
     let status = cmd
+        .stdin(Stdio::null())
         .stdout(file.try_clone().map_err(|e| e.to_string())?)
         .stderr(file)
         .status()
@@ -285,6 +288,19 @@ pub(crate) fn add_tree(fs: &mut rhizo_fs::Fs, dir: &Path, at: &str) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_waits_for_no_input() {
+        let log = crate::target_dir().join(format!("input-test-{}", std::process::id()));
+        std::fs::create_dir_all(crate::target_dir()).unwrap();
+        let mut cmd = Command::new("readlink");
+        // Such as the terminal `rhizo up` is typed in.
+        cmd.arg("/proc/self/fd/0").stdin(Stdio::piped());
+        run(&mut cmd, "say what it reads", &log).unwrap();
+        let input = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(input, "/dev/null\n");
+    }
 
     #[test]
     fn tree_becomes_a_cell_file_system() {
