@@ -61,10 +61,9 @@ pub(super) struct Walks {
     /// it ([`HOST`]: none).
     pub(super) killing: u32,
     pub(super) in_part: bool,
-    /// Cells were promoted, or the scheduler was not told of all that ended:
-    /// it learns the whole tree once a walk is over, not at each part. What
-    /// a walk ends does not run, and what it promoted keeps its part of what
-    /// it left.
+    /// The scheduler could not be told of cells that were promoted: it learns
+    /// the whole tree once a walk is over, not at each part. Those keep their
+    /// part of what they left until then.
     pub(super) unshared: bool,
 }
 
@@ -76,6 +75,8 @@ struct Promoted {
     from: u32,
     /// Its handles passed the exposure check.
     admitted: bool,
+    /// The scheduler was told of the top.
+    told: bool,
     /// The cell of it a part stopped in, and how far its files are copied.
     leaving: Option<(u32, Leaving)>,
 }
@@ -332,6 +333,10 @@ impl Host {
         if over && core::mem::take(&mut self.walks.unshared) && self.by_weight {
             self.reshare_without();
         }
+        #[cfg(feature = "ktest")]
+        if over && self.shares && !self.is_behind() {
+            self.check_shares();
+        }
         let now = now_ns();
         self.walks.due = now + (now - start);
         (!self.walks.open.is_empty()).then_some(self.walks.due)
@@ -448,6 +453,8 @@ impl Host {
         }
         self.promoted_out(top, |_| 1);
         let now = super::budgets::clock();
+        let tree = self.tree.get();
+        let weighed = [tree.root_of(top).unwrap_or(HOST), tree.lender(top)];
         let ended = by_steps(|room| {
             self.tree_mut(|t| t.promote_below(top, now, &mut fresh_domain, kept, room))
         });
@@ -460,7 +467,7 @@ impl Host {
         if self.by_weight && !ended.owed.is_empty() {
             self.hand_down(&ended.owed);
         }
-        self.walks.unshared |= !ended.promoted.is_empty();
+        self.unlink_promoted(&ended.promoted, weighed);
         self.handles_admit_promoted(&ended.promoted, &mut ended.refused);
         ended.refused.sort_unstable();
         for &p in &ended.promoted {
@@ -472,6 +479,7 @@ impl Host {
                 top: p,
                 from: top,
                 admitted,
+                told: false,
                 leaving: None,
             });
         }
@@ -516,7 +524,12 @@ impl Host {
     /// [`walk_on`](Self::walk_on) for the walk over the promoted tops, one
     /// after another.
     fn go_over_promoted(&mut self, open: &mut Open, start: u64, ended: &mut usize) -> bool {
-        while let Some(&p) = self.walks.promoted.front() {
+        while let Some(p) = self.walks.promoted.front_mut() {
+            let told = core::mem::replace(&mut p.told, true);
+            let p = *p;
+            if !told {
+                self.tell_promoted(p.top);
+            }
             let mut next = open.walk.clone();
             while let Some(act) = next.next(self.tree.get()) {
                 let (Act::Suspend(id) | Act::Settle(id) | Act::End(id) | Act::Remove(id)) = act;
@@ -566,6 +579,11 @@ impl Host {
                     }
                     self.walks.ending = HOST;
                     self.walks.promoted.pop_front();
+                    // Those one end kept are all under the same cell.
+                    let last = self.walks.promoted.front().is_none_or(|n| n.from != p.from);
+                    if last {
+                        self.tell_beside(p.top);
+                    }
                     self.promoted_out(p.from, |w| w.promoted - 1);
                     self.ask_again();
                     (Stage::Moving, Kind::Suspend)
@@ -594,6 +612,7 @@ impl Host {
     fn move_promoted(&mut self, id: u32, p: &Promoted, start: u64) -> bool {
         if id != p.top {
             self.tree_mut(|t| t.apply_lag(id)).expect(BELOW_FIRST);
+            self.tell_moved(id);
         }
         let more = self.sync(id);
         memory::RESERVE.add(more);

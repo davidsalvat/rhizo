@@ -304,7 +304,7 @@ impl Host {
 
     /// Whether the scheduler was not told of an earlier change: it learns
     /// the whole tree after the next, however small.
-    fn is_behind(&self) -> bool {
+    pub(super) fn is_behind(&self) -> bool {
         self.late.is_some() || self.walks.unshared
     }
 
@@ -517,6 +517,91 @@ impl Host {
             }
             s.sched.unhold();
         });
+        self.shared_as_told();
+    }
+
+    /// A walk promoted `tops` from below a cell that ended: they are nobody's
+    /// children until each is told with those below it
+    /// ([`tell_promoted`](Self::tell_promoted)), and stand still until then.
+    /// `weighed`: whose weight the ones that become roots have a part of.
+    pub(super) fn unlink_promoted(&mut self, tops: &[u32], weighed: [u32; 2]) {
+        if tops.is_empty() {
+            return;
+        }
+        if !self.shares || self.is_behind() {
+            self.walks.unshared = true;
+            return;
+        }
+        let now = now_ns();
+        self.tell(|tree, s| {
+            if let Some(f) = s.sched.shares() {
+                tops.iter().for_each(|&top| f.unlink(top));
+                let told = weighed.into_iter().map(Told::Weighs);
+                f.tell(&Cells(tree), told, &mut Vec::new(), now);
+            }
+            s.sched.unhold();
+        });
+    }
+
+    /// Promoted `top`, with those below it to follow, gets the share and the
+    /// domain of its place, and that domain room for them. Without memory
+    /// for that the scheduler learns the whole tree at the walk's end.
+    pub(super) fn tell_promoted(&mut self, top: u32) {
+        if !self.shares || self.is_behind() {
+            return;
+        }
+        let tree = self.tree.get();
+        let to = tree.domain(top).map(|d| (d, tree.members(d)));
+        let shared = &self.shared;
+        // Nothing kept loaded is dropped for it.
+        let taken = take_room((0, true), false, |room| {
+            shared.with(|s| {
+                if let Some(f) = s.sched.shares() {
+                    f.room(room, (f.len(), f.caps() + 1), to.into_iter(), (0, 0));
+                }
+            });
+        });
+        match taken {
+            Ok(()) => self.tell_moved(top),
+            Err(_) => self.walks.unshared = true,
+        }
+    }
+
+    /// Cell `id`, which a walk moved, gets what its new place gives it.
+    pub(super) fn tell_moved(&mut self, id: u32) {
+        if !self.shares || self.is_behind() {
+            return;
+        }
+        let now = now_ns();
+        let set = self.tree.get().domain(id).and_then(|d| self.set_of(d));
+        self.tell(|tree, s| {
+            if let Some(sets) = s.sched.sets_mut() {
+                // In one it was in before, if any: no memory.
+                sets.give([id].into_iter(), set);
+            }
+            if let Some(f) = s.sched.shares() {
+                f.moved(&Cells(tree), id, now);
+            }
+            s.sched.unhold();
+        });
+    }
+
+    /// The last of those that one end kept is where it belongs, `top`: if
+    /// that is below a cell, the others there get their shares beside it.
+    pub(super) fn tell_beside(&mut self, top: u32) {
+        if !self.shares || self.is_behind() {
+            return;
+        }
+        let to = self.tree.get().get(top).map_or(HOST, |n| n.parent());
+        if to != HOST {
+            let (told, now) = ([Told::Left(to)].into_iter(), now_ns());
+            self.tell(|tree, s| {
+                if let Some(f) = s.sched.shares() {
+                    f.tell(&Cells(tree), told, &mut Vec::new(), now);
+                }
+                s.sched.unhold();
+            });
+        }
         self.shared_as_told();
     }
 
@@ -840,7 +925,7 @@ impl Host {
     /// Whether the scheduler has what the whole tree gives each cell, in a
     /// small one and while no walk is open, which tells some of it later.
     #[cfg(feature = "ktest")]
-    fn check_shares(&mut self) {
+    pub(super) fn check_shares(&mut self) {
         let tree = self.tree.get();
         if tree.len() <= 100 && !tree.is_walked() {
             let anew = self.sets(Vec::new());
