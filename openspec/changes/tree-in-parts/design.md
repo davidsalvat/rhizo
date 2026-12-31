@@ -1091,7 +1091,12 @@ its domain wait in the shared queues. Only the host's change of a set looks at
 that domain's cells. Nor do sets alone need the shares: they are learnt when a
 weight, a cap or a child first needs them, as without sets.
 
-The walk that promotes cells tells each one as it moves it.
+The walk that promotes cells tells each one as it moves it: the top first,
+which brings its domain and the room for all that come to it, then those
+below. From the end that promotes them until then they are nobody's children
+to the scheduler, and stand still. Beside those kept under an ancestor, its
+other children get their shares once the last one is in place. Without memory
+for a domain the scheduler learns the whole tree at the walk's end, as before.
 
 **Below another parent, on use (3.2c3).** There the shares of a whole subtree
 change at once. The parent notes the change's number; a cell whose number is
