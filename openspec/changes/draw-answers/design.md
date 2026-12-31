@@ -96,6 +96,8 @@ and so those that come to one; two others are kept apart (in 4 of 1,200 drawings
 is a line of that node's text. From left to right is turned from the top down
 where it would be too wide; `RL` and `BT` are drawn as `LR` and `TB`, with the
 arrows as they are.
+A chain, one box after another and nothing else, is in one row if it has room,
+and else in longer lines with shorter arrows, so the text under it stays near.
 Of what Mermaid's own code does nothing is copied.
 
 ## D5. Figures
@@ -135,9 +137,12 @@ How things connect is a diagram's (D4).
 
 A drawing must save the reader time. So the instructions say, in this order:
 
-1. If a sentence or a short table says it, do not draw.
-2. Decide what has to become clear, and then the form for that. Charts are for
-   figures only.
+1. Most answers need no drawing.
+2. Decide what has to become clear, and then the form for that: before and
+   after, or a table by version, for what is new; a list for loose features; a chart for
+   figures only; a figure or a diagram for the rest. The first instructions asked for a drawing
+   in each slide, and the owner's model gave everything as boxes one after another,
+   with the same list below.
 3. The outcome is said in words. What the drawing shows is not said again: it
    stands in place of that text, not beside it.
 4. One drawing an answer, unless the user asks for more.

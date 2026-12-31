@@ -358,12 +358,28 @@ function move(of: Placed, dx: number, dy: number): Placed {
   };
 }
 
-/** `flow` drawn from left to right if `across`, else from the top down. */
+/** Whether `flow` is one box after another and nothing else: it needs less
+ * room than what has ways to tell apart. */
+export function isChain({ whole, edges }: Flow): boolean {
+  const once = (side: "from" | "to") => new Set(edges.map((e) => e[side])).size === edges.length;
+  return (
+    !whole.groups.length &&
+    whole.nodes.length === edges.length + 1 &&
+    edges.every((e) => !e.text && e.from !== e.to) &&
+    once("from") &&
+    once("to")
+  );
+}
+
+/** `flow` drawn from left to right if `across`, else from the top down. A
+ * chain has longer lines and shorter arrows. */
 export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
+  const chain = isChain(flow);
+  const [most, apart] = chain && !across ? [2 * WIDEST, GAP / 2] : [WIDEST, GAP];
   const size = (node: Node) => {
     const own = flow.edges.filter((e) => e.from === node.id && e.to === node.id);
     const text = [node.text, ...own.map((e) => `↻ ${e.text}`)].join("\n");
-    const lines = wrap(text, measure);
+    const lines = wrap(text, measure, most);
     const long = widest(lines, measure);
     const [w, h] = [long + (node.icon ? BEFORE : 0) + 2 * PAD, lines.length * LINE + PAD];
     if (node.shape === "circle") return { lines, long, w: Math.max(w, h), h: Math.max(w, h) };
@@ -558,7 +574,7 @@ export function flowAt(flow: Flow, across: boolean, measure: Measure): Drawn {
       const h = Math.max(0, ...layer.map((i) => i.h));
       const from = down;
       const { many } = turns[i]!;
-      const gap = many ? 2 * STRAIGHT + (many - 1) * BESIDE : GAP;
+      const gap = many ? 2 * STRAIGHT + (many - 1) * BESIDE : apart;
       down += h + gap;
       return { from, to: from + h, gap };
     });
