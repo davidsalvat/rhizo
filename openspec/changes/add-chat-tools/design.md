@@ -117,6 +117,6 @@ So when `/run/rhizo/generation` changes, the server empties those stores before 
 
 ## D8. The language, the files and the limits (B)
 
-- `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression. `import` works through an option of `node:vm`.
+- `Bun.Transpiler` with `replMode` gives TypeScript, `await` at the top, `const` declared again and the value of the last expression, which is waited for if it is a promise. `import` works through an option of `node:vm`.
 - `write_file` takes `append`. A call that does not fit one message is refused with the bound, and the text to write in parts with `append`.
 - `--tools-memory` (128 MiB) and `--tools-cpus` (1) are set on the tools' cell itself.

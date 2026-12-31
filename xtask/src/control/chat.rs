@@ -216,6 +216,123 @@ pub(super) fn without_tools(
     }
 }
 
+/// What `said` has between `before` and `after`, a cell's number for one.
+fn between(said: &str, before: &str, after: &str) -> Result<String> {
+    (said
+        .split_once(before)
+        .and_then(|(_, rest)| rest.split_once(after)))
+    .map(|(id, _)| id.to_string())
+    .ok_or_else(|| format!("no `{before}`: {said}"))
+}
+
+/// `rhizo chat --tools bun` in a VM without room for it: refused before
+/// anything is fetched, with the line that starts one large enough.
+pub(super) fn no_room_for_bun(
+    state: &Path,
+    rhizo: &dyn Fn(&[&str]) -> Result<(bool, String)>,
+) -> Result {
+    let bun = ["chat", "--llm", "http://127.0.0.1:9", "--model", "fake"];
+    let (began, said) = rhizo(&[&bun[..], &["--tools", "bun", "--yes"]].concat())?;
+    let fetched = state.join("images/pins.json").exists();
+    match !began && said.contains("`rhizo up --memory 1024") && !fetched {
+        true => Ok(()),
+        false => Err(format!("a VM too small (fetched: {fetched}): {said}")),
+    }
+}
+
+/// `rhizo chat --tools bun`, whose image is fetched here: variables and files
+/// last from one message to the next, nothing is in reach of a snippet, and
+/// the next chat has a copy of the same Bun with its own random numbers.
+pub(super) fn with_bun(
+    rhizo: &Path,
+    state: &Path,
+    llm: &str,
+    log: &std::cell::RefCell<String>,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    // The answer to a snippet, as the model read it, without the quotes a
+    // string is shown in.
+    let js = |talk: &mut Chat, code: &str| -> Result<String> {
+        let seen = talk.send(&format!("js: {code}"), "[rhizo] model ")?;
+        let (_, printed) = (seen.split_once("The snippet printed "))
+            .ok_or_else(|| format!("no answer after `{code}`: {seen}"))?;
+        let end = printed.rfind(".\n[rhizo]").unwrap_or(printed.len());
+        Ok(printed[..end].trim_matches('\'').to_string())
+    };
+    let is = |talk: &mut Chat, code: &str, expected: &str| -> Result {
+        match js(talk, code)? {
+            got if got == expected => Ok(()),
+            got => Err(format!("`{code}` gave `{got}`, not `{expected}`")),
+        }
+    };
+    let new = ["chat", "--llm", llm, "--model", "fake", "--tools", "bun"];
+    let first = [&new[..], &["--yes"]].concat();
+    let mut talk = Chat::start(rhizo, state, &first, log)?;
+    let started = talk.until("[rhizo] ready")?;
+    for step in [
+        "fetching Bun",
+        "loading Bun",
+        "starting Bun",
+        "Bun is ready",
+    ] {
+        if !started.contains(step) {
+            return Err(format!("not told of `{step}`: {started}"));
+        }
+    }
+    let agent = between(
+        &started,
+        "[rhizo] chat cell ",
+        ": the static agent, its tools",
+    )?;
+    is(
+        &mut talk,
+        "let n = 40; await Bun.write('/tmp/f', 'one'); n + 1",
+        "41",
+    )?;
+    // The program is mapped without its file, and starts a thread again.
+    is(&mut talk, "n + 2", "42")?;
+    // The model's server, which the agent itself reaches.
+    let host = between(&started, "model `fake` at ", " as the guest")?;
+    let out = js(
+        &mut talk,
+        &format!("fetch('{host}').then(() => 'out', e => 'no way')"),
+    )?;
+    if out != "no way" {
+        return Err(format!("a snippet that connects gave `{out}`"));
+    }
+    is(&mut talk, "await Bun.file('/tmp/f').text()", "one")?;
+    // What would leave the tools behind is refused, and the chat goes on.
+    for (command, refused) in [("/fork 1", "forked yet"), ("/suspend", "suspended yet")] {
+        match talk.send(command, "[rhizo] ") {
+            Err(e) if e.contains(refused) => {}
+            other => return Err(format!("`{command}` gave {other:?}, not `{refused}`")),
+        }
+    }
+    let draw = "[crypto.randomUUID(), Math.random()].join()";
+    let mut drawn = vec![js(&mut talk, draw)?];
+    let mut other = Chat::start(rhizo, state, &new, log)?;
+    let started = other.until("[rhizo] ready")?;
+    if started.contains("Bun is ready") {
+        return Err(format!("the second chat makes Bun again: {started}"));
+    }
+    let second = between(
+        &started,
+        "[rhizo] chat cell ",
+        ": the static agent, its tools",
+    )?;
+    drawn.push(js(&mut other, draw)?);
+    let parts: Vec<_> = drawn.iter().flat_map(|d| d.split(',')).collect();
+    let unlike: std::collections::HashSet<_> = parts.iter().collect();
+    if (parts.len(), unlike.len()) != (4, 4) {
+        return Err(format!("copies draw the same: {drawn:?}"));
+    }
+    drop((talk, other));
+    for id in [&agent, &second] {
+        ok(&["kill", id])?;
+    }
+    Ok(())
+}
+
 /// Reads frames from `stream` until the reply to request `id`.
 pub(super) fn read_reply(stream: &mut UnixStream, id: u32) -> Result<Message> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));

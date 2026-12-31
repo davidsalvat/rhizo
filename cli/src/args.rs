@@ -1,6 +1,7 @@
 //! The command line of `rhizo`.
 
-use crate::tree::Place;
+use crate::chat::tools;
+use crate::tree::{Place, cpu_max};
 use std::path::PathBuf;
 use std::time::Duration;
 use xtask::arch::Arch;
@@ -198,13 +199,19 @@ Commands:
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
                              forked into 3 branches at its decision point
-  chat --llm <url> --model <name> [--tools none] [--agent static|python]
+  chat --llm <url> --model <name> [--tools none|bun] [--agent static|python]
                              Talk to a new agent in a cell, its tools
                              running in the cell; /help inside. The static
                              agent (default) adds module `python` at its
                              first snippet; it has no tools with `--tools
                              none`, or when the kernel holds no Python.
-                             `--agent python` is CPython
+                             `--agent python` is CPython. With `--tools bun`
+                             it runs JavaScript instead, in a cell of its own
+                             with no network, from an image: the first time
+                             that is fetched, after a question
+      --tools-memory <size>  Memory of that cell (128M)
+      --tools-cpus <cpus>    CPUs of that cell (1)
+      --yes                  Fetch and run the image without asking
   chat <id>                  Talk to it again, resuming it if suspended
   web <the same> [--port <n>]
                              The same on a page that only this computer
@@ -552,6 +559,13 @@ pub enum Agent {
     Static,
     /// The static agent without tools (`--tools none`).
     Bare,
+    /// The static agent, its tools in a cell of their own with Bun
+    /// (`--tools bun`).
+    Bun {
+        size: tools::Size,
+        /// Its image is fetched and run without a question.
+        yes: bool,
+    },
     /// The CPython agent (`--agent python`).
     Python,
 }
@@ -1940,10 +1954,11 @@ fn parse_web(args: &[String]) -> Result<Web, String> {
 }
 
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
-    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none] \
-                         [--agent static|python], \
-                         or rhizo chat <id>";
-    let (mut llm, mut model, mut python, mut tools) = (None, None, false, true);
+    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--tools none|bun] \
+                         [--tools-memory SIZE] [--tools-cpus N] [--yes] \
+                         [--agent static|python], or rhizo chat <id>";
+    let (mut llm, mut model, mut python, mut tools) = (None, None, false, None);
+    let (mut size, mut yes, mut of_bun) = (tools::SIZE, false, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -1955,9 +1970,21 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
             "--llm" => llm = Some(value("--llm")?),
             "--model" => model = Some(value("--model")?),
             "--tools" => match value("--tools")?.as_str() {
-                "none" => tools = false,
-                other => return Err(format!("--tools: none, not `{other}`")),
+                "none" => tools = Some(Agent::Bare),
+                "bun" => tools = Some(Agent::Bun { size, yes }),
+                other => return Err(format!("--tools: none or bun, not `{other}`")),
             },
+            "--tools-memory" => {
+                of_bun = Some("--tools-memory");
+                size.memory = self::size("--tools-memory", &value("--tools-memory")?)?;
+            }
+            "--tools-cpus" => {
+                of_bun = Some("--tools-cpus");
+                let cpus = value("--tools-cpus")?;
+                size.cpus = cpu_max(&cpus)
+                    .map_err(|_| format!("--tools-cpus {cpus}: a number of CPUs, such as 1.5"))?;
+            }
+            "--yes" => (of_bun, yes) = (Some("--yes"), true),
             "--agent" => {
                 python = match value("--agent")?.as_str() {
                     "static" => false,
@@ -1972,13 +1999,16 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
     match (llm, model) {
         (Some(llm), Some(model)) if !model.is_empty() && !model.contains(char::is_whitespace) => {
             let agent = match (python, tools) {
-                (false, true) => Agent::Static,
-                (false, false) => Agent::Bare,
-                (true, true) => Agent::Python,
-                (true, false) => {
-                    return Err("--tools none is for the static agent, not --agent python".into());
+                (true, Some(_)) => {
+                    return Err("--tools is for the static agent, not --agent python".into());
                 }
+                (true, None) => Agent::Python,
+                (false, Some(Agent::Bun { .. })) => Agent::Bun { size, yes },
+                (false, tools) => tools.unwrap_or(Agent::Static),
             };
+            if let (Some(option), false) = (of_bun, matches!(agent, Agent::Bun { .. })) {
+                return Err(format!("{option} needs --tools bun"));
+            }
             Ok(Chat::New { llm, model, agent })
         }
         (Some(_), Some(_)) => Err("the model's name cannot be empty or hold spaces".into()),
@@ -3046,7 +3076,27 @@ mod tests {
                 agent: Agent::Bare,
             })
         );
-        for words in ["--tools", "--tools ruby", "--tools none --agent python"] {
+        let bun = |words: &str| match command(&format!("chat --llm http://h:1 --model m {words}")) {
+            Command::Chat(Chat::New { agent, .. }) => agent,
+            other => panic!("{other:?}"),
+        };
+        let (size, yes) = (tools::SIZE, false);
+        assert_eq!(bun("--tools bun"), Agent::Bun { size, yes });
+        let (memory, cpus, yes) = (64 << 20, 500, true);
+        let size = tools::Size { memory, cpus };
+        assert_eq!(
+            bun("--tools-memory 64M --yes --tools bun --tools-cpus 0.5"),
+            Agent::Bun { size, yes }
+        );
+        for words in [
+            "--tools",
+            "--tools ruby",
+            "--tools none --agent python",
+            "--tools bun --agent python",
+            "--tools none --yes",
+            "--tools-memory 64M",
+            "--tools bun --tools-cpus 0",
+        ] {
             assert!(parse_words(&format!("chat --llm http://h:1 --model m {words}")).is_err());
         }
         assert!(parse_words("chat --llm http://h:1 --model m --agent static").is_ok());

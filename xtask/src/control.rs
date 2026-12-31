@@ -255,8 +255,11 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
 /// CPython agent against the host's fake model, its transcript checked.
 /// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
-    strangers_are_refused(vmm, accel, kernel, reproduce)?;
-    output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
+    let only = std::env::var_os("BUNONLY").is_some();
+    if !only {
+        strangers_are_refused(vmm, accel, kernel, reproduce)?;
+        output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
+    }
     let fail = |why: String| {
         Failure::new("control", "the kernel records each save before it sends it")
             .expected("one `saved` record a save, or none of its bytes sent")
@@ -493,6 +496,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
+    if only {
+        up_with(&["--memory", "1536"])?;
+        let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+        let said = std::cell::RefCell::default();
+        let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
+        done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+        println!("BUN PASSED\n{}", said.borrow());
+        ok(&["down"])?;
+        return Ok(());
+    }
     let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
@@ -2006,6 +2019,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the expiry",
             &format!("an `expired` line with `kill cell {doomed},`"),
         )?;
+        chat::no_room_for_bun(&state, &rhizo_run)
+            .map_err(|e| fail(&e, "`--tools bun` says that the VM is too small"))?;
         // A chat without tools needs no CPython; without CPython it is the
         // one a chat gets (change `add-chat-tools`).
         let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
@@ -2878,6 +2893,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["down"])?;
         }
         None => report::text("[xtask] no image from Docker (RHIZO_DOCKER unset): skipped"),
+    }
+    match crate::bun_unavailable_reason() {
+        None => {
+            up_with(&["--memory", "1536"])?;
+            let llm = format!("http://{bind}:{}", crate::hostnet::llm_server(bind, 0)?);
+            let said = std::cell::RefCell::default();
+            let done = chat::with_bun(rhizo, &state, &llm, &said, &ok);
+            done.map_err(|e| fail(&format!("{e}\n{}", said.borrow()), "a chat with Bun"))?;
+            ok(&["down"])?;
+        }
+        Some(why) => report::text(&format!("[xtask] no chat with Bun: {why}")),
     }
     // Its server killed: no VM stays behind, and the next `up` works.
     let hidden = up_with(&[])?.contains("--clear-buffers");

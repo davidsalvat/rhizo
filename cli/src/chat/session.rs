@@ -3,8 +3,10 @@
 //! asked to the kernel, and makes events of what comes back. It prints
 //! nothing and reads no keyboard.
 
+use super::tools;
 use crate::args::Agent;
 use crate::client::{Client, Reply};
+use crate::image::ask;
 use crate::unfinished::Unfinished;
 use crate::{agent, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
@@ -362,6 +364,16 @@ impl<'a> Session<'a> {
             }
             agent => agent,
         };
+        let warm = match agent {
+            Agent::Bun { size, yes } => {
+                let asked = |question: &str| match yes {
+                    true => Ok(Some(true)),
+                    false => ask::at_terminal(question),
+                };
+                Some((tools::template(self.client, size.memory, asked, say)?, size))
+            }
+            _ => None,
+        };
         let words = |words: &[&str]| words.iter().map(|w| w.as_bytes().to_vec()).collect();
         let run = match agent {
             Agent::Python => Run {
@@ -378,6 +390,16 @@ impl<'a> Session<'a> {
                 input: true,
                 placement: rhizo_control::Placement {
                     limits: BARE_LIMITS,
+                    ..placement
+                },
+                ..Run::default()
+            },
+            Agent::Bun { size, .. } => Run {
+                image: b"chat".to_vec(),
+                argv: words(&["chat", &url, model, "bun"]),
+                input: true,
+                placement: rhizo_control::Placement {
+                    limits: tools::agent_limits(size.memory, 1),
                     ..placement
                 },
                 ..Run::default()
@@ -422,12 +444,18 @@ impl<'a> Session<'a> {
         let &Body::Cell(id) = &reply.body else {
             return Err(format!("unexpected reply {:?}", reply.body).into());
         };
+        if let Some((template, size)) = warm {
+            tools::give(self.client, id, template, size, 1).inspect_err(|_| {
+                let _ = self.client.call(&Request::Kill(id));
+            })?;
+        }
         say(&format!(
             "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
             match agent {
                 Agent::Python => "CPython with `agent_chat.py`",
                 Agent::Static => "the static agent",
                 Agent::Bare => "the static agent without tools",
+                Agent::Bun { .. } => "the static agent, its tools in a cell with Bun",
             },
             reply.timing()
         ));
@@ -534,6 +562,7 @@ impl<'a> Session<'a> {
 
     /// Makes `k` branches that share the conversation of `cell` up to here.
     pub fn fork(&mut self, cell: u32, k: u32) -> Result<(Vec<u32>, Reply), String> {
+        self.whole(cell, "forked")?;
         let reply = self.client.call(&Request::fork(cell, k)).map_err(|e| {
             match e.starts_with(rhizo_control::Error::NoMemory.as_str()) {
                 true => format!("{e}: make fewer branches, or a larger VM (`rhizo up --memory`)"),
@@ -550,12 +579,25 @@ impl<'a> Session<'a> {
 
     /// Suspends branch `cell`: the bytes of its snapshot, and the reply.
     pub fn suspend(&mut self, cell: u32) -> Result<(u64, Reply), String> {
+        self.whole(cell, "suspended")?;
         let reply = self.client.call(&Request::Suspend(cell))?;
         let bytes = match reply.body {
             Body::Bytes(b) => b,
             _ => 0,
         };
         Ok((bytes, reply))
+    }
+
+    /// Refuses what would leave the tools of `cell` behind, in a cell of
+    /// their own (task 2.5 of `add-chat-tools`).
+    fn whole(&mut self, cell: u32, done: &str) -> Result<(), String> {
+        match tools::are_apart(self.client, cell)? {
+            true => Err(format!(
+                "a chat whose tools run in Bun cannot be {done} yet; Ctrl-C leaves it running \
+                 and `rhizo chat {cell}` comes back to it"
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Ends branch `cell` at once.
