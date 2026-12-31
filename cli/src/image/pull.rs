@@ -415,7 +415,7 @@ pub mod tests {
         fake.push("1", &many(20));
         // The layers wait until so many are asked for.
         fake.gate.need.store(AT_ONCE, Ordering::Relaxed);
-        fake.old.store(4, Ordering::Relaxed);
+        fake.old.store(1, Ordering::Relaxed);
         let (pin, _) = pull(&dir, &fake.name(":1"), "amd64", client()).unwrap();
         let expected = (0..20).map(|i| format!("f{i:02}={}", "x".repeat(i)));
         assert_eq!(files(&dir, &pin), expected.collect::<Vec<_>>());
