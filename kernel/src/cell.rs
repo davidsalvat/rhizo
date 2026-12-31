@@ -117,7 +117,7 @@ pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
 #[cfg(feature = "ktest")]
-pub use budgets::{charged, next_deadline};
+pub use budgets::{charged, drag_work_for, next_deadline};
 #[cfg(feature = "ktest")]
 pub(crate) use changes::hold_past_limit;
 use changes::*;

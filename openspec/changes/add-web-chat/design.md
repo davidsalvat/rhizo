@@ -90,23 +90,38 @@ a state and a wait, and may take more memory than it gives back.
 **Two modes.** Comfortable shows one thing at a time with room around it;
 compact shows tasks, conversation and changes at once, with single-key
 shortcuts that never work while one types. Both are the same parts with other
-measures.
+measures. Compact means less room between things, never smaller text: what one
+reads has the same size in both (15 pixels), nothing is under 13, and a line of
+the conversation takes some 100 characters at most, however wide the screen.
+There a person's messages are bands, so that one finds where each answer starts.
 
-**It must feel immediate.** The first state comes with the event stream's
-first line. A task's conversation is asked for when the pointer is over it,
-and kept. A shape of what comes shows only after 0.15 s. A message is drawn
-before the server has it, and says so with a way to send it again if it does
-not arrive. What an agent is doing is its real step and the seconds it takes,
-never an invented bar. Movement takes 0.12 to 0.22 s, and none where the
-system asks for less. A draft stays with its task.
+**A narrow page** (under 48 rem, as a phone) shows the tasks or one of them,
+with a bar that goes from one to the other and says that there is an answer.
+An answer behind the list is not taken for shown. Nothing is wider than 320
+pixels but what scrolls by itself.
+
+**By keyboard** the list is one stop of the Tab key, in both modes, and arrows
+move in it: with 256 tasks the box would be 256 stops away.
+
+**It must feel immediate.** The first state comes with the event stream's first
+line. A task's conversation is asked for when the pointer is over it, and kept.
+A shape of what comes shows only after 0.15 s. A message is drawn before the
+server has it, and says so with a way to send it again if it does not arrive. A
+new task is shown as one from its first message on, before the server has given
+it a number. What an agent is doing is its real step and the seconds it takes,
+never an invented bar. What one sends is always seen: the conversation goes
+down to it. An answer that arrives moves nobody who reads above. Movement takes
+0.12 to 0.22 s, and none where the system asks for less. A draft stays with its
+task.
 
 **Many pages.** A browser opens 6 connections to one server, for all its
 pages, and a page needs one for its events. So a page that nobody sees ends
 its stream and looks once in 15 seconds, for the count of answers in its
 title.
 
-**Colour**: neutral greys, and one green for what deserves the eye: send,
-working, a new answer, an added line, links and the keyboard's focus. Ten
+**Colour**: neutral greys, and one green for what deserves the eye: the task one
+is in, one's own messages in the compact mode, the marks of a list, send,
+working, a new answer, an added line and the keyboard's focus. Ten
 colours are named, in light and dark; no other is in the page.
 
 The server gives the page eight commands and no more: new, say, ideas, use,
@@ -249,8 +264,22 @@ What this **does not** protect from, said in the guide and `docs/security.md`:
 
 - The server writes out control characters and those that reorder text, with
   the function the terminal uses (`cli/src/screen.rs`), and sends JSON.
-- React puts it in the page as text. No Markdown, no links made from it, and
-  `dangerouslySetInnerHTML` is refused by the linter.
+- React puts it in the page as text, and `dangerouslySetInnerHTML` is refused
+  by the linter. What a tool printed and what a person wrote stay as they were
+  written.
+- The marks of a model's answer are shown: paragraphs, headings, bold, italics,
+  code, lists, quotes, rules and tables. This design first left them out; the
+  owner used the page with a real model, whose answers are full of them, and
+  asked. The page reads them itself (`cli/page/src/marks.ts`) into elements of
+  its own, with no class or attribute taken from the text but the number a list
+  starts with. It knows no HTML, but for a `<br>` in a table's cell, and no
+  images. **A link cannot be pressed**: it
+  is its text and then its address, always seen, and kept apart so that text
+  from right to left does not reorder it. Reading takes time in proportion to
+  the text, whatever it is; lists and quotes go eight deep, and are text from
+  there on. While an answer grows, only its last part is drawn again.
+  *Considered:* `marked` or `react-markdown` (both MIT): code for HTML, links
+  and extensions that would have to be turned off and kept so.
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
   'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types
@@ -267,6 +296,8 @@ set, as in CI), with a cell's output that holds tags, scripts, event handlers,
 `javascript:` links, JSON and header breaks; from section 6 on, names of files
 too. It reads the page the browser built:
 the text is there, no element is new, and a listener beside it got no request.
+Hostile text in marks is put beside harmless text with the same ones: both give
+the same elements, none of which leads or loads anything.
 
 **A cell that prints without end.** The page keeps the last 256 KiB of a task,
 where the server keeps 1 MiB, and says that what was said first is not kept. It
@@ -346,8 +377,10 @@ modes, by Microsoft's documentation. Other machines reach WSL only in
 guide has both steps. In the older mode Windows would forward the port: every
 visitor would have Windows' address, which defeats D5's check, and the page's
 address would not be WSL's. So on Windows 10, which has no other, the page is
-for that computer only, and the guide says so. **Not verified:** it needs a
-Windows machine, and the guide says so until somebody has tried.
+for that computer only, and the guide says so. The owner has
+opened the page from Windows 11 with WSL 2, by its first link, and had answers
+from Ollama. **Not verified:** the local network, which the guide says until
+somebody has tried.
 
 ## D10. What the page is made of
 

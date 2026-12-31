@@ -5,12 +5,17 @@
 one talks to the same agents. It SHALL show each message, each line the agent
 prints as it comes, each tool call with its arguments and result apart from
 the answer, and the times of each turn. A message sent during a turn SHALL
-wait for its end and be shown as waiting. The end of `rhizo web` SHALL leave
+wait for its end and be shown as waiting. It SHALL say when the agent it
+started has no tools. The end of `rhizo web` SHALL leave
 the cells as they are.
 
 #### Scenario: A message with a tool call
 - **WHEN** a message is sent from the page and the fake model answers with a tool call and then text
 - **THEN** the page shows the call, its result, the text and the turn's times
+
+#### Scenario: An agent without tools
+- **WHEN** a task is started with `--tools none`, or on a kernel without Python
+- **THEN** the task says that its agent has no tools
 
 #### Scenario: The same conversation logic
 - **WHEN** the recorded conversation is held with `rhizo chat` after this change
@@ -82,7 +87,23 @@ nothing while one types.
 
 #### Scenario: Typing on while a task begins
 - **WHEN** a first message is sent, and a second is sent and a third half written before its task has begun
-- **THEN** one task has the first two in that order, and the third is in its box, where typing goes on
+- **THEN** both sent show at once, one task has them in that order, and the third is in its box, where typing goes on
+
+#### Scenario: Another task while one begins
+- **WHEN** a first message is sent, and another task is opened before its task has begun
+- **THEN** the page stays at the one opened, and the new one gets its messages and its draft
+
+### Requirement: A page for any screen
+All of the page SHALL fit a width of 320 pixels, and all its text SHALL have
+a contrast of at least 4.5, in light and in dark.
+
+#### Scenario: A phone
+- **WHEN** the page is 320 pixels wide and an answer comes in a task that is not shown
+- **THEN** it says so without the list being open, and the list opens over the conversation
+
+#### Scenario: Keyboard alone
+- **WHEN** somebody with no pointer opens a task, unfolds a step and sends a message
+- **THEN** each is reached by Tab, arrows and Enter, and what has the focus can be seen
 
 ### Requirement: Built files that anybody can check
 The page's built files SHALL be in the repository, and CI SHALL build them
@@ -195,10 +216,30 @@ with `rhizo web`.
 - **WHEN** one session ends another
 - **THEN** the other gets nothing more, and enters again only with the password
 
+### Requirement: The marks of an answer are shown
+The marks of a model's answer SHALL be shown as headings, bold, italics, code,
+lists, quotes and tables, by elements of the page's own that take nothing but
+text from it. A link SHALL be shown as its text and its whole address, and lead
+nowhere. What a tool printed or a person wrote SHALL be shown as it is. Reading
+an answer SHALL take time in proportion to its length, whatever it holds.
+
+#### Scenario: Hostile marks
+- **WHEN** a model's answer has links and images to elsewhere, tags within marks, and an address with characters that reorder or hide text
+- **THEN** the page has the elements that harmless text with the same marks has, none leads or loads anything, and each address is seen whole with those characters written out
+
+### Requirement: The conversation can be read
+What one reads SHALL have the same size in both modes, and its lines a bounded
+length however wide the screen. A message that is sent SHALL come into view,
+wherever one was reading; an answer that arrives SHALL NOT move what one reads.
+
+#### Scenario: Reading above
+- **WHEN** one reads an earlier answer while another arrives, and then sends a message
+- **THEN** nothing moves until the message is sent, and then it is in view
+
 ### Requirement: What a cell says is text
 What a cell, a model or a person writes, file names and contents included,
-SHALL be shown as text: it SHALL add no element to the page, run nothing and
-cause no request. Control characters and those that reorder text SHALL be
+SHALL be shown as text: no tag in it SHALL become an element, and it SHALL
+run nothing and cause no request. Control characters and those that reorder text SHALL be
 written out. The page SHALL load nothing from elsewhere, be shown inside no
 other page, and have a content policy that refuses inline script and markup
 made from strings. It SHALL hold the last 256 KiB of a task at most, and say

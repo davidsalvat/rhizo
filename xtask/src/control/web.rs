@@ -17,6 +17,8 @@ struct Page {
     /// The headers that prove its session.
     keys: String,
     events: Option<BufReader<TcpStream>>,
+    /// Whether an event told of a task whose agent has no tools.
+    bare: bool,
 }
 
 impl Drop for Page {
@@ -49,6 +51,7 @@ impl Page {
             port,
             keys: String::new(),
             events: None,
+            bare: false,
         };
         let mut line = String::new();
         let _ = out.read_line(&mut line);
@@ -128,6 +131,7 @@ impl Page {
             let Ok(event) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            self.bare |= event["task"]["bare"] == true;
             if event["said"]["kind"] == "end" {
                 return Err(format!("the agent ended: {event}"));
             }
@@ -180,16 +184,23 @@ fn unended(said: &[Value], holds: &str) -> Result {
     }
 }
 
-/// `rhizo web --tools none` starts the agent without tools.
+/// `rhizo web --tools none` starts the agent without tools, and so does one
+/// with no `--tools` when the kernel has no CPython. The page is told.
 pub(super) fn a_page_without_tools(rhizo: &Path, state: &Path, llm: &str) -> Result {
     let words = ["--llm", llm, "--model", "fake", "--tools", "none"];
-    let mut page = Page::open(rhizo, state, &words)?;
-    page.does(&json!({ "do": "new", "text": "One" }))?;
-    let got = printed(&page.said(1)?);
-    match got.contains("No tools: message 1.") {
-        true => Ok(()),
-        false => Err(format!("not an agent without tools: {got}")),
+    let python = crate::cpython::root().join("usr/bin/python3").exists();
+    for words in [&words[..], &words[..4]]
+        .iter()
+        .take(2 - usize::from(python))
+    {
+        let mut page = Page::open(rhizo, state, words)?;
+        page.does(&json!({ "do": "new", "text": "One" }))?;
+        let got = printed(&page.said(1)?);
+        if !got.contains("No tools: message 1.") || !page.bare {
+            return Err(format!("not said to have no tools: {got}"));
+        }
     }
+    Ok(())
 }
 
 /// A conversation through the page's server (spec `web-chat`, "A page for
@@ -215,6 +226,9 @@ pub(super) fn a_page_talks_to_an_agent(
     let got = printed(&all);
     if got.replace("=\n", "") != recorded || !got.contains("=\n> ") || !got.ends_with("=\n") {
         return Err(format!("not the recorded conversation: {got}"));
+    }
+    if page.bare {
+        return Err("an agent with tools is said to have none".into());
     }
     for (message, holds) in [
         (

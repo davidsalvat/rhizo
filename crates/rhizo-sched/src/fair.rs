@@ -95,6 +95,11 @@ impl Room {
     }
 }
 
+/// The most of a slice that counts as one: a cell gives its CPU up at the
+/// second tick. Time past that counts in full and is not a slice, as work of
+/// the kernel is not ([`Share::charge_work`]).
+const TWO_TICKS_NS: u64 = 2 * crate::SLICE_NS;
+
 /// The longest slice, `ns`, as the domains count it: rounded up to four
 /// significant bits after the first.
 fn rounded(ns: u64) -> u64 {
@@ -872,6 +877,11 @@ pub trait Share {
         false
     }
 
+    /// [`charge`](Self::charge) for work the kernel did, which is no slice.
+    fn charge_work(&mut self, _cpu: usize, _key: u32, _ns: u64, _now: u64) -> bool {
+        false
+    }
+
     /// The capped nodes whose cap the last charges used up.
     fn spent(&mut self) -> Option<u32> {
         None
@@ -985,6 +995,11 @@ impl Share for Option<Fair> {
         self.as_mut().is_some_and(|f| f.charge(cpu, key, ns, now))
     }
 
+    fn charge_work(&mut self, cpu: usize, key: u32, ns: u64, now: u64) -> bool {
+        self.as_mut()
+            .is_some_and(|f| f.charge_work(cpu, key, ns, now))
+    }
+
     fn spent(&mut self) -> Option<u32> {
         self.as_mut()?.spent()
     }
@@ -1015,9 +1030,12 @@ pub struct Fair {
     trees: Vec<Tree>,
     /// Those of one CPU while they are put in one.
     order: Vec<Entry>,
-    /// The longest slice charged so far, on any CPU: the slice a domain's
-    /// finishing virtual time counts (see [`Share::pick`]).
+    /// The longest slice charged so far, on any CPU, two ticks at most: the
+    /// slice a domain's finishing virtual time counts (see [`Share::pick`]).
     longest: u64,
+    /// The same with all of its time.
+    #[cfg(any(test, feature = "ktest"))]
+    lasted: u64,
     /// A longer slice has more to do than its charge: that is
     /// [`longest`](Self::longest), or 0 while a CPU has [`many`](Self::many)
     /// domains.
@@ -1070,6 +1088,8 @@ impl Share for Fair {
             trees: alloc::vec![Tree::default(); cpus.max(1)],
             order: Vec::new(),
             longest: 0,
+            #[cfg(any(test, feature = "ktest"))]
+            lasted: 0,
             limit: 0,
             few: FEW,
             working: 0,
@@ -1344,6 +1364,45 @@ impl Share for Fair {
         self.lone(self.clocks[cpu].ran / LOOK_NS * LOOK_NS + ns);
         self.clocks[cpu].ran %= LOOK_NS;
         self.charge_at(i, cpu, ns);
+        self.charge_caps(i, ns, now)
+    }
+
+    /// Paid as a slice is, but the domains' finishing virtual times do not count it
+    /// as a slice: however long it took, no domain waits longer for its next
+    /// slices.
+    #[inline(never)]
+    fn charge_work(&mut self, cpu: usize, key: u32, ns: u64, now: u64) -> bool {
+        let Some(i) = self.cell_of(cpu, key) else {
+            return false;
+        };
+        self.lone(self.clocks[cpu].ran / LOOK_NS * LOOK_NS + ns);
+        self.clocks[cpu].ran %= LOOK_NS;
+        self.charge_to(i, cpu, ns);
+        let Member { dom, home, .. } = self.cells[i];
+        let q = if home == NOWHERE { cpu } else { home as usize };
+        self.reorder(dom as usize, q);
+        self.charge_caps(i, ns, now)
+    }
+
+    fn spent(&mut self) -> Option<u32> {
+        self.spent.pop()
+    }
+
+    fn sooner(&mut self) -> Option<u64> {
+        self.sooner.pop()
+    }
+
+    /// Whether the cell known by `key` counts against `node`'s cap.
+    fn under(&self, key: u32, node: u32) -> bool {
+        self.cell(key).is_some_and(|m| m.capped.contains(&node))
+    }
+}
+
+impl Fair {
+    /// Charges `ns` of CPU time, ending at `now`, to the capped nodes of the
+    /// cell at `i`; returns whether it used up a cap.
+    #[inline(always)]
+    fn charge_caps(&mut self, i: usize, ns: u64, now: u64) -> bool {
         let m = &self.cells[i];
         if m.capped.is_empty() {
             return false;
@@ -1367,19 +1426,6 @@ impl Share for Fair {
             }
         }
         any
-    }
-
-    fn spent(&mut self) -> Option<u32> {
-        self.spent.pop()
-    }
-
-    fn sooner(&mut self) -> Option<u64> {
-        self.sooner.pop()
-    }
-
-    /// Whether the cell known by `key` counts against `node`'s cap.
-    fn under(&self, key: u32, node: u32) -> bool {
-        self.cell(key).is_some_and(|m| m.capped.contains(&node))
     }
 }
 
@@ -1586,6 +1632,12 @@ impl Fair {
     /// runs past a cap).
     #[cfg(any(test, feature = "ktest"))]
     pub fn longest_slice_ns(&self) -> u64 {
+        self.lasted
+    }
+
+    /// The longest slice as the domains count it: two ticks at most.
+    #[cfg(any(test, feature = "ktest"))]
+    pub fn counted_slice_ns(&self) -> u64 {
         self.longest
     }
 
@@ -2425,12 +2477,18 @@ impl Fair {
 
     /// The cell at `i` was charged more than any before, or while a CPU has
     /// its domains in a tree, where its own goes to its place. The domains'
-    /// finishing virtual times count the longest slice from now on, rounded
-    /// up by a sixteenth at most so that it cannot grow often.
+    /// finishing virtual times count the longest slice from now on, of two
+    /// ticks at most, rounded up by a sixteenth at most so that it cannot
+    /// grow often.
     #[inline(never)]
     fn charged(&mut self, i: usize, cpu: usize, ns: u64) {
-        if ns > self.longest {
-            self.longest = rounded(ns);
+        #[cfg(any(test, feature = "ktest"))]
+        {
+            self.lasted = self.lasted.max(rounded(ns));
+        }
+        let slice = ns.min(TWO_TICKS_NS);
+        if slice > self.longest {
+            self.longest = rounded(slice);
             for lane in self.domains.places.iter_mut().flat_map(|d| &mut d.lanes) {
                 lane.account.slice = paced(self.longest, lane.account.inv);
             }
@@ -2711,15 +2769,18 @@ mod fair_shares {
     /// Busy domains of `weights`, one cell each, run slices of lengths
     /// `lens`, each charged as it lasted, with one CPU stepping through
     /// the queues of `cpus` (as `Host::step` does): after every slice,
-    /// each domain's CPU time is within the longest slice yet of its
-    /// weight's part of the total, and is what
-    /// [`Fair::domain_charged_ns`] reads.
+    /// each domain's CPU time is within two ticks of its weight's part of
+    /// the total, plus what the last slice of each domain ran past two
+    /// ticks (design D2 of `long-slices`), or within the longest slice yet
+    /// if none was longer; and it is what [`Fair::domain_charged_ns`]
+    /// reads.
     fn stretched(cpus: usize, weights: &[u32], lens: &[u64]) -> Result<(), TestCaseError> {
         let mut s = Scheduler::fair(cpus);
         domains(&mut s, weights, &alloc::vec![1; weights.len()]);
         let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
         let mut used = alloc::vec![0u64; weights.len()];
-        let (mut total, mut longest) = (0u128, 0u128);
+        let mut past = alloc::vec![0u64; weights.len()];
+        let (mut total, mut longest) = (0u128, 0);
         for &ns in lens {
             let key = s.next_oldest(0).expect("all busy");
             s.charge(0, key, ns, 0);
@@ -2728,17 +2789,79 @@ mod fair_shares {
             used[d] += ns;
             prop_assert_eq!(s.shares().domain_charged_ns(d as u32), Some(used[d]));
             total += u128::from(ns);
-            longest = longest.max(u128::from(ns));
+            longest = ns.min(rounded(TWO_TICKS_NS)).max(longest);
+            past[d] = ns.saturating_sub(rounded(TWO_TICKS_NS));
+            let bound = u128::from(longest + past.iter().sum::<u64>());
             for (&got, &w) in used.iter().zip(weights) {
                 let off = (u128::from(got) * sum).abs_diff(total * u128::from(w));
                 prop_assert!(
-                    off <= longest * sum,
-                    "weight {} off by {} ns, longest slice {}: {:?}",
+                    off <= bound * sum,
+                    "weight {} off by {} ns of {}: {:?}, last past two ticks {:?}",
                     w,
                     off / sum,
-                    longest,
+                    bound,
+                    used,
+                    past
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The same with work of the kernel, `works` as (domain, ns), one each
+    /// ten slices (design D1 of `count-answers`): after every slice each
+    /// domain's CPU time, slices and work, is within the longest slice and
+    /// all the work so far of its weight's part. Once the others had time to
+    /// catch up, within the longest slice alone, however long the work was.
+    fn worked(
+        cpus: usize,
+        weights: &[u32],
+        works: &[(usize, u64)],
+        lens: &[u64],
+    ) -> Result<(), TestCaseError> {
+        let mut s = Scheduler::fair(cpus);
+        domains(&mut s, weights, &alloc::vec![1; weights.len()]);
+        let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+        let mut used = alloc::vec![0u64; weights.len()];
+        let (mut total, mut longest, mut work) = (0u128, 0u128, 0u128);
+        let mut works = works.iter();
+        // The CPU time the domains catch up in, and what they do after it.
+        let (mut due, mut after) = (0u128, 0);
+        for (n, &ns) in lens.iter().cycle().enumerate() {
+            if n % 10 == 9
+                && let Some(&(d, ns)) = works.next()
+            {
+                let d = d % weights.len();
+                s.charge_work(0, d as u32 * 100, ns, 0);
+                used[d] += ns;
+                (total, work) = (total + u128::from(ns), work + u128::from(ns));
+                due = due.max(total) + u128::from(ns) * sum / u128::from(weights[d]);
+            }
+            let key = s.next_oldest(0).expect("all busy");
+            s.charge(0, key, ns, 0);
+            s.requeue(0, key);
+            let d = key as usize / 100;
+            used[d] += ns;
+            prop_assert_eq!(s.shares().domain_charged_ns(d as u32), Some(used[d]));
+            total += u128::from(ns);
+            longest = longest.max(u128::from(ns));
+            let caught_up = works.len() == 0 && total > due;
+            after += usize::from(caught_up);
+            let bound = longest + if caught_up { 0 } else { work };
+            for (&got, &w) in used.iter().zip(weights) {
+                let off = (u128::from(got) * sum).abs_diff(total * u128::from(w));
+                prop_assert!(
+                    off <= bound * sum,
+                    "weight {} off by {} ns of {}, caught up: {}, {:?}",
+                    w,
+                    off / sum,
+                    bound,
+                    caught_up,
                     used
                 );
+            }
+            if after == 200 {
+                break;
             }
         }
         Ok(())
@@ -3234,6 +3357,138 @@ mod fair_shares {
         s.set_shares(None);
         let got = turns(&mut s, 30);
         assert_eq!(got.iter().filter(|&&k| k == 101).count(), 10, "{got:?}");
+    }
+
+    /// The next `n` slices of the one CPU, by who ran them.
+    fn slices(s: &mut Scheduler<u32, Fair>, n: usize) -> Vec<u32> {
+        let slice = |_| {
+            let key = s.next(0, 0).expect("runnable");
+            s.requeue_charged(0, key, || (SLICE_NS, 0));
+            key
+        };
+        (0..n).map(slice).collect()
+    }
+
+    /// Design D1 of `count-answers`: a domain pays in full for work the
+    /// kernel did for a cell of it.
+    #[test]
+    fn work_of_the_kernel_is_paid_in_full() {
+        let mut s = Scheduler::fair(1);
+        for d in [1, 2] {
+            s.shares().set_domain(d, DEFAULT_WEIGHT);
+            s.shares().set_cell(d, d, WHOLE, Vec::new());
+            s.place(d);
+        }
+        slices(&mut s, 2);
+        s.charge_work(0, 2, 20 * SLICE_NS, 0);
+        let got = slices(&mut s, 60);
+        let ran = got.iter().filter(|&&k| k == 2).count();
+        assert!((19..=21).contains(&ran), "20 of 60, not {ran}: {got:?}");
+    }
+
+    /// The same design: work done for a cell counts in full and is not a
+    /// slice. After a long one for domain 3, while its cell waits, runs or
+    /// sleeps, a domain of weight 100 beside one of 1000 goes on getting one
+    /// slice in eleven, and waits for it no more than two rounds.
+    #[test]
+    fn work_done_for_a_cell_is_not_a_slice() {
+        const WORK: u64 = 1000 * SLICE_NS;
+        for when in ["waits", "runs", "sleeps"] {
+            let mut s = Scheduler::fair(1);
+            for (d, weight) in [(1, 100), (2, 1000), (3, 100)] {
+                s.shares().set_domain(d, weight);
+                s.shares().set_cell(d, d, WHOLE, Vec::new());
+                s.place(d);
+            }
+            slices(&mut s, 30);
+            match when {
+                "waits" => s.charge_work(0, 3, WORK, 0),
+                "runs" => loop {
+                    let key = s.next(0, 0).expect("runnable");
+                    if key == 3 {
+                        s.charge_work(0, 3, WORK, 0);
+                    }
+                    s.requeue_charged(0, key, || (SLICE_NS, 0));
+                    if key == 3 {
+                        break;
+                    }
+                },
+                _ => {
+                    s.remove(3).expect("in a queue");
+                    s.charge_work(0, 3, WORK, 0);
+                    s.place(3);
+                }
+            }
+            let got = slices(&mut s, 1100);
+            let ran = got.iter().filter(|&&k| k == 1).count();
+            assert!((98..=102).contains(&ran), "{when}: 100 of 1100, not {ran}");
+            let wait = got.split(|&k| k == 1).map(<[u32]>::len).max();
+            assert!(wait <= Some(22), "{when}: {wait:?} slices");
+        }
+    }
+
+    /// Design D1 of `long-slices`: time past two ticks counts in full and is
+    /// not a slice. After slices of 470 ms, one or five, of a light domain or
+    /// a heavy one, a light domain waits no more than two rounds for its next
+    /// slice, and the one that ran them no longer than they are worth.
+    #[test]
+    fn time_past_two_ticks_is_not_a_slice() {
+        const LONG: u64 = 47 * SLICE_NS;
+        // Domain 1 waits, unless it is the one that ran long: then 3 does.
+        for (weights, who, waits) in [
+            ([100, 1000, 100], 3, 1),
+            ([100, 1000, 100], 1, 3),
+            ([100, 1000, 1000], 2, 1),
+            ([100, 1000, 1000], 3, 1),
+        ] {
+            for times in [1, 5] {
+                let name = alloc::format!("{weights:?}: {times} of {who}");
+                let mut s = Scheduler::fair(1);
+                for (d, weight) in (1..).zip(weights) {
+                    s.shares().set_domain(d, weight);
+                    s.shares().set_cell(d, d, WHOLE, Vec::new());
+                    s.place(d);
+                }
+                slices(&mut s, 30);
+                let mut left = times;
+                while left > 0 {
+                    let key = s.next(0, 0).expect("runnable");
+                    let long = key == who;
+                    left -= u32::from(long);
+                    s.requeue_charged(0, key, || (if long { LONG } else { SLICE_NS }, 0));
+                }
+                let got = slices(&mut s, 3000);
+                let wait = |d| got.split(|&k| k == d).map(<[u32]>::len).max();
+                let round = weights.iter().sum::<u32>() as usize / 100;
+                assert!(wait(waits) <= Some(2 * round), "{name}: {:?}", wait(waits));
+                let own = weights[who as usize - 1] as usize / 100;
+                let paid = 47 * round / own + 2 * round;
+                assert!(wait(who) <= Some(paid), "{name}: {:?}", wait(who));
+            }
+        }
+    }
+
+    /// The same design: a slice of two ticks, and what one reads for it
+    /// rounded up, is one whole; past that only two ticks count as one. The
+    /// domain's time and a cap count all of it.
+    #[test]
+    fn a_slice_is_two_ticks_at_most() {
+        let two = rounded(2 * SLICE_NS);
+        for (ns, counted) in [
+            (SLICE_NS, rounded(SLICE_NS)),
+            (2 * SLICE_NS - 1, two),
+            (2 * SLICE_NS, two),
+            (two, two),
+            (two + 1, two),
+            (47 * SLICE_NS, two),
+        ] {
+            let s = &mut owing(PERIOD_NS / 100, ns, 5 * PERIOD_NS);
+            assert_eq!(s.shares().counted_slice_ns(), counted, "{ns}");
+            assert_eq!(s.shares().domain_charged_ns(0), Some(ns));
+            let from = (5 * PERIOD_NS - ns) / PERIOD_NS;
+            let paid = PERIOD_NS * (from + ns / (PERIOD_NS / 100));
+            assert_eq!(s.next_wake(), Some(paid), "{ns}: its cap counts it");
+        }
     }
 
     #[test]
@@ -3830,6 +4085,17 @@ mod fair_shares {
             lens in lens(),
         ) {
             stretched(cpus, &weights, &lens)?;
+        }
+
+        /// The same with work of the kernel of any length for some of them.
+        #[test]
+        fn work_keeps_to_the_weights(
+            cpus in 1usize..5,
+            weights in proptest::collection::vec(50u32..=1000, 2..=5),
+            works in proptest::collection::vec((0usize..5, 1..=50 * SLICE_NS), 1..=6),
+            lens in proptest::collection::vec(SLICE_NS / 4..=2 * SLICE_NS, 1..50),
+        ) {
+            worked(cpus, &weights, &works, &lens)?;
         }
 
         /// The cells of one domain share it by their flattened weights,
