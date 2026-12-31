@@ -462,6 +462,13 @@ impl Agent {
             Err(why) => return Ok(Err(why)),
         };
         if !head.ok() {
+            // The words of its server, if it is JSON as OpenAI's errors are.
+            if let Ok(mut error) = json::parse(&body)
+                && let Some(mut error) = take(&mut error, "error")
+                && let Some(Json::Text(words)) = take(&mut error, "message")
+            {
+                return Ok(Err(Failure::Bad(words)));
+            }
             let body = &body[..body.len().min(SHOWN)];
             let why = [&head.status, &b": "[..], body].concat();
             return Ok(Err(Failure::Bad(why)));
@@ -501,6 +508,18 @@ impl Agent {
         let gives = |t: &Tool| [PROPOSE.name, CHECKS.name, WRITE.name].contains(&t.name);
         let offered = |t: &Tool| gives(t) && t.name.as_bytes() == name;
         let proposal = self.offered.iter().any(offered);
+        // `rhizo` shows what it read in a proposal.
+        if !proposal {
+            show(out, &[b"  [tool] ", name])?;
+            for (name, value) in args.iter().flatten() {
+                if args.as_ref().is_some_and(|a| a.len() > 1) {
+                    show(out, &[b"    ", name, b":"])?;
+                }
+                indented(out, &as_text(value))?;
+            }
+            // It may take a while: what runs is seen meanwhile.
+            out.flush()?;
+        }
         let mut result = match (
             &args,
             self.offered.iter().find(|t| t.name.as_bytes() == name),
@@ -515,17 +534,8 @@ impl Agent {
             (Some(args), Some(_)) if proposal => propose(args, input, out)?,
             (Some(args), Some(tool)) => self.tools.run(tool, args),
         };
-        let args = args.unwrap_or_default();
-        // `rhizo` shows what it read in a proposal.
         if proposal {
             return Ok(self.answer_call(call, &result));
-        }
-        show(out, &[b"  [tool] ", name])?;
-        for (name, value) in &args {
-            if args.len() > 1 {
-                show(out, &[b"    ", name, b":"])?;
-            }
-            indented(out, &as_text(value))?;
         }
         show(out, &[b"  [tool] ->"])?;
         indented(out, &result)?;

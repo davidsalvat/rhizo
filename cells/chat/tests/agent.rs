@@ -78,6 +78,20 @@ fn talk_with(
     skills: Skills,
     scripts: Vec<Script>,
 ) -> (String, Vec<Vec<Vec<u8>>>) {
+    let mut out = Vec::new();
+    let seen = talk_into(input, tools, far, skills, scripts, &mut out);
+    (String::from_utf8(out).expect("text"), seen)
+}
+
+/// As [`talk_with`], printing to `out`.
+fn talk_into(
+    input: &str,
+    tools: &[Tool],
+    far: Option<Far>,
+    skills: Skills,
+    scripts: Vec<Script>,
+    out: impl Write,
+) -> Vec<Vec<Vec<u8>>> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("its address"));
     let server = thread::spawn(move || {
@@ -94,11 +108,9 @@ fn talk_with(
         }
         all
     });
-    let mut out = Vec::new();
     let model = Model::at(&url).expect("a model");
-    agent::run(model, b"m", tools, far, skills, input.as_bytes(), &mut out).expect("written");
-    let out = String::from_utf8(out).expect("text");
-    (out, server.join().expect("the server ends"))
+    agent::run(model, b"m", tools, far, skills, input.as_bytes(), out).expect("written");
+    server.join().expect("the server ends")
 }
 
 /// What the agent prints for one message answered with `answer`, and that
@@ -572,6 +584,52 @@ fn tools_run_and_their_errors_are_results() {
     );
 }
 
+/// Whether the file existed when the agent had shown the call that makes it.
+struct Watched {
+    out: Vec<u8>,
+    file: std::path::PathBuf,
+    made: Option<bool>,
+}
+
+impl Write for Watched {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.made.is_none() && String::from_utf8_lossy(&self.out).contains("some words\n") {
+            self.made = Some(self.file.exists());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_call_is_shown_before_it_runs() {
+    let file = std::env::temp_dir().join(format!("rhizo-chat-shown-{}", std::process::id()));
+    let args = format!(
+        r#"{{"path": {}, "content": "some words"}}"#,
+        rhizo_text(&file.to_string_lossy())
+    );
+    let mut out = Watched {
+        out: Vec::new(),
+        file: file.clone(),
+        made: None,
+    };
+    let script = vec![call(r#""write_file""#, &args), say(r#""done""#)];
+    talk_into(
+        "go\n",
+        TOOLS,
+        None,
+        Skills::default(),
+        vec![script],
+        &mut out,
+    );
+    let made = std::fs::remove_file(&file);
+    assert!(made.is_ok(), "the call ran");
+    assert_eq!(out.made, Some(false), "not shown before it ran");
+}
+
 /// `text` as a JSON string.
 fn rhizo_text(text: &str) -> String {
     let mut out = Vec::new();
@@ -695,6 +753,16 @@ fn a_call_its_server_cannot_read_is_asked_for_again() {
     let last = String::from_utf8_lossy(&asked[1][0]);
     assert_eq!(last.matches("could not be read").count(), 2, "{last}");
     assert!(last.contains("/none"), "what was done is kept: {last}");
+}
+
+#[test]
+fn the_words_of_a_servers_error_are_shown_without_its_json() {
+    let body = r#"{"error":{"message":"the model server answered 500: out of memory"}}"#;
+    let length = body.len();
+    let bad = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: {length}\r\n\r\n{body}");
+    let (out, _) = talk("go\n", vec![vec![bad.into()]]);
+    let said = "[agent] the model failed: the model server answered 500: out of memory";
+    assert!(out.lines().any(|l| l == said), "{out}");
 }
 
 #[test]
