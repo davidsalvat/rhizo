@@ -43,4 +43,17 @@ A fork and a resumed cell start without a list (`report-edges-once`, D2), so wha
 
 8 bytes in each socket. A noted entry takes 12 more, so each entry of an `epoll` list counts 24 more against the memory of its cell.
 
-Instructions under `-icount` (x86_64, commit 5c2c936 with and without the change, 99 counts): `cell.loopback_rtt` 7,519 to 7,521, `cell.channel_rtt` 8,716 to 8,718, `cell.tcp_resume` 45,405 to 45,411. The largest differences are `cell.revoke` with 102 more (0.25 %) and `cell.copy_rewrites_files` with 4,096 more (0.16 %). Times on machines with KVM are still to come.
+Instructions under `-icount` (x86_64, commit 5c2c936 with and without the change, 99 counts): `cell.loopback_rtt` 7,519 to 7,521, `cell.channel_rtt` 8,716 to 8,718, `cell.tcp_resume` 45,405 to 45,411. The largest differences are `cell.revoke` with 102 more (0.25 %) and `cell.copy_rewrites_files` with 4,096 more (0.16 %). `cell.revoke` revokes a handle with 100 copies, and each socket it wakes now counts that; this is read from the code, not traced.
+
+Times on machines with KVM, medians of three pairs on each (run 52930429856, 5c2c936 against e9847dd). The figures of the first EPYC 9V74 are on QEMU `microvm`; the ranges are of all four machines (two EPYC 9V74, a 9V45, a Xeon 8573C) on `microvm` and Firecracker:
+
+| | Without | With | Range |
+|---|---|---|---|
+| `cell.loopback_rtt_us` | 0.997 | 1.00 | -5.2 to +1.5 % |
+| `cell.channel_rtt_us` | 1.13 | 1.14 | -3.7 to +1.2 % |
+| `cell.handle_pass_us` | 2.18 | 2.20 | -0.1 to +4.7 % |
+| `cell.tcp_resume_us` | 6.68 | 6.82 | -3.1 to +3.1 % |
+| `cell.revoke_us` | 4.63 | 4.75 | -9.3 to +3.5 % |
+| `net.tcp_rtt_us` | 63.4 | 63.9 | -3.3 to +5.5 % |
+
+**One loss is not traced.** `cell.view_read_us`, a read of 1 MiB through a live view, takes 3 to 6 % longer on `microvm` and Firecracker of the three EPYC machines (39.9 to 41.5 us on the first), and the same as before on the Xeon. With every function aligned to 64 bytes it is still there on the two 9V74 and gone on the 9V45. Its instructions are the same but for 8 in 277,047, the same read of a cell's own files did not change, and nothing of this change runs in it. So it is likely where code or data came to lie, which was not shown.
