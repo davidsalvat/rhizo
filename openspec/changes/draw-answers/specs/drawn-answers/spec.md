@@ -17,13 +17,17 @@ values SHALL be shown as that table.
 - **THEN** it is shown as code
 
 ### Requirement: Figures
-The page SHALL draw a `figure` block as steps, options, a change, a time line or
-parts, as its type says, and SHALL show a block that is none of them within the
+The page SHALL draw a `figure` block as steps that were done, a guide for the user to
+follow, options, a change, a time line or parts, as its type says, and SHALL show a block that is none of them within the
 bounds as code.
 
 #### Scenario: Which to choose
 - **WHEN** an answer has a figure of three options with one marked best
 - **THEN** the page shows the three side by side with that one marked
+
+#### Scenario: What the user is to do
+- **WHEN** an answer has a guide of three steps and the user presses the number of the first
+- **THEN** the second stands out, and what it says to type can be copied as it is shown
 
 ### Requirement: Drawings that earn their place
 The agent SHALL be told to draw only what is understood sooner seen than read, to
